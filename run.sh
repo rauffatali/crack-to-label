@@ -1,3 +1,3 @@
 #!/bin/bash
-echo "Starting Segmentation to Bounding Box Annotator..."
+echo "Starting Image Annotator..."
 python main.py

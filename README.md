@@ -1,168 +1,130 @@
-# Segmentation to Bounding Box Annotator
+# Crack-to-Label
 
-This is a tool for converting segmentation masks to bounding boxes with class label annotations. It provides both desktop GUI and web-based interfaces for assigning class labels to objects detected in segmentation masks.
+Crack-to-Label is a desktop image annotation app that converts segmentation masks into bounding boxes, lets you edit boxes and polygons, and exports labels for training detection or segmentation models. It is optimized for pavement crack datasets but works for any object classes.
 
-## Features
+## Core capabilities
+- CustomTkinter desktop UI with zoom, pan, mask overlay, and keyboard shortcuts.
+- Dataset indexing with caching (.crack_to_label_index.json) and split-aware paths (train/val/test).
+- Load existing annotations from YOLO (bbox or seg), Pascal VOC, COCO, or image masks.
+- Generate boxes from masks with connected-components options and polygon simplification.
+- Manual editing of boxes and polygons with multi-select, undo/redo, and label assignment.
+- AI-assisted detection and segmentation with multiple backends (see below).
+- Export to YOLO, COCO, Pascal VOC, plus multiple mask formats (binary, multiclass, instance, instance RGB).
 
-- **Two Interface Options:**
-  - **Tkinter GUI** - Full-featured desktop application (recommended)
-  - **Streamlit Web Interface** - Web-based interface (*Note: Not fully implemented - TODO*)
-- Automatically extract bounding boxes from segmentation masks
-- Interactive box editing (resize, move, delete)
-- Assign class labels to each detected object
-- Navigate through images in your dataset
-- Save annotations in multiple formats: JSON, YOLO, and COCO
-- Real-time visualization of annotations
+## AI-assisted annotation
+Models are selectable in the UI (AI Model button) and run locally with PyTorch.
+
+Object detection:
+- YOLOv8, YOLO11 (Ultralytics)
+- Faster R-CNN (Torchvision)
+- RF-DETR
+
+Instance segmentation:
+- SAM, SAM 2.1, SAM 3 (prompt-based; SAM 3 supports text prompts)
+- YOLOv8 Segmentation, YOLO11 Segmentation
+- Mask R-CNN (Torchvision)
+- RF-DETR Segmentation
+
+Notes:
+- SAM 3 does not support auto-detect mode; use prompts (boxes, points, or text) instead.
+- A Detectron2 runner exists but is not listed by default in the model picker.
 
 ## Installation
+Python 3.10+ is required.
 
-1. Clone this repository:
-```bash
-git clone https://github.com/yourusername/seg-to-box.git
-cd seg-to-box
 ```
-
-2. Install the required dependencies:
-```bash
 pip install -r requirements.txt
 ```
 
-## Usage
+Or install from `pyproject.toml`:
+```
+pip install -e .
+```
 
-### Quick Start
+Optional (uv):
+```
+uv sync
+```
 
-**Interactive Mode (Choose Interface):**
-```bash
+Tip: The base UI needs torch, torchvision, opencv, Pillow, numpy, and customtkinter. AI backends add extra dependencies (SAM, Ultralytics, RF-DETR, Detectron2). See requirements.txt and pyproject.toml for the full list.
+
+## Running
+```
 python main.py
 ```
 
-**Direct Launch Options:**
-
-**Tkinter Desktop GUI (Recommended):**
-```bash
-python main.py --tk
+Windows:
 ```
-
-**Streamlit Web Interface (*Not fully implemented*):**
-```bash
-python main.py --st
-```
-
-**Alternative Methods:**
-
-**Windows:**
-```bash
 run.bat
 ```
 
-**Unix/Linux/macOS:**
-```bash
+Linux/macOS:
+```
 chmod +x run.sh
 ./run.sh
 ```
 
-### Dataset Structure
+## Dataset structure
+The app supports flat datasets or split datasets.
 
-Prepare your dataset in the following structure:
+Flat:
 ```
 dataset/
-  ├── images/
-  │   ├── image1.jpg
-  │   ├── image2.jpg
-  │   └── ...
-  └── annotations/
-      ├── image1.png (segmentation masks)
-      ├── image2.png
-      └── ...
+  images/
+    image1.jpg
+    image2.png
+  masks/                (optional)
+  labels/               (optional YOLO txt)
+  annotations/          (optional VOC xml or COCO json)
 ```
 
-### Application Workflow
-
-1. **Launch the application** using one of the methods above
-2. **Setup Phase:**
-   - Enter the path to your dataset folder
-   - Enter class labels (comma-separated, e.g., "person, car, bicycle")
-   - Click "Setup" or "Load Dataset"
-3. **Annotation Phase:**
-   - Click "Generate Boxes" to automatically create bounding boxes from segmentation masks
-   - Use mouse to:
-     - Move boxes by dragging
-     - Resize boxes using corner handles
-     - Right-click to delete boxes
-   - Assign class labels by clicking on boxes and selecting from dropdown
-   - Navigate between images using "Previous"/"Next" buttons
-4. **Export Phase:**
-   - Save annotations in your preferred format:
-     - **JSON** - Custom format for easy reading
-     - **YOLO** - For YOLO model training
-     - **COCO** - For COCO-style datasets
-
-## Annotation Formats
-
-### JSON Format
-Annotations are saved in JSON format in the `output` directory:
-
-```json
-{
-  "image1.jpg": {
-    "boxes": [[x1, y1, x2, y2], ...],
-    "labels": ["class1", "class2", ...]
-  },
-  "image2.jpg": {
-    "boxes": [[x1, y1, x2, y2], ...],
-    "labels": ["class1", "class3", ...]
-  }
-}
+Split-aware:
+```
+dataset/
+  train/
+    images/
+    masks/
+    labels/
+    annotations/
+  val/
+    images/
+    masks/
+    labels/
+    annotations/
+  test/
+    images/
+    masks/
 ```
 
-### YOLO Format
-YOLO format annotations are saved in the `output_yolo` directory with one `.txt` file per image:
+Mask filename matching is flexible. Common patterns include image.png, image_mask.png, image.mask.png, image_seg.png, and image_annotation.png.
 
-```
-<class_id> <x_center> <y_center> <width> <height>
-```
+## Workflow (UI)
+1. Click Open to load a dataset. The loader validates structure, builds a cached index, and can auto-detect class labels from data.yaml, classes.txt, VOC, or COCO.
+2. Choose a tool:
+   - Generate from Mask: convert the current mask to boxes (with optional connected-components settings).
+   - Auto-Detect (AI): run the selected AI model to create boxes and masks.
+   - Manual Draw: draw boxes or polygons directly; SAM prompt points are available when a SAM model is selected.
+3. Edit annotations on the canvas (move, resize, delete, relabel).
+4. Select export formats; moving to the next image saves the selected outputs.
 
-Where all coordinates are normalized to [0, 1].
+## Export outputs
+Exports are saved under an output folder next to your images. For split datasets, output is placed inside each split folder.
 
-### COCO Format
-COCO format annotations are saved in the `output_coco` directory as a complete COCO dataset structure with `annotations.json`.
+Examples:
+- YOLO boxes: output/bbox/yolo/*.txt (plus classes.txt)
+- YOLO segmentation: output/mask/yolo/*.txt
+- COCO: output/bbox/coco/annotations.json
+- Pascal VOC: output/bbox/voc/*.xml
+- VOC masks: output/mask/voc/SegmentationClass/*.png
+- Mask exports:
+  - output/mask/binary_mask/*.png
+  - output/mask/multiclass_mask/*.png
+  - output/mask/instance_mask/*.png
+  - output/mask/instance_rgb_mask/*.png
 
-## Project Structure
-
-```
-seg-to-box/
-├── main.py                    # Entry point with interface selection
-├── gui/
-│   ├── setup_window.py        # Dataset configuration window
-│   ├── annotation_window.py   # Main annotation interface
-│   └── streamlit_app.py       # Web interface (TODO: fix imports)
-├── utils/
-│   ├── mask_to_boxes.py       # Mask to bounding box conversion
-│   ├── image_loader.py        # Dataset loading and validation
-│   ├── io_utils.py           # Export functionality
-│   └── box_editor.py         # Interactive box editing
-├── assets/                    # Sample images and resources
-├── tests/                    # Unit tests
-└── requirements.txt          # Python dependencies
-```
-
-## Requirements
-
-- Python 3.7+
-- torch==2.0.1
-- torchvision==0.15.2
-- opencv-python==4.7.0.72
-- numpy==1.24.3
-- matplotlib==3.7.1
-- Pillow==9.5.0
-- streamlit==1.22.0 (for web interface, when fully implemented)
-
-## Known Issues & TODOs
-
-- **Future Enhancements**: 
-  - Complete Streamlit implementation with full feature parity
-  - Add annotation validation tools
-
-## License
-
-MIT License 
+## Project layout
+- main.py: entry point for the CustomTkinter app
+- gui/ctk/: UI windows and dialogs
+- core/: dataset loading, annotation state, exporters, geometry, mask utilities
+- models/: AI model runners (YOLO, SAM, Torchvision, RF-DETR, Detectron2)
+- assets/: sample images and masks

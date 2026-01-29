@@ -2,18 +2,25 @@
 __pycache__/
 *.py[cod]
 *$py.class
+*.pyd
 
 # Distribution / packaging
 dist/
 build/
 *.egg-info/
+.eggs/
+*.whl
 
 # Jupyter Notebook
-.ipynb_checkpoints
+.ipynb_checkpoints/
+*.ipynb
 
 # Environment
 .env
+.env.*
+!.env.example
 .venv
+uv.lock
 env/
 venv/
 ENV/
@@ -24,27 +31,30 @@ ENV/
 *.swp
 *.swo
 
-# Streamlit
-.streamlit/
+# Test / tooling caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.pytype/
+.pyre/
+.hypothesis/
+.coverage
+coverage.xml
+htmlcov/
 
 # Project specific
 instruction.md
 dataset/
+gui/tk/
 test_dataset/
-*/output/
-*/output_yolo/
-*/output_coco/
+**/output/
+**/output_yolo/
+**/output_coco/
 
-# Development test files (keep test_*.py but ignore debug files)
-tests/*debug*
-tests/*transformation*
-tests/*validation*
-tests/*alignment*
-tests/*scaling*
-tests/*fixes*
-tests/*old_vs_new*
-tests/*pipeline*
-tests/*.png
-tests/*.jpg
-tests/*.ipynb
-tests/generate_*.py
+# Development test files
+tests/
+weights/
+
+# OS files
+.DS_Store
+Thumbs.db

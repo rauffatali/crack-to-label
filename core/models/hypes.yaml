@@ -1,0 +1,239 @@
+models:
+  SAM:
+    params:
+      - key: points_per_side
+        label: Points Per Side
+        type: int
+        default: 32
+        allow_null: true
+        description: Number of points sampled per side; total points is points_per_side^2. If null, use point_grids.
+      - key: points_per_batch
+        label: Points Per Batch
+        type: int
+        default: 64
+        description: Number of points run simultaneously; higher uses more GPU memory.
+      - key: pred_iou_thresh
+        label: Predicted IoU Threshold
+        type: float
+        default: 0.88
+        min: 0.0
+        max: 1.0
+        description: Filters masks using model-predicted quality.
+      - key: stability_score_thresh
+        label: Stability Score Threshold
+        type: float
+        default: 0.95
+        min: 0.0
+        max: 1.0
+        description: Filters masks based on stability under cutoff changes.
+      - key: stability_score_offset
+        label: Stability Score Offset
+        type: float
+        default: 1.0
+        description: Offset applied to cutoff when computing stability score.
+      - key: box_nms_thresh
+        label: Box NMS IoU Threshold
+        type: float
+        default: 0.7
+        min: 0.0
+        max: 1.0
+        description: IoU threshold for NMS when removing duplicate masks.
+      - key: crop_n_layers
+        label: Crop Layers
+        type: int
+        default: 0
+        description: Number of crop layers; each layer has 2^i crops.
+      - key: crop_nms_thresh
+        label: Crop NMS IoU Threshold
+        type: float
+        default: 0.7
+        min: 0.0
+        max: 1.0
+        description: IoU threshold for NMS across different crops.
+      - key: crop_overlap_ratio
+        label: Crop Overlap Ratio
+        type: float
+        default: 0.3413333333
+        min: 0.0
+        max: 1.0
+        description: Fraction of overlap for crops in the first layer (512 / 1500).
+      - key: crop_n_points_downscale_factor
+        label: Crop Points Downscale Factor
+        type: int
+        default: 1
+        description: Downscale factor for points-per-side by crop layer.
+      - key: min_mask_region_area
+        label: Min Mask Region Area
+        type: int
+        default: 0
+        description: Removes disconnected regions/holes smaller than this area (requires opencv).
+  SAM 2.1:
+    params:
+      - key: points_per_side
+        label: Points Per Side
+        type: int
+        default: 32
+        allow_null: true
+        description: Number of points sampled per side; total points is points_per_side^2. If null, use point_grids.
+      - key: points_per_batch
+        label: Points Per Batch
+        type: int
+        default: 64
+        description: Number of points run simultaneously; higher uses more GPU memory.
+      - key: pred_iou_thresh
+        label: Predicted IoU Threshold
+        type: float
+        default: 0.8
+        min: 0.0
+        max: 1.0
+        description: Filters masks using model-predicted quality.
+      - key: stability_score_thresh
+        label: Stability Score Threshold
+        type: float
+        default: 0.95
+        min: 0.0
+        max: 1.0
+        description: Filters masks based on stability under cutoff changes.
+      - key: stability_score_offset
+        label: Stability Score Offset
+        type: float
+        default: 1.0
+        description: Offset applied to cutoff when computing stability score.
+      - key: mask_threshold
+        label: Mask Threshold
+        type: float
+        default: 0.0
+        description: Threshold for binarizing mask logits.
+      - key: box_nms_thresh
+        label: Box NMS IoU Threshold
+        type: float
+        default: 0.7
+        min: 0.0
+        max: 1.0
+        description: IoU threshold for NMS when removing duplicate masks.
+      - key: crop_n_layers
+        label: Crop Layers
+        type: int
+        default: 0
+        description: Number of crop layers; each layer has 2^i crops.
+      - key: crop_nms_thresh
+        label: Crop NMS IoU Threshold
+        type: float
+        default: 0.7
+        min: 0.0
+        max: 1.0
+        description: IoU threshold for NMS across different crops.
+      - key: crop_overlap_ratio
+        label: Crop Overlap Ratio
+        type: float
+        default: 0.3413333333
+        min: 0.0
+        max: 1.0
+        description: Fraction of overlap for crops in the first layer (512 / 1500).
+      - key: crop_n_points_downscale_factor
+        label: Crop Points Downscale Factor
+        type: int
+        default: 1
+        description: Downscale factor for points-per-side by crop layer.
+      - key: min_mask_region_area
+        label: Min Mask Region Area
+        type: int
+        default: 0
+        description: Removes disconnected regions/holes smaller than this area (requires opencv).
+      - key: use_m2m
+        label: Use M2M Refinement
+        type: bool
+        default: false
+        description: Adds a one-step refinement using previous mask predictions.
+      - key: max_hole_area
+        label: Max Hole Area
+        type: int
+        default: 0
+        description: Fills small holes up to this max area in low-res masks.
+      - key: max_sprinkle_area
+        label: Max Sprinkle Area
+        type: int
+        default: 0
+        description: Removes small sprinkles up to this max area in low-res masks.
+  SAM 3:
+    params:
+      - key: confidence_threshold
+        label: Confidence Threshold
+        type: float
+        default: 0.3
+        min: 0.0
+        max: 1.0
+        description: Minimum confidence required for SAM 3 masks.
+  YOLO:
+    params:
+      - key: conf
+        label: Confidence Threshold
+        type: float
+        default: 0.25
+        min: 0.0
+        max: 1.0
+        description: Minimum confidence for detections; lower values allow more predictions.
+      - key: iou
+        label: NMS IoU Threshold
+        type: float
+        default: 0.7
+        min: 0.0
+        max: 1.0
+        description: IoU threshold for non-max suppression to remove duplicates.
+      - key: max_det
+        label: Max Detections
+        type: int
+        default: 300
+        description: Maximum detections per image.
+      - key: agnostic_nms
+        label: Agnostic NMS
+        type: bool
+        default: false
+        description: Class-agnostic NMS for overlapping boxes across classes.
+  R-CNN (Torchvision):
+    params:
+      - key: box_score_thresh
+        label: Box Score Threshold
+        type: float
+        default: 0.05
+        description: Minimum score for box predictions to be kept.
+      - key: box_nms_thresh
+        label: Box NMS Threshold
+        type: float
+        default: 0.5
+        description: IoU threshold for box non-max suppression.
+      - key: box_detections_per_img
+        label: Box Detections Per Image
+        type: int
+        default: 100
+        description: Maximum number of box detections per image.
+      - key: rpn_post_nms_top_n_test
+        label: RPN Post-NMS Top N (Test)
+        type: int
+        default: 1000
+        description: Number of top proposals kept after RPN NMS during testing.
+      - key: rpn_nms_thresh
+        label: RPN NMS Threshold
+        type: float
+        default: 0.7
+        description: IoU threshold for RPN non-max suppression.
+      - key: rpn_score_thresh
+        label: RPN Score Threshold
+        type: float
+        default: 0.0
+        description: Minimum RPN objectness score to keep a proposal.
+      - key: mask_threshold
+        label: Mask Threshold
+        type: float
+        default: 0.05
+        mask_only: true
+        description: Threshold for binarizing mask logits.
+  RF-DETR:
+    params:
+    - key: threshold
+      label: Confidence Threshold
+      type: float
+      default: 0.5
+      min: 0.0
+      max: 1.0
+      description: Minimum confidence score for detections.

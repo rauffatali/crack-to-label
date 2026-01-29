@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any, Optional
+
+import cv2
+import numpy as np
+
+from core.models.weights import ensure_weights_dir
+
+
+def default_weights_path(descriptor) -> str:
+    name_lower = descriptor.name.lower()
+    family = "yolo11" if "11" in name_lower else "yolov8"
+    is_segmentation = "seg" in name_lower
+    size_code = (descriptor.default_size or "n").lower()
+
+    if size_code not in ("n", "s", "m", "l", "x"):
+        raise ValueError(f"Unsupported YOLO size '{size_code}'.")
+    
+    suffix = "-seg" if is_segmentation else ""
+    filename = f"{family}{size_code}{suffix}.pt"
+
+    weights_dir = ensure_weights_dir()
+    local_path = weights_dir / filename
+    if local_path.exists():
+        return str(local_path)
+
+    try:
+        from ultralytics.utils.downloads import attempt_download_asset
+    except Exception as exc:
+        raise RuntimeError("Ultralytics download helper is unavailable.") from exc
+
+    downloaded = attempt_download_asset(str(local_path))
+    return str(Path(downloaded))
+
+
+def label_from_index(idx: int, names: Any) -> str:
+    if isinstance(names, dict):
+        return str(names.get(idx, f"class_{idx}"))
+    if isinstance(names, (list, tuple)) and 0 <= idx < len(names):
+        return str(names[idx])
+    return f"class_{idx}"
+
+
+def build_mask_canvas(result) -> Optional[np.ndarray]:
+    masks_obj = getattr(result, "masks", None)
+    if masks_obj is None:
+        return None
+
+    orig_shape = getattr(result, "orig_shape", None)
+    if orig_shape and getattr(masks_obj, "xy", None):
+        height, width = int(orig_shape[0]), int(orig_shape[1])
+        canvas = np.zeros((height, width), dtype=np.uint16)
+
+        mask_id = 1
+        for poly in masks_obj.xy:
+            if poly is None or len(poly) < 3:
+                continue
+            pts = np.round(poly).astype(np.int32)
+            if pts.ndim != 2 or pts.shape[1] != 2:
+                continue
+            cv2.fillPoly(canvas, [pts], mask_id)
+            mask_id += 1
+
+        return canvas if mask_id > 1 else None
+
+    # Fallback to raw mask tensor if xy is unavailable
+    if getattr(masks_obj, "data", None) is None:
+        return None
+
+    masks = masks_obj.data
+    if masks is None or masks.numel() == 0:
+        return None
+
+    masks = masks.detach().cpu().numpy()
+    if masks.ndim == 4:
+        masks = masks[:, 0, :, :]
+    if masks.ndim != 3 or masks.shape[0] == 0:
+        return None
+
+    height, width = masks.shape[1], masks.shape[2]
+    canvas = np.zeros((height, width), dtype=np.uint16)
+    mask_id = 1
+    for mask in masks:
+        mask_bool = mask > 0.5
+        if not mask_bool.any():
+            continue
+        canvas[mask_bool] = mask_id
+        mask_id += 1
+
+    return canvas if mask_id > 1 else None

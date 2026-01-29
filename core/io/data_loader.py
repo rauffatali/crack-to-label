@@ -1,0 +1,757 @@
+"""
+Functions to load dataset images and corresponding segmentation masks.
+
+This module provides:
+- find_mask_file: Find the corresponding mask file for an image
+- load_images: Load all images from a dataset directory
+- load_image_and_mask_pil: Load a single image and its corresponding mask
+- validate_dataset_structure: Validate that the dataset has the correct structure
+- find_annotation_files: Find all annotation files for the given image across all formats
+- extract_dataset_labels: Extract unique class labels from the dataset
+- load_yolo_annotations: Load annotations from YOLO format txt file
+- load_coco_annotations: Load annotations from COCO format JSON file
+- load_voc_annotations: Load annotations from Pascal VOC format xml file
+"""
+from __future__ import annotations
+
+from typing import Tuple, Optional, List, Dict, Callable
+
+import os
+import cv2
+import numpy as np
+import json
+from PIL import Image
+import xml.etree.ElementTree as ET
+from functools import lru_cache
+
+from core.io.image import exif_transpose
+from core.io.dataset_idx import DatasetIndex, load_or_build_index
+from core.services.mask import collapse_mask_channels, normalize_mask_values, load_and_binarize_mask
+from core.io.utils import image_mask_patterns
+
+
+def find_mask_file(image_filename: str, annotations_dir: str) -> Optional[str]:
+    """
+    Find the corresponding mask file for an image.
+    
+    Args:
+        image_filename (str): Name of the image file (can be relative path)
+        annotations_dir (str): Directory containing mask files (e.g. dataset/masks)
+        
+    Returns:
+        str or None: Name of the corresponding mask file, or None if not found
+    """
+    if not os.path.exists(annotations_dir):
+        pass
+        
+    base_name = os.path.splitext(os.path.basename(image_filename))[0]
+    mask_patterns = image_mask_patterns(base_name)
+    
+    if os.path.exists(annotations_dir):
+        for pattern in mask_patterns:
+            mask_path = os.path.join(annotations_dir, pattern)
+            if os.path.exists(mask_path):
+                return pattern
+    
+    return None
+
+
+def load_images(
+    dataset_path: str,
+    progress_cb: Optional[Callable[[int, str], None]] = None
+) -> List[str]:
+    """
+    Load all image files from the dataset directory (recursively if splits exist).
+    
+    Args:
+        dataset_path (str): Path to the dataset directory
+        progress_cb (callable, optional): Progress callback receiving (percent, message)
+        
+    Returns:
+        list: List of image filenames (relative to dataset_path)
+    """
+    index = load_or_build_index(dataset_path, progress_cb=progress_cb)
+    return index.images
+
+
+def load_image_and_mask_pil(image_path: str, mask_path: str) -> Tuple[Optional[Image.Image], Optional[np.ndarray]]:
+    """
+    Load image (PIL) and its corresponding mask (numpy), using one image open.
+    """
+    try:
+        from core.io.image import get_exif_orientation, apply_exif_orientation
+
+        image_pil = Image.open(image_path)
+        orientation = get_exif_orientation(image_pil)
+        image_transposed = exif_transpose(image_pil)
+
+        if not os.path.exists(mask_path):
+            return image_transposed, None
+
+        mask_pil = Image.open(mask_path)
+        mask_size = mask_pil.size
+        apply_orientation = orientation > 1
+        if apply_orientation and mask_size == image_transposed.size:
+            apply_orientation = False
+
+        if apply_orientation and orientation in (5, 6, 7, 8):
+            mask_ratio = mask_size[0] / mask_size[1]
+            raw_ratio = image_pil.size[0] / image_pil.size[1]
+            target_ratio = image_transposed.size[0] / image_transposed.size[1]
+            if abs(mask_ratio - target_ratio) < abs(mask_ratio - raw_ratio):
+                apply_orientation = False
+
+        if apply_orientation:
+            mask_pil = apply_exif_orientation(mask_pil, orientation)
+
+        raw_mask = np.array(mask_pil)
+        raw_mask = collapse_mask_channels(raw_mask)
+
+        if raw_mask is None or raw_mask.size == 0:
+            return image_transposed, None
+
+        mask = normalize_mask_values(raw_mask, preserve_instances=True)
+        if mask is None or mask.size == 0:
+            return image_transposed, None
+
+        if (image_transposed.height, image_transposed.width) != mask.shape[:2]:
+            mask = cv2.resize(
+                mask,
+                (image_transposed.width, image_transposed.height),
+                interpolation=cv2.INTER_NEAREST,
+            )
+
+        return image_transposed, mask
+    except Exception as e:
+        print(f"Error loading image or mask: {e}")
+        return image_pil if "image_pil" in locals() else None, None
+
+
+def _file_mtime_ns(path: str) -> int:
+    try:
+        return os.stat(path).st_mtime_ns
+    except FileNotFoundError:
+        return 0
+
+
+@lru_cache(maxsize=16)
+def _load_image_and_mask_cached(
+    image_path: str,
+    mask_path: str,
+    image_mtime_ns: int,
+    mask_mtime_ns: int,
+) -> Tuple[Optional[Image.Image], Optional[np.ndarray]]:
+    return load_image_and_mask_pil(image_path, mask_path)
+
+
+def load_image_and_mask_cached(image_path: str, mask_path: str) -> Tuple[Optional[Image.Image], Optional[np.ndarray]]:
+    return _load_image_and_mask_cached(
+        image_path,
+        mask_path,
+        _file_mtime_ns(image_path),
+        _file_mtime_ns(mask_path),
+    )
+
+
+def load_image_payload(dataset_path: str, fname: str) -> dict:
+    path = os.path.join(dataset_path, fname)
+    img_raw = Image.open(path)
+    raw_size = img_raw.size
+    try:
+        from core.io.image import get_exif_orientation
+        orientation = get_exif_orientation(img_raw)
+    except Exception:
+        orientation = 1
+
+    image = exif_transpose(img_raw)
+
+    parts = fname.replace("\\", "/").split("/")
+    if len(parts) > 1 and parts[-2] == "images":
+        parent_dir = os.path.dirname(os.path.dirname(fname))
+        mask_dir = os.path.join(dataset_path, parent_dir, "masks")
+    else:
+        mask_dir = os.path.join(dataset_path, "masks")
+    mask_file = find_mask_file(os.path.basename(fname), mask_dir)
+    mask_path = os.path.join(mask_dir, mask_file) if mask_file else None
+
+    mask = None
+    if mask_path:
+        mask = load_and_binarize_mask(
+            mask_path,
+            orientation,
+            target_size=image.size if image else None,
+            raw_size=raw_size,
+        )
+        if mask and image and mask.size != image.size:
+            mask = mask.resize(image.size, Image.Resampling.NEAREST)
+
+    return {
+        "image": image,
+        "raw_size": raw_size,
+        "orientation": orientation,
+        "mask": mask,
+        "mask_path": mask_path,
+    }
+
+
+def validate_dataset_structure(
+    dataset_path: str,
+    progress_cb: Optional[Callable[[int, str], None]] = None
+) -> Tuple[bool, str, Optional[DatasetIndex]]:
+    """
+    Validate that the dataset has the correct structure.
+    """
+    if not os.path.exists(dataset_path):
+        return False, f"Dataset path does not exist: {dataset_path}", None
+    
+    if not os.path.isdir(dataset_path):
+        return False, f"Dataset path is not a directory: {dataset_path}", None
+    
+    # Build/reuse index once and validate images
+    index = load_or_build_index(dataset_path, progress_cb=progress_cb)
+    if not index.images:
+        return False, "No image files found in images/ directory or train/test/valid splits.", index
+    
+    return True, f"Dataset structure is valid. Found {len(index.images)} images.", index
+
+
+def get_dataset_info(
+    dataset_path: str,
+    progress_cb: Optional[Callable[[int, str], None]] = None
+) -> dict:
+    """Get comprehensive dataset information from cached index."""
+    info = {
+        "path": dataset_path,
+        "valid": False,
+        "num_images": 0,
+        "bbox_files": 0,
+        "total_boxes": 0,
+        "polygon_files": 0,
+        "total_polygons": 0,
+        "mask_files": 0,
+        "formats": {
+            "YOLO_BBOX": {"count": 0, "boxes": 0},
+            "YOLO_SEG": {"count": 0, "polygons": 0},
+            "VOC": {"count": 0, "boxes": 0, "polygons": 0},
+            "COCO": {"count": 0, "boxes": 0, "polygons": 0},
+            "IMAGE_MASK": {"count": 0}
+        },
+        "annotation_types": [],
+        "error": None
+    }
+    
+    try:
+        is_valid, message, index = validate_dataset_structure(dataset_path, progress_cb=progress_cb)
+        info["valid"] = is_valid
+        
+        if not is_valid:
+            info["error"] = message
+            return info
+        
+        info["num_images"] = len(index.images)
+        if index.annotation_stats:
+            stats = index.annotation_stats
+            info["bbox_files"] = stats.bbox_files
+            info["total_boxes"] = stats.total_boxes
+            info["polygon_files"] = stats.polygon_files
+            info["total_polygons"] = stats.total_polygons
+            info["mask_files"] = stats.mask_files
+            info["formats"] = stats.formats or info["formats"]
+            info["annotation_types"] = stats.annotation_types or []
+        
+    except Exception as e:
+        info["error"] = str(e)
+        import traceback
+        traceback.print_exc()
+    
+    return info
+
+
+def extract_dataset_labels(dataset_path: str) -> List[str]:
+    """
+    Extract unique class labels from the dataset.
+    
+    Args:
+        dataset_path (str): Path to the dataset directory
+        
+    Returns:
+        list: List of unique class labels found
+    """
+    labels = set()
+    
+    # 0. Check data.yaml (YOLO standard)
+    yaml_path = os.path.join(dataset_path, "data.yaml")
+    if os.path.exists(yaml_path):
+        try:
+            with open(yaml_path, 'r') as f:
+                lines = f.readlines()
+                in_names = False
+                
+                for line in lines:
+                    stripped = line.strip()
+                    if stripped.startswith("names:"):
+                        if "[" in stripped and "]" in stripped:
+                            content = stripped.split("[")[1].split("]")[0]
+                            for item in content.split(","):
+                                labels.add(item.strip().strip("'").strip('"'))
+                        else:
+                            in_names = True
+                    elif in_names:
+                        if not line.startswith(" ") and not line.startswith("\t") and ":" in line:
+                            in_names = False # New section
+                        elif stripped.startswith("- "):
+                            # List item: - classname
+                            labels.add(stripped[2:].strip())
+                        elif ":" in stripped:
+                            # Dict item: 0: classname
+                            val = stripped.split(":", 1)[1].strip()
+                            labels.add(val)
+            if labels:
+                return sorted(list(labels))
+        except Exception as e:
+            print(f"Error parsing data.yaml: {e}")
+
+    # 1. Check YOLO (labels/classes.txt)
+    classes_txt_paths = []
+    for root, _, files in os.walk(dataset_path):
+        if "classes.txt" in files:
+            classes_txt_paths.append(os.path.join(root, "classes.txt"))
+    
+    for p in classes_txt_paths:
+        try:
+            with open(p, 'r') as f:
+                for line in f:
+                    label = line.strip()
+                    if label:
+                        labels.add(label)
+        except Exception:
+            pass
+            
+    if labels:
+        return sorted(list(labels))
+
+    # 2. Check Pascal VOC (Annotations/*.xml)
+    xml_count = 0
+    for root, _, files in os.walk(dataset_path):
+        if xml_count >= 50: break
+        for file in files:
+            if file.lower().endswith('.xml'):
+                try:
+                    tree = ET.parse(os.path.join(root, file))
+                    et_root = tree.getroot()
+                    for obj in et_root.findall('object'):
+                        name = obj.find('name')
+                        if name is not None and name.text:
+                            labels.add(name.text)
+                    xml_count += 1
+                    if xml_count >= 50: break
+                except Exception:
+                    continue
+    
+    # 3. Check COCO (annotations/*.json)
+    for root, _, files in os.walk(dataset_path):
+        for file in files:
+            if file.lower().endswith('.json'):
+                try:
+                    with open(os.path.join(root, file), 'r') as f:
+                        data = json.load(f)
+                        if "categories" in data:
+                            for cat in data["categories"]:
+                                if "name" in cat:
+                                    labels.add(cat["name"])
+                except Exception:
+                    pass
+
+    return sorted(list(labels))
+
+
+def _detect_yolo_format(txt_path: str) -> tuple[bool, bool]:
+    """
+    Peek into a YOLO txt file to detect if it contains bboxes and/or polygons.
+    
+    Returns:
+        (has_bboxes, has_polygons): True if the file contains that annotation type
+    """
+    has_bboxes = False
+    has_polygons = False
+    
+    try:
+        with open(txt_path, 'r') as f:
+            for line in f:
+                parts = line.strip().split()
+                if len(parts) >= 5:
+                    if len(parts) == 5:
+                        has_bboxes = True
+                    elif len(parts) > 5 and (len(parts) - 1) % 2 == 0:
+                        # More than 5 values with even coordinate count = polygon
+                        has_polygons = True
+                
+                if has_bboxes and has_polygons:
+                    break
+    except Exception:
+        pass
+    
+    return has_bboxes, has_polygons
+
+
+def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, Tuple[str, str]]:
+    """
+    Find all annotation files for the given image across all formats.
+    
+    Args:
+        image_filename (str): Relative path of the image file (e.g. "train/images/img.jpg")
+        dataset_path (str): Root dataset directory.
+        
+    Returns:
+        Dict mapping format to (file_path, subfolder_type):
+        {
+            "YOLO_BBOX": ("path/to/labels/img.txt", "labels"),
+            "YOLO_SEG": ("path/to/masks/img.txt", "masks"),
+            "VOC": ("path/to/Annotations/img.xml", "Annotations"),
+            "COCO": ("path/to/annotations.json", "annotations"),
+            "IMAGE_MASK": ("path/to/masks/img.png", "masks")
+        }
+    """
+    results = {}
+    
+    parts = image_filename.replace("\\", "/").split("/")
+    base_name = os.path.splitext(os.path.basename(image_filename))[0]
+    
+    parent_dir = "" # Default for flat structure
+    if len(parts) > 1 and parts[-2] == "images":
+        parent_dir = os.path.dirname(os.path.dirname(image_filename))
+
+    # 1. Check YOLO bounding boxes in labels/ folder
+    yolo_labels_path = os.path.join(dataset_path, parent_dir, "labels", f"{base_name}.txt")
+    if os.path.exists(yolo_labels_path):
+        has_bboxes, has_polygons = _detect_yolo_format(yolo_labels_path)
+        if has_bboxes:
+            results["YOLO_BBOX"] = (yolo_labels_path, "labels")
+        if has_polygons:
+            results["YOLO_SEG"] = (yolo_labels_path, "labels") 
+            
+    # 3. Check Pascal VOC
+    for voc_dir_name in ["Annotations", "annotations"]:
+        voc_path = os.path.join(dataset_path, parent_dir, voc_dir_name, f"{base_name}.xml")
+        if os.path.exists(voc_path):
+            results["VOC"] = (voc_path, voc_dir_name)
+            try:
+                tree = ET.parse(voc_path)
+                root = tree.getroot()
+                segmented_elem = root.find('segmented')
+                if segmented_elem is not None and segmented_elem.text == '1':
+                    for mask_folder in ["SegmentationClass", "SegmentationObject", "masks"]:
+                        seg_dir = os.path.join(dataset_path, parent_dir, mask_folder)
+                        mask_file = find_mask_file(image_filename, seg_dir)
+                        if mask_file:
+                            results["VOC_SEG"] = (os.path.join(seg_dir, mask_file), mask_folder)
+                            break
+                        if "VOC_SEG" in results:
+                            break
+            except Exception:
+                pass
+            
+            break
+
+    # 4. Check COCO format
+    coco_filenames = ["annotations.json", "instances.json", "coco.json"]
+    for coco_dir in ["annotations", "Annotations", ""]:
+        for coco_filename in coco_filenames:
+            if coco_dir:
+                coco_path = os.path.join(dataset_path, coco_dir, coco_filename)
+            else:
+                coco_path = os.path.join(dataset_path, coco_filename)
+            
+            if os.path.exists(coco_path):
+                results["COCO"] = (coco_path, coco_dir if coco_dir else "root")
+                
+                try:
+                    with open(coco_path, 'r') as f:
+                        coco_data = json.load(f)
+                    
+                    target_image_id = None
+                    for img in coco_data.get("images", []):
+                        if os.path.basename(img.get("file_name", "")) == base_name + os.path.splitext(image_filename)[1]:
+                            target_image_id = img["id"]
+                            break
+                        if os.path.splitext(os.path.basename(img.get("file_name", "")))[0] == base_name:
+                            target_image_id = img["id"]
+                            break
+                    
+                    if target_image_id is not None:
+                        for ann in coco_data.get("annotations", []):
+                            if ann.get("image_id") == target_image_id:
+                                seg = ann.get("segmentation")
+                                if seg and isinstance(seg, list) and len(seg) > 0:
+                                    results["COCO_SEG"] = (coco_path, coco_dir if coco_dir else "root")
+                                    break
+                except Exception:
+                    pass
+                
+                break
+        if "COCO" in results:
+            break
+    
+    # 5. Check Image Mask
+    mask_dir = os.path.join(dataset_path, parent_dir, "masks")
+    mask_file = find_mask_file(os.path.basename(image_filename), mask_dir)
+    if mask_file:
+        results["IMAGE_MASK"] = (os.path.join(mask_dir, mask_file), "masks")
+
+    return results
+
+
+def load_yolo_annotations(
+    txt_path: str, 
+    image_width: int, 
+    image_height: int, 
+    class_labels: List[str], 
+    labels_from_dataset: bool = False
+    ) -> Tuple[List[List[int]], List[str], List[List[Tuple[int, int]]], List[str]]:
+    """
+    Load annotations from a YOLO format .txt file.
+    Automatically detects and loads both bounding box and segmentation formats.
+    
+    YOLO Bbox format: class_id x_center y_center width height (5 values)
+    YOLO Segmentation format: class_id x1 y1 x2 y2 ... xn yn (>5 values, even count)
+
+    Args:
+        txt_path (str): Path to the YOLO .txt file.
+        image_width (int): Width of the corresponding image.
+        image_height (int): Height of the corresponding image.
+        class_labels (List[str]): List of class labels to map indices to names.
+
+    Returns:
+        Tuple[List[List[int]], List[str], List[List[Tuple[int, int]]], List[str]]: 
+            - List of boxes in [x1, y1, x2, y2] format.
+            - List of corresponding box labels (names).
+            - List of polygons as [(x1, y1), (x2, y2), ...].
+            - List of corresponding polygon labels (names).
+    """
+    boxes = []
+    box_labels = []
+    polygons = []
+    polygon_labels = []
+    
+    if not os.path.exists(txt_path):
+        return boxes, box_labels, polygons, polygon_labels
+
+    try:
+        with open(txt_path, 'r') as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                
+                parts = line.split()
+                if len(parts) < 5:  # Minimum: class_id + 4 coordinates
+                    continue
+                
+                try:
+                    class_id = int(parts[0])
+                    
+                    if labels_from_dataset and 0 <= class_id < len(class_labels):
+                        label_name = class_labels[class_id]
+                    else:
+                        label_name = "" 
+                    
+                    # Detect format: 5 values = bbox, more = segmentation
+                    if len(parts) == 5:
+                        x_center = float(parts[1])
+                        y_center = float(parts[2])
+                        w = float(parts[3])
+                        h = float(parts[4])
+                        
+                        x_c = x_center * image_width
+                        y_c = y_center * image_height
+                        w_abs = w * image_width
+                        h_abs = h * image_height
+                        
+                        x1 = int(x_c - w_abs / 2)
+                        y1 = int(y_c - h_abs / 2)
+                        x2 = int(x_c + w_abs / 2)
+                        y2 = int(y_c + h_abs / 2)
+                        
+                        x1 = max(0, x1)
+                        y1 = max(0, y1)
+                        x2 = min(image_width, x2)
+                        y2 = min(image_height, y2)
+                        
+                        boxes.append([x1, y1, x2, y2])
+                        box_labels.append(label_name)
+                        
+                    elif len(parts) > 5 and (len(parts) - 1) % 2 == 0:
+                        coords = [float(p) for p in parts[1:]]
+                        
+                        polygon = []
+                        for i in range(0, len(coords), 2):
+                            x_norm = coords[i]
+                            y_norm = coords[i + 1]
+                            x = int(x_norm * image_width)
+                            y = int(y_norm * image_height)
+                            x = max(0, min(image_width, x))
+                            y = max(0, min(image_height, y))
+                            polygon.append((x, y))
+                        
+                        if len(polygon) >= 3:
+                            polygons.append(polygon)
+                            polygon_labels.append(label_name)
+                        
+                except ValueError:
+                    continue
+                    
+    except Exception as e:
+        print(f"Error loading YOLO file {txt_path}: {e}")
+        
+    return boxes, box_labels, polygons, polygon_labels
+
+
+def load_coco_annotations(coco_json_path: str, image_filename: str) -> Tuple[List[List[int]], List[str], List[List[Tuple[int, int]]], List[str]]:
+    """
+    Load annotations for a specific image from COCO format JSON file.
+    
+    Args:
+        coco_json_path (str): Path to the COCO JSON file
+        image_filename (str): Name of the image file to load annotations for
+        
+    Returns:
+        Tuple of (boxes, box_labels, polygons, polygon_labels)
+    """
+    boxes = []
+    box_labels = []
+    polygons = []
+    polygon_labels = []
+    
+    try:
+        with open(coco_json_path, 'r') as f:
+            coco_data = json.load(f)
+        
+        image_id_to_filename = {}
+        for image in coco_data.get("images", []):
+            image_id_to_filename[image["id"]] = image["file_name"]
+        
+        category_id_to_name = {}
+        for category in coco_data.get("categories", []):
+            category_id_to_name[category["id"]] = category["name"]
+        
+        target_image_id = None
+        for img_id, filename in image_id_to_filename.items():
+            if os.path.basename(filename) == os.path.basename(image_filename):
+                target_image_id = img_id
+                break
+        
+        if target_image_id is None:
+            return boxes, box_labels, polygons, polygon_labels
+        
+        for annotation in coco_data.get("annotations", []):
+            if annotation["image_id"] != target_image_id:
+                continue
+                
+            category_name = category_id_to_name.get(annotation["category_id"], "unknown")
+            
+            if "bbox" in annotation and annotation["bbox"]:
+                x, y, w, h = annotation["bbox"]
+                box = [int(x), int(y), int(x + w), int(y + h)]
+                boxes.append(box)
+                box_labels.append(category_name)
+            
+            if "segmentation" in annotation and annotation["segmentation"]:
+                if isinstance(annotation["segmentation"], list):
+                    for polygon_flat in annotation["segmentation"]:
+                        if len(polygon_flat) >= 6:
+                            polygon = []
+                            for i in range(0, len(polygon_flat), 2):
+                                x, y = polygon_flat[i], polygon_flat[i+1]
+                                polygon.append((int(x), int(y)))
+                            
+                            polygons.append(polygon)
+                            polygon_labels.append(category_name)
+    
+    except Exception as e:
+        print(f"Error loading COCO annotations from {coco_json_path}: {e}")
+    
+    return boxes, box_labels, polygons, polygon_labels
+
+
+def load_voc_annotations(xml_path: str, mask_path: str = None) -> Tuple[List[List[int]], List[str], List[List[Tuple[int, int]]], List[str]]:
+    """
+    Load annotations from a Pascal VOC format .xml file.
+    
+    Official Pascal VOC format:
+    - Bounding boxes are stored in <bndbox> elements in XML
+    - Segmentation masks are stored as PNG images (not in XML)
+    
+    Args:
+        xml_path (str): Path to the VOC XML file
+        mask_path (str, optional): Path to segmentation mask image (SegmentationClass/*.png)
+    
+    Returns:
+        Tuple[List[List[int]], List[str], List[List[Tuple[int, int]]], List[str]]:
+            - List of boxes in [x1, y1, x2, y2] format
+            - List of corresponding box labels
+            - List of polygons as [(x1, y1), (x2, y2), ...] (from mask if provided)
+            - List of corresponding polygon labels
+    """
+    boxes = []
+    box_labels = []
+    polygons = []
+    polygon_labels = []
+    
+    if not os.path.exists(xml_path):
+        return boxes, box_labels, polygons, polygon_labels
+
+    try:
+        tree = ET.parse(xml_path)
+        root = tree.getroot()
+        
+        object_names = []
+        
+        for obj in root.findall('object'):
+            name_elem = obj.find('name')
+            if name_elem is None:
+                continue
+            name = name_elem.text
+            object_names.append(name)
+            
+            # Extract bounding box
+            bndbox = obj.find('bndbox')
+            if bndbox is not None:
+                xmin = int(float(bndbox.find('xmin').text))
+                ymin = int(float(bndbox.find('ymin').text))
+                xmax = int(float(bndbox.find('xmax').text))
+                ymax = int(float(bndbox.find('ymax').text))
+                
+                boxes.append([xmin, ymin, xmax, ymax])
+                box_labels.append(name)
+        
+        segmented_elem = root.find('segmented')
+        has_segmentation = segmented_elem is not None and segmented_elem.text == '1'
+        
+        if has_segmentation and mask_path and os.path.exists(mask_path):
+            from core.services.mask import polygons_from_mask
+            from PIL import Image
+            
+            # Load mask image
+            mask_img = Image.open(mask_path)
+            mask_array = np.array(mask_img)
+            
+            unique_classes = np.unique(mask_array)
+            unique_classes = unique_classes[unique_classes > 0]
+            
+            for class_idx in unique_classes:
+                class_mask = (mask_array == class_idx).astype(np.uint8) * 255
+                class_polygons = polygons_from_mask(class_mask)
+                if class_idx - 1 < len(object_names):
+                    label = object_names[class_idx - 1]
+                else:
+                    label = f"class_{class_idx}"
+                
+                for poly in class_polygons:
+                    if len(poly) >= 3:
+                        polygons.append(poly)
+                        polygon_labels.append(label)
+            
+    except Exception as e:
+        print(f"Error loading VOC file {xml_path}: {e}")
+        
+    return boxes, box_labels, polygons, polygon_labels

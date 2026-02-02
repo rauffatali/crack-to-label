@@ -520,7 +520,7 @@ class BoxEditor(BaseEditor):
             )
             box.canvas_items.add(overlay_id)
 
-        if box.label:
+        if box.label and idx == self.selection.primary:
             label_rect = self._get_label_rect(box)
             if label_rect:
                 lx1, ly1, lx2, ly2 = label_rect
@@ -546,7 +546,7 @@ class BoxEditor(BaseEditor):
         if idx == self.selection.primary:
             self._draw_handles(box)
         
-        score_rect = self._get_score_rect(box)
+        score_rect = self._get_score_rect(box) if idx == self.selection.primary else None
         if score_rect:
             sx1, sy1, sx2, sy2 = score_rect
             score_text = self._format_score(box.score)
@@ -622,9 +622,10 @@ class BoxEditor(BaseEditor):
         boxes: List[List[int]],
         labels: Optional[List[str]] = None,
         scores: Optional[Sequence[Optional[float]]] = None,
+        record_history: bool = True,
     ):
         """Set the boxes to be managed."""
-        if self.boxes:
+        if record_history and self.boxes:
             self.record_history()
         self.canvas.delete(self.box_item_tag)
         for box in self.boxes:
@@ -847,11 +848,11 @@ class BoxEditor(BaseEditor):
                 return True
         return False
     
-    def apply_canvas_transform(self, ratio: float, anchor: Tuple[float, float]) -> None:
+    def _scale_box_list(self, boxes: Sequence[Box], ratio: float, anchor: Tuple[float, float]) -> None:
         if ratio == 1.0:
             return
         ax, ay = anchor
-        for box in self.boxes:
+        for box in boxes:
             box.x1 = int(round(ax + (box.x1 - ax) * ratio))
             box.y1 = int(round(ay + (box.y1 - ay) * ratio))
             box.x2 = int(round(ax + (box.x2 - ax) * ratio))
@@ -860,6 +861,17 @@ class BoxEditor(BaseEditor):
                 box.x1, box.x2 = box.x2, box.x1
             if box.y1 > box.y2:
                 box.y1, box.y2 = box.y2, box.y1
+    
+    def apply_canvas_transform(self, ratio: float, anchor: Tuple[float, float]) -> None:
+        self._scale_box_list(self.boxes, ratio, anchor)
+
+        for entry in self.history_stack:
+            boxes_copy = entry.state[0]
+            self._scale_box_list(boxes_copy, ratio, anchor)
+
+        for entry in self.redo_stack:
+            boxes_copy = entry.state[0]
+            self._scale_box_list(boxes_copy, ratio, anchor)
     
     def apply_canvas_translate(self, dx: float, dy: float) -> None:
         if dx == 0 and dy == 0:

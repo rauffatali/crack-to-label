@@ -46,7 +46,8 @@ class DatasetSetupWindow:
         self.default_btn = None
 
         # Default class labels
-        self.default_labels = ["alligator", "longitudinal", "transverse", "diagonal"]
+        self.default_labels = ["alligator", "longitudinal", "transverse", "diagonal", 
+                               "block", "reflective", "edge", "pothole"]
         
         self.setup_window()
         self.setup_ui()

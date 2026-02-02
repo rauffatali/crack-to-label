@@ -11,7 +11,7 @@ import sys
 import numpy as np
 import threading
 from pathlib import Path
-from PIL import Image
+from PIL import Image, ImageTk
 
 import tkinter as tk
 from tkinter import messagebox, simpledialog
@@ -262,6 +262,7 @@ class SegmentationAnnotator:
         self.viewport_renderer: Optional[ViewportRenderer] = None
         self._render_scheduled = False
         self._render_after_id = None
+        self._zoom_preview_photo = None
         self._zoom_finalize_ms = 80
         self._recenter_after_zoom = False
         self._pending_annotation_reload = False
@@ -445,7 +446,7 @@ class SegmentationAnnotator:
             content_frame,
             text="Settings",
             command=self.open_settings,
-            state="normal"
+            state="disabled"
         )
         self.btn_settings.pack(fill="x", pady=5)
 
@@ -842,6 +843,7 @@ class SegmentationAnnotator:
             text="Show Prediction Scores",
             variable=self.prediction_scores_var,
             command=self._toggle_scores_from_menu,
+            state="disabled"
         )
         self.scores_checkbox.pack(anchor="w", padx=5, pady=5)
         
@@ -1633,6 +1635,8 @@ class SegmentationAnnotator:
         if hasattr(self, "image_label") and self._nav_state["image_label_text"] != ui.image_label_text:
             self.image_label.configure(text=ui.image_label_text)
             self._nav_state["image_label_text"] = ui.image_label_text
+        if hasattr(self, "btn_settings"):
+            self.btn_settings.configure(state="normal" if ui.has_images else "disabled")
 
         self.mask_available = ui.mask_available
 
@@ -1849,7 +1853,7 @@ class SegmentationAnnotator:
             self.displayed_mask = None
             self._overlay_dirty = True
             self.session.display_state.current_mask = self.current_mask
-            self._refresh_ui_state()
+            self._update_tool_buttons_state()
             
             # Auto-fit on load
             self._pending_annotation_reload = True
@@ -2348,7 +2352,7 @@ class SegmentationAnnotator:
             if record_history and not self.box_editor.boxes:
                 self.box_editor.record_history()
 
-            self.box_editor.set_boxes(scaled, labels, scores=scores)
+            self.box_editor.set_boxes(scaled, labels, scores=scores, record_history=record_history)
             self.box_sources = [""] * len(scaled)
             self._store_scores_for_current(scores)
 
@@ -3733,6 +3737,33 @@ class SegmentationAnnotator:
         ratio = new_scale / old_scale
         ax, ay = anchor
 
+        iw, ih = self.original_image.size
+        new_w = max(1, int(iw * new_scale))
+        new_h = max(1, int(ih * new_scale))
+
+        if self.display_width and self.display_height:
+            if abs(new_w - self.display_width) < 6 and abs(new_h - self.display_height) < 6:
+                self.scale_factor = new_scale
+                if self.viewport:
+                    self.viewport.update_scale(new_scale)
+                return
+
+        # Reposition image so zoom anchor stays fixed
+        if self.canvas_image_bbox:
+            x1, y1, _, _ = self.canvas_image_bbox
+            new_x1 = ax + (x1 - ax) * ratio
+            new_y1 = ay + (y1 - ay) * ratio
+        else:
+            new_x1, new_y1 = self.canvas.coords(self.canvas_image)
+
+        preview = self.original_image.resize((new_w, new_h), Image.Resampling.NEAREST)
+        self._zoom_preview_photo = ImageTk.PhotoImage(preview)
+        self.canvas.itemconfig(self.canvas_image, image=self._zoom_preview_photo)
+        self.canvas.coords(self.canvas_image, new_x1, new_y1)
+
+        # Update bbox from the new position + size
+        self.canvas_image_bbox = (new_x1, new_y1, new_x1 + new_w, new_y1 + new_h)
+
         # Fast vector transform for annotations
         self.canvas.scale("ann", ax, ay, ratio, ratio)
         self.canvas.scale("handles", ax, ay, ratio, ratio)
@@ -3740,22 +3771,13 @@ class SegmentationAnnotator:
         if self.box_editor:
             self.box_editor.apply_canvas_transform(ratio, (ax, ay))
 
-        # Update view scale + cached bbox
+        # Update view scale + cached size
         self.scale_factor = new_scale
         if self.viewport:
             self.viewport.update_scale(new_scale)
 
-        iw, ih = self.original_image.size
-        self.display_width = int(iw * new_scale)
-        self.display_height = int(ih * new_scale)
-
-        if self.canvas_image_bbox:
-            x1, y1, x2, y2 = self.canvas_image_bbox
-            nx1 = ax + (x1 - ax) * ratio
-            ny1 = ay + (y1 - ay) * ratio
-            nx2 = ax + (x2 - ax) * ratio
-            ny2 = ay + (y2 - ay) * ratio
-            self.canvas_image_bbox = (nx1, ny1, nx2, ny2)
+        self.display_width = new_w
+        self.display_height = new_h
 
         # Scrollregion update (keeps pan correct)
         if self.canvas_image_bbox:
@@ -3773,20 +3795,13 @@ class SegmentationAnnotator:
 
     def _finalize_zoom_render(self):
         self._render_after_id = None
-        prev_bbox = self.canvas_image_bbox
 
         self.display_image()
+        self._apply_boxes_to_editor(record_history=False, reset_history=False)
 
         if self._recenter_after_zoom and self.canvas_image_bbox:
             center_canvas_on_zoom(self.canvas, self.canvas_image_bbox)
         self._recenter_after_zoom = False
-
-        # If the image origin moved due to layout centering, shift boxes to match.
-        if prev_bbox and self.canvas_image_bbox and self.box_editor:
-            dx = self.canvas_image_bbox[0] - prev_bbox[0]
-            dy = self.canvas_image_bbox[1] - prev_bbox[1]
-            if dx or dy:
-                self.box_editor.apply_canvas_translate(dx, dy)
 
         if self.mask_polygon_editor:
             self.mask_polygon_editor.redraw()

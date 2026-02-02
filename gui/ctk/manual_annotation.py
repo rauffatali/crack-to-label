@@ -449,7 +449,6 @@ class ManualAnnotationTool:
                 return "break"
 
             # Default: draw new boxes (BoxEditor remains disabled)
-            # Default: draw new boxes (BoxEditor remains disabled)
             if self._sam3_box_prompts_enabled():
                 self._box_prompt_label = 1
             else:
@@ -460,29 +459,39 @@ class ManualAnnotationTool:
         elif self.active_tool == self.TOOL_POLYGON:
             point = self._image_coords_from_event(event)
             if self._is_ctrl_pressed(event):
-                picked_idx, _ = self.polygon_editor._pick_polygon_at(point)
+                picked_idx, vertex_idx = self.polygon_editor._pick_polygon_at(point)
                 if picked_idx is None:
-                    self.polygon_editor.select_polygon(None)
+                    self.polygon_editor.clear_selection()
+                    self._raise_annotations()
+                    return "break"
+
+                selelection = self.polygon_editor.selection
+                already_selected = (picked_idx == selelection.primary) or (picked_idx in selelection.items)
+
+                if already_selected:
+                    selelection.primary = picked_idx
+                    selelection.items.add(picked_idx)
+                    if vertex_idx is not None:
+                        self.polygon_editor.selected_vertex = vertex_idx
+                    self.polygon_editor.redraw()
                 else:
                     self.polygon_editor.select_polygon(picked_idx, additive=True)
-                self._raise_annotations()
-                return "break"
 
-            # try to start a drag on an existing polygon/vertex
-            if self.polygon_editor.start_drag(point):
-                self._polygon_dragging = True
-                self._current_drag_point = point
-                self._last_drag_canvas = (self.canvas.canvasx(event.x), self.canvas.canvasy(event.y))
-                self._drag_remainder_img = (0.0, 0.0)
                 self._raise_annotations()
-                return "break"
 
-            selected = self.polygon_editor.select_polygon_at(point)
-            if selected is not None:
-                self._raise_annotations()
+                # Allow Ctrl+drag
+                if self.polygon_editor.start_drag(point):
+                    self._polygon_dragging = True
+                    self._current_drag_point = point
+                    self._last_drag_canvas = (self.canvas.canvasx(event.x), self.canvas.canvasy(event.y))
+                    self._drag_remainder_img = (0.0, 0.0)
+                    self._raise_annotations()
+                    return "break"
+
                 return "break"
 
             self._add_polygon_vertex(event)
+            return "break"
 
     def _on_button1_motion(self, event):
         if not self.active:

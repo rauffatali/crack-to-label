@@ -486,6 +486,23 @@ class PolygonEditor(BaseEditor):
         """Return (polygon_idx, vertex_idx) if hit; otherwise (None, None)."""
         if not self.polygons:
             return None, None
+        
+        # Fast reject: if click doesn't overlap any polygon items, skip O(n) scan
+        try:
+            hit_items = self.canvas.find_overlapping(point[0], point[1], point[0], point[1])
+        except tk.TclError:
+            hit_items = ()
+        if hit_items:
+            hit = False
+            for item in hit_items:
+                tags = set(self.canvas.gettags(item))
+                if self.polygon_tag in tags or self.annotation_tag in tags:
+                    hit = True
+                    break
+            if not hit:
+                return None, None
+        else:
+            return None, None
 
         px, py = point
         nearest: Tuple[Optional[int], Optional[int], float] = (None, None, float("inf"))
@@ -754,20 +771,21 @@ class PolygonEditor(BaseEditor):
             if item_group:
                 item_group.add(item_id)
         
-        if selected:
-            for x, y in points:
-                item_id = self.canvas.create_oval(
-                    x - 5,
-                    y - 5,
-                    x + 5,
-                    y + 5,
-                    fill=handle_color,
-                    outline="white",
-                    width=1,
-                    tags=(self.annotation_tag, self.polygon_tag, "ann", "handles"),
-                )
-                if item_group:
-                    item_group.add(item_id)
+        if selected and (self.selection.primary is not None):
+            if polygon is self.polygons[self.selection.primary]:
+                for x, y in points:
+                    item_id = self.canvas.create_oval(
+                        x - 5,
+                        y - 5,
+                        x + 5,
+                        y + 5,
+                        fill=handle_color,
+                        outline="white",
+                        width=1,
+                        tags=(self.annotation_tag, self.polygon_tag, "ann", "handles"),
+                    )
+                    if item_group:
+                        item_group.add(item_id)
 
     def _draw_preview(self):
         self._delete_preview_items()

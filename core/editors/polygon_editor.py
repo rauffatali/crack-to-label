@@ -318,7 +318,7 @@ class PolygonEditor(BaseEditor):
 
         pt = self._event_to_point(event)
         ctrl_down = bool(getattr(event, "state", 0) & 0x4)
-        picked_idx, _ = self._pick_polygon_at(pt)
+        picked_idx, _ = self._pick_polygon_at(pt, fast_reject=False)
 
         if picked_idx is None:
             if ctrl_down:
@@ -482,14 +482,16 @@ class PolygonEditor(BaseEditor):
         return self.selection.primary
 
 
-    def _pick_polygon_at(self, point: Point) -> Tuple[Optional[int], Optional[int]]:
+    def _pick_polygon_at(self, point: Point, fast_reject: bool = True) -> Tuple[Optional[int], Optional[int]]:
         """Return (polygon_idx, vertex_idx) if hit; otherwise (None, None)."""
         if not self.polygons:
             return None, None
         
         # Fast reject: if click doesn't overlap any polygon items, skip O(n) scan
+        # if fast_reject:
         try:
-            hit_items = self.canvas.find_overlapping(point[0], point[1], point[0], point[1])
+            x, y = point[0], point[1]
+            hit_items = self.canvas.find_overlapping(x, y, x, y)
         except tk.TclError:
             hit_items = ()
         if hit_items:
@@ -535,7 +537,7 @@ class PolygonEditor(BaseEditor):
     def select_polygon_at(self, point: Point, additive: bool = False) -> Optional[int]:
         self.selected_vertex = None
 
-        picked_idx, vertex_idx = self._pick_polygon_at(point)
+        picked_idx, vertex_idx = self._pick_polygon_at(point, fast_reject=False)
 
         if picked_idx is None:
             return self.select_polygon(None, additive=additive)

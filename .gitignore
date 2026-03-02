@@ -44,9 +44,10 @@ htmlcov/
 
 # Project specific
 instruction.md
-dataset/
-gui/tk/
+data/
+logs/
 test_dataset/
+gui/tk/
 **/output/
 **/output_yolo/
 **/output_coco/
@@ -58,3 +59,6 @@ weights/
 # OS files
 .DS_Store
 Thumbs.db
+
+# cursor files
+.cursor/

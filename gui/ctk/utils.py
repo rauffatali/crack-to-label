@@ -262,6 +262,43 @@ class LabelSelectionDialog(ctk.CTkToplevel):
         self.destroy()
 
 
+def _get_work_area(window):
+    """
+    Return the work area (screen minus taskbar/docks) for the monitor
+    containing the window. Falls back to full screen if unavailable.
+    """
+    try:
+        import sys
+        if not sys.platform.startswith("win"):
+            raise RuntimeError("Not Windows")
+
+        import ctypes
+        from ctypes import wintypes
+
+        MONITOR_DEFAULTTONEAREST = 2
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        hwnd = window.winfo_id()
+        monitor = ctypes.windll.user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+
+        if ctypes.windll.user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            r = info.rcWork
+            return r.left, r.top, r.right, r.bottom
+    except Exception:
+        pass
+
+    return 0, 0, window.winfo_screenwidth(), window.winfo_screenheight()
+
+
 def center_window_on_screen(window, width: Optional[int] = None, height: Optional[int] = None, raise_amount: int = WINDOW_VERTICAL_RAISE):
     """
     Center the given window on the screen while raising it slightly so the
@@ -293,8 +330,13 @@ def center_window_on_parent(window, parent, width: Optional[int] = None, height:
     parent_height = parent.winfo_height()
     parent_x = parent.winfo_x()
     parent_y = parent.winfo_y()
+    left, top, right, bottom = _get_work_area(window)
     x = parent_x + (parent_width - actual_width) // 2
-    y = max(parent_y + (parent_height - actual_height) // 2 - raise_amount, 0)
+    y = parent_y + (parent_height - actual_height) // 2 - raise_amount
+    max_x = max(right - actual_width, left)
+    max_y = max(bottom - actual_height, top)
+    x = min(max(x, left), max_x)
+    y = min(max(y, top), max_y)
     geometry = f"+{x}+{y}"
     if width is not None and height is not None:
         geometry = f"{actual_width}x{actual_height}{geometry}"
@@ -307,12 +349,10 @@ def center_canvas_on_zoom(canvas: tk.Canvas, bbox: Tuple[int, int, int, int]) ->
     region_h = max(1, y2 - y1)
     canvas_w = max(1, canvas.winfo_width())
     canvas_h = max(1, canvas.winfo_height())
-
     if region_w > canvas_w:
         target_left = ((x1 + x2) / 2) - (canvas_w / 2)
         frac_x = (target_left - x1) / region_w
         canvas.xview_moveto(min(max(frac_x, 0.0), 1.0))
-
     if region_h > canvas_h:
         target_top = ((y1 + y2) / 2) - (canvas_h / 2)
         frac_y = (target_top - y1) / region_h

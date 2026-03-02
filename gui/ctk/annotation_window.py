@@ -78,6 +78,7 @@ from gui.ctk.setup_window import DatasetSetupWindow
 from gui.ctk.manual_annotation import AnnotationResult, ManualAnnotationTool
 from gui.ctk.settings_window import SettingsWindow
 from gui.ctk.ai_model_window import AIModelConfigWindow
+from gui.ctk.collector_window import launch_collector
 from gui.ctk.utils import (
     IconUtils, 
     LabelSelectionDialog,
@@ -206,8 +207,9 @@ class SegmentationAnnotator:
         self.left_panel_visible = True
         self.right_panel_visible = True
 
-        # Welcome message state
+        # Message states
         self.welcome_text_id = None
+        self.completion_text_id = None
 
         # Menu popup states
         self.view_popup = None
@@ -377,7 +379,18 @@ class SegmentationAnnotator:
 
         # Open button
         ctk.CTkButton(left_box, text="Open", command=self.show_setup_dialog, height=30, width=60).pack(side="left", padx=(0, 5))
+        # AI Model button
         ctk.CTkButton(left_box, text="AI Model", command=self.open_ai_model_config, height=30, width=80).pack(side="left", padx=5)
+        # Get More Data button
+        self.btn_get_more_data = ctk.CTkButton(
+            left_box,
+            text="Get More Data",
+            command=self._open_data_collector,
+            height=30,
+            width=110,
+            state="disabled"
+        )
+        self.btn_get_more_data.pack(side="left", padx=5)
 
         # View Menu Button
         self.view_menu_btn = ctk.CTkButton(
@@ -1506,6 +1519,8 @@ class SegmentationAnnotator:
             self.box_editor.clear_history()
         self._clear_mask_state()
         self._update_polygon_list()
+        if hasattr(self, 'btn_get_more_data'):
+            self.btn_get_more_data.configure(state="normal")
     
     def _clear_mask_state(self):
         self.current_mask = None
@@ -1816,11 +1831,14 @@ class SegmentationAnnotator:
 
     def load_current_image(self):
         self._clear_welcome_message()
+        self._clear_completion_message()
         if not self.image_files: return
         if self.box_editor: 
             self.box_editor.clear_history()
         self.mask_polygons = []
         self.mask_polygon_labels = []
+        if self.mask_polygon_editor:
+            self.mask_polygon_editor.reset([], [])
         self.mask_generated_boxes = []
         self.mask_generated_labels = []
         self.mask_generated_image_boxes = []
@@ -3410,6 +3428,68 @@ class SegmentationAnnotator:
             self.root.after(0, _finish)
 
         threading.Thread(target=_worker, daemon=True).start()
+    
+    def _open_data_collector(self):
+        """Open the Data Collector to get more street view images."""
+        if not self.dataset_path:
+            messagebox.showerror(
+                "No Dataset",
+                "Please load a dataset first before collecting more data.",
+                parent=self.root
+            )
+            return
+            
+        if messagebox.askyesno(
+            "Get More Data",
+            f"This will open the Street View Data Collector.\n\n"
+            f"New images will be saved directly into your dataset.\n\n"
+            "Continue?",
+            parent=self.root
+        ):
+            launch_collector(
+                self.root, 
+                self.dataset_path,
+                on_collection_complete=self._on_collection_complete
+            )
+    
+    def _on_collection_complete(self, images_added: int):
+        """Called when data collection completes with new images."""
+        if images_added > 0:
+            if messagebox.askyesno(
+                "Reload Dataset",
+                f"{images_added} new images were collected.\n\n"
+                "Would you like to reload the dataset to include them?",
+                parent=self.root
+            ):
+                self._reload_current_dataset()
+    
+    def _reload_current_dataset(self):
+        """Reload the current dataset to pick up new images."""
+        if not self.dataset_path:
+            return
+        
+        try:
+            from core.io.data_loader import load_images
+            
+            # Reload images
+            image_files = load_images(self.dataset_path)
+            
+            if image_files:
+                # Keep current labels
+                current_labels = self.class_labels.copy()
+                
+                # Reset with new image list
+                self._reset_after_dataset_load(
+                    self.dataset_path, 
+                    current_labels, 
+                    image_files
+                )
+                
+                # Go to first new image (or stay at current)
+                self.load_current_image()
+                self.status_var.set(f"Reloaded dataset: {len(image_files)} images")
+        except Exception as e:
+            messagebox.showerror("Error", f"Failed to reload dataset: {e}", parent=self.root)
 
     def open_label_manager(self):
         """Open dialog to manage labels independently of box selection."""
@@ -3911,7 +3991,14 @@ class SegmentationAnnotator:
         else:
             self.canvas.delete("all")
         w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
-        self.canvas.create_text(w/2, h/2, text="🎉 Done!", font=("Segoe UI", 24), fill="#2ecc71")
+        self.completion_text_id = self.canvas.create_text(
+            w / 2,
+            h / 2,
+            text="🎉 Done!",
+            font=("Segoe UI", 24),
+            fill="#2ecc71",
+            tags=("completion_text",),
+        )
 
     def _show_welcome_message(self):
         if self.canvas_adapter:
@@ -3950,6 +4037,15 @@ Ready to annotate your images!"""
             except tk.TclError:
                 pass
             self.welcome_text_id = None
+    
+    def _clear_completion_message(self):
+        if self.completion_text_id:
+            self.canvas.delete("completion_text")
+            try:
+                self.canvas.delete(self.completion_text_id)
+            except tk.TclError:
+                pass
+            self.completion_text_id = None
 
     def _on_canvas_resize(self, event):
         """Handle canvas resize events."""

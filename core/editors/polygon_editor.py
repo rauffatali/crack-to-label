@@ -281,6 +281,102 @@ class PolygonEditor(BaseEditor):
         self.selected_vertex = None
         self.redraw()
         return True
+    
+    def delete_selected_vertex(self) -> bool:
+        """Delete the currently selected vertex from the primary polygon."""
+        poly_idx = self.selection.primary
+        v_idx = self.selected_vertex
+
+        if poly_idx is None or v_idx is None:
+            return False
+        if not (0 <= poly_idx < len(self.polygons)):
+            return False
+
+        poly = self.polygons[poly_idx]
+        if not (0 <= v_idx < len(poly.vertices)):
+            return False
+
+        min_vertices = 3 if poly.closed else 2
+        if len(poly.vertices) <= min_vertices:
+            return False
+
+        self.record_history()
+        poly.vertices.pop(v_idx)
+
+        if self.selected_vertex >= len(poly.vertices):
+            self.selected_vertex = len(poly.vertices) - 1
+
+        self.selection.primary = poly_idx
+        self.selection.items = {poly_idx}
+        self.mode = EditMode.IDLE
+        self._pending_merge_target = None
+        self._pending_merge_source = None
+        self._merge_ready = False
+        self.redraw()
+        return True
+    
+    def split_selected_polygon_with_vertex(self, second_vertex_idx: int) -> bool:
+        """Split selected closed polygon into two using selected_vertex and second_vertex_idx."""
+        poly_idx = self.selection.primary
+        first_vertex_idx = self.selected_vertex
+
+        if poly_idx is None or first_vertex_idx is None:
+            return False
+        if not (0 <= poly_idx < len(self.polygons)):
+            return False
+
+        poly = self.polygons[poly_idx]
+        if not poly.closed:
+            return False
+
+        n = len(poly.vertices)
+        if n < 4:
+            return False
+
+        if not (0 <= second_vertex_idx < n):
+            return False
+        if first_vertex_idx == second_vertex_idx:
+            return False
+
+        a, b = sorted((first_vertex_idx, second_vertex_idx))
+
+        # Adjacent vertices cannot define two valid polygons.
+        if (b - a) <= 1 or (a == 0 and b == n - 1):
+            return False
+
+        chain1 = list(poly.vertices[a:b + 1])
+        chain2 = list(poly.vertices[b:]) + list(poly.vertices[:a + 1])
+
+        if len(chain1) < 3 or len(chain2) < 3:
+            return False
+
+        self.record_history()
+
+        label = poly.label
+        self.polygons[poly_idx] = Polygon(vertices=chain1, label=label, closed=True)
+        self.polygons.insert(poly_idx + 1, Polygon(vertices=chain2, label=label, closed=True))
+
+        self.selection.primary = poly_idx
+        self.selection.items = {poly_idx}
+        self.selected_vertex = None
+        self.mode = EditMode.IDLE
+        self._pending_merge_target = None
+        self._pending_merge_source = None
+        self._merge_ready = False
+        self.redraw()
+        return True
+
+    def split_selected_polygon_at_point(self, point: Point) -> bool:
+        """Split selected polygon by clicking a second vertex."""
+        poly_idx = self.selection.primary
+        if poly_idx is None or self.selected_vertex is None:
+            return False
+
+        picked_idx, vertex_idx = self._pick_polygon_at(point, fast_reject=False)
+        if picked_idx != poly_idx or vertex_idx is None:
+            return False
+
+        return self.split_selected_polygon_with_vertex(vertex_idx)
 
     def redraw(self):
         """Redraw all completed polygons and the active preview."""
@@ -335,8 +431,28 @@ class PolygonEditor(BaseEditor):
     def _on_mouse_down(self, event):
         if not self.enabled:
             return
-        ctrl_down = bool(getattr(event, "state", 0) & 0x4)
+        state = getattr(event, "state", 0)
+        ctrl_down = bool(state & 0x4)
+        shift_down = bool(state & 0x1)
         pt = self._event_to_point(event)
+
+        if shift_down:
+            if self.split_selected_polygon_at_point(pt):
+                self._notify_modified()
+                self._notify_selection()
+                return "break"
+
+            picked_idx, vertex_idx = self._pick_polygon_at(pt, fast_reject=False)
+            if (
+                picked_idx is not None
+                and vertex_idx is not None
+                and self.selection.primary is not None
+                and picked_idx == self.selection.primary
+            ):
+                self.selected_vertex = vertex_idx
+                self._redraw_polygon(picked_idx)
+                self._notify_selection()
+                return "break"
 
         if ctrl_down:
             self.select_polygon_at(pt, additive=True)
@@ -490,8 +606,11 @@ class PolygonEditor(BaseEditor):
         # Fast reject: if click doesn't overlap any polygon items, skip O(n) scan
         # if fast_reject:
         try:
-            x, y = point[0], point[1]
-            hit_items = self.canvas.find_overlapping(x, y, x, y)
+            cx, cy = self._canvas_point(point)  # convert image -> canvas coords
+            hit_pad = 3
+            hit_items = self.canvas.find_overlapping(
+                cx - hit_pad, cy - hit_pad, cx + hit_pad, cy + hit_pad
+            )
         except tk.TclError:
             hit_items = ()
         if hit_items:
@@ -542,30 +661,41 @@ class PolygonEditor(BaseEditor):
         if picked_idx is None:
             return self.select_polygon(None, additive=additive)
 
-        if vertex_idx is not None:
+        selected = self.select_polygon(picked_idx, additive=additive)
+
+        if selected is not None and vertex_idx is not None and selected == picked_idx:
             self.selected_vertex = vertex_idx
-        return self.select_polygon(picked_idx, additive=additive)
+            self._redraw_polygon(picked_idx)
+
+        return selected
 
     def start_drag(self, point: Point) -> bool:
         """Begin an interaction at the given point (image coords)."""
         if self.mode == EditMode.ADDING or not self.polygons:
             return False
-        if self.selection.primary is None:
-            if self.selection.items:
-                self.selection.primary = next(iter(self.selection.items))
-            else:
-                self.select_polygon_at(point)
-        if self.selection.primary is None:
+
+        picked_idx, picked_vertex = self._pick_polygon_at(point, fast_reject=False)
+        if picked_idx is not None:
+            if self.selection.primary != picked_idx:
+                self.select_polygon(picked_idx, additive=False)
+            if picked_vertex is not None:
+                self.selected_vertex = picked_vertex
+        elif self.selection.primary is None:
+            return False
+
+        if self.selection.primary is None or not (0 <= self.selection.primary < len(self.polygons)):
             return False
 
         poly = self.polygons[self.selection.primary]
         vertex_idx = poly.nearest_vertex(point)
+
         if vertex_idx is not None and poly.vertex_distance(vertex_idx, point) <= self.hit_tolerance:
             self.record_history()
             self.selected_vertex = vertex_idx
             self.mode = EditMode.DRAG_VERTEX
         elif poly.contains_point(point) or poly.distance_to_point(point) <= self.hit_tolerance:
             self.record_history()
+            self.selected_vertex = None
             self.mode = EditMode.DRAG_POLYGON
         else:
             return False
@@ -591,17 +721,27 @@ class PolygonEditor(BaseEditor):
             vx, vy = poly.vertices[self.selected_vertex]
             target = (vx + dx, vy + dy)
             snapped, snap_target = self._snap_point(target, ignore_poly=self.selection.primary)
+            if snap_target is not None:
+                sx, sy = snapped
+                prev_dist2 = (vx - sx) * (vx - sx) + (vy - sy) * (vy - sy)
+                next_dist2 = (target[0] - sx) * (target[0] - sx) + (target[1] - sy) * (target[1] - sy)
+                if next_dist2 > prev_dist2:
+                    snapped = target
+                    snap_target = None
+
             dx = snapped[0] - vx
             dy = snapped[1] - vy
             changed = poly.move_vertex(self.selected_vertex, dx, dy, self._clamp_point_fn)
+
             if snap_target:
-                self._pending_merge_target = snap_target  # only set when snapped
+                self._pending_merge_target = snap_target
                 self._pending_merge_source = (self.selection.primary, self.selected_vertex)
                 self._merge_ready = False
             else:
                 self._pending_merge_target = None
                 self._pending_merge_source = None
                 self._merge_ready = False
+
         elif self.mode == EditMode.DRAG_POLYGON:
             changed = poly.move_by(dx, dy, self._clamp_point_fn)
             self._pending_merge_target = None
@@ -775,15 +915,21 @@ class PolygonEditor(BaseEditor):
         
         if selected and (self.selection.primary is not None):
             if polygon is self.polygons[self.selection.primary]:
-                for x, y in points:
+                for vidx, (x, y) in enumerate(points):
+                    is_active_vertex = (self.selected_vertex == vidx)
+                    radius = 6 if is_active_vertex else 5
+                    fill = "#ffd166" if is_active_vertex else handle_color
+                    outline = "#1f2937" if is_active_vertex else "white"
+                    width = 2 if is_active_vertex else 1
+
                     item_id = self.canvas.create_oval(
-                        x - 5,
-                        y - 5,
-                        x + 5,
-                        y + 5,
-                        fill=handle_color,
-                        outline="white",
-                        width=1,
+                        x - radius,
+                        y - radius,
+                        x + radius,
+                        y + radius,
+                        fill=fill,
+                        outline=outline,
+                        width=width,
                         tags=(self.annotation_tag, self.polygon_tag, "ann", "handles"),
                     )
                     if item_group:

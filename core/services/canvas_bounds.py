@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import List, Tuple
 
-Box = List[int]
+Box = List[float]
 Point = Tuple[int, int]
 
 
@@ -18,10 +18,10 @@ def scale_boxes_to_display(
     ox, oy = image_origin
     return [
         [
-            ox + int(x1 * scale),
-            oy + int(y1 * scale),
-            ox + int(x2 * scale),
-            oy + int(y2 * scale),
+            ox + int(round(x1 * scale)),
+            oy + int(round(y1 * scale)),
+            ox + int(round(x2 * scale)),
+            oy + int(round(y2 * scale)),
         ]
         for (x1, y1, x2, y2) in boxes
     ]
@@ -39,10 +39,10 @@ def scale_boxes_to_image(
     ox, oy = image_origin
     return [
         [
-            int((x1 - ox) / scale),
-            int((y1 - oy) / scale),
-            int((x2 - ox) / scale),
-            int((y2 - oy) / scale),
+            (x1 - ox) / scale,
+            (y1 - oy) / scale,
+            (x2 - ox) / scale,
+            (y2 - oy) / scale,
         ]
         for (x1, y1, x2, y2) in boxes
     ]

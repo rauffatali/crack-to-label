@@ -3,7 +3,7 @@ Unified export utilities for handling both box and polygon annotations.
 """
 from __future__ import annotations
 
-from typing import Dict, List, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import os
 import json
@@ -12,12 +12,21 @@ from datetime import datetime
 
 from core.state.app import ImageAnnotation
 from core.services.polygon import normalize_polygon
+from core.services.polygon import normalize_polygons
+from core.services.mask import load_and_binarize_mask, polygons_from_mask
+from core.io.data_loader import (
+    find_annotation_files,
+    load_voc_annotations,
+    load_yolo_annotations,
+    load_coco_annotations,
+)
 from core.io.utils import (
     polygons_to_binary_mask, 
     polygons_to_multiclass_mask,
     polygons_to_instance_mask, 
     polygons_to_instance_rgb,
     polygon_to_bbox,
+    resolve_dataset_export_dir,
 )
 
 
@@ -202,10 +211,61 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
     try:
         os.makedirs(output_dir, exist_ok=True)
 
-        norm_annotations = {
-            os.path.normpath(str(path)): entry
-            for path, entry in annotations.items()
+        dataset_root = os.path.normpath(str(dataset_path))
+
+        norm_annotations = {}
+        rel_annotations = {}
+        basename_annotations = {}
+        basename_counts = {}
+        for path, entry in annotations.items():
+            abs_norm = os.path.normpath(str(path))
+            norm_annotations[abs_norm] = entry
+
+            try:
+                rel_norm = os.path.normpath(os.path.relpath(abs_norm, dataset_root))
+                rel_annotations[rel_norm] = entry
+            except Exception:
+                pass
+
+            base = os.path.basename(abs_norm)
+            basename_counts[base] = basename_counts.get(base, 0) + 1
+            basename_annotations[base] = entry
+
+        # Keep only unique basenames to avoid cross-split collisions
+        basename_annotations = {
+            base: entry
+            for base, entry in basename_annotations.items()
+            if basename_counts.get(base, 0) == 1
         }
+
+        label_to_category_id = {
+            str(label).strip(): i + 1
+            for i, label in enumerate(class_labels)
+        }
+
+        def _bbox_iou_xywh(box_a, box_b) -> float:
+            ax1, ay1, aw, ah = box_a
+            bx1, by1, bw, bh = box_b
+            ax2, ay2 = ax1 + aw, ay1 + ah
+            bx2, by2 = bx1 + bw, by1 + bh
+
+            inter_x1 = max(ax1, bx1)
+            inter_y1 = max(ay1, by1)
+            inter_x2 = min(ax2, bx2)
+            inter_y2 = min(ay2, by2)
+
+            inter_w = max(0.0, inter_x2 - inter_x1)
+            inter_h = max(0.0, inter_y2 - inter_y1)
+            inter_area = inter_w * inter_h
+            if inter_area <= 0:
+                return 0.0
+
+            area_a = max(0.0, aw) * max(0.0, ah)
+            area_b = max(0.0, bw) * max(0.0, bh)
+            union = area_a + area_b - inter_area
+            if union <= 0:
+                return 0.0
+            return inter_area / union
         
         # Initialize COCO format structure
         coco_data = {
@@ -248,7 +308,7 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
             
             coco_data["images"].append({
                 "id": image_id,
-                "file_name": image_file,
+                "file_name": os.path.basename(image_file),
                 "width": width,
                 "height": height,
                 "license": 1,
@@ -256,17 +316,35 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
             })
             
             image_path_norm = os.path.normpath(image_path)
-            data = norm_annotations.get(image_path_norm)
+            image_rel_norm = os.path.normpath(str(image_file))
+            image_base = os.path.basename(image_file)
+
+            data = (
+                norm_annotations.get(image_path_norm)
+                or rel_annotations.get(image_rel_norm)
+                or basename_annotations.get(image_base)
+            )
             if data is not None:
                 boxes, labels, polygons, polygon_labels = extract_annotation_data(data)
+                valid_box_labels = [
+                    str(lbl).strip()
+                    for lbl in (labels or [])
+                    if str(lbl).strip() in label_to_category_id
+                ]
+                fallback_polygon_label = valid_box_labels[0] if valid_box_labels else ""
+                seg_bboxes_by_category: Dict[int, List[List[float]]] = {}
                 
                 # Process polygon annotations if available and segmentation is enabled
-                if include_segmentation and polygons:
-                    for polygon, label in zip(polygons, polygon_labels):
-                        if not label or label not in class_labels:
+                has_polygon_annotations = bool(include_segmentation and polygons)
+                if has_polygon_annotations:
+                    for poly_idx, polygon in enumerate(polygons):
+                        label = polygon_labels[poly_idx] if poly_idx < len(polygon_labels) else ""
+                        label_key = str(label).strip() if label is not None else ""
+                        if not label_key:
+                            label_key = fallback_polygon_label
+                        category_id = label_to_category_id.get(label_key)
+                        if not category_id:
                             continue
-                        
-                        category_id = class_labels.index(label) + 1
                         
                         # Get bounding box from polygon
                         bbox = polygon_to_bbox(polygon)
@@ -274,6 +352,8 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                         bbox_width = x2 - x1
                         bbox_height = y2 - y1
                         area = bbox_width * bbox_height
+                        bbox_xywh = [x1, y1, bbox_width, bbox_height]
+                        seg_bboxes_by_category.setdefault(category_id, []).append(bbox_xywh)
                         
                         # Flatten polygon to COCO segmentation format [[x1, y1, x2, y2, ...]]
                         flat_polygon = []
@@ -284,7 +364,7 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                             "id": annotation_id,
                             "image_id": image_id,
                             "category_id": category_id,
-                            "bbox": [x1, y1, bbox_width, bbox_height],
+                            "bbox": bbox_xywh,
                             "area": area,
                             "iscrowd": 0,
                             "segmentation": [flat_polygon]
@@ -292,25 +372,44 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                         
                         annotation_id += 1
                 
-                # Process box annotations
-                if boxes:
+                # Process box annotations only when there are no polygon annotations
+                # for this image. This keeps COCO export segmentation-first and avoids
+                # duplicated box-only rows sourced from bbox annotation files.
+                if boxes and not has_polygon_annotations:
+                    seg_category_ids = set(seg_bboxes_by_category.keys())
                     for box, label in zip(boxes, labels):
-                        if not label or label not in class_labels:
+                        label_key = str(label).strip() if label is not None else ""
+                        category_id = label_to_category_id.get(label_key)
+                        if not category_id:
                             continue
-                        
-                        category_id = class_labels.index(label) + 1
+
+                        # If segmentation annotations already exist for this class in this image,
+                        # do not add extra box-only rows for the same class.
+                        if category_id in seg_category_ids:
+                            continue
                         
                         # Convert from [x1, y1, x2, y2] to COCO format [x, y, width, height]
                         x1, y1, x2, y2 = box
                         bbox_width = x2 - x1
                         bbox_height = y2 - y1
                         area = bbox_width * bbox_height
+                        bbox_xywh = [x1, y1, bbox_width, bbox_height]
+
+                        # Avoid duplicate box-only entries when a segmentation annotation
+                        # already represents the same object for this class.
+                        duplicate_of_seg = False
+                        for seg_bbox in seg_bboxes_by_category.get(category_id, []):
+                            if _bbox_iou_xywh(bbox_xywh, seg_bbox) >= 0.9:
+                                duplicate_of_seg = True
+                                break
+                        if duplicate_of_seg:
+                            continue
                         
                         coco_data["annotations"].append({
                             "id": annotation_id,
                             "image_id": image_id,
                             "category_id": category_id,
-                            "bbox": [x1, y1, bbox_width, bbox_height],
+                            "bbox": bbox_xywh,
                             "area": area,
                             "iscrowd": 0,
                             "segmentation": []
@@ -318,7 +417,7 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                         
                         annotation_id += 1
         
-        coco_path = os.path.join(output_dir, "annotations.json")
+        coco_path = os.path.join(output_dir, "_annotations.coco.json")
         with open(coco_path, 'w') as f:
             json.dump(coco_data, f, indent=4)
         
@@ -538,3 +637,308 @@ def export_mask_from_polygons(
     except Exception as e:
         print(f"Error exporting mask: {e}")
         return False
+
+
+def sync_dataset_exports(
+    dataset_path: str,
+    image_files: List[str],
+    class_labels: List[str],
+    labels_from_dataset: Any,
+    in_memory_annotations: Dict[str, Any],
+    export_yolo: bool,
+    export_coco: bool,
+    export_voc: bool,
+    export_mask_binary: bool,
+    export_mask_multiclass: bool,
+    export_mask_instance: bool,
+    export_mask_instance_rgb: bool,
+    min_area: int = 0,
+    simplify_factor: float = 0.0007,
+    on_image_progress: Optional[Callable[[int, int], None]] = None,
+    on_split_stage: Optional[Callable[[str, str], None]] = None,
+) -> List[Tuple[str, bool, Optional[Exception]]]:
+    """Sync selected exports for all dataset images.
+
+    Collects annotations per image/split (segmentation-first), overlays in-memory edits,
+    then runs selected exporters (YOLO/COCO/VOC/masks) split-by-split.
+    """
+
+    def _split_key(fname: str) -> str:
+        norm = fname.replace("\\", "/")
+        parts = norm.split("/") if norm else []
+        if len(parts) > 1 and parts[-2].lower() == "images":
+            return os.path.dirname(os.path.dirname(norm)).replace("\\", "/")
+        return ""
+
+    target_images = list(image_files)
+    total_images = len(target_images)
+
+    collected_by_split: Dict[str, Dict[str, Dict[str, object]]] = {}
+    images_by_split: Dict[str, List[str]] = {}
+    for fname in target_images:
+        split = _split_key(fname)
+        images_by_split.setdefault(split, []).append(fname)
+        collected_by_split.setdefault(split, {})
+
+    for idx, fname in enumerate(target_images, 1):
+        ann_files = find_annotation_files(fname, dataset_path)
+        boxes: List[List[int]] = []
+        labels: List[str] = []
+        polygons: List[List[Tuple[int, int]]] = []
+        polygon_labels: List[str] = []
+
+        img_path = os.path.join(dataset_path, fname)
+        iw = ih = None
+        if os.path.exists(img_path):
+            try:
+                from PIL import Image
+                with Image.open(img_path) as img:
+                    iw, ih = img.size
+            except Exception:
+                iw = ih = None
+
+        if "YOLO_SEG" in ann_files and iw and ih:
+            try:
+                file_path = ann_files["YOLO_SEG"][0]
+                _, _, polygons, polygon_labels = load_yolo_annotations(
+                    file_path,
+                    iw,
+                    ih,
+                    class_labels,
+                    labels_from_dataset,
+                )
+            except Exception:
+                polygons, polygon_labels = [], []
+
+        if not polygons and "VOC_SEG" in ann_files:
+            try:
+                xml_path = ann_files.get("VOC", ("", ""))[0]
+                mask_path = ann_files["VOC_SEG"][0]
+                _, _, polygons, polygon_labels = load_voc_annotations(xml_path, mask_path)
+            except Exception:
+                polygons, polygon_labels = [], []
+
+        if not polygons and "COCO_SEG" in ann_files:
+            try:
+                file_path = ann_files["COCO_SEG"][0]
+                _, _, polygons, polygon_labels = load_coco_annotations(file_path, fname)
+            except Exception:
+                polygons, polygon_labels = [], []
+
+        if not polygons and "IMAGE_MASK" in ann_files:
+            try:
+                mask_path = ann_files["IMAGE_MASK"][0]
+                mask_image = load_and_binarize_mask(
+                    mask_path,
+                    1,
+                    target_size=(iw, ih) if iw and ih else None,
+                    raw_size=(iw, ih) if iw and ih else None,
+                )
+                if mask_image:
+                    mask_array = np.array(mask_image)
+                    polygons = polygons_from_mask(
+                        mask_array=mask_array,
+                        min_area=min_area,
+                        simplify_factor=simplify_factor,
+                    )
+                    if polygons:
+                        polygons = normalize_polygons(polygons)
+                        polygon_labels = ["" for _ in polygons]
+            except Exception:
+                polygons, polygon_labels = [], []
+
+        if polygons:
+            if len(polygon_labels) < len(polygons):
+                polygon_labels.extend(["" for _ in range(len(polygons) - len(polygon_labels))])
+            elif len(polygon_labels) > len(polygons):
+                polygon_labels = polygon_labels[: len(polygons)]
+
+            boxes = [polygon_to_bbox(polygon) for polygon in polygons]
+            labels = list(polygon_labels)
+
+        if boxes or polygons:
+            split = _split_key(fname)
+            collected_by_split.setdefault(split, {})[os.path.normpath(img_path)] = {
+                "boxes": boxes,
+                "labels": labels,
+                "polygons": polygons,
+                "polygon_labels": polygon_labels,
+            }
+
+        if on_image_progress is not None:
+            on_image_progress(idx, total_images)
+
+    image_set = set(target_images)
+    for image_path, entry in in_memory_annotations.items():
+        try:
+            rel = os.path.relpath(str(image_path), dataset_path).replace("\\", "/")
+        except Exception:
+            rel = ""
+        if rel not in image_set:
+            continue
+
+        split = _split_key(rel)
+        entry_boxes, entry_labels, entry_polygons, entry_polygon_labels = extract_annotation_data(entry)
+        entry_boxes = list(entry_boxes or [])
+        entry_labels = list(entry_labels or [])
+        entry_polygons = list(entry_polygons or [])
+        entry_polygon_labels = list(entry_polygon_labels or [])
+
+        if entry_polygons:
+            if len(entry_polygon_labels) < len(entry_polygons):
+                entry_polygon_labels.extend(["" for _ in range(len(entry_polygons) - len(entry_polygon_labels))])
+            elif len(entry_polygon_labels) > len(entry_polygons):
+                entry_polygon_labels = entry_polygon_labels[: len(entry_polygons)]
+            entry_boxes = [polygon_to_bbox(polygon) for polygon in entry_polygons]
+            entry_labels = list(entry_polygon_labels)
+
+        collected_by_split.setdefault(split, {})[os.path.normpath(str(image_path))] = {
+            "boxes": entry_boxes,
+            "labels": entry_labels,
+            "polygons": entry_polygons,
+            "polygon_labels": entry_polygon_labels,
+        }
+
+    results: List[Tuple[str, bool, Optional[Exception]]] = []
+    export_mask = any([export_mask_binary, export_mask_multiclass, export_mask_instance, export_mask_instance_rgb])
+
+    for split, split_images in images_by_split.items():
+        if not split_images:
+            continue
+
+        split_name = split if split else "root"
+        relative_sample = split_images[0]
+        output_root = resolve_dataset_export_dir(
+            dataset_path,
+            relative_sample,
+            "output",
+            use_split_dirs=True,
+        )
+        split_annotations = collected_by_split.get(split, {})
+
+        if export_yolo:
+            if on_split_stage is not None:
+                on_split_stage("YOLO", split_name)
+            yolo_ok = True
+            for fname in split_images:
+                image_path = os.path.normpath(os.path.join(dataset_path, fname))
+                data = split_annotations.get(image_path)
+                if not data:
+                    continue
+                iw = ih = None
+                try:
+                    from PIL import Image
+                    with Image.open(image_path) as img:
+                        iw, ih = img.size
+                except Exception:
+                    iw = ih = None
+                if not iw or not ih:
+                    continue
+                ok_one = export_annotations_to_yolo(
+                    {image_path: data},
+                    output_root,
+                    iw,
+                    ih,
+                    class_labels,
+                    dataset_root=dataset_path,
+                )
+                yolo_ok = yolo_ok and ok_one
+            results.append((f"YOLO ({split_name})", yolo_ok, None if yolo_ok else Exception("YOLO export failed")))
+
+        if export_coco:
+            if on_split_stage is not None:
+                on_split_stage("COCO", split_name)
+            coco_output_dir = os.path.join(output_root, "bbox", "coco")
+            coco_ok = export_annotations_to_coco(
+                split_annotations,
+                coco_output_dir,
+                class_labels,
+                split_images,
+                dataset_path,
+            )
+            results.append((f"COCO ({split_name})", coco_ok, None if coco_ok else Exception("COCO export failed")))
+
+        if export_voc:
+            if on_split_stage is not None:
+                on_split_stage("VOC", split_name)
+            voc_output_dir = os.path.join(output_root, "bbox", "voc")
+            voc_ok = export_annotations_to_voc(
+                split_annotations,
+                voc_output_dir,
+                class_labels,
+                dataset_path,
+            )
+            results.append((f"VOC ({split_name})", voc_ok, None if voc_ok else Exception("VOC export failed")))
+
+        if export_mask:
+            if on_split_stage is not None:
+                on_split_stage("Masks", split_name)
+            mask_ok = True
+            for fname in split_images:
+                image_path = os.path.normpath(os.path.join(dataset_path, fname))
+                data = split_annotations.get(image_path)
+                if not data:
+                    continue
+                polygons = list(data.get("polygons", []))
+                if not polygons:
+                    continue
+                polygon_labels = list(data.get("polygon_labels", []))
+                if len(polygon_labels) < len(polygons):
+                    polygon_labels.extend(["" for _ in range(len(polygons) - len(polygon_labels))])
+
+                try:
+                    from PIL import Image
+                    with Image.open(image_path) as img:
+                        image_width, image_height = img.size
+                except Exception:
+                    continue
+
+                base_name = os.path.splitext(os.path.basename(fname))[0]
+                if export_mask_binary:
+                    out_path = os.path.join(output_root, "mask", "binary_mask", f"{base_name}.png")
+                    mask_ok = mask_ok and export_mask_from_polygons(
+                        polygons,
+                        polygon_labels,
+                        class_labels,
+                        image_width,
+                        image_height,
+                        out_path,
+                        mask_type="binary",
+                    )
+                if export_mask_multiclass:
+                    out_path = os.path.join(output_root, "mask", "multiclass_mask", f"{base_name}.png")
+                    mask_ok = mask_ok and export_mask_from_polygons(
+                        polygons,
+                        polygon_labels,
+                        class_labels,
+                        image_width,
+                        image_height,
+                        out_path,
+                        mask_type="multiclass",
+                    )
+                if export_mask_instance:
+                    out_path = os.path.join(output_root, "mask", "instance_mask", f"{base_name}.png")
+                    mask_ok = mask_ok and export_mask_from_polygons(
+                        polygons,
+                        polygon_labels,
+                        class_labels,
+                        image_width,
+                        image_height,
+                        out_path,
+                        mask_type="instance",
+                    )
+                if export_mask_instance_rgb:
+                    out_path = os.path.join(output_root, "mask", "instance_rgb_mask", f"{base_name}.png")
+                    mask_ok = mask_ok and export_mask_from_polygons(
+                        polygons,
+                        polygon_labels,
+                        class_labels,
+                        image_width,
+                        image_height,
+                        out_path,
+                        mask_type="instance_rgb",
+                    )
+
+            results.append((f"Masks ({split_name})", mask_ok, None if mask_ok else Exception("Mask export failed")))
+
+    return results

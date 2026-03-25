@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
 
-Box = List[int]  # [x1, y1, x2, y2]
+Box = List[float]  # [x1, y1, x2, y2]
 Point = Tuple[int, int]
 Polygon = List[Point]
 

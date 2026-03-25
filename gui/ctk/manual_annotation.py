@@ -275,6 +275,10 @@ class ManualAnnotationTool:
     def _is_ctrl_pressed(self, event) -> bool:
         """Check Control modifier from Tk event state."""
         return bool(getattr(event, "state", 0) & 0x4)
+
+    def _is_shift_pressed(self, event) -> bool:
+        """Check Shift modifier from Tk event state."""
+        return bool(getattr(event, "state", 0) & 0x1)
     
     def _sam3_box_prompts_enabled(self) -> bool:
         model = str(self.annotator.ai_config.get("model", "")).lower()
@@ -458,6 +462,15 @@ class ManualAnnotationTool:
             
         elif self.active_tool == self.TOOL_POLYGON:
             point = self._image_coords_from_event(event)
+            if self._is_shift_pressed(event):
+                if self.polygon_editor.split_selected_polygon_at_point(point):
+                    self._after_polygon_history_change()
+                    self._raise_annotations()
+                    return "break"
+
+                self.polygon_editor.select_polygon_at(point)
+                self._raise_annotations()
+                return "break"
             if self._is_ctrl_pressed(event):
                 picked_idx, vertex_idx = self.polygon_editor._pick_polygon_at(point)
                 if picked_idx is None:
@@ -734,6 +747,16 @@ class ManualAnnotationTool:
             self._delete_last_prompt_point()
             return "break"
         if self.active_tool == self.TOOL_POLYGON:
+            has_vertex = (
+                self.polygon_editor is not None
+                and self.polygon_editor.selection.primary is not None
+                and self.polygon_editor.selected_vertex is not None
+            )
+            if has_vertex:
+                if self.polygon_editor.delete_selected_vertex():
+                    self._after_polygon_history_change()
+                return "break"
+
             count = self.polygon_editor.selected_count() if self.polygon_editor else 0
             if not self.annotator._confirm_delete_annotations(0, count):
                 return "break"

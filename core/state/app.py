@@ -5,7 +5,7 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 
-Box = List[int]  # [x1, y1, x2, y2] in image coords
+Box = List[float]  # [x1, y1, x2, y2] in image coords
 Polygons = List[Tuple[int, int]]  # normalized polygon in image coords
 SerializedPolygon = List[List[int]]  # [[x, y], ...] stored in state
 

@@ -156,6 +156,7 @@ class BoxEditor(BaseEditor):
         self.last_y: Optional[int] = None
         self.has_moved: bool = False
         self.selection_changed_on_down: bool = False
+        self._history_recorded_for_drag: bool = False
 
         # Visual settings
         self.colors = {
@@ -227,17 +228,7 @@ class BoxEditor(BaseEditor):
             if self._hit_blocked_tag(x, y):
                 return
 
-            operation_will_modify = False
-            if self.selection.primary is not None:
-                box = self.boxes[self.selection.primary]
-                handle = box.get_handle_at(x, y, self.handle_size)
-                if handle:
-                    operation_will_modify = True
-                elif box.contains_point(x, y):
-                    operation_will_modify = True
-            
-            if operation_will_modify:
-                self.record_history()
+            self._history_recorded_for_drag = False
             
             # First check if clicked on a handle of selected box
             if self.selection.primary is not None:
@@ -307,18 +298,24 @@ class BoxEditor(BaseEditor):
             
             dx = x - self.last_x
             dy = y - self.last_y
-            
-            if abs(dx) > 1 or abs(dy) > 1:
-                self.has_moved = True
+
+            if (self.mode in (EditMode.MOVE, EditMode.RESIZE)
+                    and not self._history_recorded_for_drag
+                    and (dx != 0 or dy != 0)):
+                self.record_history()
+                self._history_recorded_for_drag = True
             
             if self.selection.primary is not None and 0 <= self.selection.primary < len(self.boxes):
                 box = self.boxes[self.selection.primary]
-                
+                before = (box.x1, box.y1, box.x2, box.y2)
                 if self.mode == EditMode.MOVE:
                     box.move_by(dx, dy, bounds=self.image_bounds)
                 elif self.mode == EditMode.RESIZE and self.active_handle:
                     box.resize_by(self.active_handle, dx, dy, min_size=1, bounds=self.image_bounds)
                     self._handle_resize_axis_flip(box)
+                after = (box.x1, box.y1, box.x2, box.y2)
+                if after != before:
+                    self.has_moved = True
                 
                 self._redraw_box(self.selection.primary)
             
@@ -354,6 +351,7 @@ class BoxEditor(BaseEditor):
         self.last_y = None
         self.has_moved = False
         self.selection_changed_on_down = False
+        self._history_recorded_for_drag = False
     
     def _on_mouse_motion(self, event):
         """Handle mouse motion for cursor updates."""

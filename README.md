@@ -113,7 +113,7 @@ Exports are saved under an output folder next to your images. For split datasets
 Examples:
 - YOLO boxes: output/bbox/yolo/*.txt (plus classes.txt)
 - YOLO segmentation: output/mask/yolo/*.txt
-- COCO: output/bbox/coco/annotations.json
+- COCO: output/bbox/coco/_annotations.coco.json
 - Pascal VOC: output/bbox/voc/*.xml
 - VOC masks: output/mask/voc/SegmentationClass/*.png
 - Mask exports:

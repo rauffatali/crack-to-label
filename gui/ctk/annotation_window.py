@@ -6,10 +6,12 @@ from __future__ import annotations
 from dataclasses import replace
 from typing import Dict, List, Optional, Sequence, Tuple
 
+import json
 import os
 import sys
 import numpy as np
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 from PIL import Image, ImageTk
 
@@ -65,6 +67,7 @@ from core.services.canvas_bounds import scale_boxes_to_display
 from core.io.data_loader import (
     load_image_and_mask_cached, 
     load_image_payload,
+    find_output_annotation_files,
     find_annotation_files, 
     find_mask_file,
     load_voc_annotations, 
@@ -72,7 +75,10 @@ from core.io.data_loader import (
     load_coco_annotations
 )                               
 from core.io.image import get_exif_metadata
-from core.io.utils import polygons_to_binary_mask
+from core.io.utils import polygons_to_binary_mask, resolve_dataset_export_dir, polygon_to_bbox
+from core.io.export import (
+    sync_dataset_exports,
+)
 
 from gui.ctk.setup_window import DatasetSetupWindow
 from gui.ctk.manual_annotation import AnnotationResult, ManualAnnotationTool
@@ -122,6 +128,7 @@ class SegmentationAnnotator:
             ("Drag", "Move polygon or vertex"),
             ("Double Click", "Insert/move vertex (edit) / close polygon (manual)"),
             ("Right Click", "Close polygon (manual)"),
+            ("Shift+Click (2nd vertex)", "Split selected polygon into two"),
             ("M", "Confirm merge (when prompted)"),
         ]),
         ("Points (SAM)", [
@@ -130,6 +137,7 @@ class SegmentationAnnotator:
             ("Manual mode: Backspace", "Delete last point"),
         ]),
     ]
+    SESSION_STATE_FILENAME = ".crack_to_label_session.json"
     
     def __init__(self, root: ctk.CTk):
         """
@@ -258,6 +266,8 @@ class SegmentationAnnotator:
         self.export_coco_var = None
         self.export_voc_var = None
         self.export_mask_var = None
+        self.keep_export_selection_var = None
+        self.sync_export_button = None
 
         self.canvas_adapter: Optional[CanvasAdapter] = None
         self.viewport: Optional[ViewportState] = None
@@ -267,6 +277,7 @@ class SegmentationAnnotator:
         self._zoom_preview_photo = None
         self._zoom_finalize_ms = 80
         self._recenter_after_zoom = False
+        self._pending_zoom_anchor_state: Optional[Tuple[float, float, float, float, float, float]] = None
         self._pending_annotation_reload = False
         self._export_in_progress = False
 
@@ -274,6 +285,7 @@ class SegmentationAnnotator:
         self._image_cache_order = []
         self._image_cache_max = 3
         self._prefetch_in_progress = set()
+        self._disk_hydrated_images: set[str] = set()
 
         self._nav_state = {
             "can_prev": None,
@@ -288,6 +300,7 @@ class SegmentationAnnotator:
             self.ui_font = "Segoe UI"
         
         self.setup_initial_ui()
+        self.root.protocol("WM_DELETE_WINDOW", self._on_app_close)
     
     @property
     def dataset_path(self) -> str:
@@ -323,6 +336,100 @@ class SegmentationAnnotator:
             self.app_state.current_index = int(idx)
         except (TypeError, ValueError):
             self.app_state.current_index = 0
+
+    def _session_state_path(self) -> str:
+        if not self.dataset_path:
+            return ""
+        return os.path.join(self.dataset_path, self.SESSION_STATE_FILENAME)
+
+    def _save_session_state(self) -> None:
+        if not self.dataset_path or not self.image_files:
+            return
+
+        state_path = self._session_state_path()
+        if not state_path:
+            return
+
+        idx = int(self.current_image_idx)
+        if idx < 0:
+            idx = 0
+        current_image = ""
+        if idx < len(self.image_files):
+            current_image = self.image_files[idx]
+
+        payload = {
+            "version": 1,
+            "current_index": idx,
+            "current_image": current_image,
+            "image_count": len(self.image_files),
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        try:
+            with open(state_path, "w", encoding="utf-8") as f:
+                json.dump(payload, f, ensure_ascii=True, indent=2)
+        except Exception:
+            pass
+
+    def _has_app_output(self, dataset_path: str) -> bool:
+        if not dataset_path:
+            return False
+        if os.path.isdir(os.path.join(dataset_path, "output")):
+            return True
+        for split in ("train", "test", "valid"):
+            if os.path.isdir(os.path.join(dataset_path, split, "output")):
+                return True
+        return False
+
+    def _output_annotation_files(self, image_fname: str) -> Dict[str, Tuple[str, str]]:
+        return find_output_annotation_files(image_fname, self.dataset_path)
+
+    def _image_has_disk_annotations(self, image_fname: str) -> bool:
+        ann_files = self._output_annotation_files(image_fname)
+        return any(
+            key in ann_files
+            for key in ("YOLO_BBOX", "YOLO_SEG", "VOC", "VOC_SEG", "COCO", "COCO_SEG", "IMAGE_MASK")
+        )
+
+    def _find_first_unannotated_index(self) -> int:
+        if not self.image_files:
+            return 0
+        for idx, fname in enumerate(self.image_files):
+            if not self._image_has_disk_annotations(fname):
+                return idx
+        return max(0, len(self.image_files) - 1)
+
+    def _restore_session_index(self) -> int:
+        if not self.image_files:
+            return 0
+
+        state_path = self._session_state_path()
+        if state_path and os.path.exists(state_path):
+            try:
+                with open(state_path, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+
+                current_image = str(payload.get("current_image", "")).strip()
+                if current_image and current_image in self.image_files:
+                    return self.image_files.index(current_image)
+
+                current_index = payload.get("current_index")
+                if isinstance(current_index, int):
+                    if current_index >= len(self.image_files):
+                        if self._has_app_output(self.dataset_path):
+                            return self._find_first_unannotated_index()
+                        return max(0, len(self.image_files) - 1)
+                    return max(0, current_index)
+            except Exception:
+                pass
+
+        if self._has_app_output(self.dataset_path):
+            return self._find_first_unannotated_index()
+        return 0
+
+    def _on_app_close(self):
+        self._save_session_state()
+        self.root.destroy()
     
     def __del__(self):
         """Cleanup when object is destroyed."""
@@ -734,40 +841,82 @@ class SegmentationAnnotator:
         self.export_frame = save_frame
         save_frame.pack(fill="x", padx=10, pady=10)
 
-        self._create_section_label(save_frame, "EXPORT FORMATS")
+        self.export_yolo_var = ctk.BooleanVar(value=False)
+        self.export_coco_var = ctk.BooleanVar(value=False)
+        self.export_voc_var = ctk.BooleanVar(value=False)
+        self.export_mask_var = ctk.BooleanVar(value=False)
+        self.keep_export_selection_var = ctk.BooleanVar(value=False)
+
+        export_header_row = ctk.CTkFrame(save_frame, fg_color="transparent")
+        export_header_row.pack(fill="x")
+        ctk.CTkLabel(
+            export_header_row,
+            text="EXPORT FORMATS",
+            font=("Roboto", 11, "bold"),
+            text_color="gray60",
+        ).pack(side="left", anchor="w", pady=(5, 2))
+        
+        self.sync_export_button = ctk.CTkButton(
+            export_header_row,
+            text="⟳",
+            width=28,
+            height=24,
+            command=self._sync_selected_exports,
+            state="disabled",
+        )
+        self.sync_export_button.pack(side="right", anchor="e", padx=(50, 0))
+
+        self.keep_export_checkbox = ctk.CTkCheckBox(
+            export_header_row,
+            text="Keep",
+            variable=self.keep_export_selection_var,
+            font=("Roboto", 11),
+            state="disabled",
+        )
+        self.keep_export_checkbox.pack(side="right", anchor="e", pady=(2, 0))
 
         export_columns = ctk.CTkFrame(save_frame, fg_color="transparent")
         export_columns.pack(fill="x", pady=5)
 
-        left_col = ctk.CTkFrame(export_columns, fg_color="transparent")
-        left_col.pack(side="left", anchor="nw")
-
+        left_col = ctk.CTkFrame(export_columns, fg_color="transparent", width=170)
+        left_col.pack(side="left", anchor="nw", padx=(0, 18))
         right_col = ctk.CTkFrame(export_columns, fg_color="transparent")
         self.mask_subformat_frame = right_col
 
-        self.export_yolo_var = ctk.BooleanVar(value=True)
-        self.export_coco_var = ctk.BooleanVar(value=False)
-        self.export_voc_var = ctk.BooleanVar(value=False)
-        self.export_mask_var = ctk.BooleanVar(value=False)
+        self.export_yolo_checkbox = ctk.CTkCheckBox(
+            left_col,
+            text="YOLO",
+            variable=self.export_yolo_var,
+            font=("Roboto", 11),
+            state="disabled",
+        )
+        self.export_yolo_checkbox.pack(anchor="w", pady=2)
 
-        ctk.CTkCheckBox(
-            left_col, text="YOLO", variable=self.export_yolo_var, font=("Roboto", 11)
-        ).pack(anchor="w", pady=2)
+        self.export_coco_checkbox = ctk.CTkCheckBox(
+            left_col,
+            text="COCO",
+            variable=self.export_coco_var,
+            font=("Roboto", 11),
+            state="disabled",
+        )
+        self.export_coco_checkbox.pack(anchor="w", pady=2)
 
-        ctk.CTkCheckBox(
-            left_col, text="COCO", variable=self.export_coco_var, font=("Roboto", 11)
-        ).pack(anchor="w", pady=2)
-
-        ctk.CTkCheckBox(
-            left_col, text="Pascal VOC", variable=self.export_voc_var, font=("Roboto", 11)
-        ).pack(anchor="w", pady=2)
+        self.export_voc_checkbox = ctk.CTkCheckBox(
+            left_col,
+            text="Pascal VOC",
+            variable=self.export_voc_var,
+            font=("Roboto", 11),
+            state="disabled",
+        )
+        self.export_voc_checkbox.pack(anchor="w", pady=2)
 
         self.export_mask_checkbox = ctk.CTkCheckBox(
-            left_col, 
-            text="Image Mask", 
+            left_col,
+            text="Image Mask",
             variable=self.export_mask_var,
             command=self._refresh_ui_state,
-            font=("Roboto", 11)
+            font=("Roboto", 11),
+            state="disabled",
         )
         self.export_mask_checkbox.pack(anchor="w", pady=2)
 
@@ -1328,6 +1477,10 @@ class SegmentationAnnotator:
         """Push current editor boxes/labels into controller state."""
         boxes, labels = self._current_boxes_and_labels()
         self.session.sync_editor_to_state(boxes, labels)
+        if self.mask_polygon_editor:
+            self.mask_polygons = self.mask_polygon_editor.get_polygons()
+        self._ensure_polygon_label_count()
+        self.controller.set_polygons_for_current(self.mask_polygons, self.mask_polygon_labels)
     
     def _update_labeled_progress(self) -> None:
         boxes, labels = self._current_boxes_and_labels()
@@ -1434,7 +1587,9 @@ class SegmentationAnnotator:
     def _on_dataset_loaded(self, dataset_path, class_labels, image_files, labels_from_dataset=False):
         self.labels_from_dataset = labels_from_dataset
         self._reset_after_dataset_load(dataset_path, class_labels, image_files)
+        self.current_image_idx = self._restore_session_index()
         self.load_current_image()
+        self._save_session_state()
         self.status_var.set(f"Loaded {len(image_files)} images")
 
     def _on_box_selected(self, box_index: Optional[int]):
@@ -1514,7 +1669,9 @@ class SegmentationAnnotator:
     
     def _reset_after_dataset_load(self, dataset_path, class_labels, image_files):
         self.session.set_dataset(dataset_path, image_files, class_labels)
+        self._reset_export_format_selection(force=True)
         self._box_scores_by_image.clear()
+        self._disk_hydrated_images.clear()
         if self.box_editor:
             self.box_editor.clear_history()
         self._clear_mask_state()
@@ -1667,21 +1824,34 @@ class SegmentationAnnotator:
         if hasattr(self, "scores_checkbox"):
             self._update_scores_checkbox_state()
 
+        export_base_state = "normal" if ui.has_images else "disabled"
+        is_exporting = getattr(self, "_export_in_progress", False)
+        if hasattr(self, "export_yolo_checkbox"):
+            self.export_yolo_checkbox.configure(state=export_base_state)
+        if hasattr(self, "export_coco_checkbox"):
+            self.export_coco_checkbox.configure(state=export_base_state)
+        if hasattr(self, "export_voc_checkbox"):
+            self.export_voc_checkbox.configure(state=export_base_state)
+        if hasattr(self, "keep_export_checkbox"):
+            self.keep_export_checkbox.configure(state=export_base_state)
+        if hasattr(self, "sync_export_button") and self.sync_export_button is not None:
+            sync_state = "normal" if ui.has_images and not is_exporting else "disabled"
+            self.sync_export_button.configure(state=sync_state)
+
         if hasattr(self, "export_mask_checkbox"):
             if ui.allow_mask_export:
                 self.export_mask_checkbox.configure(state="normal")
                 if ui.export_mask_checked:
-                    self.mask_subformat_frame.pack(side="left", anchor="nw", padx=(20, 0))
+                    if not self.mask_subformat_frame.winfo_ismapped():
+                        self.mask_subformat_frame.pack(anchor="nw")
                 else:
                     self.mask_subformat_frame.pack_forget()
             else:
                 self.export_mask_checkbox.configure(state="disabled")
-                if hasattr(self, "export_mask_var"):
-                    self.export_mask_var.set(False)
                 self.mask_subformat_frame.pack_forget()
 
         if hasattr(self, "mask_format_buttons") and hasattr(self, "mask_format_vars"):
-            if not ui.export_mask_checked:
+            if (not ui.export_mask_checked) or (not ui.allow_mask_export):
                 for btn in self.mask_format_buttons.values():
                     btn.configure(state="disabled")
             else:
@@ -1833,8 +2003,10 @@ class SegmentationAnnotator:
         self._clear_welcome_message()
         self._clear_completion_message()
         if not self.image_files: return
+        self._reset_export_format_selection(force=False)
         if self.box_editor: 
             self.box_editor.clear_history()
+            self.box_editor.clear_boxes(record_history=False)    
         self.mask_polygons = []
         self.mask_polygon_labels = []
         if self.mask_polygon_editor:
@@ -1847,6 +2019,7 @@ class SegmentationAnnotator:
         self._update_polygon_list()
             
         fname = self.image_files[self.current_image_idx]
+        self._save_session_state()
         try:
             payload = self._image_cache.get(fname)
             if not payload:
@@ -1885,8 +2058,157 @@ class SegmentationAnnotator:
         except Exception as e:
             messagebox.showerror("Error", str(e))
 
+    def _load_boxes_from_annotation_files(
+        self,
+        fname: str,
+        ann_files: Dict[str, Tuple[str, str]],
+    ) -> Tuple[List[List[int]], List[str]]:
+        boxes: List[List[int]] = []
+        labels: List[str] = []
+
+        if "YOLO_BBOX" in ann_files and self.original_image:
+            try:
+                file_path = ann_files["YOLO_BBOX"][0]
+                iw, ih = self.original_image.size
+                boxes, labels, _, _ = load_yolo_annotations(
+                    file_path,
+                    iw,
+                    ih,
+                    self.class_labels,
+                    self.labels_from_dataset,
+                )
+            except Exception:
+                boxes, labels = [], []
+
+        if not boxes and "VOC" in ann_files:
+            try:
+                file_path = ann_files["VOC"][0]
+                boxes, labels, _, _ = load_voc_annotations(file_path)
+            except Exception:
+                boxes, labels = [], []
+
+        if not boxes and "COCO" in ann_files:
+            try:
+                file_path = ann_files["COCO"][0]
+                boxes, labels, _, _ = load_coco_annotations(
+                    file_path,
+                    fname,
+                )
+            except Exception:
+                boxes, labels = [], []
+
+        return boxes, labels
+
+    def _load_polygons_from_annotation_files(
+        self,
+        fname: str,
+        ann_files: Dict[str, Tuple[str, str]],
+    ) -> Tuple[List[List[Tuple[int, int]]], List[str]]:
+        polygons: List[List[Tuple[int, int]]] = []
+        polygon_labels: List[str] = []
+
+        if "YOLO_SEG" in ann_files and self.original_image:
+            try:
+                file_path = ann_files["YOLO_SEG"][0]
+                iw, ih = self.original_image.size
+                _, _, polygons, polygon_labels = load_yolo_annotations(
+                    file_path,
+                    iw,
+                    ih,
+                    self.class_labels,
+                    self.labels_from_dataset,
+                )
+            except Exception:
+                polygons, polygon_labels = [], []
+
+        if not polygons and "VOC_SEG" in ann_files:
+            try:
+                xml_path = ann_files.get("VOC", ("", ""))[0]
+                mask_path = ann_files["VOC_SEG"][0]
+                _, _, polygons, polygon_labels = load_voc_annotations(xml_path, mask_path)
+            except Exception:
+                polygons, polygon_labels = [], []
+
+        if not polygons and "COCO_SEG" in ann_files:
+            try:
+                file_path = ann_files["COCO_SEG"][0]
+                _, _, polygons, polygon_labels = load_coco_annotations(
+                    file_path,
+                    fname,
+                )
+            except Exception:
+                polygons, polygon_labels = [], []
+
+        if not polygons and "IMAGE_MASK" in ann_files:
+            try:
+                mask_path = ann_files["IMAGE_MASK"][0]
+                orientation = getattr(self, "original_orientation", 1) or 1
+                mask_image = load_and_binarize_mask(
+                    mask_path,
+                    orientation,
+                    target_size=self.original_image.size if self.original_image else None,
+                    raw_size=getattr(self, "original_image_raw_size", None),
+                )
+                if mask_image and self.original_image and mask_image.size != self.original_image.size:
+                    mask_image = mask_image.resize(self.original_image.size, Image.Resampling.NEAREST)
+                if mask_image:
+                    mask_array = np.array(mask_image)
+                    polygons = polygons_from_mask(
+                        mask_array=mask_array,
+                        min_area=int_var(self.polygon_min_area_var, 0),
+                        simplify_factor=float_var(self.polygon_detail_var, 0.0007),
+                    )
+                    if polygons:
+                        polygons = normalize_polygons(polygons)
+                        polygon_labels = ["" for _ in polygons]
+            except Exception:
+                polygons, polygon_labels = [], []
+
+        return polygons, polygon_labels
+
+    def _hydrate_current_annotations_from_disk(self) -> None:
+        current_path = self.controller.current_image_path()
+        current_key = str(current_path) if current_path else None
+        if not current_key or current_key in self._disk_hydrated_images:
+            return
+        self._disk_hydrated_images.add(current_key)
+
+        entry = self.controller.current_entry()
+        has_existing_boxes = bool(entry and (entry.boxes or []))
+        has_existing_polygons = bool(entry and (entry.polygons or []))
+        if has_existing_boxes and has_existing_polygons:
+            return
+        if not self.image_files or self.current_image_idx >= len(self.image_files):
+            return
+
+        fname = self.image_files[self.current_image_idx]
+        ann_files = self._output_annotation_files(fname)
+        if not ann_files:
+            return
+
+        boxes: List[List[int]] = []
+        labels: List[str] = []
+        polygons: List[List[Tuple[int, int]]] = []
+        polygon_labels: List[str] = []
+
+        if not has_existing_boxes:
+            boxes, labels = self._load_boxes_from_annotation_files(fname, ann_files)
+        if not has_existing_polygons:
+            polygons, polygon_labels = self._load_polygons_from_annotation_files(fname, ann_files)
+
+        loaded_boxes = (not has_existing_boxes) and bool(boxes)
+        loaded_polygons = (not has_existing_polygons) and bool(polygons)
+
+        if loaded_boxes:
+            self.controller.set_boxes_for_current(boxes, labels)
+            self._store_scores_for_current([None for _ in boxes])
+
+        if loaded_polygons:
+            self.controller.set_polygons_for_current(polygons, polygon_labels)
+
     def _load_existing_annotations(self):
-        """Load existing annotations from memory only."""
+        """Load existing annotations from state, hydrating from disk on first view."""
+        self._hydrate_current_annotations_from_disk()
         self._apply_boxes_to_editor(reset_history=True)
 
         prev_single = None
@@ -1959,7 +2281,7 @@ class SegmentationAnnotator:
         # Priority 2: Load from VOC
         if "VOC_SEG" in ann_files and not all_polygons:
             try:
-                xml_path = ann_files["VOC"][0]
+                xml_path = ann_files.get("VOC", ("", ""))[0]
                 mask_path = ann_files["VOC_SEG"][0]
                 _, _, polygons, polygon_labels = load_voc_annotations(xml_path, mask_path)
                 all_polygons.extend(polygons)
@@ -1970,9 +2292,9 @@ class SegmentationAnnotator:
         # Priority 3: Load from COCO
         if "COCO_SEG" in ann_files and not all_polygons:
             try:
-                file_path = ann_files["COCO"][0]
+                file_path = ann_files["COCO_SEG"][0]
                 _, _, polygons, polygon_labels = load_coco_annotations(
-                    file_path, os.path.basename(fname)
+                    file_path, fname
                 )
                 all_polygons.extend(polygons)
                 all_polygon_labels.extend(polygon_labels)
@@ -2146,7 +2468,7 @@ class SegmentationAnnotator:
                 
                 elif fmt == "COCO":
                     boxes, labels, _, _ = load_coco_annotations(
-                        file_path, os.path.basename(fname)
+                        file_path, fname
                     )
                     all_boxes.extend(boxes)
                     all_labels.extend(labels)
@@ -2348,10 +2670,17 @@ class SegmentationAnnotator:
         self._ensure_box_source_count(len(disp_boxes))
         self._reconcile_scores_with_boxes()
         self.session.sync_editor_to_state(disp_boxes, labels)
+        self._apply_boxes_to_editor(record_history=False, reset_history=False)
         self._update_box_list(refresh_ui=False)
         self._update_tool_buttons_state()
 
-    def _apply_boxes_to_editor(self, record_history: bool = False, reset_history: bool = False):
+
+    def _apply_boxes_to_editor(
+        self,
+        record_history: bool = False,
+        reset_history: bool = False,
+        force_apply: bool = False,
+    ):
         if not self.box_editor or not self.canvas_image:
             return
 
@@ -2363,7 +2692,7 @@ class SegmentationAnnotator:
         if scaled:
             current_boxes, current_labels = self.box_editor.get_boxes()
             current_scores = self.box_editor.get_scores() if hasattr(self.box_editor, "get_scores") else []
-            if scaled == current_boxes and labels == current_labels and current_scores == scores:
+            if (not force_apply) and scaled == current_boxes and labels == current_labels and current_scores == scores:
                 return
 
             # Record empty -> non-empty transitions for first box addition.
@@ -3485,8 +3814,9 @@ class SegmentationAnnotator:
                     image_files
                 )
                 
-                # Go to first new image (or stay at current)
+                self.current_image_idx = self._restore_session_index()
                 self.load_current_image()
+                self._save_session_state()
                 self.status_var.set(f"Reloaded dataset: {len(image_files)} images")
         except Exception as e:
             messagebox.showerror("Error", f"Failed to reload dataset: {e}", parent=self.root)
@@ -3593,7 +3923,21 @@ class SegmentationAnnotator:
             self.status_var.set("Exited manual annotation")
 
     def _on_delete_key(self, event=None):
-        """Delete selected annotations (polygons and boxes) with a single confirmation."""
+        """Delete selected polygon vertex first; otherwise delete selected annotations."""
+        if self.mask_polygon_editor:
+            has_vertex = (
+                self.mask_polygon_editor.selection.primary is not None
+                and self.mask_polygon_editor.selected_vertex is not None
+            )
+            if has_vertex:
+                if self.mask_polygon_editor.delete_selected_vertex():
+                    self._on_polygon_modified()
+                    self._active_selection_kind = "polygon"
+                    self.status_var.set("Deleted selected polygon vertex")
+                else:
+                    self.status_var.set("Cannot delete this vertex")
+                return "break"
+
         self.delete_selected_annotations()
         return "break"
 
@@ -3808,9 +4152,76 @@ class SegmentationAnnotator:
         cy = self.canvas.winfo_height() / 2
         return (self.canvas.canvasx(cx), self.canvas.canvasy(cy))
 
+    def _capture_zoom_anchor_state(self, anchor: Tuple[float, float]) -> None:
+        """
+        Capture anchor state so finalize render can restore the same screen focal point.
+        Stores: (anchor_canvas_x, anchor_canvas_y, rel_x, rel_y, left_before, top_before)
+        """
+        if not self.canvas_image_bbox:
+            self._pending_zoom_anchor_state = None
+            return
+
+        x1, y1, x2, y2 = self.canvas_image_bbox
+        w = max(1.0, float(x2 - x1))
+        h = max(1.0, float(y2 - y1))
+        ax, ay = anchor
+        rel_x = (ax - x1) / w
+        rel_y = (ay - y1) / h
+        rel_x = max(0.0, min(1.0, rel_x))
+        rel_y = max(0.0, min(1.0, rel_y))
+        left_before = float(self.canvas.canvasx(0))
+        top_before = float(self.canvas.canvasy(0))
+        self._pending_zoom_anchor_state = (ax, ay, rel_x, rel_y, left_before, top_before)
+
+    def _restore_zoom_anchor_state(self) -> None:
+        state = self._pending_zoom_anchor_state
+        self._pending_zoom_anchor_state = None
+        if not state or not self.canvas_image_bbox:
+            return
+
+        ax, ay, rel_x, rel_y, left_before, top_before = state
+        x1, y1, x2, y2 = self.canvas_image_bbox
+        target_x = x1 + rel_x * max(1.0, (x2 - x1))
+        target_y = y1 + rel_y * max(1.0, (y2 - y1))
+
+        # Preserve the same anchor screen offset before/after redraw.
+        screen_anchor_x = ax - left_before
+        screen_anchor_y = ay - top_before
+        desired_left = target_x - screen_anchor_x
+        desired_top = target_y - screen_anchor_y
+
+        scrollregion = self.canvas.cget("scrollregion")
+        try:
+            sx1, sy1, sx2, sy2 = [float(v) for v in str(scrollregion).split()]
+        except Exception:
+            return
+
+        canvas_w = float(max(1, self.canvas.winfo_width()))
+        canvas_h = float(max(1, self.canvas.winfo_height()))
+        span_w = max(1.0, sx2 - sx1)
+        span_h = max(1.0, sy2 - sy1)
+
+        max_left = max(sx1, sx2 - canvas_w)
+        max_top = max(sy1, sy2 - canvas_h)
+        desired_left = max(sx1, min(max_left, desired_left))
+        desired_top = max(sy1, min(max_top, desired_top))
+
+        if sx2 > canvas_w:
+            x_frac = (desired_left - sx1) / span_w
+            self.canvas.xview_moveto(max(0.0, min(1.0, x_frac)))
+        else:
+            self.canvas.xview_moveto(0.0)
+
+        if sy2 > canvas_h:
+            y_frac = (desired_top - sy1) / span_h
+            self.canvas.yview_moveto(max(0.0, min(1.0, y_frac)))
+        else:
+            self.canvas.yview_moveto(0.0)
+
     def _apply_zoom_transform(self, new_scale: float, anchor: Tuple[float, float]) -> None:
         if not self.original_image or not self.canvas_image:
             return
+        self._capture_zoom_anchor_state(anchor)
         old_scale = self.scale_factor or 1.0
         if abs(new_scale - old_scale) < 1e-6:
             return
@@ -3846,10 +4257,6 @@ class SegmentationAnnotator:
 
         # Fast vector transform for annotations
         self.canvas.scale("ann", ax, ay, ratio, ratio)
-        self.canvas.scale("handles", ax, ay, ratio, ratio)
-
-        if self.box_editor:
-            self.box_editor.apply_canvas_transform(ratio, (ax, ay))
 
         # Update view scale + cached size
         self.scale_factor = new_scale
@@ -3877,14 +4284,24 @@ class SegmentationAnnotator:
         self._render_after_id = None
 
         self.display_image()
-        self._apply_boxes_to_editor(record_history=False, reset_history=False)
+
+        if not self._recenter_after_zoom:
+            self._restore_zoom_anchor_state()
+        else:
+            self._pending_zoom_anchor_state = None
+
+        if self._pending_annotation_reload:
+            self._load_existing_annotations()
+            self._pending_annotation_reload = False
+        else:
+            self._apply_boxes_to_editor(record_history=False, reset_history=False, force_apply=True)
+            if self.mask_polygon_editor:
+                self.mask_polygon_editor.redraw()
 
         if self._recenter_after_zoom and self.canvas_image_bbox:
             center_canvas_on_zoom(self.canvas, self.canvas_image_bbox)
         self._recenter_after_zoom = False
 
-        if self.mask_polygon_editor:
-            self.mask_polygon_editor.redraw()
         if self.mask_overlay_visible:
             self._overlay_dirty = True
             self._prepare_mask_overlay()
@@ -3893,9 +4310,9 @@ class SegmentationAnnotator:
 
     def _on_mousewheel_zoom(self, e):
         if getattr(e, "delta", 0) > 0:
-            self._handle_zoom_change(min(self.scale_factor * 1.2, 5.0), anchor_event=e)
+            self._handle_zoom_change(min(self.scale_factor * 1.2, 5.0), anchor_event=e, recenter=False)
         else:
-            self._handle_zoom_change(max(self.scale_factor / 1.2, 0.1), anchor_event=e)
+            self._handle_zoom_change(max(self.scale_factor / 1.2, 0.1), anchor_event=e, recenter=False)
     
     def _on_mousewheel_scroll(self, e):
         self.canvas.yview_scroll(-1 if getattr(e, "delta", 0) > 0 else 1, "units")
@@ -3910,6 +4327,7 @@ class SegmentationAnnotator:
         if not self.viewport or not self.original_image:
             return
         if self.canvas_image is None:
+            self._pending_zoom_anchor_state = None
             self.viewport.update_scale(new_scale)
             self.scale_factor = new_scale
             self._schedule_zoom_finalize()
@@ -3919,6 +4337,8 @@ class SegmentationAnnotator:
             self._apply_zoom_transform(new_scale, anchor)
             self._recenter_after_zoom = bool(recenter)
             self._schedule_zoom_finalize()
+        else:
+            self._pending_zoom_anchor_state = None
 
     def _handle_zoom_shortcut(self, zoom_in: bool):
         if zoom_in:
@@ -3954,16 +4374,19 @@ class SegmentationAnnotator:
     def _advance_to_next_image(self):
         if self.current_image_idx == len(self.image_files) - 1:
             self.current_image_idx += 1
+            self._save_session_state()
             self._show_completion_message()
             self._refresh_ui_state()
         else:
             self.current_image_idx += 1
+            self._save_session_state()
             self._refresh_ui_state()
             self.load_current_image()
     
     def previous_image(self):
         if self.current_image_idx > 0:
             self.current_image_idx -= 1
+            self._save_session_state()
             self._refresh_ui_state()
             self.load_current_image()
             
@@ -4119,6 +4542,26 @@ Ready to annotate your images!"""
 
         cached = self.mask_overlay_controller.get_or_build(key, _build)
         self.displayed_mask = cached
+
+    def _reset_export_format_selection(self, force: bool = False):
+        keep_enabled = bool(self.keep_export_selection_var.get()) if self.keep_export_selection_var else False
+        if not force and keep_enabled:
+            return
+
+        if self.export_yolo_var is not None:
+            self.export_yolo_var.set(False)
+        if self.export_coco_var is not None:
+            self.export_coco_var.set(False)
+        if self.export_voc_var is not None:
+            self.export_voc_var.set(False)
+        if self.export_mask_var is not None:
+            self.export_mask_var.set(False)
+
+        if hasattr(self, "mask_format_vars") and self.mask_format_vars:
+            for mask_type, var in self.mask_format_vars.items():
+                var.set(mask_type == "Binary")
+        self._selected_mask_format = "Binary"
+        self._refresh_ui_state()
     
     def _build_export_tasks(self):
         tasks = []
@@ -4139,10 +4582,10 @@ Ready to annotate your images!"""
                 tasks.append(("Instance RGB mask", self.session.export_mask_as_instance_rgb))
         return tasks
 
-    def _start_export_tasks(self, tasks):
+    def _start_export_tasks(self, tasks, advance_after: bool = True, start_status: str = "Saving exports...", done_status: str = "Exports saved"):
         self._export_in_progress = True
         self._refresh_ui_state()
-        self.status_var.set("Saving exports...")
+        self.status_var.set(start_status)
         self._sync_editor_to_state()
 
         def _worker():
@@ -4155,19 +4598,124 @@ Ready to annotate your images!"""
                     ok = False
                     err = exc
                 results.append((name, ok, err))
-            self.root.after(0, lambda: self._finish_export_tasks(results))
+            self.root.after(0, lambda: self._finish_export_tasks(results, advance_after=advance_after, done_status=done_status))
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _finish_export_tasks(self, results):
+    def _finish_export_tasks(self, results, advance_after: bool = True, done_status: str = "Exports saved"):
         self._export_in_progress = False
         self._refresh_ui_state()
         failed = [name for name, ok, _ in results if not ok]
         if failed:
             messagebox.showerror("Error", f"Failed to export: {', '.join(failed)}")
         else:
-            self.status_var.set("Exports saved")
-        self._advance_to_next_image()
+            self.status_var.set(done_status)
+        if advance_after:
+            self._advance_to_next_image()
+
+    def _sync_selected_exports(self):
+        if self._export_in_progress:
+            self.status_var.set("Saving exports...")
+            return
+
+        has_selected_format = any([
+            bool(self.export_yolo_var.get()),
+            bool(self.export_coco_var.get()),
+            bool(self.export_voc_var.get()),
+            bool(self.export_mask_var.get()),
+        ])
+        if not has_selected_format:
+            self.status_var.set("Select at least one export format to sync")
+            return
+
+        self._sync_all_images()
+
+    def _sync_all_images(self):
+        if not self.image_files:
+            self.status_var.set("No images to sync")
+            return
+
+        self._export_in_progress = True
+        self._refresh_ui_state()
+        self._sync_editor_to_state()
+
+        export_yolo = bool(self.export_yolo_var.get())
+        export_coco = bool(self.export_coco_var.get())
+        export_voc = bool(self.export_voc_var.get())
+        export_mask = bool(self.export_mask_var.get())
+        export_mask_binary = export_mask and bool(self.mask_format_vars["Binary"].get())
+        export_mask_multiclass = export_mask and bool(self.mask_format_vars["Multi-class"].get())
+        export_mask_instance = export_mask and bool(self.mask_format_vars["Instance"].get())
+        export_mask_instance_rgb = export_mask and bool(self.mask_format_vars["Instance RGB"].get())
+
+        selected_format_labels: List[str] = []
+        if export_yolo:
+            selected_format_labels.append("YOLO")
+        if export_coco:
+            selected_format_labels.append("COCO")
+        if export_voc:
+            selected_format_labels.append("VOC")
+        if export_mask and any([export_mask_binary, export_mask_multiclass, export_mask_instance, export_mask_instance_rgb]):
+            selected_format_labels.append("Masks")
+
+        target_images = list(self.image_files)
+        total_images = len(target_images)
+        if len(selected_format_labels) == 1:
+            self.status_var.set(f"Syncing {selected_format_labels[0]}... 0/{total_images}")
+        else:
+            self.status_var.set(f"Syncing selected exports... 0/{total_images}")
+
+        min_area = int_var(self.polygon_min_area_var, 0)
+        simplify_factor = float_var(self.polygon_detail_var, 0.0007)
+
+        def _worker():
+            try:
+                def _on_image_progress(i: int, total: int):
+                    if len(selected_format_labels) == 1:
+                        label = selected_format_labels[0]
+                        self.root.after(0, lambda i=i, t=total, l=label: self.status_var.set(f"Syncing {l}... {i}/{t}"))
+                    else:
+                        self.root.after(0, lambda i=i, t=total: self.status_var.set(f"Syncing selected exports... {i}/{t}"))
+
+                def _on_split_stage(format_name: str, split_name: str):
+                    self.root.after(0, lambda f=format_name, s=split_name: self.status_var.set(f"Syncing {f} ({s})..."))
+
+                results = sync_dataset_exports(
+                    dataset_path=self.dataset_path,
+                    image_files=target_images,
+                    class_labels=self.class_labels,
+                    labels_from_dataset=self.labels_from_dataset,
+                    in_memory_annotations=self.controller.non_empty_annotations(),
+                    export_yolo=export_yolo,
+                    export_coco=export_coco,
+                    export_voc=export_voc,
+                    export_mask_binary=export_mask_binary,
+                    export_mask_multiclass=export_mask_multiclass,
+                    export_mask_instance=export_mask_instance,
+                    export_mask_instance_rgb=export_mask_instance_rgb,
+                    min_area=min_area,
+                    simplify_factor=simplify_factor,
+                    on_image_progress=_on_image_progress,
+                    on_split_stage=_on_split_stage,
+                )
+            except Exception as exc:
+                results = [("COCO", False, exc)]
+
+            if len(selected_format_labels) == 1:
+                done_status = f"{selected_format_labels[0]} synced ({total_images}/{total_images})"
+            else:
+                done_status = f"Selected exports synced ({total_images}/{total_images})"
+
+            self.root.after(
+                0,
+                lambda: self._finish_export_tasks(
+                    results,
+                    advance_after=False,
+                    done_status=done_status,
+                ),
+            )
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _auto_save_yolo(self):
         self._sync_editor_to_state()

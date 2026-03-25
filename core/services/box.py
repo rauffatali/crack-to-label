@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, List
 
-Box = List[int]  # [x1, y1, x2, y2]
+Box = List[float]  # [x1, y1, x2, y2]
 
 def xywh_to_xyxy(box: Box):
     """Convert [x, y, w, h] to [x1, y1, x2, y2] using rounded ints."""

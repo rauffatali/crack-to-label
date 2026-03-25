@@ -5,7 +5,7 @@ from typing import Dict, List, Tuple, Sequence
 from core.state.app import ImageAnnotation
 from core.services.polygon import serialize_polygons, deserialize_polygons, normalize_polygons
 
-Box = List[int] # [x1, y1, x2, y2] in image coords
+Box = List[float] # [x1, y1, x2, y2] in image coords
 Label = str
 Polygon = List[Tuple[int, int]]
 PolygonLabel = str

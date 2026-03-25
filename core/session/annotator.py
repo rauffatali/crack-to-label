@@ -182,7 +182,34 @@ class AnnotationSession:
         if not data or not self.state.images:
             return False
 
-        relative_path = self.state.images[0]
+        relative_path = self.current_fname() or self.state.images[0]
+
+        normalized_relative = relative_path.replace("\\", "/")
+        parts = normalized_relative.split("/") if normalized_relative else []
+        split_prefix = None
+        if len(parts) > 1 and parts[-2].lower() == "images":
+            split_prefix = os.path.dirname(os.path.dirname(normalized_relative)).replace("\\", "/")
+
+        if split_prefix:
+            image_files = [
+                image_file
+                for image_file in self.state.images
+                if image_file.replace("\\", "/").startswith(f"{split_prefix}/")
+            ]
+
+            filtered_data = {}
+            dataset_root = os.path.normpath(str(self.state.dataset_path))
+            for image_path, entry in data.items():
+                try:
+                    rel = os.path.relpath(str(image_path), dataset_root).replace("\\", "/")
+                except Exception:
+                    rel = str(image_path).replace("\\", "/")
+                if rel.startswith(f"{split_prefix}/"):
+                    filtered_data[image_path] = entry
+        else:
+            image_files = self.state.images
+            filtered_data = data
+
         output_root = resolve_dataset_export_dir(
             self.state.dataset_path,
             relative_path,
@@ -191,10 +218,10 @@ class AnnotationSession:
         )
         output_dir = os.path.join(output_root, "bbox", "coco")
         return export_annotations_to_coco(
-            data,
+            filtered_data,
             output_dir,
             self.state.class_labels,
-            self.state.images,
+            image_files,
             self.state.dataset_path,
         )
     
@@ -203,7 +230,7 @@ class AnnotationSession:
         if not data or not self.state.images:
             return False
 
-        relative_path = self.state.images[0]
+        relative_path = self.current_fname() or self.state.images[0]
         output_root = resolve_dataset_export_dir(
             self.state.dataset_path,
             relative_path,

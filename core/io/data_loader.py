@@ -394,6 +394,64 @@ def _detect_yolo_format(txt_path: str) -> tuple[bool, bool]:
     return has_bboxes, has_polygons
 
 
+@lru_cache(maxsize=32)
+def _coco_image_annotation_presence(coco_json_path: str, mtime_ns: int) -> tuple[frozenset[str], frozenset[str]]:
+    """
+    Build cached lookup sets for images that have COCO bbox and segmentation entries.
+
+    Args:
+        coco_json_path (str): COCO JSON path
+        mtime_ns (int): File mtime to invalidate cache on updates
+
+    Returns:
+        (bbox_keys, seg_keys): frozensets of image basenames/stems with annotations
+    """
+    del mtime_ns  # used only as part of cache key
+
+    bbox_keys: set[str] = set()
+    seg_keys: set[str] = set()
+
+    try:
+        with open(coco_json_path, "r", encoding="utf-8") as f:
+            coco_data = json.load(f)
+
+        image_keys_by_id: dict[int, tuple[str, str]] = {}
+        for image in coco_data.get("images", []):
+            image_id = image.get("id")
+            if image_id is None:
+                continue
+            file_name = str(image.get("file_name", "")).strip()
+            if not file_name:
+                continue
+            file_norm = file_name.replace("\\", "/")
+            base = os.path.basename(file_norm)
+            stem = os.path.splitext(base)[0]
+            image_keys_by_id[image_id] = (file_norm, base, stem)
+
+        for ann in coco_data.get("annotations", []):
+            image_id = ann.get("image_id")
+            if image_id not in image_keys_by_id:
+                continue
+            file_norm, base, stem = image_keys_by_id[image_id]
+
+            bbox = ann.get("bbox")
+            seg = ann.get("segmentation")
+
+            if isinstance(bbox, list) and len(bbox) >= 4:
+                bbox_keys.add(file_norm)
+                bbox_keys.add(base)
+                bbox_keys.add(stem)
+
+            if isinstance(seg, list) and len(seg) > 0:
+                seg_keys.add(file_norm)
+                seg_keys.add(base)
+                seg_keys.add(stem)
+    except Exception:
+        pass
+
+    return frozenset(bbox_keys), frozenset(seg_keys)
+
+
 def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, Tuple[str, str]]:
     """
     Find all annotation files for the given image across all formats.
@@ -408,7 +466,7 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
             "YOLO_BBOX": ("path/to/labels/img.txt", "labels"),
             "YOLO_SEG": ("path/to/masks/img.txt", "masks"),
             "VOC": ("path/to/Annotations/img.xml", "Annotations"),
-            "COCO": ("path/to/annotations.json", "annotations"),
+            "COCO": ("path/to/_annotations.coco.json", "annotations"),
             "IMAGE_MASK": ("path/to/masks/img.png", "masks")
         }
     """
@@ -416,23 +474,39 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
     
     parts = image_filename.replace("\\", "/").split("/")
     base_name = os.path.splitext(os.path.basename(image_filename))[0]
+    base_filename = os.path.basename(image_filename)
+    image_norm = image_filename.replace("\\", "/")
+    lookup_keys = {base_name, base_filename, image_norm}
     
     parent_dir = "" # Default for flat structure
     if len(parts) > 1 and parts[-2] == "images":
         parent_dir = os.path.dirname(os.path.dirname(image_filename))
+    base_dir = os.path.join(dataset_path, parent_dir) if parent_dir else dataset_path
 
-    # 1. Check YOLO bounding boxes in labels/ folder
-    yolo_labels_path = os.path.join(dataset_path, parent_dir, "labels", f"{base_name}.txt")
-    if os.path.exists(yolo_labels_path):
-        has_bboxes, has_polygons = _detect_yolo_format(yolo_labels_path)
-        if has_bboxes:
-            results["YOLO_BBOX"] = (yolo_labels_path, "labels")
-        if has_polygons:
-            results["YOLO_SEG"] = (yolo_labels_path, "labels") 
+    # 1. Check YOLO files in labels/ and app output folders
+    yolo_candidates = [
+        (os.path.join(dataset_path, parent_dir, "labels", f"{base_name}.txt"), "labels"),
+        (os.path.join(base_dir, "output", "bbox", "yolo", f"{base_name}.txt"), "output/bbox/yolo"),
+        (os.path.join(base_dir, "output", "mask", "yolo", f"{base_name}.txt"), "output/mask/yolo"),
+    ]
+    for yolo_path, source in yolo_candidates:
+        if not os.path.exists(yolo_path):
+            continue
+        has_bboxes, has_polygons = _detect_yolo_format(yolo_path)
+        if has_bboxes and "YOLO_BBOX" not in results:
+            results["YOLO_BBOX"] = (yolo_path, source)
+        if has_polygons and "YOLO_SEG" not in results:
+            results["YOLO_SEG"] = (yolo_path, source)
+        if "YOLO_BBOX" in results and "YOLO_SEG" in results:
+            break
             
-    # 3. Check Pascal VOC
-    for voc_dir_name in ["Annotations", "annotations"]:
-        voc_path = os.path.join(dataset_path, parent_dir, voc_dir_name, f"{base_name}.xml")
+    # 2. Check Pascal VOC in standard and app output directories
+    voc_sources = [
+        ("Annotations", os.path.join(dataset_path, parent_dir, "Annotations", f"{base_name}.xml")),
+        ("annotations", os.path.join(dataset_path, parent_dir, "annotations", f"{base_name}.xml")),
+        ("output/bbox/voc", os.path.join(base_dir, "output", "bbox", "voc", f"{base_name}.xml")),
+    ]
+    for voc_dir_name, voc_path in voc_sources:
         if os.path.exists(voc_path):
             results["VOC"] = (voc_path, voc_dir_name)
             try:
@@ -440,63 +514,170 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
                 root = tree.getroot()
                 segmented_elem = root.find('segmented')
                 if segmented_elem is not None and segmented_elem.text == '1':
-                    for mask_folder in ["SegmentationClass", "SegmentationObject", "masks"]:
-                        seg_dir = os.path.join(dataset_path, parent_dir, mask_folder)
-                        mask_file = find_mask_file(image_filename, seg_dir)
+                    seg_candidates = [
+                        ("SegmentationClass", os.path.join(dataset_path, parent_dir, "SegmentationClass")),
+                        ("SegmentationObject", os.path.join(dataset_path, parent_dir, "SegmentationObject")),
+                        ("masks", os.path.join(dataset_path, parent_dir, "masks")),
+                        ("output/mask/voc/SegmentationClass", os.path.join(base_dir, "output", "mask", "voc", "SegmentationClass")),
+                        ("output/mask/voc/SegmentationObject", os.path.join(base_dir, "output", "mask", "voc", "SegmentationObject")),
+                    ]
+                    for mask_folder, seg_dir in seg_candidates:
+                        mask_file = find_mask_file(os.path.basename(image_filename), seg_dir)
                         if mask_file:
                             results["VOC_SEG"] = (os.path.join(seg_dir, mask_file), mask_folder)
-                            break
-                        if "VOC_SEG" in results:
                             break
             except Exception:
                 pass
             
             break
 
-    # 4. Check COCO format
-    coco_filenames = ["annotations.json", "instances.json", "coco.json"]
-    for coco_dir in ["annotations", "Annotations", ""]:
+    # 3. Check COCO files in standard and app output directories
+    coco_sources = [
+        ("annotations", os.path.join(base_dir, "annotations")),
+        ("Annotations", os.path.join(base_dir, "Annotations")),
+        ("output/bbox/coco", os.path.join(base_dir, "output", "bbox", "coco")),
+    ]
+    if os.path.normpath(base_dir) != os.path.normpath(dataset_path):
+        coco_sources.extend([
+            ("annotations", os.path.join(dataset_path, "annotations")),
+            ("Annotations", os.path.join(dataset_path, "Annotations")),
+            ("root", dataset_path),
+        ])
+    else:
+        coco_sources.append(("root", dataset_path))
+    coco_filenames = ["_annotations.coco.json", "annotations.json", "instances.json", "coco.json"]
+    for coco_dir_name, coco_dir_path in coco_sources:
         for coco_filename in coco_filenames:
-            if coco_dir:
-                coco_path = os.path.join(dataset_path, coco_dir, coco_filename)
-            else:
-                coco_path = os.path.join(dataset_path, coco_filename)
-            
-            if os.path.exists(coco_path):
-                results["COCO"] = (coco_path, coco_dir if coco_dir else "root")
-                
-                try:
-                    with open(coco_path, 'r') as f:
-                        coco_data = json.load(f)
-                    
-                    target_image_id = None
-                    for img in coco_data.get("images", []):
-                        if os.path.basename(img.get("file_name", "")) == base_name + os.path.splitext(image_filename)[1]:
-                            target_image_id = img["id"]
-                            break
-                        if os.path.splitext(os.path.basename(img.get("file_name", "")))[0] == base_name:
-                            target_image_id = img["id"]
-                            break
-                    
-                    if target_image_id is not None:
-                        for ann in coco_data.get("annotations", []):
-                            if ann.get("image_id") == target_image_id:
-                                seg = ann.get("segmentation")
-                                if seg and isinstance(seg, list) and len(seg) > 0:
-                                    results["COCO_SEG"] = (coco_path, coco_dir if coco_dir else "root")
-                                    break
-                except Exception:
-                    pass
-                
+            coco_path = os.path.join(coco_dir_path, coco_filename)
+            if not os.path.exists(coco_path):
+                continue
+
+            try:
+                mtime_ns = os.stat(coco_path).st_mtime_ns
+            except OSError:
+                continue
+
+            bbox_keys, seg_keys = _coco_image_annotation_presence(coco_path, mtime_ns)
+            has_bbox = any(key in bbox_keys for key in lookup_keys)
+            has_seg = any(key in seg_keys for key in lookup_keys)
+
+            if has_bbox:
+                results["COCO"] = (coco_path, coco_dir_name)
+            if has_seg:
+                results["COCO_SEG"] = (coco_path, coco_dir_name)
+
+            if has_bbox or has_seg:
                 break
-        if "COCO" in results:
+        if "COCO" in results or "COCO_SEG" in results:
             break
     
-    # 5. Check Image Mask
-    mask_dir = os.path.join(dataset_path, parent_dir, "masks")
-    mask_file = find_mask_file(os.path.basename(image_filename), mask_dir)
-    if mask_file:
-        results["IMAGE_MASK"] = (os.path.join(mask_dir, mask_file), "masks")
+    # 4. Check image masks in standard and app output mask folders
+    mask_sources = [
+        ("masks", os.path.join(dataset_path, parent_dir, "masks")),
+        ("output/mask/binary_mask", os.path.join(base_dir, "output", "mask", "binary_mask")),
+        ("output/mask/multiclass_mask", os.path.join(base_dir, "output", "mask", "multiclass_mask")),
+        ("output/mask/instance_mask", os.path.join(base_dir, "output", "mask", "instance_mask")),
+        ("output/mask/instance_rgb_mask", os.path.join(base_dir, "output", "mask", "instance_rgb_mask")),
+        ("output/mask/voc/SegmentationClass", os.path.join(base_dir, "output", "mask", "voc", "SegmentationClass")),
+        ("output/mask/voc/SegmentationObject", os.path.join(base_dir, "output", "mask", "voc", "SegmentationObject")),
+    ]
+    for source_name, mask_dir in mask_sources:
+        mask_file = find_mask_file(os.path.basename(image_filename), mask_dir)
+        if mask_file:
+            results["IMAGE_MASK"] = (os.path.join(mask_dir, mask_file), source_name)
+            break
+
+    return results
+
+
+def find_output_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, Tuple[str, str]]:
+    """
+    Find annotation files for an image from app output folders only.
+
+    This is used for resume/continue workflows where only app-produced annotations
+    should be auto-restored.
+    """
+    results: Dict[str, Tuple[str, str]] = {}
+
+    parts = image_filename.replace("\\", "/").split("/")
+    image_norm = image_filename.replace("\\", "/")
+    base_name = os.path.splitext(os.path.basename(image_filename))[0]
+    base_filename = os.path.basename(image_filename)
+    lookup_keys = {base_name, base_filename, image_norm}
+
+    parent_dir = ""
+    if len(parts) > 1 and parts[-2] == "images":
+        parent_dir = os.path.dirname(os.path.dirname(image_filename))
+    base_dir = os.path.join(dataset_path, parent_dir) if parent_dir else dataset_path
+
+    # 1) YOLO output files
+    yolo_output_candidates = [
+        (os.path.join(base_dir, "output", "bbox", "yolo", f"{base_name}.txt"), "output/bbox/yolo"),
+        (os.path.join(base_dir, "output", "mask", "yolo", f"{base_name}.txt"), "output/mask/yolo"),
+    ]
+    for yolo_path, source in yolo_output_candidates:
+        if not os.path.exists(yolo_path):
+            continue
+        has_bboxes, has_polygons = _detect_yolo_format(yolo_path)
+        if has_bboxes and "YOLO_BBOX" not in results:
+            results["YOLO_BBOX"] = (yolo_path, source)
+        if has_polygons and "YOLO_SEG" not in results:
+            results["YOLO_SEG"] = (yolo_path, source)
+
+    # 2) VOC output files
+    voc_output_path = os.path.join(base_dir, "output", "bbox", "voc", f"{base_name}.xml")
+    if os.path.exists(voc_output_path):
+        results["VOC"] = (voc_output_path, "output/bbox/voc")
+
+    voc_seg_candidates = [
+        ("output/mask/voc/SegmentationClass", os.path.join(base_dir, "output", "mask", "voc", "SegmentationClass")),
+        ("output/mask/voc/SegmentationObject", os.path.join(base_dir, "output", "mask", "voc", "SegmentationObject")),
+    ]
+    for source_name, seg_dir in voc_seg_candidates:
+        mask_file = find_mask_file(os.path.basename(image_filename), seg_dir)
+        if mask_file:
+            results["VOC_SEG"] = (os.path.join(seg_dir, mask_file), source_name)
+            break
+
+    # 3) COCO output files
+    coco_dir = os.path.join(base_dir, "output", "bbox", "coco")
+    coco_filenames = ["_annotations.coco.json", "annotations.json", "instances.json", "coco.json"]
+    for coco_filename in coco_filenames:
+        coco_path = os.path.join(coco_dir, coco_filename)
+        if not os.path.exists(coco_path):
+            continue
+
+        try:
+            mtime_ns = os.stat(coco_path).st_mtime_ns
+        except OSError:
+            continue
+
+        bbox_keys, seg_keys = _coco_image_annotation_presence(coco_path, mtime_ns)
+        has_bbox = any(key in bbox_keys for key in lookup_keys)
+        has_seg = any(key in seg_keys for key in lookup_keys)
+
+        if has_bbox:
+            results["COCO"] = (coco_path, "output/bbox/coco")
+        if has_seg:
+            results["COCO_SEG"] = (coco_path, "output/bbox/coco")
+
+        if has_bbox or has_seg:
+            break
+
+    # 4) Image masks from output folders only
+    mask_sources = [
+        ("output/mask/binary_mask", os.path.join(base_dir, "output", "mask", "binary_mask")),
+        ("output/mask/multiclass_mask", os.path.join(base_dir, "output", "mask", "multiclass_mask")),
+        ("output/mask/instance_mask", os.path.join(base_dir, "output", "mask", "instance_mask")),
+        ("output/mask/instance_rgb_mask", os.path.join(base_dir, "output", "mask", "instance_rgb_mask")),
+        ("output/mask/voc/SegmentationClass", os.path.join(base_dir, "output", "mask", "voc", "SegmentationClass")),
+        ("output/mask/voc/SegmentationObject", os.path.join(base_dir, "output", "mask", "voc", "SegmentationObject")),
+    ]
+    for source_name, mask_dir in mask_sources:
+        mask_file = find_mask_file(os.path.basename(image_filename), mask_dir)
+        if mask_file:
+            results["IMAGE_MASK"] = (os.path.join(mask_dir, mask_file), source_name)
+            break
 
     return results
 
@@ -606,7 +787,11 @@ def load_yolo_annotations(
     return boxes, box_labels, polygons, polygon_labels
 
 
-def load_coco_annotations(coco_json_path: str, image_filename: str) -> Tuple[List[List[int]], List[str], List[List[Tuple[int, int]]], List[str]]:
+def load_coco_annotations(
+    coco_json_path: str,
+    image_filename: str,
+    include_segmentation_bboxes: bool = False,
+) -> Tuple[List[List[int]], List[str], List[List[Tuple[int, int]]], List[str]]:
     """
     Load annotations for a specific image from COCO format JSON file.
     
@@ -614,6 +799,10 @@ def load_coco_annotations(coco_json_path: str, image_filename: str) -> Tuple[Lis
         coco_json_path (str): Path to the COCO JSON file
         image_filename (str): Name of the image file to load annotations for
         
+    Args:
+        include_segmentation_bboxes (bool): If False (default), bbox values attached
+            to segmentation annotations are ignored to avoid duplicate box loading.
+
     Returns:
         Tuple of (boxes, box_labels, polygons, polygon_labels)
     """
@@ -635,10 +824,20 @@ def load_coco_annotations(coco_json_path: str, image_filename: str) -> Tuple[Lis
             category_id_to_name[category["id"]] = category["name"]
         
         target_image_id = None
+        target_norm = str(image_filename).replace("\\", "/")
+        target_base = os.path.basename(target_norm)
+
         for img_id, filename in image_id_to_filename.items():
-            if os.path.basename(filename) == os.path.basename(image_filename):
+            filename_norm = str(filename).replace("\\", "/")
+            if filename_norm == target_norm:
                 target_image_id = img_id
                 break
+
+        if target_image_id is None:
+            for img_id, filename in image_id_to_filename.items():
+                if os.path.basename(filename) == target_base:
+                    target_image_id = img_id
+                    break
         
         if target_image_id is None:
             return boxes, box_labels, polygons, polygon_labels
@@ -649,15 +848,17 @@ def load_coco_annotations(coco_json_path: str, image_filename: str) -> Tuple[Lis
                 
             category_name = category_id_to_name.get(annotation["category_id"], "unknown")
             
-            if "bbox" in annotation and annotation["bbox"]:
+            seg = annotation.get("segmentation")
+            has_segmentation = isinstance(seg, list) and len(seg) > 0
+
+            if "bbox" in annotation and annotation["bbox"] and (include_segmentation_bboxes or not has_segmentation):
                 x, y, w, h = annotation["bbox"]
                 box = [int(x), int(y), int(x + w), int(y + h)]
                 boxes.append(box)
                 box_labels.append(category_name)
             
-            if "segmentation" in annotation and annotation["segmentation"]:
-                if isinstance(annotation["segmentation"], list):
-                    for polygon_flat in annotation["segmentation"]:
+            if has_segmentation:
+                for polygon_flat in seg:
                         if len(polygon_flat) >= 6:
                             polygon = []
                             for i in range(0, len(polygon_flat), 2):
@@ -670,6 +871,33 @@ def load_coco_annotations(coco_json_path: str, image_filename: str) -> Tuple[Lis
     except Exception as e:
         print(f"Error loading COCO annotations from {coco_json_path}: {e}")
     
+    # De-duplicate exact repeats while preserving order.
+    if boxes:
+        unique_boxes = []
+        unique_box_labels = []
+        seen_boxes = set()
+        for box, label in zip(boxes, box_labels):
+            key = (tuple(box), label)
+            if key in seen_boxes:
+                continue
+            seen_boxes.add(key)
+            unique_boxes.append(box)
+            unique_box_labels.append(label)
+        boxes, box_labels = unique_boxes, unique_box_labels
+
+    if polygons:
+        unique_polys = []
+        unique_poly_labels = []
+        seen_polys = set()
+        for poly, label in zip(polygons, polygon_labels):
+            key = (tuple(poly), label)
+            if key in seen_polys:
+                continue
+            seen_polys.add(key)
+            unique_polys.append(poly)
+            unique_poly_labels.append(label)
+        polygons, polygon_labels = unique_polys, unique_poly_labels
+
     return boxes, box_labels, polygons, polygon_labels
 
 

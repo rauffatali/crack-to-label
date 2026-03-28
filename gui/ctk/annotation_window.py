@@ -4413,6 +4413,8 @@ class SegmentationAnnotator:
             self.canvas_adapter.clear()
         else:
             self.canvas.delete("all")
+        self.canvas.delete("ann")
+        self.canvas.delete("completion_text")
         w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
         self.completion_text_id = self.canvas.create_text(
             w / 2,
@@ -4428,6 +4430,8 @@ class SegmentationAnnotator:
             self.canvas_adapter.clear()
         else:
             self.canvas.delete("all")
+        self.canvas.delete("ann")
+        self.canvas.delete("welcome_text")
         w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
         welcome_text = """Image Annotation App
 

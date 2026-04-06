@@ -1,99 +1,97 @@
 """
 Main annotation window with image canvas, box tools, and annotation controls using CustomTkinter.
 """
-from __future__ import annotations
 
-from dataclasses import replace
-from typing import Dict, List, Optional, Sequence, Tuple
+from __future__ import annotations
 
 import json
 import os
 import sys
-import numpy as np
 import threading
+import tkinter as tk
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from tkinter import messagebox, simpledialog
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import customtkinter as ctk
+import numpy as np
 from PIL import Image, ImageTk
 
-import tkinter as tk
-from tkinter import messagebox, simpledialog
-import customtkinter as ctk
-
+from core.controllers import AnnotationController, MaskOverlayController
+from core.editors import BoxEditor, PolygonEditor
+from core.io.data_loader import (
+    find_annotation_files,
+    find_mask_file,
+    find_output_annotation_files,
+    load_coco_annotations,
+    load_image_and_mask_cached,
+    load_image_payload,
+    load_voc_annotations,
+    load_yolo_annotations,
+)
+from core.io.export import (
+    sync_dataset_exports,
+)
+from core.io.image import get_exif_metadata
+from core.io.utils import polygons_to_binary_mask
 from core.models.config import find_model_descriptor, format_ai_info, get_size_display
+from core.models.hypes import default_model_params
 from core.models.registry import create_model_runner
 from core.models.sam import SAMPrompt, is_sam_model_selected
-from core.models.hypes import default_model_params
 from core.models.utils import (
-    min_area_px2,
     ai_score_threshold,
     filter_prediction_by_label,
     filter_prediction_by_polygon_area,
     has_box_meeting_min_area,
+    min_area_px2,
 )
-
-from core.state import AppState, UIState, ViewportState
-from core.view.renderer import ViewportRenderer
-from core.session.annotator import AnnotationSession
-from core.editors import BoxEditor, PolygonEditor
-from core.ui.canvas_adapter import CanvasAdapter
-from core.controllers import AnnotationController, MaskOverlayController
-from core.tools.tool_manager import ToolManager
 from core.services.box import (
-    box_matches_any, 
+    box_matches_any,
     filter_boxes_by_min_area,
 )
-from core.services.polygon import (
-    normalize_polygons,
-    polygon_area,
-    filter_polygons_by_area,
+from core.services.canvas_bounds import scale_boxes_to_display
+from core.services.geometry import (
+    display_box_to_image,
+    display_boxes_to_image,
+    event_to_image_coords,
+    image_bbox,
+    image_to_display_coords,
 )
 from core.services.mask import (
     build_label_color_map,
     load_and_binarize_mask,
-    prepare_mask_overlay,
-    polygons_from_mask,
     mask_to_boxes,
     normalize_mask_values,
     polygons_from_instance_mask,
+    polygons_from_mask,
+    prepare_mask_overlay,
 )
-from core.services.geometry import (
-    image_bbox, 
-    event_to_image_coords, 
-    image_to_display_coords,
-    display_box_to_image,
-    display_boxes_to_image,
+from core.services.polygon import (
+    filter_polygons_by_area,
+    normalize_polygons,
+    polygon_area,
 )
-from core.services.canvas_bounds import scale_boxes_to_display
-from core.io.data_loader import (
-    load_image_and_mask_cached, 
-    load_image_payload,
-    find_output_annotation_files,
-    find_annotation_files, 
-    find_mask_file,
-    load_voc_annotations, 
-    load_yolo_annotations, 
-    load_coco_annotations
-)                               
-from core.io.image import get_exif_metadata
-from core.io.utils import polygons_to_binary_mask, resolve_dataset_export_dir, polygon_to_bbox
-from core.io.export import (
-    sync_dataset_exports,
-)
-
-from gui.ctk.setup_window import DatasetSetupWindow
-from gui.ctk.manual_annotation import AnnotationResult, ManualAnnotationTool
-from gui.ctk.settings_window import SettingsWindow
+from core.session.annotator import AnnotationSession
+from core.state import AppState, UIState, ViewportState
+from core.tools.tool_manager import ToolManager
+from core.ui.canvas_adapter import CanvasAdapter
+from core.view.renderer import ViewportRenderer
 from gui.ctk.ai_model_window import AIModelConfigWindow
 from gui.ctk.collector_window import launch_collector
+from gui.ctk.manual_annotation import AnnotationResult, ManualAnnotationTool
+from gui.ctk.settings_window import SettingsWindow
+from gui.ctk.setup_window import DatasetSetupWindow
 from gui.ctk.utils import (
-    IconUtils, 
+    IconUtils,
     LabelSelectionDialog,
-    center_window_on_screen,
     center_canvas_on_zoom,
-    position_window_near_button, 
+    center_window_on_screen,
+    float_var,
+    int_var,
     is_widget_in_hierarchy,
-    int_var, 
-    float_var
+    position_window_near_button,
 )
 
 
@@ -101,48 +99,61 @@ class SegmentationAnnotator:
     """
     Main annotation interface for the Image Annotation App (CustomTkinter version).
     """
+
     SHORTCUT_BINDINGS = [
-        ("General", [
-            ("Ctrl+Z", "Undo last edit (box or polygon)"),
-            ("Ctrl+Y", "Redo last edit (box or polygon)"),
-            ("Delete / Backspace", "Delete selection"),
-            ("Ctrl+A", "Select all annotations (active tool)"),
-            ("Ctrl+M", "Toggle mask overlay"),
-            ("Ctrl+MouseWheel", "Zoom in/out"),
-            ("Ctrl+(+/-)", "Zoom in/out (also Ctrl+=, numpad +/-)"),
-            ("MouseWheel", "Scroll vertically"),
-            ("Shift+MouseWheel", "Scroll horizontally"),
-        ]),
-        ("Box", [
-            ("Left Click", "Select box"),
-            ("Drag", "Move selected box"),
-            ("Drag handle", "Resize selected box"),
-            ("Ctrl+Click", "Toggle box selection"),
-            ("Double Click", "Edit box label"),
-            ("Manual mode: Click-drag", "Draw new box"),
-            ("Manual mode: Ctrl+Click", "Select/edit box"),
-        ]),
-        ("Mask (Polygon)", [
-            ("Left Click", "Select polygon (edit) / add vertex (manual)"),
-            ("Ctrl+Click", "Toggle polygon selection"),
-            ("Drag", "Move polygon or vertex"),
-            ("Double Click", "Insert/move vertex (edit) / close polygon (manual)"),
-            ("Right Click", "Close polygon (manual)"),
-            ("Shift+Click (2nd vertex)", "Split selected polygon into two"),
-            ("M", "Confirm merge (when prompted)"),
-        ]),
-        ("Points (SAM)", [
-            ("Manual mode: Left Click", "Add positive point"),
-            ("Manual mode: Right Click", "Add negative point"),
-            ("Manual mode: Backspace", "Delete last point"),
-        ]),
+        (
+            "General",
+            [
+                ("Ctrl+Z", "Undo last edit (box or polygon)"),
+                ("Ctrl+Y", "Redo last edit (box or polygon)"),
+                ("Delete / Backspace", "Delete selection"),
+                ("Ctrl+A", "Select all annotations (active tool)"),
+                ("Ctrl+M", "Toggle mask overlay"),
+                ("Ctrl+MouseWheel", "Zoom in/out"),
+                ("Ctrl+(+/-)", "Zoom in/out (also Ctrl+=, numpad +/-)"),
+                ("MouseWheel", "Scroll vertically"),
+                ("Shift+MouseWheel", "Scroll horizontally"),
+            ],
+        ),
+        (
+            "Box",
+            [
+                ("Left Click", "Select box"),
+                ("Drag", "Move selected box"),
+                ("Drag handle", "Resize selected box"),
+                ("Ctrl+Click", "Toggle box selection"),
+                ("Double Click", "Edit box label"),
+                ("Manual mode: Click-drag", "Draw new box"),
+                ("Manual mode: Ctrl+Click", "Select/edit box"),
+            ],
+        ),
+        (
+            "Mask (Polygon)",
+            [
+                ("Left Click", "Select polygon (edit) / add vertex (manual)"),
+                ("Ctrl+Click", "Toggle polygon selection"),
+                ("Drag", "Move polygon or vertex"),
+                ("Double Click", "Insert/move vertex (edit) / close polygon (manual)"),
+                ("Right Click", "Close polygon (manual)"),
+                ("Shift+Click (2nd vertex)", "Split selected polygon into two"),
+                ("M", "Confirm merge (when prompted)"),
+            ],
+        ),
+        (
+            "Points (SAM)",
+            [
+                ("Manual mode: Left Click", "Add positive point"),
+                ("Manual mode: Right Click", "Add negative point"),
+                ("Manual mode: Backspace", "Delete last point"),
+            ],
+        ),
     ]
     SESSION_STATE_FILENAME = ".crack_to_label_session.json"
-    
+
     def __init__(self, root: ctk.CTk):
         """
         Initialize the annotation interface.
-        
+
         Args:
             root (ctk.CTk): Main window root
         """
@@ -152,7 +163,7 @@ class SegmentationAnnotator:
         self.app_state = AppState()
         self.controller = AnnotationController(self.app_state)
         self.session = AnnotationSession(self.app_state, self.controller)
-        
+
         self.dataset_path = ""
         self.class_labels = []
         self.labels_from_dataset = False
@@ -160,7 +171,7 @@ class SegmentationAnnotator:
         self.image_files = []
         self.mask_polygon_instance_ids = []
         self._suppress_polygon_modified = False
-        
+
         self.split_components_var = ctk.BooleanVar(value=False)
         self.cc_connectivity_var = ctk.StringVar(value="8")
         self.min_cc_area_var = ctk.StringVar(value="10")
@@ -171,7 +182,7 @@ class SegmentationAnnotator:
         self.clear_masks_var = ctk.BooleanVar(value=False)
         self.filter_boxes_var = ctk.BooleanVar(value=False)
         self.filter_masks_var = ctk.BooleanVar(value=False)
-        
+
         self.ai_config = {
             "category": "",
             "model": "",
@@ -196,7 +207,7 @@ class SegmentationAnnotator:
         self.scale_factor = 1.0
         self.display_width = 0
         self.display_height = 0
-        
+
         # Mask overlay state
         self.current_mask = None
         self.displayed_mask = None
@@ -210,7 +221,7 @@ class SegmentationAnnotator:
         # Prediction score overlay state
         self.prediction_scores_visible = False
         self._box_scores_by_image: Dict[str, List[Optional[float]]] = {}
-        
+
         # UI State
         self.left_panel_visible = True
         self.right_panel_visible = True
@@ -229,7 +240,7 @@ class SegmentationAnnotator:
 
         # Key bindings info
         self.shortcut_bindings = list(self.SHORTCUT_BINDINGS)
-        
+
         # Box editor
         self.box_editor: Optional[BoxEditor] = None
         self.mask_polygon_editor: Optional[PolygonEditor] = None
@@ -248,8 +259,8 @@ class SegmentationAnnotator:
 
         self._allow_mask_export = False
         self._base_export_formats = [
-            "YOLO", 
-            "COCO", 
+            "YOLO",
+            "COCO",
             "Pascal VOC",
             "Image Mask",
         ]
@@ -277,7 +288,9 @@ class SegmentationAnnotator:
         self._zoom_preview_photo = None
         self._zoom_finalize_ms = 80
         self._recenter_after_zoom = False
-        self._pending_zoom_anchor_state: Optional[Tuple[float, float, float, float, float, float]] = None
+        self._pending_zoom_anchor_state: Optional[
+            Tuple[float, float, float, float, float, float]
+        ] = None
         self._pending_annotation_reload = False
         self._export_in_progress = False
 
@@ -286,6 +299,20 @@ class SegmentationAnnotator:
         self._image_cache_max = 3
         self._prefetch_in_progress = set()
         self._disk_hydrated_images: set[str] = set()
+
+        # Debounce flags
+        self._box_list_update_scheduled: bool = False
+        self._box_list_refresh_ui_pending: bool = True
+        self._poly_list_update_scheduled: bool = False
+        self._poly_list_refresh_ui_pending: bool = True
+        self._ui_refresh_scheduled: bool = False
+        self._tool_btn_update_scheduled: bool = False
+        # Per-image caches
+        self._ann_files_cache: Dict[str, dict] = {}
+        self._mask_file_cache: Dict[str, Optional[str]] = {}
+        # Row-widget caches for in-place list updates
+        self._box_list_rows: List[Dict] = []
+        self._poly_list_rows: List[Dict] = []
 
         self._nav_state = {
             "can_prev": None,
@@ -298,10 +325,10 @@ class SegmentationAnnotator:
         else:
             # fallback – adjust to something that works on your platform
             self.ui_font = "Segoe UI"
-        
+
         self.setup_initial_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_app_close)
-    
+
     @property
     def dataset_path(self) -> str:
         return str(self.app_state.dataset_path) if self.app_state.dataset_path else ""
@@ -388,7 +415,15 @@ class SegmentationAnnotator:
         ann_files = self._output_annotation_files(image_fname)
         return any(
             key in ann_files
-            for key in ("YOLO_BBOX", "YOLO_SEG", "VOC", "VOC_SEG", "COCO", "COCO_SEG", "IMAGE_MASK")
+            for key in (
+                "YOLO_BBOX",
+                "YOLO_SEG",
+                "VOC",
+                "VOC_SEG",
+                "COCO",
+                "COCO_SEG",
+                "IMAGE_MASK",
+            )
         )
 
     def _find_first_unannotated_index(self) -> int:
@@ -430,7 +465,7 @@ class SegmentationAnnotator:
     def _on_app_close(self):
         self._save_session_state()
         self.root.destroy()
-    
+
     def __del__(self):
         """Cleanup when object is destroyed."""
         try:
@@ -443,41 +478,43 @@ class SegmentationAnnotator:
         """Setup the main window properties."""
         screen_width = self.root.winfo_screenwidth()
         screen_height = self.root.winfo_screenheight()
-        
+
         window_width = int(screen_width * 0.91)
         window_height = int(screen_height * 0.91)
-        
+
         self.root.geometry(f"{window_width}x{window_height}")
         center_window_on_screen(self.root, window_width, window_height)
         self.root.title("Image Annotation App")
-        
+
         # Set grid layout
         self.root.grid_rowconfigure(1, weight=1)
         self.root.grid_columnconfigure(0, minsize=320)
-        self.root.grid_columnconfigure(1, weight=1) # Canvas column
-        
+        self.root.grid_columnconfigure(1, weight=1)  # Canvas column
+
     def setup_initial_ui(self):
         """Setup the initial UI before dataset is loaded."""
         # 1. Header / Toolbar
         self._create_header()
-        
+
         # 2. Left Panel (Controls)
         self._create_left_panel()
-        
+
         # 3. Canvas Area (Center)
         self._create_canvas_area()
-        
+
         # 4. Right Panel (Info/List)
         self._create_right_panel()
-        
+
         # 5. Status Bar
         self._create_status_bar()
-        
+
         self._show_welcome_message()
-        
+
     def _create_header(self):
         """Create the top header bar."""
-        header_frame = ctk.CTkFrame(self.root, height=50, corner_radius=0, fg_color=("gray90", "gray15"))
+        header_frame = ctk.CTkFrame(
+            self.root, height=50, corner_radius=0, fg_color=("gray90", "gray15")
+        )
         header_frame.grid(row=0, column=0, columnspan=3, sticky="ew")
 
         # Left side: Open, View, Theme
@@ -485,9 +522,17 @@ class SegmentationAnnotator:
         left_box.pack(side="left", padx=10)
 
         # Open button
-        ctk.CTkButton(left_box, text="Open", command=self.show_setup_dialog, height=30, width=60).pack(side="left", padx=(0, 5))
+        ctk.CTkButton(
+            left_box, text="Open", command=self.show_setup_dialog, height=30, width=60
+        ).pack(side="left", padx=(0, 5))
         # AI Model button
-        ctk.CTkButton(left_box, text="AI Model", command=self.open_ai_model_config, height=30, width=80).pack(side="left", padx=5)
+        ctk.CTkButton(
+            left_box,
+            text="AI Model",
+            command=self.open_ai_model_config,
+            height=30,
+            width=80,
+        ).pack(side="left", padx=5)
         # Get More Data button
         self.btn_get_more_data = ctk.CTkButton(
             left_box,
@@ -495,7 +540,7 @@ class SegmentationAnnotator:
             command=self._open_data_collector,
             height=30,
             width=110,
-            state="disabled"
+            state="disabled",
         )
         self.btn_get_more_data.pack(side="left", padx=5)
 
@@ -507,7 +552,7 @@ class SegmentationAnnotator:
             width=80,
             height=30,
             fg_color=("gray80", "gray25"),
-            hover_color=("gray70", "gray30")
+            hover_color=("gray70", "gray30"),
         )
         self.view_menu_btn.pack(side="left", padx=5)
 
@@ -519,7 +564,7 @@ class SegmentationAnnotator:
             width=80,
             height=30,
             fg_color=("gray80", "gray25"),
-            hover_color=("gray70", "gray30")
+            hover_color=("gray70", "gray30"),
         )
         self.theme_menu_btn.pack(side="left", padx=5)
 
@@ -534,7 +579,7 @@ class SegmentationAnnotator:
             width=90,
             height=30,
             fg_color=("gray80", "gray25"),
-            hover_color=("gray70", "gray30")
+            hover_color=("gray70", "gray30"),
         )
         self.shortcuts_btn.pack(side="right", padx=5)
 
@@ -547,40 +592,58 @@ class SegmentationAnnotator:
         self.left_frame.grid(row=1, column=0, sticky="nsew")
         self.left_frame.grid_propagate(False)
 
-        content_frame = ctk.CTkScrollableFrame(self.left_frame, width=290, fg_color="transparent")
+        content_frame = ctk.CTkScrollableFrame(
+            self.left_frame, width=290, fg_color="transparent"
+        )
         content_frame.pack(fill="both", expand=True, padx=5, pady=5)
-        
+
         # Section: Tools
         self._create_section_label(content_frame, "TOOLS")
-        
-        self.btn_gen_mask = ctk.CTkButton(content_frame, text="Generate from Mask", state="disabled", command=self.generate_boxes)
+
+        self.btn_gen_mask = ctk.CTkButton(
+            content_frame,
+            text="Generate from Mask",
+            state="disabled",
+            command=self.generate_boxes,
+        )
         self.btn_gen_mask.pack(fill="x", pady=5)
 
-        self.btn_gen_model = ctk.CTkButton(content_frame, text="Auto-Detect (AI)", state="disabled", command=self._on_auto_detect_clicked)
+        self.btn_gen_model = ctk.CTkButton(
+            content_frame,
+            text="Auto-Detect (AI)",
+            state="disabled",
+            command=self._on_auto_detect_clicked,
+        )
         self.btn_gen_model.pack(fill="x", pady=5)
-        
-        self.btn_manual = ctk.CTkButton(content_frame, text="Manual Draw", state="disabled", command=self.manual_draw_boxes)
+
+        self.btn_manual = ctk.CTkButton(
+            content_frame,
+            text="Manual Draw",
+            state="disabled",
+            command=self.manual_draw_boxes,
+        )
         self.btn_manual.pack(fill="x", pady=5)
 
         self.btn_settings = ctk.CTkButton(
-            content_frame,
-            text="Settings",
-            command=self.open_settings,
-            state="disabled"
+            content_frame, text="Settings", command=self.open_settings, state="disabled"
         )
         self.btn_settings.pack(fill="x", pady=5)
 
         # Section: Image Info
         self._create_section_label(content_frame, "IMAGE INFO")
-        self.image_info_text = ctk.CTkTextbox(content_frame, height=175, font=("Courier", 11))
+        self.image_info_text = ctk.CTkTextbox(
+            content_frame, height=175, font=("Courier", 11)
+        )
         self.image_info_text.pack(fill="x", pady=5)
 
         # Section: AI Model Info
         self._create_section_label(content_frame, "AI MODEL INFO")
-        self.ai_info_text = ctk.CTkTextbox(content_frame, height=90, font=("Courier", 11))
+        self.ai_info_text = ctk.CTkTextbox(
+            content_frame, height=90, font=("Courier", 11)
+        )
         self.ai_info_text.pack(fill="x", pady=5)
         self._update_ai_info_display()
-        
+
         # Section: Actions
         self._create_section_label(content_frame, "ACTIONS")
         btn_row = ctk.CTkFrame(content_frame, fg_color="transparent")
@@ -590,7 +653,7 @@ class SegmentationAnnotator:
             btn_row,
             text="Load Boxes",
             command=self.load_existing_boxes_from_file,
-            state="disabled"
+            state="disabled",
         )
         self.btn_load_boxes.pack(side="left", fill="x", expand=True, padx=(0, 5))
 
@@ -598,7 +661,7 @@ class SegmentationAnnotator:
             btn_row,
             text="Load Masks",
             command=self.load_mask_polygons,
-            state="disabled"
+            state="disabled",
         )
         self.btn_load_masks.pack(side="left", fill="x", expand=True)
 
@@ -611,15 +674,27 @@ class SegmentationAnnotator:
             state="disabled",
             command=self.clear_annotations,
             fg_color="#e74c3c",
-            hover_color="#c0392b"
+            hover_color="#c0392b",
         )
         self.btn_clear.pack(side="left", fill="x", expand=True)
 
         clear_option_frame = ctk.CTkFrame(clear_frame, fg_color="transparent")
         clear_option_frame.pack(side="left", padx=2, pady=2)
-        self.clear_boxes_checkbox = ctk.CTkCheckBox(clear_option_frame, text="Boxes", width=0, variable=self.clear_boxes_var, state="disabled")
+        self.clear_boxes_checkbox = ctk.CTkCheckBox(
+            clear_option_frame,
+            text="Boxes",
+            width=0,
+            variable=self.clear_boxes_var,
+            state="disabled",
+        )
         self.clear_boxes_checkbox.pack(side="left", padx=5)
-        self.clear_masks_checkbox = ctk.CTkCheckBox(clear_option_frame, text="Masks", width=0, variable=self.clear_masks_var, state="disabled")
+        self.clear_masks_checkbox = ctk.CTkCheckBox(
+            clear_option_frame,
+            text="Masks",
+            width=0,
+            variable=self.clear_masks_var,
+            state="disabled",
+        )
         self.clear_masks_checkbox.pack(side="left")
 
         filter_frame = ctk.CTkFrame(content_frame, fg_color="transparent")
@@ -632,30 +707,44 @@ class SegmentationAnnotator:
             command=self.filter_small_annotation,
             fg_color="transparent",
             border_width=1,
-            text_color=("gray10", "gray90")
+            text_color=("gray10", "gray90"),
         )
         self.btn_filter.pack(side="left", fill="x", expand=True)
 
         filter_option_frame = ctk.CTkFrame(filter_frame, fg_color="transparent")
         filter_option_frame.pack(side="left", padx=2, pady=2)
-        self.filter_boxes_checkbox = ctk.CTkCheckBox(filter_option_frame, text="Boxes", width=0, variable=self.filter_boxes_var, state="disabled")
+        self.filter_boxes_checkbox = ctk.CTkCheckBox(
+            filter_option_frame,
+            text="Boxes",
+            width=0,
+            variable=self.filter_boxes_var,
+            state="disabled",
+        )
         self.filter_boxes_checkbox.pack(side="left", padx=5)
-        self.filter_masks_checkbox = ctk.CTkCheckBox(filter_option_frame, text="Masks", width=0, variable=self.filter_masks_var, state="disabled")
+        self.filter_masks_checkbox = ctk.CTkCheckBox(
+            filter_option_frame,
+            text="Masks",
+            width=0,
+            variable=self.filter_masks_var,
+            state="disabled",
+        )
         self.filter_masks_checkbox.pack(side="left")
 
     def _create_canvas_area(self):
         """Create the central canvas area."""
-        self.center_frame = ctk.CTkFrame(self.root, corner_radius=0, fg_color="transparent")
+        self.center_frame = ctk.CTkFrame(
+            self.root, corner_radius=0, fg_color="transparent"
+        )
         self.center_frame.grid(row=1, column=1, sticky="nsew", padx=0, pady=0)
         self.center_frame.grid_rowconfigure(0, weight=1)
         self.center_frame.grid_columnconfigure(0, weight=1)
-        
+
         # Canvas wrapper for scrolling
         canvas_container = ctk.CTkFrame(self.center_frame, fg_color="transparent")
         canvas_container.grid(row=0, column=0, sticky="nsew")
         canvas_container.grid_rowconfigure(0, weight=1)
         canvas_container.grid_columnconfigure(0, weight=1)
-        
+
         # Actual Canvas
         self.canvas = tk.Canvas(canvas_container, bg="#1e1e1e", highlightthickness=0)
         self.canvas.grid(row=0, column=0, sticky="nsew")
@@ -663,52 +752,124 @@ class SegmentationAnnotator:
         self.canvas_adapter = CanvasAdapter(self.canvas)
 
         # Scrollbars (Modern style, overlay if possible but grid is safer)
-        v_scrollbar = ctk.CTkScrollbar(canvas_container, orientation="vertical", command=self.canvas.yview)
+        v_scrollbar = ctk.CTkScrollbar(
+            canvas_container, orientation="vertical", command=self.canvas.yview
+        )
         v_scrollbar.grid(row=0, column=1, sticky="ns")
-        h_scrollbar = ctk.CTkScrollbar(canvas_container, orientation="horizontal", command=self.canvas.xview)
+        h_scrollbar = ctk.CTkScrollbar(
+            canvas_container, orientation="horizontal", command=self.canvas.xview
+        )
         h_scrollbar.grid(row=1, column=0, sticky="ew")
-        
-        self.canvas.configure(yscrollcommand=v_scrollbar.set, xscrollcommand=h_scrollbar.set)
-        
+
+        self.canvas.configure(
+            yscrollcommand=v_scrollbar.set, xscrollcommand=h_scrollbar.set
+        )
+
         # Bind events
-        self.canvas.bind('<Configure>', self._on_canvas_resize)
-        self.canvas.bind('<Control-m>', lambda e: self.toggle_mask_overlay())
-        self.canvas.bind('<Delete>', self._on_delete_key)
-        self.canvas.bind('<Control-MouseWheel>', self._on_mousewheel_zoom)
-        self.canvas.bind('<Control-plus>', lambda e: self._handle_zoom_shortcut(True))
-        self.canvas.bind('<Control-equal>', lambda e: self._handle_zoom_shortcut(True))        # covers Ctrl+=
-        self.canvas.bind('<Control-KP_Add>', lambda e: self._handle_zoom_shortcut(True))       # numpad +
-        self.canvas.bind('<Control-minus>', lambda e: self._handle_zoom_shortcut(False))
-        self.canvas.bind('<Control-KP_Subtract>', lambda e: self._handle_zoom_shortcut(False)) # numpad -
-        self.canvas.bind('<MouseWheel>', self._on_mousewheel_scroll)
-        self.canvas.bind('<Shift-MouseWheel>', self._on_mousewheel_horizontal)
-        self.canvas.bind('<Control-a>', self._on_select_all)
+        self.canvas.bind("<Configure>", self._on_canvas_resize)
+        self.canvas.bind("<Control-m>", lambda e: self.toggle_mask_overlay())
+        self.canvas.bind("<Delete>", self._on_delete_key)
+        self.canvas.bind("<Control-MouseWheel>", self._on_mousewheel_zoom)
+        self.canvas.bind("<Control-plus>", lambda e: self._handle_zoom_shortcut(True))
+        self.canvas.bind(
+            "<Control-equal>", lambda e: self._handle_zoom_shortcut(True)
+        )  # covers Ctrl+=
+        self.canvas.bind(
+            "<Control-KP_Add>", lambda e: self._handle_zoom_shortcut(True)
+        )  # numpad +
+        self.canvas.bind("<Control-minus>", lambda e: self._handle_zoom_shortcut(False))
+        self.canvas.bind(
+            "<Control-KP_Subtract>", lambda e: self._handle_zoom_shortcut(False)
+        )  # numpad -
+        self.canvas.bind("<MouseWheel>", self._on_mousewheel_scroll)
+        self.canvas.bind("<Shift-MouseWheel>", self._on_mousewheel_horizontal)
+        self.canvas.bind("<Control-a>", self._on_select_all)
         self.canvas.focus_set()
-        
+
         # Floating HUD (Head-Up Display) for Navigation & Zoom
-        self.hud_frame = ctk.CTkFrame(self.center_frame, height=50, width=400, corner_radius=0, fg_color=("white", "gray10"))
+        self.hud_frame = ctk.CTkFrame(
+            self.center_frame,
+            height=50,
+            width=400,
+            corner_radius=0,
+            fg_color=("white", "gray10"),
+        )
         self.hud_frame.place(relx=0.5, rely=0.92, anchor="center")
-        
+
         # HUD Controls
         # Previous
-        self.prev_btn = ctk.CTkButton(self.hud_frame, text="", image=IconUtils.create_icon("arrow_left"), width=40, height=40, corner_radius=20, fg_color="transparent", hover_color=("gray90", "gray20"), command=self.previous_image, state="disabled")
+        self._prev_icon = IconUtils.create_icon("arrow_left")
+        self.prev_btn = ctk.CTkButton(
+            self.hud_frame,
+            text="",
+            image=self._prev_icon,
+            width=40,
+            height=40,
+            corner_radius=20,
+            fg_color="transparent",
+            hover_color=("gray90", "gray20"),
+            command=self.previous_image,
+            state="disabled",
+        )
         self.prev_btn.pack(side="left", padx=10, pady=5)
-        
+
         # Image Counter
-        self.image_label = ctk.CTkLabel(self.hud_frame, text="0 / 0", font=("Roboto Medium", 14), width=80)
+        self.image_label = ctk.CTkLabel(
+            self.hud_frame, text="0 / 0", font=("Roboto Medium", 14), width=80
+        )
         self.image_label.pack(side="left", padx=5)
-        
+
         # Next
-        self.next_btn = ctk.CTkButton(self.hud_frame, text="", image=IconUtils.create_icon("arrow_right"), width=40, height=40, corner_radius=20, fg_color="transparent", hover_color=("gray90", "gray20"), command=self.next_image, state="disabled")
+        self._next_icon = IconUtils.create_icon("arrow_right")
+        self.next_btn = ctk.CTkButton(
+            self.hud_frame,
+            text="",
+            image=self._next_icon,
+            width=40,
+            height=40,
+            corner_radius=20,
+            fg_color="transparent",
+            hover_color=("gray90", "gray20"),
+            command=self.next_image,
+            state="disabled",
+        )
         self.next_btn.pack(side="left", padx=10)
-        
+
         # Divider
-        ctk.CTkFrame(self.hud_frame, width=1, height=20, fg_color="gray50").pack(side="left", padx=5)
-        
+        ctk.CTkFrame(self.hud_frame, width=1, height=20, fg_color="gray50").pack(
+            side="left", padx=5
+        )
+
         # Zoom Controls
-        ctk.CTkButton(self.hud_frame, text="", image=IconUtils.create_icon("zoom_out", size=(18,18)), width=35, height=35, fg_color="transparent", hover_color=("gray90", "gray20"), command=self.zoom_out).pack(side="left", padx=2)
-        ctk.CTkButton(self.hud_frame, text="Fit", width=40, height=30, fg_color="transparent", hover_color=("gray90", "gray20"), command=self.fit_to_window).pack(side="left", padx=2)
-        ctk.CTkButton(self.hud_frame, text="", image=IconUtils.create_icon("zoom_in", size=(18,18)), width=35, height=35, fg_color="transparent", hover_color=("gray90", "gray20"), command=self.zoom_in).pack(side="left", padx=2)
+        ctk.CTkButton(
+            self.hud_frame,
+            text="",
+            image=IconUtils.create_icon("zoom_out", size=(18, 18)),
+            width=35,
+            height=35,
+            fg_color="transparent",
+            hover_color=("gray90", "gray20"),
+            command=self.zoom_out,
+        ).pack(side="left", padx=2)
+        ctk.CTkButton(
+            self.hud_frame,
+            text="Fit",
+            width=40,
+            height=30,
+            fg_color="transparent",
+            hover_color=("gray90", "gray20"),
+            command=self.fit_to_window,
+        ).pack(side="left", padx=2)
+        ctk.CTkButton(
+            self.hud_frame,
+            text="",
+            image=IconUtils.create_icon("zoom_in", size=(18, 18)),
+            width=35,
+            height=35,
+            fg_color="transparent",
+            hover_color=("gray90", "gray20"),
+            command=self.zoom_in,
+        ).pack(side="left", padx=2)
 
         # Box/Polygon/Manual Editors
         self.box_editor = BoxEditor(self.canvas)
@@ -717,19 +878,23 @@ class SegmentationAnnotator:
         self.box_editor.on_box_modified = self._on_box_modified
         self.manual_tool = ManualAnnotationTool(self)
         self.manual_tool.set_state_callback(self._on_manual_state_change)
-        self.manual_tool.set_prompt_points_enabled(is_sam_model_selected(self.ai_config))
-        self.box_editor.set_block_click_tags({
-            self._mask_polygon_tag,
-            self._mask_annotation_tag,
-            self.manual_tool.polygon_tag,
-            self.manual_tool.annotation_tag,
-        })
+        self.manual_tool.set_prompt_points_enabled(
+            is_sam_model_selected(self.ai_config)
+        )
+        self.box_editor.set_block_click_tags(
+            {
+                self._mask_polygon_tag,
+                self._mask_annotation_tag,
+                self.manual_tool.polygon_tag,
+                self.manual_tool.annotation_tag,
+            }
+        )
         self.mask_polygon_editor = PolygonEditor(
             canvas=self.canvas,
             to_display_coords=self._mask_polygon_to_display_coords,
             event_to_image=self._image_coords_from_event,
             annotation_tag=self._mask_annotation_tag,
-            polygon_tag=self._mask_polygon_tag
+            polygon_tag=self._mask_polygon_tag,
         )
         self.mask_polygon_editor.set_clamp_fn(self._clamp_mask_polygon_point)
         self.mask_polygon_editor.on_polygon_selected = self._on_polygon_selected
@@ -737,29 +902,31 @@ class SegmentationAnnotator:
 
         self.tool_manager = ToolManager()
         self.tool_manager.register("boxes", self.box_editor, supports_bounds=True)
-        self.tool_manager.register("polygons", self.mask_polygon_editor, supports_clamp=True)
+        self.tool_manager.register(
+            "polygons", self.mask_polygon_editor, supports_clamp=True
+        )
 
     def _create_right_panel(self):
         """Create the right panel."""
         self.right_frame = ctk.CTkFrame(self.root, width=250, corner_radius=0)
         self.right_frame.grid(row=1, column=2, sticky="nsew")
-        
+
         # Top: Box Properties
         props_frame = ctk.CTkFrame(self.right_frame, fg_color="transparent")
         props_frame.pack(fill="x", padx=10, pady=10)
-        
+
         self._create_section_label(props_frame, "SELECTION")
-        
+
         self.label_var = tk.StringVar()
         self.label_combo = ctk.CTkComboBox(
             props_frame,
             variable=self.label_var,
             state="disabled",
-            command=self._on_label_changed
+            command=self._on_label_changed,
         )
         self.label_combo.set("")
         self.label_combo.pack(fill="x", pady=5)
-        
+
         btn_row = ctk.CTkFrame(props_frame, fg_color="transparent")
         btn_row.pack(fill="x", pady=5)
 
@@ -768,7 +935,7 @@ class SegmentationAnnotator:
             text="Edit",
             command=self.open_label_manager,
             state="disabled",
-            width=75
+            width=75,
         )
         self.edit_btn.pack(side="left", expand=True, fill="x", padx=(0, 5))
 
@@ -787,12 +954,14 @@ class SegmentationAnnotator:
             fg_color="#e74c3c",
             hover_color="#c0392b",
             command=self.delete_selected_annotations,
-            state="disabled"
+            state="disabled",
         )
         self.delete_box_btn.pack(side="left", expand=True, fill="x", padx=(5, 0))
-        
-        ctk.CTkFrame(self.right_frame, height=1, fg_color="gray50").pack(fill="x", padx=10, pady=5)
-        
+
+        ctk.CTkFrame(self.right_frame, height=1, fg_color="gray50").pack(
+            fill="x", padx=10, pady=5
+        )
+
         # Middle: Annotation Lists with toggle
         self.list_tab_var = tk.StringVar(value="Boxes")
         tab_row = ctk.CTkFrame(self.right_frame, fg_color="transparent")
@@ -809,33 +978,51 @@ class SegmentationAnnotator:
         self.box_list_container = ctk.CTkFrame(self.right_frame, fg_color="transparent")
         self.box_list_container.pack(fill="both", expand=True, padx=10, pady=5)
         self._create_section_label(self.box_list_container, "BOX LIST", padx=0)
-        header = ctk.CTkFrame(self.box_list_container, height=24, fg_color="transparent")
+        header = ctk.CTkFrame(
+            self.box_list_container, height=24, fg_color="transparent"
+        )
         header.pack(fill="x")
         header.grid_columnconfigure(0, minsize=10)
         header.grid_columnconfigure(1, weight=1)
         header.grid_columnconfigure(2, minsize=10)
-        ctk.CTkLabel(header, text="#", font=("Roboto", 12, "bold")).grid(row=0, column=0)
-        ctk.CTkLabel(header, text="Label", font=("Roboto", 12, "bold")).grid(row=0, column=1)
-        ctk.CTkLabel(header, text="Area", width=180, font=("Roboto", 12, "bold")).grid(row=0, column=2)
+        ctk.CTkLabel(header, text="#", font=("Roboto", 12, "bold")).grid(
+            row=0, column=0
+        )
+        ctk.CTkLabel(header, text="Label", font=("Roboto", 12, "bold")).grid(
+            row=0, column=1
+        )
+        ctk.CTkLabel(header, text="Area", width=180, font=("Roboto", 12, "bold")).grid(
+            row=0, column=2
+        )
         self.box_list_frame = ctk.CTkScrollableFrame(self.box_list_container)
         self.box_list_frame.pack(fill="both", expand=True, pady=5)
 
         # Polygon list container (hidden initially)
-        self.polygon_list_container = ctk.CTkFrame(self.right_frame, fg_color="transparent")
+        self.polygon_list_container = ctk.CTkFrame(
+            self.right_frame, fg_color="transparent"
+        )
         self._create_section_label(self.polygon_list_container, "POLYGON LIST", padx=0)
-        poly_header = ctk.CTkFrame(self.polygon_list_container, height=24, fg_color="transparent")
+        poly_header = ctk.CTkFrame(
+            self.polygon_list_container, height=24, fg_color="transparent"
+        )
         poly_header.pack(fill="x")
         poly_header.grid_columnconfigure(0, minsize=10)
         poly_header.grid_columnconfigure(1, weight=1)
         poly_header.grid_columnconfigure(2, minsize=10)
-        ctk.CTkLabel(poly_header, text="#", font=("Roboto", 12, "bold")).grid(row=0, column=0)
-        ctk.CTkLabel(poly_header, text="Label", font=("Roboto", 12, "bold")).grid(row=0, column=1)
-        ctk.CTkLabel(poly_header, text="Area", width=180, font=("Roboto", 12, "bold")).grid(row=0, column=2)
+        ctk.CTkLabel(poly_header, text="#", font=("Roboto", 12, "bold")).grid(
+            row=0, column=0
+        )
+        ctk.CTkLabel(poly_header, text="Label", font=("Roboto", 12, "bold")).grid(
+            row=0, column=1
+        )
+        ctk.CTkLabel(
+            poly_header, text="Area", width=180, font=("Roboto", 12, "bold")
+        ).grid(row=0, column=2)
         self.polygon_list_frame = ctk.CTkScrollableFrame(self.polygon_list_container)
         self.polygon_list_frame.pack(fill="both", expand=True, pady=5)
         # Start with polygons hidden
         self.polygon_list_container.pack_forget()
-        
+
         # Bottom: Save settings
         save_frame = ctk.CTkFrame(self.right_frame, fg_color="transparent")
         self.export_frame = save_frame
@@ -855,7 +1042,7 @@ class SegmentationAnnotator:
             font=("Roboto", 11, "bold"),
             text_color="gray60",
         ).pack(side="left", anchor="w", pady=(5, 2))
-        
+
         self.sync_export_button = ctk.CTkButton(
             export_header_row,
             text="⟳",
@@ -936,15 +1123,19 @@ class SegmentationAnnotator:
             self.mask_format_buttons[mask_type] = btn
         self.mask_format_vars["Binary"].set(True)
         self._allow_mask_export = False
-        
+
     def _create_status_bar(self):
         """Create status bar."""
-        self.status_frame = ctk.CTkFrame(self.root, height=25, corner_radius=0, fg_color=("gray95", "gray10"))
+        self.status_frame = ctk.CTkFrame(
+            self.root, height=25, corner_radius=0, fg_color=("gray95", "gray10")
+        )
         self.status_frame.grid(row=2, column=0, columnspan=3, sticky="ew")
-        
+
         self.status_var = tk.StringVar(value="Ready")
-        ctk.CTkLabel(self.status_frame, textvariable=self.status_var, font=("Roboto", 11)).pack(side="left", padx=10)
-        
+        ctk.CTkLabel(
+            self.status_frame, textvariable=self.status_var, font=("Roboto", 11)
+        ).pack(side="left", padx=10)
+
         self.progress_var = tk.StringVar(value="")
         self.progress_label = ctk.CTkLabel(
             self.status_frame,
@@ -953,7 +1144,9 @@ class SegmentationAnnotator:
         )
         self.progress_label.pack(side="right", padx=10)
 
-        self.ai_progress = ctk.CTkProgressBar(self.status_frame, mode="indeterminate", width=140)
+        self.ai_progress = ctk.CTkProgressBar(
+            self.status_frame, mode="indeterminate", width=140
+        )
         self.ai_progress.set(0)
         self.ai_progress.stop()
 
@@ -964,38 +1157,38 @@ class SegmentationAnnotator:
             fg_color=("white", "gray20"),
             corner_radius=0,
             border_width=1,
-            border_color=("gray60", "gray40")
+            border_color=("gray60", "gray40"),
         )
-        
+
         # Checkbox variables
         self.left_panel_var = ctk.BooleanVar(value=True)
         self.right_panel_var = ctk.BooleanVar(value=True)
         self.mask_overlay_var = ctk.BooleanVar(value=False)
         self.prediction_scores_var = ctk.BooleanVar(value=False)
-        
+
         # Left Panel checkbox
         ctk.CTkCheckBox(
             self.view_popup,
             text="Left Panel",
             variable=self.left_panel_var,
-            command=self._toggle_left_panel_from_menu
+            command=self._toggle_left_panel_from_menu,
         ).pack(anchor="w", padx=5, pady=5)
-        
+
         # Right Panel checkbox
         ctk.CTkCheckBox(
             self.view_popup,
             text="Right Panel",
             variable=self.right_panel_var,
-            command=self._toggle_right_panel_from_menu
+            command=self._toggle_right_panel_from_menu,
         ).pack(anchor="w", padx=5, pady=5)
-        
+
         # Mask Overlay checkbox
         self.mask_checkbox = ctk.CTkCheckBox(
             self.view_popup,
             text="Show Mask Overlay",
             variable=self.mask_overlay_var,
             command=self._toggle_mask_from_menu,
-            state="disabled"  # Initially disabled until dataset is loaded
+            state="disabled",  # Initially disabled until dataset is loaded
         )
         self.mask_checkbox.pack(anchor="w", padx=5, pady=5)
 
@@ -1005,13 +1198,13 @@ class SegmentationAnnotator:
             text="Show Prediction Scores",
             variable=self.prediction_scores_var,
             command=self._toggle_scores_from_menu,
-            state="disabled"
+            state="disabled",
         )
         self.scores_checkbox.pack(anchor="w", padx=5, pady=5)
-        
+
         # Hide initially
         self.view_popup.place_forget()
-        
+
     def _create_theme_menu(self):
         """Create the Theme dropdown menu."""
         self.theme_popup = ctk.CTkFrame(
@@ -1019,9 +1212,9 @@ class SegmentationAnnotator:
             fg_color=("white", "gray20"),
             corner_radius=0,
             border_width=1,
-            border_color=("gray60", "gray40")
+            border_color=("gray60", "gray40"),
         )
-        
+
         # Light theme button
         ctk.CTkButton(
             self.theme_popup,
@@ -1030,9 +1223,9 @@ class SegmentationAnnotator:
             font=(self.ui_font, 14),
             fg_color="transparent",
             hover_color=("gray90", "gray30"),
-            anchor="w"
+            anchor="w",
         ).pack(fill="x", padx=2, pady=2)
-        
+
         # Dark theme button
         ctk.CTkButton(
             self.theme_popup,
@@ -1041,18 +1234,20 @@ class SegmentationAnnotator:
             font=(self.ui_font, 14),
             fg_color="transparent",
             hover_color=("gray90", "gray30"),
-            anchor="w"
+            anchor="w",
         ).pack(fill="x", padx=2, pady=2)
-        
+
         # Hide initially
         self.theme_popup.place_forget()
-    
+
     def show_setup_dialog(self):
         DatasetSetupWindow(self.root, self._on_dataset_loaded)
-    
+
     def _create_section_label(self, parent, text, padx=0):
-        ctk.CTkLabel(parent, text=text, font=("Roboto", 11, "bold"), text_color="gray60").pack(anchor="w", pady=(5, 2), padx=padx)
-        
+        ctk.CTkLabel(
+            parent, text=text, font=("Roboto", 11, "bold"), text_color="gray60"
+        ).pack(anchor="w", pady=(5, 2), padx=padx)
+
     def toggle_view_menu(self):
         """Toggle the View dropdown menu."""
         if self.view_popup.winfo_ismapped():
@@ -1075,7 +1270,11 @@ class SegmentationAnnotator:
         self.root.update_idletasks()
 
         btn_x = self.view_menu_btn.winfo_rootx() - self.root.winfo_rootx() - 40
-        btn_y = self.view_menu_btn.winfo_rooty() - self.root.winfo_rooty() + self.view_menu_btn.winfo_height()
+        btn_y = (
+            self.view_menu_btn.winfo_rooty()
+            - self.root.winfo_rooty()
+            + self.view_menu_btn.winfo_height()
+        )
 
         screen_width = self.root.winfo_screenwidth()
         menu_width = 150  # Approximate menu width
@@ -1089,14 +1288,20 @@ class SegmentationAnnotator:
             self.root.unbind("<Button-1>", self._close_menus_binding_id)
         except:
             pass
-        self._close_menus_binding_id = self.root.bind("<Button-1>", self._close_menus_on_outside_click)
+        self._close_menus_binding_id = self.root.bind(
+            "<Button-1>", self._close_menus_on_outside_click
+        )
 
     def _show_theme_menu(self):
         """Show the Theme dropdown menu at correct position."""
         self.root.update_idletasks()
 
         btn_x = self.theme_menu_btn.winfo_rootx() - self.root.winfo_rootx() - 65
-        btn_y = self.theme_menu_btn.winfo_rooty() - self.root.winfo_rooty() + self.theme_menu_btn.winfo_height()
+        btn_y = (
+            self.theme_menu_btn.winfo_rooty()
+            - self.root.winfo_rooty()
+            + self.theme_menu_btn.winfo_height()
+        )
 
         screen_width = self.root.winfo_screenwidth()
         menu_width = 120  # Approximate menu width
@@ -1110,8 +1315,10 @@ class SegmentationAnnotator:
             self.root.unbind("<Button-1>", self._close_menus_binding_id)
         except:
             pass
-        self._close_menus_binding_id = self.root.bind("<Button-1>", self._close_menus_on_outside_click)
-            
+        self._close_menus_binding_id = self.root.bind(
+            "<Button-1>", self._close_menus_on_outside_click
+        )
+
     def _close_all_menus(self):
         """Close all dropdown menus and unbind events."""
         self.view_popup.place_forget()
@@ -1128,11 +1335,14 @@ class SegmentationAnnotator:
         widget = event.widget
 
         # Check if click is outside both menus and their buttons
-        if not is_widget_in_hierarchy(widget, self.view_popup) and \
-           not is_widget_in_hierarchy(widget, self.theme_popup) and \
-           widget != self.view_menu_btn and widget != self.theme_menu_btn:
+        if (
+            not is_widget_in_hierarchy(widget, self.view_popup)
+            and not is_widget_in_hierarchy(widget, self.theme_popup)
+            and widget != self.view_menu_btn
+            and widget != self.theme_menu_btn
+        ):
             self._close_all_menus()
-            
+
     def _toggle_left_panel_from_menu(self):
         """Toggle left panel from View menu checkbox."""
         if self.left_panel_var.get():
@@ -1158,13 +1368,15 @@ class SegmentationAnnotator:
     def _handle_panel_toggle(self):
         """Handle UI updates after panel toggle."""
         self.root.grid_columnconfigure(0, minsize=320 if self.left_panel_visible else 0)
-        self.root.grid_columnconfigure(2, minsize=250 if self.right_panel_visible else 0)
+        self.root.grid_columnconfigure(
+            2, minsize=250 if self.right_panel_visible else 0
+        )
         self.root.update_idletasks()
 
         if self.original_image and self.image_files:
             self.display_image()
             self._load_existing_annotations()
-            
+
     def _toggle_mask_from_menu(self):
         """Toggle mask overlay from View menu checkbox."""
         if not self.mask_available:
@@ -1176,7 +1388,7 @@ class SegmentationAnnotator:
         else:
             self._hide_mask_overlay()
         self._overlay_dirty = False
-    
+
     def _toggle_scores_from_menu(self):
         if not self._prediction_scores_available_for_current():
             self.prediction_scores_visible = False
@@ -1188,7 +1400,7 @@ class SegmentationAnnotator:
         self.prediction_scores_visible = bool(self.prediction_scores_var.get())
         if self.box_editor and hasattr(self.box_editor, "set_show_scores"):
             self.box_editor.set_show_scores(self.prediction_scores_visible)
-            
+
     def _set_theme(self, mode):
         """Set the application theme."""
         ctk.set_appearance_mode(mode)
@@ -1198,7 +1410,7 @@ class SegmentationAnnotator:
 
         # Close all menus after selection
         self._close_all_menus()
-        
+
     def _sync_menu_checkboxes(self):
         """Sync menu checkbox states with current panel visibility."""
         self.left_panel_var.set(self.left_panel_visible)
@@ -1231,10 +1443,7 @@ class SegmentationAnnotator:
         container.pack(fill="both", expand=True, padx=10, pady=10)
 
         header = ctk.CTkLabel(
-            container,
-            text="Keyboard Shortcuts",
-            font=("Roboto Medium", 12),
-            anchor="w"
+            container, text="Keyboard Shortcuts", font=("Roboto Medium", 12), anchor="w"
         )
         header.pack(fill="x", pady=(0, 5))
 
@@ -1270,8 +1479,6 @@ class SegmentationAnnotator:
             bottom_divider.pack_propagate(False)
 
             for key_combo, description in bindings:
-                
-
                 row = ctk.CTkFrame(scroll, fg_color="transparent")
                 row.pack(fill="x", pady=2)
 
@@ -1280,24 +1487,20 @@ class SegmentationAnnotator:
                     text=key_combo,
                     font=("Roboto Medium", 11),
                     width=120,
-                    anchor="w"
+                    anchor="w",
                 ).pack(side="left")
 
                 ctk.CTkLabel(
-                    row,
-                    text=description,
-                    font=("Roboto", 11),
-                    anchor="w"
+                    row, text=description, font=("Roboto", 11), anchor="w"
                 ).pack(side="left", padx=(5, 0))
 
         ctk.CTkButton(
-            container,
-            text="Close",
-            command=self._close_shortcuts_window,
-            width=80
+            container, text="Close", command=self._close_shortcuts_window, width=80
         ).pack(anchor="e")
 
-        position_window_near_button(self.shortcuts_window, self.shortcuts_btn, "center", "below", -300, 10)
+        position_window_near_button(
+            self.shortcuts_window, self.shortcuts_btn, "center", "below", -300, 10
+        )
 
     def _close_shortcuts_window(self):
         """Destroy the shortcuts helper window."""
@@ -1308,11 +1511,11 @@ class SegmentationAnnotator:
                 pass
             finally:
                 self.shortcuts_window = None
-    
+
     def _image_coords_from_event(self, event) -> Tuple[int, int]:
         if not self.original_image or not self.canvas_image:
             return 0, 0
-        
+
         bbox = self.canvas_image_bbox or image_bbox(self.canvas, self.canvas_image)
         if bbox == (0, 0, 0, 0):
             return 0, 0
@@ -1328,7 +1531,7 @@ class SegmentationAnnotator:
             self.original_image.size,
             scale,
         )
-    
+
     def _mask_polygon_to_display_coords(self, x: int, y: int) -> Tuple[int, int]:
         if not self.canvas_image or not self.original_image:
             return x, y
@@ -1337,12 +1540,12 @@ class SegmentationAnnotator:
             return x, y
         scale = self.scale_factor or 1.0
         return image_to_display_coords(x, y, bbox, scale)
-    
+
     def _current_boxes_and_labels(self) -> tuple[list[list[int]], list[str]]:
         if self.box_editor:
             return self.box_editor.get_boxes()
         return [], []
-    
+
     def _current_image_key(self) -> Optional[str]:
         path = self.controller.current_image_path()
         return str(path) if path else None
@@ -1429,7 +1632,9 @@ class SegmentationAnnotator:
             if self.box_editor and hasattr(self.box_editor, "set_show_scores"):
                 self.box_editor.set_show_scores(False)
 
-    def _strip_generated_boxes(self, boxes: List[List[int]], labels: List[str]) -> tuple[List[List[int]], List[str]]:
+    def _strip_generated_boxes(
+        self, boxes: List[List[int]], labels: List[str]
+    ) -> tuple[List[List[int]], List[str]]:
         """
         Remove boxes that match the last mask-generated set using image coordinates
         (robust to zoom/scale changes).
@@ -1438,7 +1643,7 @@ class SegmentationAnnotator:
             return boxes, labels
 
         image_boxes, _ = self._get_image_boxes_and_labels()
-        
+
         remaining_boxes: List[List[int]] = []
         remaining_labels: List[str] = []
 
@@ -1457,20 +1662,34 @@ class SegmentationAnnotator:
         x, y = point
         return (
             max(0, min(width - 1, int(round(x)))),
-            max(0, min(height - 1, int(round(y))))
+            max(0, min(height - 1, int(round(y)))),
         )
-    
+
     def _on_list_tab_change(self, choice=None):
-        if not hasattr(self, "box_list_container") or not hasattr(self, "polygon_list_container"):
+        if not hasattr(self, "box_list_container") or not hasattr(
+            self, "polygon_list_container"
+        ):
             return
         tab = self.list_tab_var.get() if self.list_tab_var else "Boxes"
         # Maintain Export section position by packing lists before export_frame
         if tab == "Polygons":
             self.box_list_container.pack_forget()
-            self.polygon_list_container.pack(fill="both", expand=True, padx=10, pady=5, before=getattr(self, "export_frame", None))
+            self.polygon_list_container.pack(
+                fill="both",
+                expand=True,
+                padx=10,
+                pady=5,
+                before=getattr(self, "export_frame", None),
+            )
         else:
             self.polygon_list_container.pack_forget()
-            self.box_list_container.pack(fill="both", expand=True, padx=10, pady=5, before=getattr(self, "export_frame", None))
+            self.box_list_container.pack(
+                fill="both",
+                expand=True,
+                padx=10,
+                pady=5,
+                before=getattr(self, "export_frame", None),
+            )
         self._refresh_ui_state()
 
     def _sync_editor_to_state(self):
@@ -1480,8 +1699,10 @@ class SegmentationAnnotator:
         if self.mask_polygon_editor:
             self.mask_polygons = self.mask_polygon_editor.get_polygons()
         self._ensure_polygon_label_count()
-        self.controller.set_polygons_for_current(self.mask_polygons, self.mask_polygon_labels)
-    
+        self.controller.set_polygons_for_current(
+            self.mask_polygons, self.mask_polygon_labels
+        )
+
     def _update_labeled_progress(self) -> None:
         boxes, labels = self._current_boxes_and_labels()
         total = len(boxes)
@@ -1489,102 +1710,129 @@ class SegmentationAnnotator:
         self.progress_var.set(f"{labeled}/{total} labeled")
 
     def _update_box_list(self, refresh_ui: bool = True):
-        for widget in self.box_list_frame.winfo_children():
-            widget.destroy()
         if not self.box_editor:
+            for rd in self._box_list_rows:
+                rd["frame"].destroy()
+            self._box_list_rows.clear()
             self._refresh_ui_state()
             return
-        
+
         boxes, labels = self._current_boxes_and_labels()
+        n = len(boxes)
         selected = set(self._selected_box_indices())
         image_boxes, _ = self._get_image_boxes_and_labels()
         if len(image_boxes) == len(boxes):
             area_values = [
-                max(0, (img_box[2] - img_box[0]) * (img_box[3] - img_box[1]))
-                for img_box in image_boxes
+                max(0, (ib[2] - ib[0]) * (ib[3] - ib[1])) for ib in image_boxes
             ]
         else:
             area_values = [max(0, (b[2] - b[0]) * (b[3] - b[1])) for b in boxes]
-        
-        for i, (_, label) in enumerate(zip(boxes, labels)):
-            bg_col = ("gray85", "gray25") if i in selected else "transparent"
-            row = ctk.CTkFrame(self.box_list_frame, fg_color=bg_col, height=30)
+
+        # Remove excess rows
+        while len(self._box_list_rows) > n:
+            self._box_list_rows.pop()["frame"].destroy()
+
+        # Add missing rows
+        for _ in range(len(self._box_list_rows), n):
+            row = ctk.CTkFrame(self.box_list_frame, fg_color="transparent", height=30)
             row.pack(fill="x", pady=1)
             row.grid_columnconfigure(0, minsize=30)
             row.grid_columnconfigure(1, weight=1)
             row.grid_columnconfigure(2, minsize=90)
-            
-            def select(idx=i):
-                self.box_editor.select_box(idx)
-                self._active_selection_kind = "box"
-                self._update_box_list()
-            
-            # Clickable row trick: bind click to frame and column labels
-            row.bind("<Button-1>", lambda e, idx=i: select(idx))
-            
-            id_lbl = ctk.CTkLabel(row, text=str(i+1), width=30, anchor="w")
+            id_lbl = ctk.CTkLabel(row, text="", width=30, anchor="w")
             id_lbl.grid(row=0, column=0, sticky="w")
-            id_lbl.bind("<Button-1>", lambda e, idx=i: select(idx))
-            
-            txt = label if label else "No Label"
-            lbl = ctk.CTkLabel(row, text=txt, anchor="w")
-            lbl.grid(row=0, column=1, sticky="w", padx=5)
-            lbl.bind("<Button-1>", lambda e, idx=i: select(idx))
-
-            area_text = f"{area_values[i]:,} px²"
-            area_lbl = ctk.CTkLabel(row, text=area_text, anchor="e")
+            lbl_w = ctk.CTkLabel(row, text="", anchor="w")
+            lbl_w.grid(row=0, column=1, sticky="w", padx=5)
+            area_lbl = ctk.CTkLabel(row, text="", anchor="e")
             area_lbl.grid(row=0, column=2, sticky="e", padx=(5, 10))
-            area_lbl.bind("<Button-1>", lambda e, idx=i: select(idx))
-        
+            self._box_list_rows.append(
+                {"frame": row, "id_lbl": id_lbl, "lbl": lbl_w, "area": area_lbl}
+            )
+
+        # Update content in-place
+        for i, rd in enumerate(self._box_list_rows):
+            bg_col = ("gray85", "gray25") if i in selected else "transparent"
+            rd["frame"].configure(fg_color=bg_col)
+            rd["id_lbl"].configure(text=str(i + 1))
+            rd["lbl"].configure(text=labels[i] if labels[i] else "No Label")
+            rd["area"].configure(text=f"{area_values[i]:,} px²")
+
+            def _make_select(idx):
+                def _select():
+                    self.box_editor.select_box(idx)
+                    self._active_selection_kind = "box"
+                    self._update_box_list()
+
+                return _select
+
+            fn = _make_select(i)
+            for w in (rd["frame"], rd["id_lbl"], rd["lbl"], rd["area"]):
+                w.bind("<Button-1>", lambda e, f=fn: f())
+
         self._update_labeled_progress()
         if refresh_ui:
             self._refresh_ui_state()
 
     def _update_polygon_list(self, refresh_ui: bool = True):
-        for widget in self.polygon_list_frame.winfo_children():
-            widget.destroy()
         polygons = self.mask_polygons or []
         self._ensure_polygon_label_count()
         labels = self.mask_polygon_labels
         areas = [polygon_area(poly) for poly in polygons] if polygons else []
+        n = len(polygons)
         selected = set(self._selected_polygon_indices())
 
-        for i, (poly, lbl, area) in enumerate(zip(polygons, labels, areas)):
-            bg_col = ("gray85", "gray25") if i in selected else "transparent"
-            row = ctk.CTkFrame(self.polygon_list_frame, fg_color=bg_col, height=30)
+        # Remove excess rows
+        while len(self._poly_list_rows) > n:
+            self._poly_list_rows.pop()["frame"].destroy()
+
+        # Add missing rows
+        for _ in range(len(self._poly_list_rows), n):
+            row = ctk.CTkFrame(
+                self.polygon_list_frame, fg_color="transparent", height=30
+            )
             row.pack(fill="x", pady=1)
             row.grid_columnconfigure(0, minsize=30)
             row.grid_columnconfigure(1, weight=1)
             row.grid_columnconfigure(2, minsize=90)
-
-            def select(idx=i):
-                if not self.mask_polygon_editor:
-                    return
-                self.mask_polygon_editor.select_polygon(idx)
-                self._raise_mask_polygons()
-                self._active_selection_kind = "polygon"
-                self._update_polygon_list()
-
-            row.bind("<Button-1>", lambda e, idx=i: select(idx))
-
-            id_lbl = ctk.CTkLabel(row, text=str(i + 1), width=30, anchor="w")
+            id_lbl = ctk.CTkLabel(row, text="", width=30, anchor="w")
             id_lbl.grid(row=0, column=0, sticky="w")
-            id_lbl.bind("<Button-1>", lambda e, idx=i: select(idx))
-
-            txt = lbl if lbl else "No Label"
-            lbl_widget = ctk.CTkLabel(row, text=txt, anchor="w")
-            lbl_widget.grid(row=0, column=1, sticky="w", padx=5)
-            lbl_widget.bind("<Button-1>", lambda e, idx=i: select(idx))
-
-            area_text = f"{area:,} px²"
-            area_lbl = ctk.CTkLabel(row, text=area_text, anchor="e")
+            lbl_w = ctk.CTkLabel(row, text="", anchor="w")
+            lbl_w.grid(row=0, column=1, sticky="w", padx=5)
+            area_lbl = ctk.CTkLabel(row, text="", anchor="e")
             area_lbl.grid(row=0, column=2, sticky="e", padx=(5, 10))
-            area_lbl.bind("<Button-1>", lambda e, idx=i: select(idx))
+            self._poly_list_rows.append(
+                {"frame": row, "id_lbl": id_lbl, "lbl": lbl_w, "area": area_lbl}
+            )
+
+        # Update content in-place
+        for i, rd in enumerate(self._poly_list_rows):
+            bg_col = ("gray85", "gray25") if i in selected else "transparent"
+            rd["frame"].configure(fg_color=bg_col)
+            rd["id_lbl"].configure(text=str(i + 1))
+            rd["lbl"].configure(text=labels[i] if labels[i] else "No Label")
+            rd["area"].configure(text=f"{areas[i]:,} px²")
+
+            def _make_select(idx):
+                def _select():
+                    if not self.mask_polygon_editor:
+                        return
+                    self.mask_polygon_editor.select_polygon(idx)
+                    self._raise_mask_polygons()
+                    self._active_selection_kind = "polygon"
+                    self._update_polygon_list()
+
+                return _select
+
+            fn = _make_select(i)
+            for w in (rd["frame"], rd["id_lbl"], rd["lbl"], rd["area"]):
+                w.bind("<Button-1>", lambda e, f=fn: f())
 
         if refresh_ui:
             self._refresh_ui_state()
-    
-    def _on_dataset_loaded(self, dataset_path, class_labels, image_files, labels_from_dataset=False):
+
+    def _on_dataset_loaded(
+        self, dataset_path, class_labels, image_files, labels_from_dataset=False
+    ):
         self.labels_from_dataset = labels_from_dataset
         self._reset_after_dataset_load(dataset_path, class_labels, image_files)
         self.current_image_idx = self._restore_session_index()
@@ -1599,9 +1847,20 @@ class SegmentationAnnotator:
             self._active_selection_kind = "polygon"
         else:
             self._active_selection_kind = None
-        self._update_box_list()
+        self._schedule_box_list_update()
         self._update_label_from_selection()
-    
+
+    def _on_box_modified(self, idx=None):
+        if self.current_image_idx >= len(self.image_files):
+            return
+        disp_boxes, labels = self._current_boxes_and_labels()
+        self._ensure_box_source_count(len(disp_boxes))
+        self._reconcile_scores_with_boxes()
+        self.session.sync_editor_to_state(disp_boxes, labels)
+        self._apply_boxes_to_editor(record_history=False, reset_history=False)
+        self._schedule_box_list_update(refresh_ui=False)
+        self._schedule_tool_btn_update()
+
     def _on_polygon_selected(self, selected_idx: Optional[int]):
         if not self.mask_polygon_editor:
             return
@@ -1610,7 +1869,7 @@ class SegmentationAnnotator:
         has_selection = bool(self._selected_polygon_indices())
         self._active_selection_kind = "polygon" if has_selection else None
 
-        self._update_polygon_list()
+        self._schedule_poly_list_update()
 
         if has_selection:
             count = self.mask_polygon_editor.selected_count()
@@ -1631,10 +1890,14 @@ class SegmentationAnnotator:
         self._ensure_polygon_source_count(len(self.mask_polygons))
         self._ensure_polygon_label_count()
         self.mask_polygon_instance_ids = [0] * len(self.mask_polygons)
-        self._store_polygons_for_current_image(self.mask_polygons, self.mask_polygon_labels, refresh_ui=False)
-        self._active_selection_kind = "polygon" if self._selected_polygon_indices() else None
+        self._store_polygons_for_current_image(
+            self.mask_polygons, self.mask_polygon_labels, refresh_ui=False
+        )
+        self._active_selection_kind = (
+            "polygon" if self._selected_polygon_indices() else None
+        )
         self._render_mask_polygons()
-        self._update_tool_buttons_state()
+        self._schedule_tool_btn_update()
 
     def _on_label_changed(self, choice):
         label = choice or ""
@@ -1666,9 +1929,10 @@ class SegmentationAnnotator:
                 except Exception:
                     continue
             self._on_box_modified()
-    
+
     def _reset_after_dataset_load(self, dataset_path, class_labels, image_files):
         self.session.set_dataset(dataset_path, image_files, class_labels)
+        self._invalidate_file_caches()
         self._reset_export_format_selection(force=True)
         self._box_scores_by_image.clear()
         self._disk_hydrated_images.clear()
@@ -1676,9 +1940,9 @@ class SegmentationAnnotator:
             self.box_editor.clear_history()
         self._clear_mask_state()
         self._update_polygon_list()
-        if hasattr(self, 'btn_get_more_data'):
+        if hasattr(self, "btn_get_more_data"):
             self.btn_get_more_data.configure(state="normal")
-    
+
     def _clear_mask_state(self):
         self.current_mask = None
         self.session.display_state.current_mask = self.current_mask
@@ -1696,9 +1960,9 @@ class SegmentationAnnotator:
         self._active_selection_kind = None
         if self.mask_polygon_editor:
             self.mask_polygon_editor.clear()
-        if hasattr(self, "polygon_list_frame"):
-            for child in self.polygon_list_frame.winfo_children():
-                child.destroy()
+        for rd in self._poly_list_rows:
+            rd["frame"].destroy()
+        self._poly_list_rows.clear()
 
     def _update_ai_info_display(self):
         text = format_ai_info(self.ai_config)
@@ -1729,10 +1993,12 @@ class SegmentationAnnotator:
         """Load or reuse a runner for the currently selected configuration."""
         import torch
 
-        descriptor = find_model_descriptor(self.ai_config.get("category", ""), self.ai_config.get("model", ""))
+        descriptor = find_model_descriptor(
+            self.ai_config.get("category", ""), self.ai_config.get("model", "")
+        )
         if descriptor is None:
             return None
-        
+
         selected_size = self.ai_config.get("size", "").strip()
         if selected_size:
             descriptor = replace(descriptor, default_size=selected_size)
@@ -1740,7 +2006,7 @@ class SegmentationAnnotator:
         key = self._ai_runner_key()
         if self._ai_runner and self._ai_runner_cache_key == key:
             return self._ai_runner
-        
+
         model_params = self.ai_config.get("model_params", {})
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         runner = create_model_runner(
@@ -1766,7 +2032,11 @@ class SegmentationAnnotator:
         has_images = bool(self.image_files)
         is_exporting = getattr(self, "_export_in_progress", False)
         can_prev = has_images and self.current_image_idx > 0 and not is_exporting
-        can_next = has_images and self.current_image_idx < len(self.image_files) and not is_exporting
+        can_next = (
+            has_images
+            and self.current_image_idx < len(self.image_files)
+            and not is_exporting
+        )
 
         if not has_images:
             image_label_text = "0 / 0"
@@ -1778,9 +2048,15 @@ class SegmentationAnnotator:
         mask_available = self.mask_available if has_images else False
         has_labels = bool(self.class_labels)
         label_values = list(self.class_labels) if has_labels else []
-        has_selection = bool(self._selected_box_indices() or self._selected_polygon_indices())
+        has_selection = bool(
+            self._selected_box_indices() or self._selected_polygon_indices()
+        )
         allow_mask_export = bool(getattr(self, "_allow_mask_export", False))
-        export_mask_checked = bool(self.export_mask_var.get()) if hasattr(self, "export_mask_var") else False
+        export_mask_checked = (
+            bool(self.export_mask_var.get())
+            if hasattr(self, "export_mask_var")
+            else False
+        )
         num_labels = len(self.class_labels) if self.class_labels else 0
 
         return UIState(
@@ -1797,14 +2073,31 @@ class SegmentationAnnotator:
             num_labels=num_labels,
         )
 
+    def _invalidate_nav_state(self) -> None:
+        """Reset cached nav-button state so the next _apply_ui_state always
+        re-applies both the state and the icon image, preventing CTk from
+        silently dropping icons during re-renders across image navigations."""
+        self._nav_state["can_prev"] = None
+        self._nav_state["can_next"] = None
+        self._nav_state["image_label_text"] = None
+
     def _apply_ui_state(self, ui: UIState) -> None:
         if hasattr(self, "prev_btn") and self._nav_state["can_prev"] != ui.can_prev:
-            self.prev_btn.configure(state="normal" if ui.can_prev else "disabled")
+            self.prev_btn.configure(
+                state="normal" if ui.can_prev else "disabled",
+                image=getattr(self, "_prev_icon", None),
+            )
             self._nav_state["can_prev"] = ui.can_prev
         if hasattr(self, "next_btn") and self._nav_state["can_next"] != ui.can_next:
-            self.next_btn.configure(state="normal" if ui.can_next else "disabled")
+            self.next_btn.configure(
+                state="normal" if ui.can_next else "disabled",
+                image=getattr(self, "_next_icon", None),
+            )
             self._nav_state["can_next"] = ui.can_next
-        if hasattr(self, "image_label") and self._nav_state["image_label_text"] != ui.image_label_text:
+        if (
+            hasattr(self, "image_label")
+            and self._nav_state["image_label_text"] != ui.image_label_text
+        ):
             self.image_label.configure(text=ui.image_label_text)
             self._nav_state["image_label_text"] = ui.image_label_text
         if hasattr(self, "btn_settings"):
@@ -1864,17 +2157,25 @@ class SegmentationAnnotator:
                         self.mask_format_buttons[fmt].configure(state="disabled")
                         self.mask_format_vars[fmt].set(False)
 
-        if hasattr(self, "label_combo") and hasattr(self, "edit_btn") and hasattr(self, "delete_box_btn"):
+        if (
+            hasattr(self, "label_combo")
+            and hasattr(self, "edit_btn")
+            and hasattr(self, "delete_box_btn")
+        ):
             label_state = "readonly" if ui.has_images and ui.has_labels else "disabled"
             self.label_combo.configure(state=label_state, values=ui.label_values)
             if not ui.has_labels:
                 self.label_combo.set("")
 
             self.edit_btn.configure(state="normal" if ui.has_labels else "disabled")
-            self.delete_box_btn.configure(state="normal" if ui.has_selection else "disabled")
+            self.delete_box_btn.configure(
+                state="normal" if ui.has_selection else "disabled"
+            )
             if hasattr(self, "predict_btn"):
                 can_predict = bool(ui.has_images and self._ai_runner_ready)
-                self.predict_btn.configure(state="normal" if can_predict else "disabled")
+                self.predict_btn.configure(
+                    state="normal" if can_predict else "disabled"
+                )
             self._update_label_from_selection()
 
         self._sync_menu_checkboxes()
@@ -1883,10 +2184,78 @@ class SegmentationAnnotator:
         ui = self._compute_ui_state()
         self._apply_ui_state(ui)
 
+    def _schedule_box_list_update(self, refresh_ui: bool = True) -> None:
+        """Coalesce rapid _update_box_list calls into one per idle tick."""
+        if refresh_ui:
+            self._box_list_refresh_ui_pending = True
+        if not self._box_list_update_scheduled:
+            self._box_list_update_scheduled = True
+            self.root.after_idle(self._flush_box_list_update)
+
+    def _flush_box_list_update(self) -> None:
+        self._box_list_update_scheduled = False
+        refresh = self._box_list_refresh_ui_pending
+        self._box_list_refresh_ui_pending = True
+        self._update_box_list(refresh_ui=refresh)
+
+    def _schedule_poly_list_update(self, refresh_ui: bool = True) -> None:
+        """Coalesce rapid _update_polygon_list calls into one per idle tick."""
+        if refresh_ui:
+            self._poly_list_refresh_ui_pending = True
+        if not self._poly_list_update_scheduled:
+            self._poly_list_update_scheduled = True
+            self.root.after_idle(self._flush_poly_list_update)
+
+    def _flush_poly_list_update(self) -> None:
+        self._poly_list_update_scheduled = False
+        refresh = self._poly_list_refresh_ui_pending
+        self._poly_list_refresh_ui_pending = True
+        self._update_polygon_list(refresh_ui=refresh)
+
+    def _schedule_ui_refresh(self) -> None:
+        """Coalesce rapid _refresh_ui_state calls into one per idle tick."""
+        if not self._ui_refresh_scheduled:
+            self._ui_refresh_scheduled = True
+            self.root.after_idle(self._flush_ui_refresh)
+
+    def _flush_ui_refresh(self) -> None:
+        self._ui_refresh_scheduled = False
+        self._refresh_ui_state()
+
+    def _schedule_tool_btn_update(self) -> None:
+        """Coalesce rapid _update_tool_buttons_state calls into one per idle tick."""
+        if not self._tool_btn_update_scheduled:
+            self._tool_btn_update_scheduled = True
+            self.root.after_idle(self._flush_tool_btn_update)
+
+    def _flush_tool_btn_update(self) -> None:
+        self._tool_btn_update_scheduled = False
+        self._update_tool_buttons_state()
+
+    def _get_ann_files_cached(self, fname: str) -> dict:
+        """Return cached find_annotation_files; recomputed only on image load."""
+        if fname not in self._ann_files_cache:
+            self._ann_files_cache[fname] = find_annotation_files(
+                fname, self.dataset_path
+            )
+        return self._ann_files_cache[fname]
+
+    def _invalidate_file_caches(self, fname: str | None = None) -> None:
+        """Invalidate filesystem caches. Pass None to clear all (dataset load),
+        or a specific fname to clear just that image (after export)."""
+        if fname is None:
+            self._ann_files_cache.clear()
+            self._mask_file_cache.clear()
+        else:
+            self._ann_files_cache.pop(fname, None)
+            self._mask_file_cache.pop(fname, None)
+
     def display_image(self):
         if not self.viewport or not self.viewport_renderer:
             return
-        self.viewport.update_canvas_size(self.canvas.winfo_width(), self.canvas.winfo_height())
+        self.viewport.update_canvas_size(
+            self.canvas.winfo_width(), self.canvas.winfo_height()
+        )
         render = self.viewport_renderer.render()
 
         info = self.canvas_adapter.set_image(render.photo, render.origin)
@@ -1916,10 +2285,10 @@ class SegmentationAnnotator:
                 clamp_fn,
             )
             self.root.after_idle(self.box_editor.request_redraw)
-        
+
         if self.mask_polygon_editor:
             self.mask_polygon_editor.set_scale_factor(self.scale_factor)
-        
+
         if hasattr(self, "manual_tool") and getattr(self.manual_tool, "active", False):
             self.root.after_idle(self.manual_tool.refresh_overlay)
             self._overlay_dirty = False
@@ -1942,7 +2311,9 @@ class SegmentationAnnotator:
         exif = get_exif_metadata(image, lookup_country=True)
         if any(exif.values()):
             info += "\n"
-            camera_line = f"{(exif.get('make') or '')} {(exif.get('model') or '')}".strip()
+            camera_line = (
+                f"{(exif.get('make') or '')} {(exif.get('model') or '')}".strip()
+            )
             if camera_line:
                 info += f"\nCamera: {camera_line}"
             if exif.get("taken"):
@@ -1964,7 +2335,7 @@ class SegmentationAnnotator:
         self.image_info_text.delete("0.0", "end")
         self.image_info_text.insert("0.0", info)
         self.image_info_text.configure(state="disabled")
-        
+
     def _store_image_cache(self, fname: str, payload: dict) -> None:
         if fname in self._image_cache_order:
             self._image_cache_order.remove(fname)
@@ -2002,11 +2373,12 @@ class SegmentationAnnotator:
     def load_current_image(self):
         self._clear_welcome_message()
         self._clear_completion_message()
-        if not self.image_files: return
+        if not self.image_files:
+            return
         self._reset_export_format_selection(force=False)
-        if self.box_editor: 
+        if self.box_editor:
             self.box_editor.clear_history()
-            self.box_editor.clear_boxes(record_history=False)    
+            self.box_editor.clear_boxes(record_history=False)
         self.mask_polygons = []
         self.mask_polygon_labels = []
         if self.mask_polygon_editor:
@@ -2017,8 +2389,9 @@ class SegmentationAnnotator:
         self.box_sources = []
         self.polygon_sources = []
         self._update_polygon_list()
-            
+
         fname = self.image_files[self.current_image_idx]
+        self._invalidate_file_caches(fname)
         self._save_session_state()
         try:
             payload = self._image_cache.get(fname)
@@ -2033,7 +2406,9 @@ class SegmentationAnnotator:
             self.viewport_renderer = ViewportRenderer(self.viewport)
             self.canvas_image = None
             self.canvas_image_bbox = None
-            self.viewport.update_canvas_size(self.canvas.winfo_width(), self.canvas.winfo_height())
+            self.viewport.update_canvas_size(
+                self.canvas.winfo_width(), self.canvas.winfo_height()
+            )
             self.image_format = self.original_image.format
 
             self.current_mask = payload["mask"]
@@ -2045,7 +2420,7 @@ class SegmentationAnnotator:
             self._overlay_dirty = True
             self.session.display_state.current_mask = self.current_mask
             self._update_tool_buttons_state()
-            
+
             # Auto-fit on load
             self._pending_annotation_reload = True
             self.fit_to_window(force_update=True, recenter=False)
@@ -2125,7 +2500,9 @@ class SegmentationAnnotator:
             try:
                 xml_path = ann_files.get("VOC", ("", ""))[0]
                 mask_path = ann_files["VOC_SEG"][0]
-                _, _, polygons, polygon_labels = load_voc_annotations(xml_path, mask_path)
+                _, _, polygons, polygon_labels = load_voc_annotations(
+                    xml_path, mask_path
+                )
             except Exception:
                 polygons, polygon_labels = [], []
 
@@ -2146,11 +2523,19 @@ class SegmentationAnnotator:
                 mask_image = load_and_binarize_mask(
                     mask_path,
                     orientation,
-                    target_size=self.original_image.size if self.original_image else None,
+                    target_size=self.original_image.size
+                    if self.original_image
+                    else None,
                     raw_size=getattr(self, "original_image_raw_size", None),
                 )
-                if mask_image and self.original_image and mask_image.size != self.original_image.size:
-                    mask_image = mask_image.resize(self.original_image.size, Image.Resampling.NEAREST)
+                if (
+                    mask_image
+                    and self.original_image
+                    and mask_image.size != self.original_image.size
+                ):
+                    mask_image = mask_image.resize(
+                        self.original_image.size, Image.Resampling.NEAREST
+                    )
                 if mask_image:
                     mask_array = np.array(mask_image)
                     polygons = polygons_from_mask(
@@ -2194,7 +2579,9 @@ class SegmentationAnnotator:
         if not has_existing_boxes:
             boxes, labels = self._load_boxes_from_annotation_files(fname, ann_files)
         if not has_existing_polygons:
-            polygons, polygon_labels = self._load_polygons_from_annotation_files(fname, ann_files)
+            polygons, polygon_labels = self._load_polygons_from_annotation_files(
+                fname, ann_files
+            )
 
         loaded_boxes = (not has_existing_boxes) and bool(boxes)
         loaded_polygons = (not has_existing_polygons) and bool(polygons)
@@ -2242,8 +2629,13 @@ class SegmentationAnnotator:
                 restored = True
 
             if restored and prev_vertex is not None:
-                if (self.mask_polygon_editor.selection.primary is not None
-                        and prev_vertex < len(self.mask_polygons[self.mask_polygon_editor.selection.primary])):
+                if (
+                    self.mask_polygon_editor.selection.primary is not None
+                    and prev_vertex
+                    < len(
+                        self.mask_polygons[self.mask_polygon_editor.selection.primary]
+                    )
+                ):
                     self.mask_polygon_editor.selected_vertex = prev_vertex
                     self.mask_polygon_editor.redraw()
 
@@ -2260,10 +2652,10 @@ class SegmentationAnnotator:
 
         fname = self.image_files[self.current_image_idx]
         ann_files = find_annotation_files(fname, self.dataset_path)
-        
+
         all_polygons = []
         all_polygon_labels = []
-        
+
         # Priority 1: Load from YOLO segmentation .txt file
         if "YOLO_SEG" in ann_files:
             try:
@@ -2277,30 +2669,30 @@ class SegmentationAnnotator:
                     all_polygon_labels.extend(polygon_labels)
             except Exception as e:
                 print(f"Error loading YOLO segmentation: {e}")
-        
+
         # Priority 2: Load from VOC
         if "VOC_SEG" in ann_files and not all_polygons:
             try:
                 xml_path = ann_files.get("VOC", ("", ""))[0]
                 mask_path = ann_files["VOC_SEG"][0]
-                _, _, polygons, polygon_labels = load_voc_annotations(xml_path, mask_path)
-                all_polygons.extend(polygons)
-                all_polygon_labels.extend(polygon_labels)
-            except Exception as e:
-                print(f"Error loading VOC polygons: {e}")
-        
-        # Priority 3: Load from COCO
-        if "COCO_SEG" in ann_files and not all_polygons:
-            try:
-                file_path = ann_files["COCO_SEG"][0]
-                _, _, polygons, polygon_labels = load_coco_annotations(
-                    file_path, fname
+                _, _, polygons, polygon_labels = load_voc_annotations(
+                    xml_path, mask_path
                 )
                 all_polygons.extend(polygons)
                 all_polygon_labels.extend(polygon_labels)
             except Exception as e:
+                print(f"Error loading VOC polygons: {e}")
+
+        # Priority 3: Load from COCO
+        if "COCO_SEG" in ann_files and not all_polygons:
+            try:
+                file_path = ann_files["COCO_SEG"][0]
+                _, _, polygons, polygon_labels = load_coco_annotations(file_path, fname)
+                all_polygons.extend(polygons)
+                all_polygon_labels.extend(polygon_labels)
+            except Exception as e:
                 print(f"Error loading COCO polygons: {e}")
-        
+
         # Priority 4: Convert from image mask (fallback)
         if "IMAGE_MASK" in ann_files and not all_polygons:
             try:
@@ -2317,18 +2709,20 @@ class SegmentationAnnotator:
                         min_area=int_var(self.polygon_min_area_var, 0),
                         simplify_factor=float_var(self.polygon_detail_var, 0.0007),
                     )
-                    
+
                     if polygons:
                         all_polygons = normalize_polygons(polygons)
                         all_polygon_labels = ["" for _ in range(len(all_polygons))]
             except Exception as e:
                 print(f"Error converting image mask: {e}")
-        
+
         # Apply polygons if found
         if all_polygons:
             all_polygons = normalize_polygons(all_polygons)
             if len(all_polygon_labels) < len(all_polygons):
-                all_polygon_labels.extend(["" for _ in range(len(all_polygons) - len(all_polygon_labels))])
+                all_polygon_labels.extend(
+                    ["" for _ in range(len(all_polygons) - len(all_polygon_labels))]
+                )
             elif len(all_polygon_labels) > len(all_polygons):
                 all_polygon_labels = all_polygon_labels[: len(all_polygons)]
 
@@ -2347,7 +2741,9 @@ class SegmentationAnnotator:
             kept_labels = []
             kept_ids = []
             kept_sources = []
-            for poly, lbl, iid, src in zip(existing_polys, existing_labels, existing_ids, existing_sources):
+            for poly, lbl, iid, src in zip(
+                existing_polys, existing_labels, existing_ids, existing_sources
+            ):
                 if src == slot_key:
                     continue
                 kept_polys.append(poly)
@@ -2366,14 +2762,21 @@ class SegmentationAnnotator:
             self.polygon_sources = combined_sources
 
             if self.mask_polygon_editor:
-                self.mask_polygon_editor.reset(self.mask_polygons, self.mask_polygon_labels)
+                self.mask_polygon_editor.reset(
+                    self.mask_polygons, self.mask_polygon_labels
+                )
                 self._render_mask_polygons()
 
-            self._store_polygons_for_current_image(self.mask_polygons, self.mask_polygon_labels, refresh_ui=False)
+            self._store_polygons_for_current_image(
+                self.mask_polygons, self.mask_polygon_labels, refresh_ui=False
+            )
             self.status_var.set(f"Loaded {len(all_polygons)} polygon(s)")
             self._update_tool_buttons_state()
         else:
-            messagebox.showinfo("Mask Polygons", "No mask or segmentation data available for this image.")
+            messagebox.showinfo(
+                "Mask Polygons",
+                "No mask or segmentation data available for this image.",
+            )
 
     def _load_current_mask(self, fname):
         parts = fname.replace("\\", "/").split("/")
@@ -2382,7 +2785,7 @@ class SegmentationAnnotator:
             d = os.path.join(self.dataset_path, parent_dir, "masks")
         else:
             d = os.path.join(self.dataset_path, "masks")
-            
+
         f = find_mask_file(os.path.basename(fname), d)
         self.mask_available = bool(f)
         self._ensure_mask_overlay_controller()
@@ -2392,7 +2795,7 @@ class SegmentationAnnotator:
                 os.path.join(d, f),
                 orientation,
                 target_size=self.original_image.size if self.original_image else None,
-                raw_size=getattr(self, "original_image_raw_size", None)
+                raw_size=getattr(self, "original_image_raw_size", None),
             )
             # Resize mask to match the image size to keep polygons aligned
             if m and self.original_image and m.size != self.original_image.size:
@@ -2420,29 +2823,31 @@ class SegmentationAnnotator:
         tag = self.mask_polygon_editor.annotation_tag
         if not tag:
             return
-        if hasattr(self, 'canvas_mask') and self.canvas_mask:
+        if hasattr(self, "canvas_mask") and self.canvas_mask:
             self.canvas.tag_raise(tag, self.canvas_mask)
         else:
             self.canvas.tag_raise(tag)
 
     def _store_polygons_for_current_image(
-            self, 
-            polygons: List[List[Tuple[int, int]]], 
-            labels: Optional[Sequence[str]] = None, 
-            refresh_ui: bool = True
-        ):
+        self,
+        polygons: List[List[Tuple[int, int]]],
+        labels: Optional[Sequence[str]] = None,
+        refresh_ui: bool = True,
+    ):
         if not self.image_files or self.current_image_idx >= len(self.image_files):
             return
         self.mask_polygons = polygons
         if labels is not None:
             self.mask_polygon_labels = list(labels)
         self._ensure_polygon_label_count()
-        self.controller.set_polygons_for_current(self.mask_polygons, self.mask_polygon_labels)
-        self._update_polygon_list(refresh_ui=refresh_ui)
+        self.controller.set_polygons_for_current(
+            self.mask_polygons, self.mask_polygon_labels
+        )
+        self._schedule_poly_list_update(refresh_ui=refresh_ui)
 
     def load_existing_boxes_from_file(self):
         """Manually load boxes from file if available."""
-        if not self.image_files: 
+        if not self.image_files:
             return
 
         fname = self.image_files[self.current_image_idx]
@@ -2451,38 +2856,44 @@ class SegmentationAnnotator:
         if not ann_files:
             messagebox.showinfo("Info", "No annotation files found for this image.")
             return
-        
+
         try:
             all_boxes = []
             all_labels = []
-            
+
             for fmt, (file_path, _) in ann_files.items():
                 if fmt == "YOLO_BBOX":
                     if self.original_image:
                         iw, ih = self.original_image.size
                         boxes, labels, _, _ = load_yolo_annotations(
-                            file_path, iw, ih, self.class_labels, self.labels_from_dataset
+                            file_path,
+                            iw,
+                            ih,
+                            self.class_labels,
+                            self.labels_from_dataset,
                         )
                         all_boxes.extend(boxes)
                         all_labels.extend(labels)
-                
+
                 elif fmt == "COCO":
-                    boxes, labels, _, _ = load_coco_annotations(
-                        file_path, fname
-                    )
+                    boxes, labels, _, _ = load_coco_annotations(file_path, fname)
                     all_boxes.extend(boxes)
                     all_labels.extend(labels)
-                        
+
                 elif fmt == "VOC":
-                    boxes, labels, _, _ = load_voc_annotations(file_path)  # Get only boxes
+                    boxes, labels, _, _ = load_voc_annotations(
+                        file_path
+                    )  # Get only boxes
                     all_boxes.extend(boxes)
                     all_labels.extend(labels)
-                
+
             if all_boxes:
                 bbox = image_bbox(self.canvas, self.canvas_image)
                 if bbox != (0, 0, 0, 0):
                     ix, iy = bbox[0], bbox[1]
-                    scaled = scale_boxes_to_display(all_boxes, (ix, iy), self.scale_factor)
+                    scaled = scale_boxes_to_display(
+                        all_boxes, (ix, iy), self.scale_factor
+                    )
                     scores = [None for _ in scaled]
                     self.box_editor.set_boxes(scaled, all_labels, scores=scores)
                     self._store_scores_for_current(scores)
@@ -2492,7 +2903,7 @@ class SegmentationAnnotator:
                 messagebox.showinfo("Info", "No boxes found in annotation files.")
         except Exception as e:
             messagebox.showerror("Error", f"Error loading boxes: {e}")
-        
+
         self._update_box_list(refresh_ui=False)
         self._update_tool_buttons_state()
 
@@ -2510,16 +2921,21 @@ class SegmentationAnnotator:
             return
 
         fname = self.image_files[self.current_image_idx]
-        
+
         # Check for annotation file
-        ann_files = find_annotation_files(fname, self.dataset_path)
+        ann_files = self._get_ann_files_cached(fname)
 
         has_bbox_format = any(fmt in ann_files for fmt in ["YOLO_BBOX", "VOC", "COCO"])
         self.btn_load_boxes.configure(state="normal" if has_bbox_format else "disabled")
 
-        has_polygon_format = any(fmt in ann_files for fmt in ["YOLO_SEG", "VOC_SEG", "COCO_SEG", "IMAGE_MASK"])
-        self.btn_load_masks.configure(state="normal" if has_polygon_format else "disabled")
-        
+        has_polygon_format = any(
+            fmt in ann_files
+            for fmt in ["YOLO_SEG", "VOC_SEG", "COCO_SEG", "IMAGE_MASK"]
+        )
+        self.btn_load_masks.configure(
+            state="normal" if has_polygon_format else "disabled"
+        )
+
         # Check for mask
         parts = fname.replace("\\", "/").split("/")
         if len(parts) > 1 and parts[-2] == "images":
@@ -2527,16 +2943,21 @@ class SegmentationAnnotator:
             mask_dir = os.path.join(self.dataset_path, parent_dir, "masks")
         else:
             mask_dir = os.path.join(self.dataset_path, "masks")
-        
-        mask_file = find_mask_file(os.path.basename(fname), mask_dir)
+
+        mask_file = self._mask_file_cache.get(fname)
+        if mask_file is None and fname not in self._mask_file_cache:
+            mask_file = find_mask_file(os.path.basename(fname), mask_dir)
+            self._mask_file_cache[fname] = mask_file
         self.btn_gen_mask.configure(state="normal" if mask_file else "disabled")
         self.mask_available = mask_file
-        
+
         ai_ready = bool(self.ai_config.get("model"))
         self.btn_gen_model.configure(state="normal" if ai_ready else "disabled")
         self.btn_manual.configure(state="normal" if self.original_image else "disabled")
         if hasattr(self, "manual_tool") and self.manual_tool:
-            self.manual_tool.set_prompt_points_enabled(is_sam_model_selected(self.ai_config))
+            self.manual_tool.set_prompt_points_enabled(
+                is_sam_model_selected(self.ai_config)
+            )
 
         # Check for existing boxes
         has_boxes = bool(self.box_editor and self.box_editor.boxes)
@@ -2561,16 +2982,22 @@ class SegmentationAnnotator:
         self.clear_masks_checkbox.configure(state="normal" if has_masks else "disabled")
         if not has_boxes:
             self.filter_boxes_var.set(False)
-        self.filter_boxes_checkbox.configure(state="normal" if has_boxes else "disabled")
+        self.filter_boxes_checkbox.configure(
+            state="normal" if has_boxes else "disabled"
+        )
         if not has_masks:
             self.filter_masks_var.set(False)
-        self.filter_masks_checkbox.configure(state="normal" if has_masks else "disabled")
+        self.filter_masks_checkbox.configure(
+            state="normal" if has_masks else "disabled"
+        )
 
-        self._refresh_ui_state()
-    
+        self._schedule_ui_refresh()
+
     def manual_draw_boxes(self):
         if not self.original_image:
-            messagebox.showwarning("Manual Annotation", "Load an image before manual drawing.")
+            messagebox.showwarning(
+                "Manual Annotation", "Load an image before manual drawing."
+            )
             return
 
         if not self.image_files:
@@ -2593,10 +3020,11 @@ class SegmentationAnnotator:
             )
 
     def generate_boxes(self):
-        if not self.image_files: return
+        if not self.image_files:
+            return
         fname = self.image_files[self.current_image_idx]
         path = os.path.join(self.dataset_path, fname)
-        
+
         # Resolve mask directory based on image path structure
         parts = fname.replace("\\", "/").split("/")
         if len(parts) > 1 and parts[-2] == "images":
@@ -2604,31 +3032,37 @@ class SegmentationAnnotator:
             mask_dir = os.path.join(self.dataset_path, parent_dir, "masks")
         else:
             mask_dir = os.path.join(self.dataset_path, "masks")
-        
+
         mask_file = find_mask_file(os.path.basename(fname), mask_dir)
         if not mask_file:
             messagebox.showinfo("Info", "No mask found")
             return
-            
+
         try:
-            _, mask = load_image_and_mask_cached(path, os.path.join(mask_dir, mask_file))
-            if mask is None: return
+            _, mask = load_image_and_mask_cached(
+                path, os.path.join(mask_dir, mask_file)
+            )
+            if mask is None:
+                return
             boxes = mask_to_boxes(
-                mask, 
+                mask,
                 split_connected_components=self.split_components_var.get(),
                 connectivity=int_var(self.cc_connectivity_var, 0),
                 min_component_area=int_var(self.min_cc_area_var, 0),
-                gap_closing=int_var(self.gap_closing_var, 8)
+                gap_closing=int_var(self.gap_closing_var, 8),
             )
-            
+
             bbox = image_bbox(self.canvas, self.canvas_image)
-            if bbox == (0, 0, 0, 0): return
+            if bbox == (0, 0, 0, 0):
+                return
             ix, iy = bbox[0], bbox[1]
             scaled = scale_boxes_to_display(boxes, (ix, iy), self.scale_factor)
 
             # Preserve manual boxes; strip previous mask-generated boxes by value
             existing_boxes, existing_labels = self._current_boxes_and_labels()
-            manual_boxes, manual_labels = self._strip_generated_boxes(existing_boxes, existing_labels)
+            manual_boxes, manual_labels = self._strip_generated_boxes(
+                existing_boxes, existing_labels
+            )
 
             # Filter out boxes that exactly match existing manual boxes (image coords)
             manual_image_boxes = self._display_boxes_to_image_boxes(manual_boxes)
@@ -2663,18 +3097,6 @@ class SegmentationAnnotator:
         except Exception as e:
             messagebox.showerror("Error", str(e))
 
-    def _on_box_modified(self, idx=None):
-        if self.current_image_idx >= len(self.image_files): 
-            return
-        disp_boxes, labels = self._current_boxes_and_labels()
-        self._ensure_box_source_count(len(disp_boxes))
-        self._reconcile_scores_with_boxes()
-        self.session.sync_editor_to_state(disp_boxes, labels)
-        self._apply_boxes_to_editor(record_history=False, reset_history=False)
-        self._update_box_list(refresh_ui=False)
-        self._update_tool_buttons_state()
-
-
     def _apply_boxes_to_editor(
         self,
         record_history: bool = False,
@@ -2691,15 +3113,26 @@ class SegmentationAnnotator:
         scores = self._get_scores_for_current(len(scaled))
         if scaled:
             current_boxes, current_labels = self.box_editor.get_boxes()
-            current_scores = self.box_editor.get_scores() if hasattr(self.box_editor, "get_scores") else []
-            if (not force_apply) and scaled == current_boxes and labels == current_labels and current_scores == scores:
+            current_scores = (
+                self.box_editor.get_scores()
+                if hasattr(self.box_editor, "get_scores")
+                else []
+            )
+            if (
+                (not force_apply)
+                and scaled == current_boxes
+                and labels == current_labels
+                and current_scores == scores
+            ):
                 return
 
             # Record empty -> non-empty transitions for first box addition.
             if record_history and not self.box_editor.boxes:
                 self.box_editor.record_history()
 
-            self.box_editor.set_boxes(scaled, labels, scores=scores, record_history=record_history)
+            self.box_editor.set_boxes(
+                scaled, labels, scores=scores, record_history=record_history
+            )
             self.box_sources = [""] * len(scaled)
             self._store_scores_for_current(scores)
 
@@ -2722,7 +3155,7 @@ class SegmentationAnnotator:
             self.box_editor.clear_boxes(record_history=record_history)
             self.box_sources = []
             self._clear_scores_for_current()
-        
+
         if reset_history:
             self.box_editor.clear_history()
 
@@ -2732,14 +3165,18 @@ class SegmentationAnnotator:
         box_prompt_labels = result.get("box_prompt_labels")
         polygons = result.get("polygons", [])
         polygon_labels = result.get("polygon_labels")
-        polygon_labels = list(polygon_labels) if polygon_labels is not None else list(self.mask_polygon_labels)
+        polygon_labels = (
+            list(polygon_labels)
+            if polygon_labels is not None
+            else list(self.mask_polygon_labels)
+        )
 
         # Ensure label count matches boxes
         if len(labels) != len(boxes):
             if len(labels) < len(boxes):
                 labels.extend(["" for _ in range(len(boxes) - len(labels))])
             else:
-                labels = labels[:len(boxes)]
+                labels = labels[: len(boxes)]
 
         prev_boxes, prev_labels = self.controller.get_boxes_for_current()
         prev_polys, prev_poly_labels = self.controller.get_polygons_for_current()
@@ -2747,16 +3184,24 @@ class SegmentationAnnotator:
         normalized_polygons = normalize_polygons(polygons)
         normalized_labels = list(polygon_labels[: len(normalized_polygons)])
         if len(normalized_labels) < len(normalized_polygons):
-            normalized_labels.extend(["" for _ in range(len(normalized_polygons) - len(normalized_labels))])
+            normalized_labels.extend(
+                ["" for _ in range(len(normalized_polygons) - len(normalized_labels))]
+            )
 
         boxes_changed = (prev_boxes != boxes) or (prev_labels != labels)
-        polys_changed = (prev_polys != normalized_polygons) or (prev_poly_labels != normalized_labels)
+        polys_changed = (prev_polys != normalized_polygons) or (
+            prev_poly_labels != normalized_labels
+        )
 
         if boxes_changed:
             self.controller.set_boxes_for_current(boxes, labels)
             self._store_scores_for_current([None for _ in boxes])
             self._apply_boxes_to_editor(record_history=True)
-            if box_prompt_labels is not None and self.box_editor and hasattr(self.box_editor, "set_prompt_labels"):
+            if (
+                box_prompt_labels is not None
+                and self.box_editor
+                and hasattr(self.box_editor, "set_prompt_labels")
+            ):
                 self.box_editor.set_prompt_labels(box_prompt_labels)
 
         if polys_changed:
@@ -2764,7 +3209,9 @@ class SegmentationAnnotator:
             self.mask_polygon_labels = list(normalized_labels)
             self.mask_polygon_instance_ids = [0] * len(self.mask_polygons)
             self.polygon_sources = [""] * len(self.mask_polygons)
-            self.controller.set_polygons_for_current(self.mask_polygons, self.mask_polygon_labels)
+            self.controller.set_polygons_for_current(
+                self.mask_polygons, self.mask_polygon_labels
+            )
 
             if self.mask_polygon_editor:
                 self.mask_polygon_editor.reset(self.mask_polygons)
@@ -2783,14 +3230,27 @@ class SegmentationAnnotator:
     def _ensure_polygon_label_count(self):
         """Keep polygon label list aligned with current polygons."""
         if len(self.mask_polygon_labels) < len(self.mask_polygons):
-            self.mask_polygon_labels.extend(["" for _ in range(len(self.mask_polygons) - len(self.mask_polygon_labels))])
+            self.mask_polygon_labels.extend(
+                [
+                    ""
+                    for _ in range(
+                        len(self.mask_polygons) - len(self.mask_polygon_labels)
+                    )
+                ]
+            )
         elif len(self.mask_polygon_labels) > len(self.mask_polygons):
-            self.mask_polygon_labels = self.mask_polygon_labels[: len(self.mask_polygons)]
-        
+            self.mask_polygon_labels = self.mask_polygon_labels[
+                : len(self.mask_polygons)
+            ]
+
         if len(self.mask_polygon_instance_ids) < len(self.mask_polygons):
-            self.mask_polygon_instance_ids.extend([0] * (len(self.mask_polygons) - len(self.mask_polygon_instance_ids)))
+            self.mask_polygon_instance_ids.extend(
+                [0] * (len(self.mask_polygons) - len(self.mask_polygon_instance_ids))
+            )
         elif len(self.mask_polygon_instance_ids) > len(self.mask_polygons):
-            self.mask_polygon_instance_ids = self.mask_polygon_instance_ids[: len(self.mask_polygons)]
+            self.mask_polygon_instance_ids = self.mask_polygon_instance_ids[
+                : len(self.mask_polygons)
+            ]
 
     def _ensure_box_source_count(self, count: int) -> None:
         if len(self.box_sources) < count:
@@ -2827,7 +3287,10 @@ class SegmentationAnnotator:
         return []
 
     def _selection_target(self) -> Optional[str]:
-        if self._active_selection_kind == "polygon" and self._selected_polygon_indices():
+        if (
+            self._active_selection_kind == "polygon"
+            and self._selected_polygon_indices()
+        ):
             return "polygon"
         if self._active_selection_kind == "box" and self._selected_box_indices():
             return "box"
@@ -2848,11 +3311,14 @@ class SegmentationAnnotator:
                 box_labels[i] if i < len(box_labels) else "" for i in selected_boxes
             )
             selected_labels.update(
-                self.mask_polygon_labels[i] if i < len(self.mask_polygon_labels) else "" for i in selected_polys
+                self.mask_polygon_labels[i] if i < len(self.mask_polygon_labels) else ""
+                for i in selected_polys
             )
-            self.label_var.set(selected_labels.pop() if len(selected_labels) == 1 else "")
+            self.label_var.set(
+                selected_labels.pop() if len(selected_labels) == 1 else ""
+            )
             return
-        
+
         target = self._selection_target()
         if target == "box":
             _, labels = self._current_boxes_and_labels()
@@ -2861,18 +3327,25 @@ class SegmentationAnnotator:
                 self.label_var.set("")
                 return
             selected_labels = {labels[i] if i < len(labels) else "" for i in idxs}
-            self.label_var.set(selected_labels.pop() if len(selected_labels) == 1 else "")
+            self.label_var.set(
+                selected_labels.pop() if len(selected_labels) == 1 else ""
+            )
         elif target == "polygon":
             self._ensure_polygon_label_count()
             idxs = self._selected_polygon_indices()
             if not idxs:
                 self.label_var.set("")
                 return
-            selected_labels = {self.mask_polygon_labels[i] if i < len(self.mask_polygon_labels) else "" for i in idxs}
-            self.label_var.set(selected_labels.pop() if len(selected_labels) == 1 else "")
+            selected_labels = {
+                self.mask_polygon_labels[i] if i < len(self.mask_polygon_labels) else ""
+                for i in idxs
+            }
+            self.label_var.set(
+                selected_labels.pop() if len(selected_labels) == 1 else ""
+            )
         else:
             self.label_var.set("")
-    
+
     def _remove_selected_prompt_boxes(self) -> int:
         if not self.box_editor:
             return 0
@@ -2893,7 +3366,9 @@ class SegmentationAnnotator:
         for idx in indices:
             if 0 <= idx < len(self.mask_polygon_labels):
                 self.mask_polygon_labels[idx] = label
-        self.controller.set_polygons_for_current(self.mask_polygons, self.mask_polygon_labels)
+        self.controller.set_polygons_for_current(
+            self.mask_polygons, self.mask_polygon_labels
+        )
         self._update_polygon_list()
 
     def _remove_polygon_labels(self, indices: Sequence[int]):
@@ -2943,7 +3418,9 @@ class SegmentationAnnotator:
             def _finish():
                 self._ai_runner_ready = runner is not None
                 if error:
-                    messagebox.showerror("Model Reload Error", f"Failed to reload model: {error}")
+                    messagebox.showerror(
+                        "Model Reload Error", f"Failed to reload model: {error}"
+                    )
                 else:
                     self.status_var.set("AI model reloaded with new parameters.")
                 self._update_ai_info_display()
@@ -2955,7 +3432,7 @@ class SegmentationAnnotator:
 
     def _on_settings_window_closed(self):
         self._settings_window = None
-    
+
     def _set_ai_inference_state(self, running: bool, message: str | None = None):
         self._ai_inference_in_progress = running
         if running:
@@ -2965,7 +3442,9 @@ class SegmentationAnnotator:
             if hasattr(self, "ai_progress"):
                 self.ai_progress.configure(mode="indeterminate")
                 if not self.ai_progress.winfo_ismapped():
-                    self.ai_progress.pack(side="right", padx=(0, 10), before=self.progress_label)
+                    self.ai_progress.pack(
+                        side="right", padx=(0, 10), before=self.progress_label
+                    )
                 self.ai_progress.start()
             if hasattr(self, "btn_gen_model"):
                 self.btn_gen_model.configure(state="disabled")
@@ -3016,7 +3495,9 @@ class SegmentationAnnotator:
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _warn_no_detection(self, label: Optional[str] = None, reason: Optional[str] = None) -> None:
+    def _warn_no_detection(
+        self, label: Optional[str] = None, reason: Optional[str] = None
+    ) -> None:
         min_area = min_area_px2(self.ai_config)
         model_params = self.ai_config.get("model_params", {})
         thresholds = ai_score_threshold(self.ai_config, model_params)
@@ -3026,7 +3507,7 @@ class SegmentationAnnotator:
         if reason == "min_area" and min_area > 0:
             messagebox.showwarning(
                 "Not Detected",
-                f"No objects detected{label_part} after min area filtering. Try reducing min area (current: {min_area} px^2)."
+                f"No objects detected{label_part} after min area filtering. Try reducing min area (current: {min_area} px^2).",
             )
             return
 
@@ -3034,12 +3515,12 @@ class SegmentationAnnotator:
             if threshold_text:
                 messagebox.showwarning(
                     "Not Detected",
-                    f"No objects detected{label_part}. Try reducing {threshold_text}."
+                    f"No objects detected{label_part}. Try reducing {threshold_text}.",
                 )
                 return
             messagebox.showwarning(
                 "Not Detected",
-                f"No objects detected{label_part}. Try reducing the model thresholds."
+                f"No objects detected{label_part}. Try reducing the model thresholds.",
             )
             return
 
@@ -3067,7 +3548,9 @@ class SegmentationAnnotator:
 
     def _on_predict_clicked(self):
         if not self.image_files or not self.original_image:
-            messagebox.showwarning("No Image", "Load an image before running prediction.")
+            messagebox.showwarning(
+                "No Image", "Load an image before running prediction."
+            )
             return
 
         label = self.label_var.get().strip()
@@ -3084,23 +3567,34 @@ class SegmentationAnnotator:
             has_mask_prompt = mask_prompt is not None
             if getattr(self, "manual_tool", None):
                 pos_points, neg_points = self.manual_tool.get_prompt_points()
-                has_point_prompt = bool(pos_points or neg_points)    
+                has_point_prompt = bool(pos_points or neg_points)
 
-        if not effective_label and not has_box_selection and not has_point_prompt and not has_mask_prompt:
+        if (
+            not effective_label
+            and not has_box_selection
+            and not has_point_prompt
+            and not has_mask_prompt
+        ):
             messagebox.showwarning(
                 "Selection Required",
-                "Select a label, box, points, or a mask polygon before running prediction."
+                "Select a label, box, points, or a mask polygon before running prediction.",
             )
             return
 
         if not self.ai_config.get("model"):
-            messagebox.showinfo("AI Model Required", "Configure an AI model before running prediction.")
+            messagebox.showinfo(
+                "AI Model Required", "Configure an AI model before running prediction."
+            )
             self.open_ai_model_config()
             return
 
-        descriptor = find_model_descriptor(self.ai_config["category"], self.ai_config["model"])
+        descriptor = find_model_descriptor(
+            self.ai_config["category"], self.ai_config["model"]
+        )
         if descriptor is None:
-            messagebox.showerror("Unsupported Model", "The selected model is not available.")
+            messagebox.showerror(
+                "Unsupported Model", "The selected model is not available."
+            )
             return
 
         try:
@@ -3112,9 +3606,11 @@ class SegmentationAnnotator:
             return
 
         if runner is None:
-            messagebox.showinfo("Model Unsupported", "No runner exists for the chosen AI model.")
+            messagebox.showinfo(
+                "Model Unsupported", "No runner exists for the chosen AI model."
+            )
             return
-        
+
         if not is_sam_model_selected(self.ai_config) and not label:
             messagebox.showwarning("Label Required", "Select a label for this model.")
             return
@@ -3125,7 +3621,7 @@ class SegmentationAnnotator:
             if sam_version == 3 and has_mask_prompt:
                 messagebox.showinfo(
                     "SAM 3 Restriction",
-                    "SAM 3 does not support mask prompts. Use boxes, points, or text."
+                    "SAM 3 does not support mask prompts. Use boxes, points, or text.",
                 )
                 has_mask_prompt = False
                 mask_prompt = None
@@ -3147,14 +3643,14 @@ class SegmentationAnnotator:
                 if sam_version in (1, 2):
                     messagebox.showwarning(
                         "SAM v1/v2 Restriction",
-                        "SAM v1/v2 do not support text prompts. Select a box, or add SAM prompt points (or use SAM 3)."
+                        "SAM v1/v2 do not support text prompts. Select a box, or add SAM prompt points (or use SAM 3).",
                     )
                     return
                 prompt = SAMPrompt(text_prompt=effective_label)
             if prompt is None:
                 messagebox.showwarning(
                     "Prompt Required",
-                    "Select a box, enter a label, or add SAM prompt points to build a SAM prompt."
+                    "Select a box, enter a label, or add SAM prompt points to build a SAM prompt.",
                 )
                 return
             if has_point_prompt:
@@ -3175,18 +3671,28 @@ class SegmentationAnnotator:
             if not prediction or (not prediction.boxes and prediction.mask is None):
                 model_params = self.ai_config.get("model_params", {})
                 thresholds = ai_score_threshold(self.ai_config, model_params)
-                reason = "threshold" if any(value >= 0.6 for _, value in thresholds) else None
-                self._warn_no_detection(label=effective_label or label or None, reason=reason)
+                reason = (
+                    "threshold"
+                    if any(value >= 0.6 for _, value in thresholds)
+                    else None
+                )
+                self._warn_no_detection(
+                    label=effective_label or label or None, reason=reason
+                )
                 return
-            
+
             label_hint = effective_label or label or None
             if is_sam_model_selected(self.ai_config):
                 if prediction.mask is not None:
-                    if not filter_prediction_by_polygon_area(self.ai_config, prediction):
+                    if not filter_prediction_by_polygon_area(
+                        self.ai_config, prediction
+                    ):
                         self._warn_no_detection(label=label_hint, reason="min_area")
                         return
                 if sam_version == 3 and prediction.mask is not None:
-                    mask_array = normalize_mask_values(prediction.mask, preserve_instances=True)
+                    mask_array = normalize_mask_values(
+                        prediction.mask, preserve_instances=True
+                    )
                     if mask_array is not None:
                         min_area = min_area_px2(self.ai_config)
                         boxes_from_mask = mask_to_boxes(
@@ -3197,11 +3703,17 @@ class SegmentationAnnotator:
                         if boxes_from_mask:
                             prediction.boxes = boxes_from_mask
                             if prediction.scores:
-                                prediction.scores = prediction.scores[: len(prediction.boxes)]
+                                prediction.scores = prediction.scores[
+                                    : len(prediction.boxes)
+                                ]
                 if not prediction.boxes:
                     model_params = self.ai_config.get("model_params", {})
                     thresholds = ai_score_threshold(self.ai_config, model_params)
-                    reason = "threshold" if any(value >= 0.6 for _, value in thresholds) else None
+                    reason = (
+                        "threshold"
+                        if any(value >= 0.6 for _, value in thresholds)
+                        else None
+                    )
                     self._warn_no_detection(label=label_hint, reason=reason)
                     return
                 if effective_label:
@@ -3215,28 +3727,36 @@ class SegmentationAnnotator:
                 prediction = filtered
 
                 if prediction.mask is not None:
-                    if not filter_prediction_by_polygon_area(self.ai_config, prediction):
+                    if not filter_prediction_by_polygon_area(
+                        self.ai_config, prediction
+                    ):
                         self._warn_no_detection(label=label, reason="min_area")
                         return
                 else:
                     min_area = min_area_px2(self.ai_config)
-                    if min_area > 0 and not has_box_meeting_min_area(prediction.boxes, min_area):
+                    if min_area > 0 and not has_box_meeting_min_area(
+                        prediction.boxes, min_area
+                    ):
                         self._warn_no_detection(label=label, reason="min_area")
                         return
-                    
+
             if has_box_selection:
                 self._remove_selected_prompt_boxes()
-            
+
             slot_key = effective_label or "__sam__"
             if not is_sam_model_selected(self.ai_config):
                 slot_key = label
-                
-            if not self._display_prediction_boxes(prediction, descriptor, append=True, slot_key=slot_key):
+
+            if not self._display_prediction_boxes(
+                prediction, descriptor, append=True, slot_key=slot_key
+            ):
                 return
-            self._apply_model_mask_prediction(prediction, append=True, slot_key=slot_key)
+            self._apply_model_mask_prediction(
+                prediction, append=True, slot_key=slot_key
+            )
 
         self._run_ai_inference("Running Predict...", _infer, _handle)
-    
+
     def _selected_box_label(self) -> str:
         if not self.box_editor:
             return ""
@@ -3254,18 +3774,24 @@ class SegmentationAnnotator:
         if not self.ai_config.get("model"):
             messagebox.showinfo(
                 "AI Model Required",
-                "Configure an AI model before running auto-segmentation."
+                "Configure an AI model before running auto-segmentation.",
             )
             self.open_ai_model_config()
             return
 
         if not self.original_image:
-            messagebox.showwarning("No Image", "Load an image before running the model.")
+            messagebox.showwarning(
+                "No Image", "Load an image before running the model."
+            )
             return
 
-        descriptor = find_model_descriptor(self.ai_config["category"], self.ai_config["model"])
+        descriptor = find_model_descriptor(
+            self.ai_config["category"], self.ai_config["model"]
+        )
         if descriptor is None:
-            messagebox.showerror("Unsupported Model", "The selected model is not available.")
+            messagebox.showerror(
+                "Unsupported Model", "The selected model is not available."
+            )
             return
 
         try:
@@ -3275,15 +3801,17 @@ class SegmentationAnnotator:
             return
 
         if runner is None:
-            messagebox.showinfo("Model Unsupported", "No runner exists for the chosen AI model.")
+            messagebox.showinfo(
+                "Model Unsupported", "No runner exists for the chosen AI model."
+            )
             return
-        
+
         if is_sam_model_selected(self.ai_config):
             model_name = str(self.ai_config.get("model", ""))
             if "sam 3" in model_name.lower() or "sam3" in model_name.lower():
                 messagebox.showinfo(
                     "SAM3 Auto-Detect",
-                    "SAM3 doesn't support auto mask generation. Use prompts (box/point/text) instead."
+                    "SAM3 doesn't support auto mask generation. Use prompts (box/point/text) instead.",
                 )
                 return
 
@@ -3297,7 +3825,11 @@ class SegmentationAnnotator:
             if not prediction or (not prediction.boxes and prediction.mask is None):
                 model_params = self.ai_config.get("model_params", {})
                 thresholds = ai_score_threshold(self.ai_config, model_params)
-                reason = "threshold" if any(value >= 0.6 for _, value in thresholds) else None
+                reason = (
+                    "threshold"
+                    if any(value >= 0.6 for _, value in thresholds)
+                    else None
+                )
                 self._warn_no_detection(reason=reason)
                 return
 
@@ -3307,22 +3839,36 @@ class SegmentationAnnotator:
                     return
             else:
                 min_area = min_area_px2(self.ai_config)
-                if min_area > 0 and not has_box_meeting_min_area(prediction.boxes, min_area):
+                if min_area > 0 and not has_box_meeting_min_area(
+                    prediction.boxes, min_area
+                ):
                     self._warn_no_detection(reason="min_area")
                     return
-                
+
             slot_key = "__auto__"
-            if not self._display_prediction_boxes(prediction, descriptor, append=True, slot_key=slot_key):
+            if not self._display_prediction_boxes(
+                prediction, descriptor, append=True, slot_key=slot_key
+            ):
                 return
-            self._apply_model_mask_prediction(prediction, append=True, slot_key=slot_key)
+            self._apply_model_mask_prediction(
+                prediction, append=True, slot_key=slot_key
+            )
 
         self._run_ai_inference("Running Auto-Detect (AI)...", _infer, _handle)
 
-    def _display_prediction_boxes(self, prediction, descriptor, append: bool = False, slot_key: Optional[str] = None):
+    def _display_prediction_boxes(
+        self,
+        prediction,
+        descriptor,
+        append: bool = False,
+        slot_key: Optional[str] = None,
+    ):
         """Populate the editor with the boxes generated by a prediction."""
         boxes = [[int(round(coord)) for coord in box] for box in prediction.boxes]
         if not boxes:
-            messagebox.showinfo("No Objects", "The AI model did not detect any objects.")
+            messagebox.showinfo(
+                "No Objects", "The AI model did not detect any objects."
+            )
             return False
 
         min_area = min_area_px2(self.ai_config)
@@ -3338,9 +3884,13 @@ class SegmentationAnnotator:
                 if area >= min_area:
                     kept_boxes.append(box)
                     if has_labels:
-                        kept_labels.append(prediction.labels[i] if i < len(prediction.labels) else "")
+                        kept_labels.append(
+                            prediction.labels[i] if i < len(prediction.labels) else ""
+                        )
                     if has_scores:
-                        kept_scores.append(prediction.scores[i] if i < len(prediction.scores) else None)
+                        kept_scores.append(
+                            prediction.scores[i] if i < len(prediction.scores) else None
+                        )
             boxes = kept_boxes
             if has_labels:
                 prediction.labels = kept_labels
@@ -3358,13 +3908,15 @@ class SegmentationAnnotator:
                 float(s) if s is not None else None
                 for s in prediction.scores[: len(boxes)]
             ]
-            
+
         if len(pred_scores) < len(boxes):
             pred_scores.extend([None] * (len(boxes) - len(pred_scores)))
 
         bbox = image_bbox(self.canvas, self.canvas_image)
         if bbox == (0, 0, 0, 0):
-            messagebox.showwarning("Canvas Error", "Unable to position boxes on the canvas.")
+            messagebox.showwarning(
+                "Canvas Error", "Unable to position boxes on the canvas."
+            )
             return False
 
         ix, iy = bbox[0], bbox[1]
@@ -3373,7 +3925,11 @@ class SegmentationAnnotator:
 
         if append and self.box_editor:
             current_boxes, current_labels = self.box_editor.get_boxes()
-            current_scores = self.box_editor.get_scores() if hasattr(self.box_editor, "get_scores") else []
+            current_scores = (
+                self.box_editor.get_scores()
+                if hasattr(self.box_editor, "get_scores")
+                else []
+            )
 
             self._ensure_box_source_count(len(current_boxes))
             current_sources = list(self.box_sources)
@@ -3383,7 +3939,9 @@ class SegmentationAnnotator:
                 kept_labels = []
                 kept_scores = []
                 kept_sources = []
-                for box, lbl, score, src in zip(current_boxes, current_labels, current_scores, current_sources):
+                for box, lbl, score, src in zip(
+                    current_boxes, current_labels, current_scores, current_sources
+                ):
                     if src == slot_key:
                         continue
                     kept_boxes.append(box)
@@ -3391,7 +3949,10 @@ class SegmentationAnnotator:
                     kept_scores.append(score)
                     kept_sources.append(src)
                 current_boxes, current_labels, current_scores, current_sources = (
-                    kept_boxes, kept_labels, kept_scores, kept_sources
+                    kept_boxes,
+                    kept_labels,
+                    kept_scores,
+                    kept_sources,
                 )
 
             scaled = list(current_boxes) + list(scaled)
@@ -3403,7 +3964,9 @@ class SegmentationAnnotator:
             else:
                 self.box_sources = current_sources + [""] * added_count
         else:
-            self.box_sources = [slot_key] * added_count if slot_key else [""] * added_count
+            self.box_sources = (
+                [slot_key] * added_count if slot_key else [""] * added_count
+            )
 
         self.box_editor.set_boxes(scaled, labels, scores=pred_scores)
         self._store_scores_for_current(pred_scores)
@@ -3436,7 +3999,9 @@ class SegmentationAnnotator:
         self.status_var.set(f"AI generated {len(boxes)} boxes with {desc}{score_info}")
         return True
 
-    def _apply_model_mask_prediction(self, prediction, append: bool = False, slot_key: Optional[str] = None) -> bool:
+    def _apply_model_mask_prediction(
+        self, prediction, append: bool = False, slot_key: Optional[str] = None
+    ) -> bool:
         """Apply model mask output to overlay + polygons."""
         if prediction.mask is None:
             return False
@@ -3452,7 +4017,7 @@ class SegmentationAnnotator:
         mask_for_labels = raw_mask if use_raw_for_labels else mask_array
         if mask_array is None:
             return False
-        
+
         existing_mask = None
         existing_polys = list(self.mask_polygons) if append else []
         existing_poly_labels = list(self.mask_polygon_labels) if append else []
@@ -3464,8 +4029,10 @@ class SegmentationAnnotator:
             existing_sources = list(self.polygon_sources)
 
         if append and self.current_mask is not None:
-            existing_mask = normalize_mask_values(np.array(self.current_mask), preserve_instances=True)
-        
+            existing_mask = normalize_mask_values(
+                np.array(self.current_mask), preserve_instances=True
+            )
+
         merged_mask = mask_array
         shifted_mask = mask_array
         if existing_mask is not None:
@@ -3477,8 +4044,10 @@ class SegmentationAnnotator:
             merged_mask[shifted_mask > 0] = shifted_mask[shifted_mask > 0]
 
         was_visible = self.mask_overlay_visible
-        was_checked = self.mask_overlay_var.get() if hasattr(self, "mask_overlay_var") else False
-        
+        was_checked = (
+            self.mask_overlay_var.get() if hasattr(self, "mask_overlay_var") else False
+        )
+
         if not append:
             self._clear_mask_state()
 
@@ -3499,7 +4068,9 @@ class SegmentationAnnotator:
             self._show_mask_overlay()
 
         # Convert mask to polygons for editing/export (keep labels per instance)
-        min_area = max(int_var(self.polygon_min_area_var, 0), min_area_px2(self.ai_config))
+        min_area = max(
+            int_var(self.polygon_min_area_var, 0), min_area_px2(self.ai_config)
+        )
         simplify_factor = float_var(self.polygon_detail_var, 0.0007)
         labels = [str(lbl) for lbl in (prediction.labels or [])]
 
@@ -3513,7 +4084,9 @@ class SegmentationAnnotator:
 
         if polygons:
             if len(polygon_instance_ids) < len(polygons):
-                polygon_instance_ids.extend([0] * (len(polygons) - len(polygon_instance_ids)))
+                polygon_instance_ids.extend(
+                    [0] * (len(polygons) - len(polygon_instance_ids))
+                )
 
             normalized = normalize_polygons(polygons)
             new_labels = polygon_labels[: len(normalized)]
@@ -3524,7 +4097,9 @@ class SegmentationAnnotator:
                 kept_labels = []
                 kept_ids = []
                 kept_sources = []
-                for poly, lbl, iid, src in zip(existing_polys, existing_poly_labels, existing_ids, existing_sources):
+                for poly, lbl, iid, src in zip(
+                    existing_polys, existing_poly_labels, existing_ids, existing_sources
+                ):
                     if src == slot_key:
                         continue
                     kept_polys.append(poly)
@@ -3541,19 +4116,25 @@ class SegmentationAnnotator:
                 self.mask_polygon_labels = existing_poly_labels + new_labels
                 self.mask_polygon_instance_ids = existing_ids + new_ids
                 if slot_key:
-                    self.polygon_sources = existing_sources + [slot_key] * len(normalized)
+                    self.polygon_sources = existing_sources + [slot_key] * len(
+                        normalized
+                    )
                 else:
                     self.polygon_sources = existing_sources + [""] * len(normalized)
             else:
                 self.mask_polygons = normalized
                 self.mask_polygon_labels = new_labels
                 self.mask_polygon_instance_ids = new_ids
-                self.polygon_sources = [slot_key] * len(normalized) if slot_key else [""] * len(normalized)
+                self.polygon_sources = (
+                    [slot_key] * len(normalized) if slot_key else [""] * len(normalized)
+                )
 
             if self.mask_polygon_editor:
                 self._suppress_polygon_modified = True
                 try:
-                    self.mask_polygon_editor.reset(self.mask_polygons, self.mask_polygon_labels)
+                    self.mask_polygon_editor.reset(
+                        self.mask_polygons, self.mask_polygon_labels
+                    )
                     self._render_mask_polygons()
                 finally:
                     self._suppress_polygon_modified = False
@@ -3581,7 +4162,7 @@ class SegmentationAnnotator:
         bbox = image_bbox(self.canvas, self.canvas_image)
         if bbox == (0, 0, 0, 0):
             return None
-        
+
         if is_sam_model_selected(self.ai_config):
             model_name = str(self.ai_config.get("model", "")).lower()
             use_prompt_labels = ("sam3" in model_name) or ("sam 3" in model_name)
@@ -3593,7 +4174,9 @@ class SegmentationAnnotator:
         for idx in selected_idxs:
             if idx >= len(display_boxes):
                 continue
-            converted = display_box_to_image(display_boxes[idx], bbox, scale, self.original_image.size)
+            converted = display_box_to_image(
+                display_boxes[idx], bbox, scale, self.original_image.size
+            )
             if not converted:
                 continue
             image_boxes.append(converted)
@@ -3602,7 +4185,11 @@ class SegmentationAnnotator:
                 lbl = label
             box_labels.append(lbl)
             if use_prompt_labels:
-                prompt_val = display_prompt_labels[idx] if idx < len(display_prompt_labels) else None
+                prompt_val = (
+                    display_prompt_labels[idx]
+                    if idx < len(display_prompt_labels)
+                    else None
+                )
                 if prompt_val in (0, 1):
                     box_prompt_labels.append(int(prompt_val))
                 else:
@@ -3623,7 +4210,7 @@ class SegmentationAnnotator:
             if label_candidates:
                 prompt.text_prompt = label_candidates[-1]
         return prompt
-    
+
     def _mask_prompt_selection(self) -> Optional[np.ndarray]:
         if not self.mask_polygon_editor or not self.original_image:
             return None
@@ -3635,7 +4222,7 @@ class SegmentationAnnotator:
         selected = [polygons[i] for i in idxs if i < len(polygons)]
         if not selected:
             return None
-        
+
         if is_sam_model_selected(self.ai_config):
             runner = self._ai_runner
             if runner and hasattr(runner, "low_res_logits_for_instance"):
@@ -3654,7 +4241,9 @@ class SegmentationAnnotator:
             return None
         return mask
 
-    def _display_boxes_to_image_boxes(self, display_boxes: List[List[int]]) -> List[List[int]]:
+    def _display_boxes_to_image_boxes(
+        self, display_boxes: List[List[int]]
+    ) -> List[List[int]]:
         """Convert display-space boxes to image coordinates."""
         if not self.canvas_image or not self.original_image:
             return []
@@ -3666,7 +4255,9 @@ class SegmentationAnnotator:
             return []
 
         scale = self.scale_factor or 1.0
-        return display_boxes_to_image(display_boxes, bbox, scale, self.original_image.size)
+        return display_boxes_to_image(
+            display_boxes, bbox, scale, self.original_image.size
+        )
 
     def _get_image_boxes_and_labels(self) -> Tuple[List[List[int]], List[str]]:
         """Get current boxes and labels converted to image coordinates."""
@@ -3693,7 +4284,7 @@ class SegmentationAnnotator:
             image_labels.append(label)
 
         return image_boxes, image_labels
-    
+
     def _get_box_prompt_labels(self) -> list[Optional[int]]:
         if not self.box_editor or not hasattr(self.box_editor, "get_prompt_labels"):
             return []
@@ -3701,16 +4292,16 @@ class SegmentationAnnotator:
 
     def open_ai_model_config(self):
         self._ai_model_window = AIModelConfigWindow(
-            self.root,
-            self.ai_config,
-            self._on_ai_model_configured
+            self.root, self.ai_config, self._on_ai_model_configured
         )
 
     def _on_ai_model_configured(self, config, window):
         ui_window = None
         if window is not None:
-            if hasattr(window, "window"): ui_window = window.window
-            else: ui_window = window.winfo_toplevel()
+            if hasattr(window, "window"):
+                ui_window = window.window
+            else:
+                ui_window = window.winfo_toplevel()
 
         if ui_window and ui_window.winfo_exists():
             window.set_loading(True, "Downloading model weights...")
@@ -3735,16 +4326,26 @@ class SegmentationAnnotator:
                 self._ai_runner_ready = runner is not None
 
                 if error:
-                    messagebox.showerror("Model Load Error", f"Failed to load model: {error}")
+                    messagebox.showerror(
+                        "Model Load Error", f"Failed to load model: {error}"
+                    )
                     if ui_window and ui_window.winfo_exists():
                         window.set_loading(False)
                         window.set_status(f"Failed to load: {error}", "red")
                 else:
                     size = config.get("size", "")
-                    descriptor = find_model_descriptor(config.get("category", ""), config.get("model", ""))
-                    size_label = get_size_display(descriptor, size) if size and descriptor else ""
+                    descriptor = find_model_descriptor(
+                        config.get("category", ""), config.get("model", "")
+                    )
+                    size_label = (
+                        get_size_display(descriptor, size)
+                        if size and descriptor
+                        else ""
+                    )
                     size_suffix = f" {size_label}" if size_label else ""
-                    self.status_var.set(f"AI model configured: {config['category']} - {config['model']}{size_suffix}")
+                    self.status_var.set(
+                        f"AI model configured: {config['category']} - {config['model']}{size_suffix}"
+                    )
 
                     if ui_window and ui_window.winfo_exists():
                         window.set_loading(False)
@@ -3757,30 +4358,30 @@ class SegmentationAnnotator:
             self.root.after(0, _finish)
 
         threading.Thread(target=_worker, daemon=True).start()
-    
+
     def _open_data_collector(self):
         """Open the Data Collector to get more street view images."""
         if not self.dataset_path:
             messagebox.showerror(
                 "No Dataset",
                 "Please load a dataset first before collecting more data.",
-                parent=self.root
+                parent=self.root,
             )
             return
-            
+
         if messagebox.askyesno(
             "Get More Data",
             f"This will open the Street View Data Collector.\n\n"
             f"New images will be saved directly into your dataset.\n\n"
             "Continue?",
-            parent=self.root
+            parent=self.root,
         ):
             launch_collector(
-                self.root, 
+                self.root,
                 self.dataset_path,
-                on_collection_complete=self._on_collection_complete
+                on_collection_complete=self._on_collection_complete,
             )
-    
+
     def _on_collection_complete(self, images_added: int):
         """Called when data collection completes with new images."""
         if images_added > 0:
@@ -3788,51 +4389,51 @@ class SegmentationAnnotator:
                 "Reload Dataset",
                 f"{images_added} new images were collected.\n\n"
                 "Would you like to reload the dataset to include them?",
-                parent=self.root
+                parent=self.root,
             ):
                 self._reload_current_dataset()
-    
+
     def _reload_current_dataset(self):
         """Reload the current dataset to pick up new images."""
         if not self.dataset_path:
             return
-        
+
         try:
             from core.io.data_loader import load_images
-            
+
             # Reload images
             image_files = load_images(self.dataset_path)
-            
+
             if image_files:
                 # Keep current labels
                 current_labels = self.class_labels.copy()
-                
+
                 # Reset with new image list
                 self._reset_after_dataset_load(
-                    self.dataset_path, 
-                    current_labels, 
-                    image_files
+                    self.dataset_path, current_labels, image_files
                 )
-                
+
                 self.current_image_idx = self._restore_session_index()
                 self.load_current_image()
                 self._save_session_state()
                 self.status_var.set(f"Reloaded dataset: {len(image_files)} images")
         except Exception as e:
-            messagebox.showerror("Error", f"Failed to reload dataset: {e}", parent=self.root)
+            messagebox.showerror(
+                "Error", f"Failed to reload dataset: {e}", parent=self.root
+            )
 
     def open_label_manager(self):
         """Open dialog to manage labels independently of box selection."""
         dialog = LabelSelectionDialog(
-            self.root, 
-            "Manage Class Labels", 
-            "", # No initial selection
-            list(self.class_labels), 
+            self.root,
+            "Manage Class Labels",
+            "",  # No initial selection
+            list(self.class_labels),
             on_add=self.add_class_label,
             on_remove=self.remove_class_label,
-            on_rename=self.rename_class_label
+            on_rename=self.rename_class_label,
         )
-    
+
     def add_class_label(self, new_label):
         """Callback to add a new class label."""
         if new_label and new_label not in self.class_labels:
@@ -3846,30 +4447,42 @@ class SegmentationAnnotator:
         """Callback to remove a class label."""
         if label_to_remove not in self.class_labels:
             return False
-        
-        if not messagebox.askyesno("Confirm", f"Remove '{label_to_remove}' from class list?"):
+
+        if not messagebox.askyesno(
+            "Confirm", f"Remove '{label_to_remove}' from class list?"
+        ):
             return False
-    
+
         self.class_labels.remove(label_to_remove)
-        self._replace_label_in_annotations(label_to_remove, '')
+        self._replace_label_in_annotations(label_to_remove, "")
         if self.box_editor:
             boxes, labels = self._current_boxes_and_labels()
             updated = ["" if lbl == label_to_remove else lbl for lbl in labels]
             if updated != labels:
-                scores = self.box_editor.get_scores() if hasattr(self.box_editor, "get_scores") else []
+                scores = (
+                    self.box_editor.get_scores()
+                    if hasattr(self.box_editor, "get_scores")
+                    else []
+                )
                 self.box_editor.set_boxes(boxes, updated, scores=scores)
                 self._store_scores_for_current(scores)
 
         self.label_combo.configure(values=self.class_labels)
         self._update_box_list()
         return True
-    
+
     def rename_class_label(self, old_label, new_label):
         """Callback to rename a class label."""
-        if old_label not in self.class_labels or not new_label or new_label in self.class_labels:
+        if (
+            old_label not in self.class_labels
+            or not new_label
+            or new_label in self.class_labels
+        ):
             return False
 
-        if not messagebox.askyesno("Confirm", f"Rename '{old_label}' to '{new_label}'?"):
+        if not messagebox.askyesno(
+            "Confirm", f"Rename '{old_label}' to '{new_label}'?"
+        ):
             return False
 
         idx = self.class_labels.index(old_label)
@@ -3881,14 +4494,18 @@ class SegmentationAnnotator:
             boxes, labels = self._current_boxes_and_labels()
             updated = [new_label if lbl == old_label else lbl for lbl in labels]
             if updated != labels:
-                scores = self.box_editor.get_scores() if hasattr(self.box_editor, "get_scores") else []
+                scores = (
+                    self.box_editor.get_scores()
+                    if hasattr(self.box_editor, "get_scores")
+                    else []
+                )
                 self.box_editor.set_boxes(boxes, updated, scores=scores)
                 self._store_scores_for_current(scores)
-                
+
         self.label_combo.configure(values=self.class_labels)
         self._update_box_list()
         return True
-    
+
     def _replace_label_in_annotations(self, old_label: str, new_label: str):
         current_path = self.controller.current_image_path()
         current_path_str = str(current_path) if current_path else None
@@ -3900,9 +4517,17 @@ class SegmentationAnnotator:
             updated = [new_label if lbl == old_label else lbl for lbl in labels]
             if updated != labels:
                 entry.labels = updated
-                if current_path_str and image_path == current_path_str and self.box_editor:
+                if (
+                    current_path_str
+                    and image_path == current_path_str
+                    and self.box_editor
+                ):
                     boxes, _ = self._current_boxes_and_labels()
-                    scores = self.box_editor.get_scores() if hasattr(self.box_editor, "get_scores") else []
+                    scores = (
+                        self.box_editor.get_scores()
+                        if hasattr(self.box_editor, "get_scores")
+                        else []
+                    )
                     self.box_editor.set_boxes(boxes, updated, scores=scores)
                     self._store_scores_for_current(scores)
 
@@ -3989,7 +4614,9 @@ class SegmentationAnnotator:
 
         poly_count = 0
         selected_polygons: List[int] = []
-        if self.mask_polygon_editor and hasattr(self.mask_polygon_editor, "selected_count"):
+        if self.mask_polygon_editor and hasattr(
+            self.mask_polygon_editor, "selected_count"
+        ):
             selected_polygons = self._selected_polygon_indices()
             poly_count = len(selected_polygons)
 
@@ -4003,7 +4630,9 @@ class SegmentationAnnotator:
             if self.mask_polygon_editor.delete_selected_polygon():
                 self._remove_polygon_labels(selected_polygons)
                 self.mask_polygons = self.mask_polygon_editor.get_polygons()
-                self._store_polygons_for_current_image(self.mask_polygons, self.mask_polygon_labels, refresh_ui=False)
+                self._store_polygons_for_current_image(
+                    self.mask_polygons, self.mask_polygon_labels, refresh_ui=False
+                )
                 self._render_mask_polygons()
                 self._update_tool_buttons_state()
 
@@ -4013,17 +4642,21 @@ class SegmentationAnnotator:
                 self._on_box_modified()
         if poly_count and not box_count:
             # Ensure selection state reflects polygon removal
-            self._active_selection_kind = "polygon" if self._selected_polygon_indices() else None
-        
+            self._active_selection_kind = (
+                "polygon" if self._selected_polygon_indices() else None
+            )
+
         self._refresh_ui_state()
-            
+
     def clear_annotations(self):
         if not (self.clear_boxes_var.get() or self.clear_masks_var.get()):
             messagebox.showinfo("Clear", "Select boxes or masks before clearing.")
             return
 
         has_boxes = bool(self.box_editor and self.box_editor.boxes)
-        mask_polys = self.mask_polygon_editor.get_polygons() if self.mask_polygon_editor else []
+        mask_polys = (
+            self.mask_polygon_editor.get_polygons() if self.mask_polygon_editor else []
+        )
         targets = []
         if self.clear_boxes_var.get() and has_boxes:
             targets.append("boxes")
@@ -4031,7 +4664,9 @@ class SegmentationAnnotator:
             targets.append("masks")
 
         if not targets:
-            messagebox.showinfo("Clear", "No matching annotations to clear for the selected targets.")
+            messagebox.showinfo(
+                "Clear", "No matching annotations to clear for the selected targets."
+            )
             return
 
         target_text = " and ".join(targets)
@@ -4096,7 +4731,9 @@ class SegmentationAnnotator:
                     self.mask_polygon_editor.reset(kept)
                     self._render_mask_polygons()
                     self._store_polygons_for_current_image(kept, kept_labels)
-                    self._active_selection_kind = "polygon" if self.mask_polygons else None
+                    self._active_selection_kind = (
+                        "polygon" if self.mask_polygons else None
+                    )
                     performed = True
                     targets.append("masks")
 
@@ -4107,7 +4744,9 @@ class SegmentationAnnotator:
             target_text = " and ".join(targets)
             self.status_var.set(f"Filtered small {target_text}")
         else:
-            messagebox.showinfo("Filter", "No annotations met the criteria for the selected targets.")
+            messagebox.showinfo(
+                "Filter", "No annotations met the criteria for the selected targets."
+            )
 
         # Reset filter checkboxes after the operation
         self.filter_boxes_var.set(False)
@@ -4119,14 +4758,18 @@ class SegmentationAnnotator:
         dialog_cls = getattr(ctk, "CTkInputDialog", None)
 
         if dialog_cls:
-            dialog = dialog_cls(
-                text=prompt_text,
-                title="Filter Small Annotations"
+            dialog = dialog_cls(text=prompt_text, title="Filter Small Annotations")
+            self.root.after(
+                10,
+                lambda: position_window_near_button(
+                    dialog, self.btn_filter, "right", "center", 10, -100
+                ),
             )
-            self.root.after(10, lambda: position_window_near_button(dialog, self.btn_filter, "right", "center", 10, -100))
             raw_value = dialog.get_input()
         else:
-            raw_value = simpledialog.askinteger("Filter Small Boxes", prompt_text, initialvalue=100)
+            raw_value = simpledialog.askinteger(
+                "Filter Small Boxes", prompt_text, initialvalue=100
+            )
 
         if raw_value is None:
             return None
@@ -4134,11 +4777,13 @@ class SegmentationAnnotator:
         try:
             value = int(raw_value)
         except (TypeError, ValueError):
-            messagebox.showerror("Invalid Input", "Enter a valid integer for the minimum area.")
+            messagebox.showerror(
+                "Invalid Input", "Enter a valid integer for the minimum area."
+            )
             return None
 
         return max(0, value)
-            
+
     # Mouse events
     def _canvas_anchor(self, event=None) -> Tuple[float, float]:
         if event is not None:
@@ -4171,7 +4816,14 @@ class SegmentationAnnotator:
         rel_y = max(0.0, min(1.0, rel_y))
         left_before = float(self.canvas.canvasx(0))
         top_before = float(self.canvas.canvasy(0))
-        self._pending_zoom_anchor_state = (ax, ay, rel_x, rel_y, left_before, top_before)
+        self._pending_zoom_anchor_state = (
+            ax,
+            ay,
+            rel_x,
+            rel_y,
+            left_before,
+            top_before,
+        )
 
     def _restore_zoom_anchor_state(self) -> None:
         state = self._pending_zoom_anchor_state
@@ -4218,7 +4870,9 @@ class SegmentationAnnotator:
         else:
             self.canvas.yview_moveto(0.0)
 
-    def _apply_zoom_transform(self, new_scale: float, anchor: Tuple[float, float]) -> None:
+    def _apply_zoom_transform(
+        self, new_scale: float, anchor: Tuple[float, float]
+    ) -> None:
         if not self.original_image or not self.canvas_image:
             return
         self._capture_zoom_anchor_state(anchor)
@@ -4233,7 +4887,10 @@ class SegmentationAnnotator:
         new_h = max(1, int(ih * new_scale))
 
         if self.display_width and self.display_height:
-            if abs(new_w - self.display_width) < 6 and abs(new_h - self.display_height) < 6:
+            if (
+                abs(new_w - self.display_width) < 6
+                and abs(new_h - self.display_height) < 6
+            ):
                 self.scale_factor = new_scale
                 if self.viewport:
                     self.viewport.update_scale(new_scale)
@@ -4278,7 +4935,9 @@ class SegmentationAnnotator:
     def _schedule_zoom_finalize(self):
         if self._render_after_id:
             self.root.after_cancel(self._render_after_id)
-        self._render_after_id = self.root.after(self._zoom_finalize_ms, self._finalize_zoom_render)
+        self._render_after_id = self.root.after(
+            self._zoom_finalize_ms, self._finalize_zoom_render
+        )
 
     def _finalize_zoom_render(self):
         self._render_after_id = None
@@ -4294,7 +4953,9 @@ class SegmentationAnnotator:
             self._load_existing_annotations()
             self._pending_annotation_reload = False
         else:
-            self._apply_boxes_to_editor(record_history=False, reset_history=False, force_apply=True)
+            self._apply_boxes_to_editor(
+                record_history=False, reset_history=False, force_apply=True
+            )
             if self.mask_polygon_editor:
                 self.mask_polygon_editor.redraw()
 
@@ -4310,20 +4971,29 @@ class SegmentationAnnotator:
 
     def _on_mousewheel_zoom(self, e):
         if getattr(e, "delta", 0) > 0:
-            self._handle_zoom_change(min(self.scale_factor * 1.2, 5.0), anchor_event=e, recenter=False)
+            self._handle_zoom_change(
+                min(self.scale_factor * 1.2, 5.0), anchor_event=e, recenter=False
+            )
         else:
-            self._handle_zoom_change(max(self.scale_factor / 1.2, 0.1), anchor_event=e, recenter=False)
-    
+            self._handle_zoom_change(
+                max(self.scale_factor / 1.2, 0.1), anchor_event=e, recenter=False
+            )
+
     def _on_mousewheel_scroll(self, e):
         self.canvas.yview_scroll(-1 if getattr(e, "delta", 0) > 0 else 1, "units")
 
     def _on_mousewheel_horizontal(self, e):
         self.canvas.xview_scroll(-1 if getattr(e, "delta", 0) > 0 else 1, "units")
 
-    def zoom_in(self): self._handle_zoom_change(min(self.scale_factor * 1.2, 5.0))
-    def zoom_out(self): self._handle_zoom_change(max(self.scale_factor / 1.2, 0.1))
+    def zoom_in(self):
+        self._handle_zoom_change(min(self.scale_factor * 1.2, 5.0))
 
-    def _handle_zoom_change(self, new_scale, force_update=False, anchor_event=None, recenter=True):
+    def zoom_out(self):
+        self._handle_zoom_change(max(self.scale_factor / 1.2, 0.1))
+
+    def _handle_zoom_change(
+        self, new_scale, force_update=False, anchor_event=None, recenter=True
+    ):
         if not self.viewport or not self.original_image:
             return
         if self.canvas_image is None:
@@ -4346,7 +5016,7 @@ class SegmentationAnnotator:
         else:
             self.zoom_out()
         return "break"
-    
+
     def _schedule_canvas_render(self):
         if self._render_scheduled:
             return
@@ -4366,9 +5036,9 @@ class SegmentationAnnotator:
             h = self.canvas.winfo_height()
             iw, ih = self.original_image.size
             self._handle_zoom_change(
-                min((w-20)/iw, (h-20)/ih),
+                min((w - 20) / iw, (h - 20) / ih),
                 force_update=force_update,
-                recenter=recenter
+                recenter=recenter,
             )
 
     def _advance_to_next_image(self):
@@ -4376,20 +5046,23 @@ class SegmentationAnnotator:
             self.current_image_idx += 1
             self._save_session_state()
             self._show_completion_message()
+            self._invalidate_nav_state()
             self._refresh_ui_state()
         else:
             self.current_image_idx += 1
             self._save_session_state()
+            self._invalidate_nav_state()
             self._refresh_ui_state()
             self.load_current_image()
-    
+
     def previous_image(self):
         if self.current_image_idx > 0:
             self.current_image_idx -= 1
             self._save_session_state()
+            self._invalidate_nav_state()
             self._refresh_ui_state()
             self.load_current_image()
-            
+
     def next_image(self):
         if self._export_in_progress:
             self.status_var.set("Saving exports...")
@@ -4398,7 +5071,9 @@ class SegmentationAnnotator:
         if self.current_image_idx < len(self.image_files):
             # Save logic only if there are annotations (boxes or polygons)
             has_boxes = bool(self.box_editor and self.box_editor.boxes)
-            has_polys = bool(self.mask_polygon_editor and self.mask_polygon_editor.get_polygons())
+            has_polys = bool(
+                self.mask_polygon_editor and self.mask_polygon_editor.get_polygons()
+            )
             has_annotations = has_boxes or has_polys
 
             export_tasks = self._build_export_tasks()
@@ -4444,7 +5119,7 @@ Welcome! To get started:
 5. Your work will auto-save when moving to next image
 
 Ready to annotate your images!"""
-        if w > 1: 
+        if w > 1:
             self.welcome_text_id = self.canvas.create_text(
                 w / 2,
                 h / 2,
@@ -4453,9 +5128,9 @@ Ready to annotate your images!"""
                 justify=tk.CENTER,
                 anchor=tk.CENTER,
                 fill="gray",
-                tags=("welcome_text",)
+                tags=("welcome_text",),
             )
-            
+
     def _clear_welcome_message(self):
         if self.welcome_text_id:
             self.canvas.delete("welcome_text")
@@ -4464,7 +5139,7 @@ Ready to annotate your images!"""
             except tk.TclError:
                 pass
             self.welcome_text_id = None
-    
+
     def _clear_completion_message(self):
         if self.completion_text_id:
             self.canvas.delete("completion_text")
@@ -4490,11 +5165,13 @@ Ready to annotate your images!"""
             self.mask_overlay_var.set(False)
             return
         self.mask_overlay_visible = not self.mask_overlay_visible
-        if self.mask_overlay_visible: self._show_mask_overlay()
-        else: self._hide_mask_overlay()
+        if self.mask_overlay_visible:
+            self._show_mask_overlay()
+        else:
+            self._hide_mask_overlay()
         self._overlay_dirty = False
         self._sync_menu_checkboxes()
-    
+
     def _ensure_mask_overlay_controller(self):
         if self.mask_overlay_controller is None and self.mask_available and self.canvas:
             self.mask_overlay_controller = MaskOverlayController(
@@ -4511,12 +5188,16 @@ Ready to annotate your images!"""
             and self.mask_overlay_visible
         ):
             return
-        if not self.current_mask or not self.canvas_image: return
-        if not self.displayed_mask: self._prepare_mask_overlay()
+        if not self.current_mask or not self.canvas_image:
+            return
+        if not self.displayed_mask:
+            self._prepare_mask_overlay()
         if self.displayed_mask:
             bbox = self.canvas_image_bbox or image_bbox(self.canvas, self.canvas_image)
             if bbox != (0, 0, 0, 0) and self.mask_overlay_controller:
-                self.canvas_mask = self.mask_overlay_controller.show(bbox, lower_tag="box_editor_item")
+                self.canvas_mask = self.mask_overlay_controller.show(
+                    bbox, lower_tag="box_editor_item"
+                )
                 if self.canvas_mask and self.canvas_image:
                     self.canvas.tag_raise(self.canvas_mask, self.canvas_image)
                 if self.canvas_adapter:
@@ -4525,7 +5206,7 @@ Ready to annotate your images!"""
     def _hide_mask_overlay(self):
         if self.mask_overlay_controller:
             self.mask_overlay_controller.hide(clear_cache=False)
-        if hasattr(self, 'canvas_mask') and self.canvas_mask:
+        if hasattr(self, "canvas_mask") and self.canvas_mask:
             self.canvas_mask = None
         if self.canvas_adapter:
             self.canvas_adapter.mask_item = None
@@ -4548,7 +5229,11 @@ Ready to annotate your images!"""
         self.displayed_mask = cached
 
     def _reset_export_format_selection(self, force: bool = False):
-        keep_enabled = bool(self.keep_export_selection_var.get()) if self.keep_export_selection_var else False
+        keep_enabled = (
+            bool(self.keep_export_selection_var.get())
+            if self.keep_export_selection_var
+            else False
+        )
         if not force and keep_enabled:
             return
 
@@ -4566,7 +5251,7 @@ Ready to annotate your images!"""
                 var.set(mask_type == "Binary")
         self._selected_mask_format = "Binary"
         self._refresh_ui_state()
-    
+
     def _build_export_tasks(self):
         tasks = []
         if self.export_yolo_var.get():
@@ -4579,14 +5264,24 @@ Ready to annotate your images!"""
             if self.mask_format_vars["Binary"].get():
                 tasks.append(("Binary mask", self.session.export_mask_as_binary))
             if self.mask_format_vars["Multi-class"].get():
-                tasks.append(("Multi-class mask", self.session.export_mask_as_multiclass))
+                tasks.append(
+                    ("Multi-class mask", self.session.export_mask_as_multiclass)
+                )
             if self.mask_format_vars["Instance"].get():
                 tasks.append(("Instance mask", self.session.export_mask_as_instance))
             if self.mask_format_vars["Instance RGB"].get():
-                tasks.append(("Instance RGB mask", self.session.export_mask_as_instance_rgb))
+                tasks.append(
+                    ("Instance RGB mask", self.session.export_mask_as_instance_rgb)
+                )
         return tasks
 
-    def _start_export_tasks(self, tasks, advance_after: bool = True, start_status: str = "Saving exports...", done_status: str = "Exports saved"):
+    def _start_export_tasks(
+        self,
+        tasks,
+        advance_after: bool = True,
+        start_status: str = "Saving exports...",
+        done_status: str = "Exports saved",
+    ):
         self._export_in_progress = True
         self._refresh_ui_state()
         self.status_var.set(start_status)
@@ -4602,11 +5297,18 @@ Ready to annotate your images!"""
                     ok = False
                     err = exc
                 results.append((name, ok, err))
-            self.root.after(0, lambda: self._finish_export_tasks(results, advance_after=advance_after, done_status=done_status))
+            self.root.after(
+                0,
+                lambda: self._finish_export_tasks(
+                    results, advance_after=advance_after, done_status=done_status
+                ),
+            )
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _finish_export_tasks(self, results, advance_after: bool = True, done_status: str = "Exports saved"):
+    def _finish_export_tasks(
+        self, results, advance_after: bool = True, done_status: str = "Exports saved"
+    ):
         self._export_in_progress = False
         self._refresh_ui_state()
         failed = [name for name, ok, _ in results if not ok]
@@ -4622,12 +5324,14 @@ Ready to annotate your images!"""
             self.status_var.set("Saving exports...")
             return
 
-        has_selected_format = any([
-            bool(self.export_yolo_var.get()),
-            bool(self.export_coco_var.get()),
-            bool(self.export_voc_var.get()),
-            bool(self.export_mask_var.get()),
-        ])
+        has_selected_format = any(
+            [
+                bool(self.export_yolo_var.get()),
+                bool(self.export_coco_var.get()),
+                bool(self.export_voc_var.get()),
+                bool(self.export_mask_var.get()),
+            ]
+        )
         if not has_selected_format:
             self.status_var.set("Select at least one export format to sync")
             return
@@ -4648,9 +5352,15 @@ Ready to annotate your images!"""
         export_voc = bool(self.export_voc_var.get())
         export_mask = bool(self.export_mask_var.get())
         export_mask_binary = export_mask and bool(self.mask_format_vars["Binary"].get())
-        export_mask_multiclass = export_mask and bool(self.mask_format_vars["Multi-class"].get())
-        export_mask_instance = export_mask and bool(self.mask_format_vars["Instance"].get())
-        export_mask_instance_rgb = export_mask and bool(self.mask_format_vars["Instance RGB"].get())
+        export_mask_multiclass = export_mask and bool(
+            self.mask_format_vars["Multi-class"].get()
+        )
+        export_mask_instance = export_mask and bool(
+            self.mask_format_vars["Instance"].get()
+        )
+        export_mask_instance_rgb = export_mask and bool(
+            self.mask_format_vars["Instance RGB"].get()
+        )
 
         selected_format_labels: List[str] = []
         if export_yolo:
@@ -4659,13 +5369,22 @@ Ready to annotate your images!"""
             selected_format_labels.append("COCO")
         if export_voc:
             selected_format_labels.append("VOC")
-        if export_mask and any([export_mask_binary, export_mask_multiclass, export_mask_instance, export_mask_instance_rgb]):
+        if export_mask and any(
+            [
+                export_mask_binary,
+                export_mask_multiclass,
+                export_mask_instance,
+                export_mask_instance_rgb,
+            ]
+        ):
             selected_format_labels.append("Masks")
 
         target_images = list(self.image_files)
         total_images = len(target_images)
         if len(selected_format_labels) == 1:
-            self.status_var.set(f"Syncing {selected_format_labels[0]}... 0/{total_images}")
+            self.status_var.set(
+                f"Syncing {selected_format_labels[0]}... 0/{total_images}"
+            )
         else:
             self.status_var.set(f"Syncing selected exports... 0/{total_images}")
 
@@ -4674,15 +5393,31 @@ Ready to annotate your images!"""
 
         def _worker():
             try:
+
                 def _on_image_progress(i: int, total: int):
                     if len(selected_format_labels) == 1:
                         label = selected_format_labels[0]
-                        self.root.after(0, lambda i=i, t=total, l=label: self.status_var.set(f"Syncing {l}... {i}/{t}"))
+                        self.root.after(
+                            0,
+                            lambda i=i, t=total, l=label: self.status_var.set(
+                                f"Syncing {l}... {i}/{t}"
+                            ),
+                        )
                     else:
-                        self.root.after(0, lambda i=i, t=total: self.status_var.set(f"Syncing selected exports... {i}/{t}"))
+                        self.root.after(
+                            0,
+                            lambda i=i, t=total: self.status_var.set(
+                                f"Syncing selected exports... {i}/{t}"
+                            ),
+                        )
 
                 def _on_split_stage(format_name: str, split_name: str):
-                    self.root.after(0, lambda f=format_name, s=split_name: self.status_var.set(f"Syncing {f} ({s})..."))
+                    self.root.after(
+                        0,
+                        lambda f=format_name, s=split_name: self.status_var.set(
+                            f"Syncing {f} ({s})..."
+                        ),
+                    )
 
                 results = sync_dataset_exports(
                     dataset_path=self.dataset_path,
@@ -4734,7 +5469,7 @@ Ready to annotate your images!"""
             self.status_var.set("COCO annotations auto-saved")
         else:
             messagebox.showerror("Error", "Failed to auto-save COCO annotations")
-    
+
     def _auto_save_voc(self):
         self._sync_editor_to_state()
         if self.session.auto_save_voc():
@@ -4755,20 +5490,21 @@ Ready to annotate your images!"""
             self.status_var.set("Multi-class mask exported successfully")
         else:
             messagebox.showerror("Error", "Failed to export multi-class mask")
-    
+
     def _auto_save_mask_instance(self):
         self._sync_editor_to_state()
         if self.session.export_mask_as_instance():
             self.status_var.set("Instance mask exported successfully")
         else:
             messagebox.showerror("Error", "Failed to export instance mask")
-    
+
     def _auto_save_mask_instance_rgb(self):
         self._sync_editor_to_state()
         if self.session.export_mask_as_instance_rgb():
             self.status_var.set("Instance RGB mask exported successfully")
         else:
             messagebox.showerror("Error", "Failed to export instance RGB mask")
+
 
 if __name__ == "__main__":
     ctk.set_appearance_mode("Dark")

@@ -1,6 +1,7 @@
 """
 Configuration settings for the Google Street View image collection project.
 """
+
 import os
 from pathlib import Path
 
@@ -13,9 +14,9 @@ API_BASE_URL = "https://maps.googleapis.com/maps/api/streetview"
 # Image Parameters
 IMAGE_WIDTH = 640  # Higher resolution for better crack detection
 IMAGE_HEIGHT = 640
-DEFAULT_FOV = 105    # Narrower FOV for better road surface detail
-DEFAULT_PITCH = -80  # Steeper downward angle to focus on road surface
-DEFAULT_HEADING = 315  # Default heading angle (NW direction)
+DEFAULT_FOV = 85  # Narrower FOV for better road surface detail
+DEFAULT_PITCH = -50  # Steeper downward angle to focus on road surface
+DEFAULT_HEADING = 90  # Default heading angle (NW direction)
 SAVE_FORMAT = "jpg"
 
 # Path Configuration
@@ -30,5 +31,14 @@ LOG_FORMAT = "%(asctime)s - %(name)s - %(levelname)s - %(message)s"
 LOG_FILE = os.path.join(LOGS_DIR, "image_collection.log")
 
 # Sampling Parameters
-HEADING_INTERVALS = [0, 45, 90, 135, 180, 225, 270, 315]  # More angles for better coverage
+HEADING_INTERVALS = [
+    0,
+    45,
+    90,
+    135,
+    180,
+    225,
+    270,
+    315,
+]  # More angles for better coverage
 DISTANCE_INTERVAL = 10  # Distance in meters between consecutive image captures

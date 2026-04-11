@@ -18,13 +18,28 @@ The project now includes two user interfaces that share the same Python core log
 
 ## UI options
 
-### Desktop UI
+<table>
+<tr>
+<td valign="top" width="50%">
+
+<h3>Desktop UI</h3>
 
 CustomTkinter desktop app.
 
-### Web UI
+<img src="assets/ctkui.png" alt="Desktop UI screenshot" width="100%" />
+
+</td>
+<td valign="top" width="50%">
+
+<h3>Web UI</h3>
 
 Local-first web stack.
+
+<img src="assets/webui.png" alt="Web UI screenshot" width="100%" />
+
+</td>
+</tr>
+</table>
 
 ## AI-assisted annotation
 Models are selectable in the UI (AI Model button) and run locally with PyTorch.

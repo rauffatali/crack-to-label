@@ -17,7 +17,7 @@ triton-windows
 decord
 pycocotools==2.0.6
 onnxruntime==1.17.0
-onnx==1.15.0
+onnx==1.16.0
 jupyter==1.0.0
 huggingface-hub>=0.18.1
 

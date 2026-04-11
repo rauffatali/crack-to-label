@@ -1,0 +1,592 @@
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { useStore } from '../../store'
+import { api } from '../../api/client'
+import type { PredictResponse, SAMPromptData } from '../../types'
+import { formatExportLabel } from '../../lib/exportFormatLabels'
+import { IcoInfo } from '../icons/Icons'
+
+export default function RightPanel() {
+  const labels = useStore((s) => s.labels)
+  const defaultDrawLabel = useStore((s) => s.defaultDrawLabel)
+  const setDefaultDrawLabel = useStore((s) => s.setDefaultDrawLabel)
+  const assignLabelToSelected = useStore((s) => s.assignLabelToSelected)
+  const pushHistory = useStore((s) => s.pushHistory)
+  const markDirty = useStore((s) => s.markDirty)
+  const addToast = useStore((s) => s.addToast)
+  const selectedExportFormats = useStore((s) => s.selectedExportFormats)
+  const setSelectedExportFormats = useStore((s) => s.setSelectedExportFormats)
+  const aiStatus = useStore((s) => s.aiStatus)
+  const currentImageId = useStore((s) => s.currentImageId)
+  const runningPrediction = useStore((s) => s.runningPrediction)
+  const boxes = useStore((s) => s.boxes)
+  const addBox = useStore((s) => s.addBox)
+  const removeBoxesByIds = useStore((s) => s.removeBoxesByIds)
+  const addPolygon = useStore((s) => s.addPolygon)
+  const clearSamPromptPoints = useStore((s) => s.clearSamPromptPoints)
+  const polygons = useStore((s) => s.polygons)
+
+  const selectedBoxes = useMemo(() => boxes.filter((b) => b.selected), [boxes])
+  const selectedPolygons = useMemo(() => polygons.filter((p) => p.selected), [polygons])
+  const selectedCount = selectedBoxes.length > 0 || selectedPolygons.length > 0
+
+  const [promptText, setPromptText] = useState('')
+  const [useMaskPrompt, setUseMaskPrompt] = useState(false)
+  const [samBoxPromptSigns, setSamBoxPromptSigns] = useState<Record<string, 1 | 0>>({})
+  const [showAIInfo, setShowAIInfo] = useState(false)
+  const aiInfoBtnRef = useRef<HTMLButtonElement | null>(null)
+  const aiInfoPopRef = useRef<HTMLDivElement | null>(null)
+  const [aiInfoAnchor, setAiInfoAnchor] = useState<{ left: number; top: number; width: number; height: number } | null>(
+    null,
+  )
+
+  const modelName = aiStatus?.model ?? ''
+  const modelNameLc = modelName.toLowerCase()
+  const isLoaded = Boolean(aiStatus?.loaded)
+  const isSamSelected = Boolean(aiStatus?.supports_prompt)
+  const isSam3 = isSamSelected && (modelNameLc.includes('sam 3') || modelNameLc.includes('sam3'))
+  const supportsTextPrompt = !isSamSelected || isSam3
+  const supportsMaskPrompt = isSamSelected && !isSam3
+
+  const infoModelText = isLoaded ? (aiStatus?.model ?? '-') : '-'
+  const infoSamPromptsText = !isLoaded ? '-' : isSamSelected ? 'supported' : 'not supported'
+  const infoTextPromptText = !isLoaded ? '-' : supportsTextPrompt ? 'supported' : 'not supported'
+  const infoMaskPromptText = !isLoaded ? '-' : supportsMaskPrompt ? 'supported' : 'not supported'
+
+  useEffect(() => {
+    setSamBoxPromptSigns((prev) => {
+      const next: Record<string, 1 | 0> = {}
+      for (const box of selectedBoxes) {
+        next[box.id] = prev[box.id] ?? 1
+      }
+      return next
+    })
+  }, [selectedBoxes])
+
+  const refreshAiInfoAnchor = useCallback(() => {
+    const el = aiInfoBtnRef.current
+    if (!el) return
+    const r = el.getBoundingClientRect()
+    setAiInfoAnchor({ left: r.left, top: r.top, width: r.width, height: r.height })
+  }, [])
+
+  useEffect(() => {
+    if (!showAIInfo) return
+    refreshAiInfoAnchor()
+
+    const onMouseDown = (e: MouseEvent) => {
+      const t = e.target as Node | null
+      if (!t) return
+      if (aiInfoBtnRef.current?.contains(t)) return
+      if (aiInfoPopRef.current?.contains(t)) return
+      setShowAIInfo(false)
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setShowAIInfo(false)
+    }
+
+    const onReflow = () => refreshAiInfoAnchor()
+
+    document.addEventListener('mousedown', onMouseDown)
+    document.addEventListener('keydown', onKeyDown)
+    window.addEventListener('resize', onReflow)
+    window.addEventListener('scroll', onReflow, true)
+    return () => {
+      document.removeEventListener('mousedown', onMouseDown)
+      document.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('resize', onReflow)
+      window.removeEventListener('scroll', onReflow, true)
+    }
+  }, [showAIInfo, refreshAiInfoAnchor])
+
+  const aiInfoPos = useMemo(() => {
+    if (!aiInfoAnchor) return null
+    const margin = 8
+    const maxW = Math.min(360, window.innerWidth - margin * 2)
+    const left = Math.max(margin, Math.min(aiInfoAnchor.left + aiInfoAnchor.width - maxW, window.innerWidth - margin - maxW))
+    const top = Math.min(window.innerHeight - margin, aiInfoAnchor.top + aiInfoAnchor.height + 6)
+    return { left, top, width: maxW }
+  }, [aiInfoAnchor])
+
+  const applyPredictResult = useCallback(
+    (result: PredictResponse) => {
+      result.boxes.forEach((box, i) => {
+        addBox({
+          x1: box[0],
+          y1: box[1],
+          x2: box[2],
+          y2: box[3],
+          label: '',
+          score: result.scores[i],
+        })
+      })
+
+      result.polygons.forEach((pts) => {
+        addPolygon({
+          points: pts as [number, number][],
+          label: '',
+        })
+      })
+    },
+    [addBox, addPolygon],
+  )
+
+  const filterPredictResultByPrompt = useCallback((result: PredictResponse, prompt: string): PredictResponse => {
+    const q = (prompt ?? '').toString().trim().toLowerCase()
+    if (!q) return result
+
+    const keepIdx: number[] = []
+    for (let i = 0; i < result.labels.length; i++) {
+      const lbl = (result.labels[i] ?? '').toString().toLowerCase()
+      if (lbl.includes(q)) keepIdx.push(i)
+    }
+
+    const boxCount = result.boxes.length
+    const polyCount = result.polygons.length
+    const outBoxes: PredictResponse['boxes'] = []
+    const outScores: PredictResponse['scores'] = []
+    const outPolys: PredictResponse['polygons'] = []
+    const outLabels: PredictResponse['labels'] = []
+
+    for (const i of keepIdx) {
+      if (i < boxCount) {
+        outBoxes.push(result.boxes[i])
+        outScores.push(result.scores?.[i] ?? 0)
+        outLabels.push(result.labels[i])
+      } else {
+        const pi = i - boxCount
+        if (pi >= 0 && pi < polyCount) {
+          outPolys.push(result.polygons[pi])
+          outLabels.push(result.labels[i])
+        }
+      }
+    }
+
+    return { boxes: outBoxes, scores: outScores, polygons: outPolys, labels: outLabels }
+  }, [])
+
+  const runPredict = useCallback(async () => {
+    if (currentImageId === null) return
+    if (!aiStatus?.loaded) {
+      addToast('AI model is not loaded. Configure it first.', 'warning')
+      return
+    }
+
+    const stack = useStore.getState().samPromptStack
+    const txt = promptText.trim()
+    const fallbackSam3Text =
+      isSam3 && !txt
+        ? selectedBoxes
+            .map((b) => (b.label ?? '').trim())
+            .filter((lbl) => lbl.length > 0)
+            .at(-1) ?? ''
+        : ''
+    const effectiveTextPrompt = txt || fallbackSam3Text
+    const hasBoxPrompt = selectedBoxes.length > 0
+    const hasPointPrompt = stack.length > 0
+    const canMaskPrompt = isSamSelected && !isSam3
+    const wantsMask = useMaskPrompt && canMaskPrompt
+    if (useMaskPrompt && !canMaskPrompt) {
+      addToast('Mask prompt is supported only for SAM v1/v2 (not SAM 3).', 'warning')
+    }
+    if (wantsMask && selectedPolygons.length === 0) {
+      addToast('Select a polygon first to use it as a mask prompt.', 'warning')
+      return
+    }
+
+    if (isSamSelected && !isSam3 && effectiveTextPrompt && !hasBoxPrompt && !hasPointPrompt && !wantsMask) {
+      addToast('SAM v1/v2 do not support text-only prompts. Select boxes, points, or a mask prompt.', 'warning')
+      return
+    }
+
+    const roundedBoxes = selectedBoxes.map((b) => [
+      Math.round(Math.min(b.x1, b.x2)),
+      Math.round(Math.min(b.y1, b.y2)),
+      Math.round(Math.max(b.x1, b.x2)),
+      Math.round(Math.max(b.y1, b.y2)),
+    ] as [number, number, number, number])
+
+    const roundedMaskPolygons = wantsMask
+      ? selectedPolygons.map((poly) =>
+          poly.points.map((pt) => [Math.round(pt[0]), Math.round(pt[1])] as [number, number]),
+        )
+      : []
+
+    const boxPromptLabels = isSam3
+      ? selectedBoxes.map((b) => (samBoxPromptSigns[b.id] ?? 1) as 1 | 0)
+      : undefined
+
+    const prompt: SAMPromptData | undefined =
+      hasBoxPrompt || hasPointPrompt || effectiveTextPrompt || wantsMask
+        ? {
+            boxes: roundedBoxes.length > 0 ? roundedBoxes : undefined,
+            box_labels:
+              roundedBoxes.length > 0
+                ? selectedBoxes.map((b) => (b.label ? b.label : null))
+                : undefined,
+            box_prompt_labels:
+              roundedBoxes.length > 0 && boxPromptLabels
+                ? boxPromptLabels
+                : undefined,
+            text_prompt: effectiveTextPrompt || undefined,
+            positive_points: stack
+              .filter((p) => p.sign === 1)
+              .map((p) => [Math.round(p.x), Math.round(p.y)] as [number, number]),
+            negative_points: stack
+              .filter((p) => p.sign === 0)
+              .map((p) => [Math.round(p.x), Math.round(p.y)] as [number, number]),
+            mask_polygon:
+              roundedMaskPolygons.length === 1
+                ? roundedMaskPolygons[0]
+                : undefined,
+            mask_polygons:
+              roundedMaskPolygons.length > 1
+                ? roundedMaskPolygons
+              : undefined,
+          }
+        : undefined
+
+    useStore.setState({ runningPrediction: true })
+    try {
+      const raw = await api.predict(currentImageId, prompt)
+      const isNonSam = aiStatus?.supports_prompt === false
+      const filtered = isNonSam && txt ? filterPredictResultByPrompt(raw, txt) : raw
+
+      // If selected boxes were used as prompts, keep only model outputs on canvas.
+      if (hasBoxPrompt && (filtered.boxes.length > 0 || filtered.polygons.length > 0)) {
+        removeBoxesByIds(selectedBoxes.map((b) => b.id))
+      }
+
+      applyPredictResult(filtered)
+      if (prompt?.text_prompt) addToast('Predict complete (text prompt).', 'success', 2500)
+      else addToast('Predict complete.', 'success', 2500)
+      if (stack.length > 0) clearSamPromptPoints()
+    } catch (err: unknown) {
+      const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Prediction failed'
+      addToast(msg, 'error')
+    } finally {
+      useStore.setState({ runningPrediction: false })
+    }
+  }, [
+    currentImageId,
+    aiStatus,
+    promptText,
+    selectedBoxes,
+    selectedPolygons,
+    samBoxPromptSigns,
+    useMaskPrompt,
+    isSamSelected,
+    isSam3,
+    addToast,
+    applyPredictResult,
+    clearSamPromptPoints,
+    filterPredictResultByPrompt,
+    removeBoxesByIds,
+  ])
+
+  const [formats, setFormats] = useState<string[]>([])
+  const [exporting, setExporting] = useState(false)
+  const [jobId, setJobId] = useState<string | null>(null)
+  const [jobMsg, setJobMsg] = useState('')
+  const lastExportFormatsRef = useRef<string[]>([])
+  const selectedFormats = useMemo(() => new Set(selectedExportFormats), [selectedExportFormats])
+  const selectedFormatLabels = useMemo(
+    () => [...selectedFormats].map((format) => formatExportLabel(format)).sort((a, b) => a.localeCompare(b)),
+    [selectedFormats],
+  )
+
+  useEffect(() => {
+    void api.listExportFormats().then(setFormats).catch(() => {
+      setFormats(['yolo_bbox', 'yolo_seg', 'coco', 'voc', 'mask_binary', 'mask_multiclass', 'mask_instance', 'mask_rgb'])
+    })
+  }, [])
+
+  const pollJob = useCallback(
+    (id: string) => {
+      const t = setInterval(async () => {
+        try {
+          const st = await api.getExportStatus(id)
+          setJobMsg(st.message)
+          if (st.done) {
+            clearInterval(t)
+            setExporting(false)
+            setJobId(null)
+            if (st.error) {
+              addToast(st.message || 'Export finished with errors', 'warning', 6000)
+            } else {
+              const f = lastExportFormatsRef.current || []
+              const hasCoco = f.includes('coco')
+              const hasYolo = f.includes('yolo_bbox') || f.includes('yolo_seg') || f.includes('yolo')
+              const hasMasks = f.some((x) => x.startsWith('mask_'))
+              const hasAnyPolygons = (polygons?.length || 0) > 0
+
+              const locations: string[] = []
+              if (hasYolo) locations.push('YOLO → output/bbox/yolo (+ output/mask/yolo if polygons)')
+              if (hasCoco) locations.push(`COCO → output/${hasAnyPolygons ? 'instance' : 'bbox'}/coco`)
+              if (hasMasks) locations.push('Masks → output/mask/<type>')
+
+              addToast(
+                (st.message || 'Export complete') + (locations.length ? ` (${locations.join(' · ')})` : ''),
+                'success',
+                6000,
+              )
+            }
+          }
+        } catch {
+          clearInterval(t)
+          setExporting(false)
+          setJobId(null)
+        }
+      }, 400)
+      return () => clearInterval(t)
+    },
+    [addToast],
+  )
+
+  useEffect(() => {
+    if (!jobId) return
+    const stop = pollJob(jobId)
+    return stop
+  }, [jobId, pollJob])
+
+  const toggleFormat = (f: string) => {
+    if (selectedFormats.has(f)) {
+      setSelectedExportFormats(selectedExportFormats.filter((x) => x !== f))
+    } else {
+      setSelectedExportFormats([...selectedExportFormats, f])
+    }
+  }
+
+  const runExport = async () => {
+    if (selectedExportFormats.length === 0) {
+      addToast('Select at least one export format.', 'warning')
+      return
+    }
+    setExporting(true)
+    setJobMsg('Starting…')
+    lastExportFormatsRef.current = [...selectedExportFormats]
+    try {
+      const { job_id } = await api.syncExport([...selectedExportFormats])
+      setJobId(job_id)
+    } catch (err: unknown) {
+      const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Export failed'
+      addToast(msg, 'error')
+      setExporting(false)
+    }
+  }
+
+  return (
+    <aside
+      className="flex flex-col flex-shrink-0 bg-gray-800 border-l border-gray-700 overflow-y-auto"
+      style={{ width: 'var(--right-panel-w, 260px)' }}
+      aria-label="Right panel"
+    >
+      <div className="px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-gray-500 border-b border-gray-700/60 bg-gray-800/40">
+        Labels
+      </div>
+      <div className="px-3 py-3 space-y-3">
+        <div>
+          <label className="text-[10px] text-gray-500" htmlFor="default-label">
+            {selectedCount ? 'Label for selection' : 'Default for new shapes'}
+          </label>
+          <select
+            id="default-label"
+            className="input mt-1 text-xs"
+            value={defaultDrawLabel || labels[0] || ''}
+            onChange={(e) => {
+              const v = e.target.value
+              if (selectedCount) {
+                pushHistory()
+                assignLabelToSelected(v)
+                markDirty()
+                // Keep it as the default too (so next drawn shapes match).
+                setDefaultDrawLabel(v)
+              } else {
+                setDefaultDrawLabel(v)
+              }
+            }}
+          >
+            {labels.map((l) => (
+              <option key={l} value={l}>
+                {l}
+              </option>
+            ))}
+          </select>
+        </div>
+
+      </div>
+
+      <div className="border-t border-gray-700/60" />
+
+      <div className="px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-gray-500 border-b border-gray-700/60 bg-gray-800/40 flex items-center gap-2">
+        <span className="truncate">
+          AI Model
+          {aiStatus?.model && (
+            <>
+              <span className="normal-case font-mono text-blue-300"> {aiStatus.model}</span>
+            </>
+          )}
+        </span>
+        <button
+          type="button"
+          className="ml-auto text-gray-400 hover:text-gray-200 transition-colors"
+          aria-label="AI model info"
+          title="AI model info"
+          onClick={() => {
+            setShowAIInfo((v) => {
+              const next = !v
+              if (next) refreshAiInfoAnchor()
+              return next
+            })
+          }}
+          ref={aiInfoBtnRef}
+        >
+          <IcoInfo />
+        </button>
+      </div>
+      <div className="px-3 py-3 space-y-2">
+        <p className="text-[11px] text-gray-600 leading-snug">
+          Leave prompt empty to detect all objects.
+        </p>
+
+        {isSamSelected && (
+          <label className="flex items-center gap-2 text-xs text-gray-300 select-none">
+            <input
+              type="checkbox"
+              className="rounded border-gray-600"
+              checked={useMaskPrompt}
+              onChange={(e) => setUseMaskPrompt(e.target.checked)}
+              disabled={isSam3}
+            />
+            <span className={isSam3 ? 'text-gray-600' : ''}>Use selected polygon as mask prompt</span>
+          </label>
+        )}
+
+        {isSam3 && selectedBoxes.length > 0 && (
+          <div className="rounded border border-gray-700/70 bg-gray-900/40 p-2 space-y-1.5">
+            <p className="text-[10px] uppercase tracking-wide text-gray-500">SAM3 Box Prompt Signs</p>
+            {selectedBoxes.map((box, idx) => (
+              <div key={box.id} className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="text-gray-400 truncate">
+                  Box {idx + 1}
+                </span>
+                <select
+                  className="input py-1 text-[11px] w-28"
+                  value={String(samBoxPromptSigns[box.id] ?? 1)}
+                  onChange={(e) => {
+                    const sign = e.target.value === '0' ? 0 : 1
+                    setSamBoxPromptSigns((prev) => ({ ...prev, [box.id]: sign }))
+                  }}
+                >
+                  <option value="1">Positive</option>
+                  <option value="0">Negative</option>
+                </select>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <input
+          className="input text-xs"
+          placeholder="Prompt (e.g. crack, pothole)"
+          value={promptText}
+          onChange={(e) => setPromptText(e.target.value)}
+        />
+        <button
+          type="button"
+          className="btn-primary w-full text-xs py-2"
+          disabled={runningPrediction || currentImageId === null}
+          onClick={() => void runPredict()}
+        >
+          {runningPrediction ? 'Predicting…' : 'Detect'}
+        </button>
+      </div>
+
+      <div className="border-t border-gray-700/60" />
+
+      <div className="px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-gray-500 border-b border-gray-700/60 bg-gray-800/40">
+        Export dataset
+      </div>
+      <div className="px-3 py-3 space-y-2">
+        <div className="text-[11px] text-gray-500">
+          Selected:{' '}
+          <span className="text-gray-400">
+            {selectedFormatLabels.join(', ') || '—'}
+          </span>
+        </div>
+        <div className="flex flex-col gap-1.5 max-h-72 overflow-visible">
+          {formats.map((f) => (
+            <label key={f} className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={selectedFormats.has(f)}
+                onChange={() => toggleFormat(f)}
+                className="rounded border-gray-600"
+              />
+              <span>{formatExportLabel(f)}</span>
+            </label>
+          ))}
+        </div>
+        <button
+          type="button"
+          className="btn-secondary w-full text-xs py-2"
+          onClick={() => setSelectedExportFormats([])}
+          disabled={exporting}
+        >
+          Clear selection
+        </button>
+        <button
+          type="button"
+          className="btn-primary w-full text-xs py-2"
+          onClick={() => void runExport()}
+          disabled={exporting}
+        >
+          {exporting ? 'Exporting…' : 'Sync export'}
+        </button>
+        {jobMsg && <p className="text-[10px] text-gray-500 font-mono leading-snug break-words">{jobMsg}</p>}
+      </div>
+      {/* AI model info popover (fixed, not clipped by panel) */}
+      {showAIInfo && aiInfoPos && (
+        <div
+          ref={aiInfoPopRef}
+          className="fixed z-[9999] rounded border border-gray-700/70 bg-gray-900/95 shadow-lg px-2.5 py-2 text-[11px] text-gray-400 leading-snug"
+          role="dialog"
+          aria-label="AI model info popup"
+          style={{ left: aiInfoPos.left, top: aiInfoPos.top, width: aiInfoPos.width }}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-gray-300">Model</span>
+            <span className="font-mono text-gray-400 truncate">{infoModelText}</span>
+          </div>
+          <div className="flex items-center justify-between gap-2 mt-1">
+            <span className="text-gray-300">Points/Boxes prompts </span>
+            <span className="font-mono text-gray-400">{infoSamPromptsText}</span>
+          </div>
+          <div className="flex items-center justify-between gap-2 mt-1">
+            <span className="text-gray-300">Mask prompt (polygon)</span>
+            <span className="font-mono text-gray-400">{infoMaskPromptText}</span>
+          </div>
+          <div className="flex items-center justify-between gap-2 mt-1">
+            <span className="text-gray-300">Text prompt</span>
+            <span className="font-mono text-gray-400">{infoTextPromptText}</span>
+          </div>
+          {!isSamSelected && (
+            <p className="mt-2 text-gray-500">
+              Non-SAM models: the prompt is used to filter results — only predictions whose label contains the prompt text are kept.
+            </p>
+          )}
+          {isSamSelected && !isSam3 && (
+            <p className="mt-2 text-gray-500">
+              SAM v1/v2: text prompts are not supported. Use prompt points or a box prompt to guide the model.
+            </p>
+          )}
+          {isSam3 && (
+            <p className="mt-2 text-gray-500">
+              SAM 3: you can use points/boxes and optionally a text prompt to guide inference.
+            </p>
+          )}
+        </div>
+      )}
+    </aside>
+  )
+}

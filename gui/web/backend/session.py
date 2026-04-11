@@ -1,0 +1,219 @@
+"""
+Server-side singleton session state for the crack-to-label web backend.
+"""
+
+from __future__ import annotations
+
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+
+@dataclass
+class SessionState:
+    """Holds all mutable server-side state for the current annotation session."""
+
+    # Dataset
+    dataset_path: Optional[Path] = None
+    images: List[str] = field(
+        default_factory=list
+    )  # relative paths like "images/img001.jpg"
+    labels: List[str] = field(default_factory=list)
+
+    # Core state objects
+    app_state: Optional[Any] = None  # AppState instance
+    controller: Optional[Any] = None  # AnnotationController instance
+
+    # AI model runner
+    ai_runner: Optional[Any] = None  # BaseModelRunner instance
+    ai_config: Optional[Dict] = None  # {category, model, size, weights, custom_path}
+    ai_loading: bool = False
+    ai_loading_progress: float = 0.0
+    ai_loading_message: str = ""
+
+    # User-tunable settings (mirrors CTk SettingsWindow defaults)
+    settings: Dict = field(
+        default_factory=lambda: {
+            "mask": {
+                "polygon_detail": 1.0,
+                "polygon_min_area": 50,
+                "use_connected_components": False,
+                "connectivity": 8,
+                "min_area_px": 100,
+                "gap_closing": 2,
+            },
+            "ai": {
+                "min_area": 500,
+                "confidence": 0.25,
+                "iou_threshold": 0.45,
+                "model_params": {},
+            },
+        }
+    )
+
+    # Background job tracking: job_id -> {progress, message, done, error}
+    export_jobs: Dict[str, Dict] = field(default_factory=dict)
+    dataset_jobs: Dict[str, Dict] = field(default_factory=dict)
+    collector_jobs: Dict[str, Dict] = field(default_factory=dict)
+
+    # Cached class-count payload used by /api/annotations/class-counts
+    class_counts_cache: Optional[Dict[str, Any]] = None
+    class_counts_cache_dirty: bool = True
+
+    # Thread-safety lock (excluded from repr/eq to avoid issues)
+    _lock: threading.Lock = field(
+        default_factory=threading.Lock,
+        repr=False,
+        compare=False,
+    )
+
+    # ------------------------------------------------------------------ helpers
+
+    def is_loaded(self) -> bool:
+        """Return True when a dataset has been successfully loaded."""
+        return self.app_state is not None and bool(self.images)
+
+    def get_mask_settings(self) -> Dict:
+        return self.settings.get("mask", {})
+
+    def get_ai_settings(self) -> Dict:
+        return self.settings.get("ai", {})
+
+    def update_export_job(self, job_id: str, **kwargs) -> None:
+        """Thread-safe update of a single export-job entry."""
+        with self._lock:
+            entry = self.export_jobs.setdefault(
+                job_id,
+                {
+                    "progress": 0.0,
+                    "message": "",
+                    "done": False,
+                    "error": None,
+                },
+            )
+            entry.update(kwargs)
+
+    def update_dataset_job(self, job_id: str, **kwargs) -> None:
+        """Thread-safe update of a single dataset-job entry."""
+        with self._lock:
+            entry = self.dataset_jobs.setdefault(
+                job_id,
+                {
+                    "progress": 0.0,
+                    "message": "",
+                    "done": False,
+                    "error": None,
+                    "stats": None,
+                },
+            )
+            entry.update(kwargs)
+
+    def update_collector_job(self, job_id: str, **kwargs) -> None:
+        """Thread-safe update of a single collector-job entry."""
+        with self._lock:
+            entry = self.collector_jobs.setdefault(
+                job_id,
+                {
+                    "progress": 0.0,
+                    "message": "",
+                    "done": False,
+                    "error": None,
+                    "images_added": 0,
+                    "collected_rel_paths": [],
+                    "stop_requested": False,
+                    "stopped": False,
+                },
+            )
+            entry.update(kwargs)
+
+    def get_collector_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        """Thread-safe read of collector job payload."""
+        with self._lock:
+            entry = self.collector_jobs.get(job_id)
+            if entry is None:
+                return None
+            return dict(entry)
+
+    def request_collector_stop(self, job_id: str) -> bool:
+        """Mark a collector job as stop-requested if it exists and still running."""
+        with self._lock:
+            entry = self.collector_jobs.get(job_id)
+            if entry is None:
+                return False
+            if bool(entry.get("done", False)):
+                return False
+            entry["stop_requested"] = True
+            if not entry.get("message") or str(entry.get("message", "")).startswith("Collecting"):
+                entry["message"] = "Stopping collector…"
+            return True
+
+    def set_ai_loading(
+        self, loading: bool, progress: float = 0.0, message: str = ""
+    ) -> None:
+        """Thread-safe setter for AI loading state."""
+        with self._lock:
+            self.ai_loading = loading
+            self.ai_loading_progress = progress
+            self.ai_loading_message = message
+
+    def set_ai_runner(
+        self, runner: Optional[Any], config: Optional[Dict] = None
+    ) -> None:
+        """Thread-safe setter for the AI runner."""
+        with self._lock:
+            self.ai_runner = runner
+            if config is not None:
+                self.ai_config = config
+            self.ai_loading = False
+            self.ai_loading_progress = 1.0 if runner is not None else 0.0
+
+    def invalidate_class_counts(self) -> None:
+        """Mark cached class counts as stale after dataset/annotation mutations."""
+        with self._lock:
+            self.class_counts_cache_dirty = True
+
+    def get_class_counts_cache(self) -> Optional[Dict[str, Any]]:
+        """Return cached class-count payload when still valid."""
+        with self._lock:
+            if self.class_counts_cache_dirty:
+                return None
+            return self.class_counts_cache
+
+    def set_class_counts_cache(self, payload: Dict[str, Any]) -> None:
+        """Store class-count payload and mark cache clean."""
+        with self._lock:
+            self.class_counts_cache = payload
+            self.class_counts_cache_dirty = False
+
+    def reset(self) -> None:
+        """Clear all session state (called when a new dataset is loaded)."""
+        with self._lock:
+            self.dataset_path = None
+            self.images = []
+            self.labels = []
+            self.app_state = None
+            self.controller = None
+            self.ai_runner = None
+            self.ai_config = None
+            self.ai_loading = False
+            self.ai_loading_progress = 0.0
+            self.ai_loading_message = ""
+            self.export_jobs = {}
+            self.dataset_jobs = {}
+            self.collector_jobs = {}
+            self.class_counts_cache = None
+            self.class_counts_cache_dirty = True
+            # settings intentionally preserved across dataset loads
+
+
+# ---------------------------------------------------------------------------
+# Global singleton
+# ---------------------------------------------------------------------------
+
+_session = SessionState()
+
+
+def get_session() -> SessionState:
+    """Return the process-wide session singleton."""
+    return _session

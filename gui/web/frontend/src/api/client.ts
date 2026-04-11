@@ -1,0 +1,452 @@
+import axios from 'axios';
+import type {
+  DatasetLoadResponse,
+  DatasetValidateResponse,
+  DatasetValidateJobStatus,
+  JobResponse,
+  DatasetInfoResponse,
+  DatasetRescanResponse,
+  ClassCountsResponse,
+  DatasetAnalyticsResponse,
+  ImageInfo,
+  ImageDetail,
+  AnnotationData,
+  AICategory,
+  AIModelInfo,
+  AIConfig,
+  AIStatus,
+  SAMPromptData,
+  PredictResponse,
+  Settings,
+  SettingsSchemaResponse,
+  ExportSyncResponse,
+  ExportStatus,
+  HealthResponse,
+  CollectorApiKeyStatus,
+  CollectorFocusResponse,
+  CollectorGeocodeResponse,
+  CollectorStartRequest,
+  CollectorTestRequest,
+  CollectorJobStatus,
+} from '../types';
+
+function resolveApiBase(): string {
+  // Desktop wrapper can inject an absolute backend base (e.g. http://127.0.0.1:7878/api)
+  const injected = (globalThis as unknown as { window?: any })?.window?.ctl?.apiBase;
+  if (typeof injected === 'string' && injected.trim()) return injected.trim();
+  // Vite env (optional)
+  const envBase = (import.meta as any)?.env?.VITE_API_BASE;
+  if (typeof envBase === 'string' && envBase.trim()) return envBase.trim();
+  // Default for browser/dev proxy
+  return '/api';
+}
+
+const BASE_URL = resolveApiBase();
+
+function withCacheKey(url: string, cacheKey?: string | number): string {
+  if (cacheKey === undefined || cacheKey === null || cacheKey === '') return url;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}v=${encodeURIComponent(String(cacheKey))}`;
+}
+
+const http = axios.create({
+  baseURL: BASE_URL,
+  timeout: 30_000,
+  headers: { 'Content-Type': 'application/json' },
+});
+
+// ─── Response interceptor for uniform error handling ─────────────────────────
+
+http.interceptors.response.use(
+  (res) => res,
+  (err) => {
+    const message: string =
+      err?.response?.data?.detail ??
+      err?.response?.data?.message ??
+      err?.message ??
+      'Unknown error';
+    // Re-attach a friendly message so callers can display it
+    err.friendlyMessage = message;
+    return Promise.reject(err);
+  },
+);
+
+// ─── Dataset ─────────────────────────────────────────────────────────────────
+
+async function loadDataset(path: string): Promise<DatasetLoadResponse> {
+  const { data } = await http.post<DatasetLoadResponse>('/dataset/load', { path });
+  return data;
+}
+
+async function validateDataset(path: string): Promise<DatasetValidateResponse> {
+  const { data } = await http.post<DatasetValidateResponse>('/dataset/validate', { path });
+  return data;
+}
+
+async function startValidateDataset(path: string): Promise<JobResponse> {
+  const { data } = await http.post<JobResponse>('/dataset/validate-async', { path });
+  return data;
+}
+
+async function getValidateDatasetStatus(jobId: string): Promise<DatasetValidateJobStatus> {
+  const { data } = await http.get<DatasetValidateJobStatus>(`/dataset/validate-status/${jobId}`);
+  return data;
+}
+
+async function getDatasetInfo(): Promise<DatasetInfoResponse> {
+  const { data } = await http.get<DatasetInfoResponse>('/dataset/info');
+  return data;
+}
+
+async function rescanDataset(): Promise<DatasetRescanResponse> {
+  const { data } = await http.post<DatasetRescanResponse>('/dataset/rescan', {});
+  return data;
+}
+
+async function getDatasetLabels(): Promise<string[]> {
+  const { data } = await http.get<{ labels: string[] }>('/dataset/labels');
+  return data.labels;
+}
+
+/** Extract label names from annotation files at ``path`` (no dataset load). */
+async function extractLabelsFromPath(path: string): Promise<{
+  labels: string[];
+  ok: boolean;
+  message?: string;
+}> {
+  const { data } = await http.post<{ labels: string[]; ok: boolean; message?: string }>(
+    '/dataset/extract-labels',
+    { path },
+  );
+  return data;
+}
+
+async function getDefaultLabels(): Promise<string[]> {
+  const { data } = await http.get<{ labels: string[] }>('/dataset/defaults');
+  return data.labels;
+}
+
+async function updateDatasetLabels(labels: string[]): Promise<{ success: boolean; message?: string }> {
+  const { data } = await http.put<{ success: boolean; message?: string }>('/dataset/labels', {
+    labels,
+  });
+  return data;
+}
+
+async function getClassCounts(): Promise<ClassCountsResponse> {
+  const { data } = await http.get<ClassCountsResponse>('/annotations/class-counts', {
+    timeout: 120_000,
+  });
+  return data;
+}
+
+async function getDatasetAnalytics(
+  params?: { gridSize?: number; maxPoints?: number; className?: string },
+): Promise<DatasetAnalyticsResponse> {
+  const { data } = await http.get<DatasetAnalyticsResponse>('/dataset/analytics', {
+    params: {
+      grid_size: params?.gridSize,
+      max_points: params?.maxPoints,
+      class_name: params?.className,
+    },
+    timeout: 120_000,
+  });
+  return data;
+}
+
+// ─── Images ──────────────────────────────────────────────────────────────────
+
+async function listImages(): Promise<ImageInfo[]> {
+  const { data } = await http.get<ImageInfo[]>('/images');
+  return data;
+}
+
+async function getImageInfo(id: number, cacheKey?: string | number): Promise<ImageDetail> {
+  const { data } = await http.get<ImageDetail>(withCacheKey(`/images/${id}`, cacheKey));
+  return data;
+}
+
+function getImageUrl(id: number, cacheKey?: string | number): string {
+  return withCacheKey(`${BASE_URL}/images/${id}/content`, cacheKey);
+}
+
+function getThumbnailUrl(id: number, cacheKey?: string | number): string {
+  return withCacheKey(`${BASE_URL}/images/${id}/thumbnail`, cacheKey);
+}
+
+function getMaskUrl(id: number, cacheKey?: string | number): string {
+  return withCacheKey(`${BASE_URL}/images/${id}/mask`, cacheKey);
+}
+
+async function deleteImage(id: number): Promise<{ success: boolean; message?: string }> {
+  const { data } = await http.delete<{ success: boolean; message?: string }>(`/images/${id}`);
+  return data;
+}
+
+// ─── Annotations ─────────────────────────────────────────────────────────────
+
+async function getAnnotations(id: number, cacheKey?: string | number): Promise<AnnotationData> {
+  const { data } = await http.get<AnnotationData>(withCacheKey(`/images/${id}/annotations`, cacheKey));
+  return data;
+}
+
+async function saveAnnotations(
+  id: number,
+  annotationData: AnnotationData,
+  exportFormats?: string[],
+): Promise<{ success: boolean }> {
+  const payload = exportFormats && exportFormats.length > 0
+    ? { ...annotationData, export_formats: exportFormats }
+    : annotationData;
+  const { data } = await http.put<{ success: boolean }>(`/images/${id}/annotations`, payload);
+  return data;
+}
+
+async function clearAnnotations(id: number): Promise<void> {
+  await http.delete(`/images/${id}/annotations`);
+}
+
+async function loadBoxesFromFiles(id: number): Promise<AnnotationData> {
+  const { data } = await http.post<AnnotationData>(`/images/${id}/annotations/load-boxes`, {});
+  return data;
+}
+
+async function loadPolygonsFromFiles(id: number): Promise<AnnotationData> {
+  const { data } = await http.post<AnnotationData>(`/images/${id}/annotations/load-polygons`, {});
+  return data;
+}
+
+async function generatePolygonsFromMask(id: number): Promise<AnnotationData> {
+  const { data } = await http.post<AnnotationData>(`/images/${id}/annotations/generate-from-mask`, {});
+  return data;
+}
+
+// ─── AI ──────────────────────────────────────────────────────────────────────
+
+async function getAICategories(): Promise<AICategory[]> {
+  const { data } = await http.get<AICategory[]>('/ai/categories');
+  return data;
+}
+
+async function getAIModels(category: string): Promise<AIModelInfo[]> {
+  const { data } = await http.get<AIModelInfo[]>('/ai/models', {
+    params: { category },
+  });
+  return data;
+}
+
+async function getAIConfig(): Promise<AIConfig | null> {
+  const { data } = await http.get<{ config: AIConfig | null }>('/ai/config');
+  return data.config ?? null;
+}
+
+async function setAIConfig(config: AIConfig): Promise<{ success: boolean }> {
+  const { data } = await http.post<{ success: boolean }>('/ai/config', config);
+  return data;
+}
+
+async function uploadCustomWeights(file: File): Promise<{ ok: boolean; path?: string }> {
+  const form = new FormData()
+  form.append('file', file)
+  const { data } = await http.post<{ ok: boolean; path?: string }>('/ai/weights/upload', form, {
+    headers: { 'Content-Type': 'multipart/form-data' },
+    timeout: 10 * 60_000,
+  })
+  return data
+}
+
+async function getAIStatus(): Promise<AIStatus> {
+  const { data } = await http.get<AIStatus>('/ai/status');
+  return data;
+}
+
+async function predict(
+  imageId: number,
+  prompt?: SAMPromptData,
+): Promise<PredictResponse> {
+  const body: { image_id: number; prompt?: SAMPromptData } = { image_id: imageId };
+  if (prompt) body.prompt = prompt;
+  const { data } = await http.post<PredictResponse>('/ai/predict', body);
+  return data;
+}
+
+// ─── Settings ────────────────────────────────────────────────────────────────
+
+async function getSettings(): Promise<Settings> {
+  const { data } = await http.get<Settings>('/settings');
+  return data;
+}
+
+async function saveSettings(settings: Settings): Promise<Settings> {
+  const { data } = await http.put<Settings>('/settings', settings);
+  return data;
+}
+
+async function getSettingsSchema(): Promise<SettingsSchemaResponse> {
+  const { data } = await http.get<SettingsSchemaResponse>('/settings/schema');
+  return data;
+}
+
+// ─── Export ──────────────────────────────────────────────────────────────────
+
+async function syncExport(formats: string[]): Promise<ExportSyncResponse> {
+  const { data } = await http.post<ExportSyncResponse>('/export/sync', { formats });
+  return data;
+}
+
+async function listExportFormats(): Promise<string[]> {
+  const { data } = await http.get<{ formats: string[] }>('/export/formats');
+  return data.formats;
+}
+
+async function getExportStatus(jobId: string): Promise<ExportStatus> {
+  const { data } = await http.get<ExportStatus>(`/export/status/${jobId}`);
+  return data;
+}
+
+// ─── Health ──────────────────────────────────────────────────────────────────
+
+async function health(): Promise<HealthResponse> {
+  const { data } = await http.get<HealthResponse>('/health');
+  return data;
+}
+
+// ─── Collector ──────────────────────────────────────────────────────────────
+
+async function getCollectorApiKeyStatus(): Promise<CollectorApiKeyStatus> {
+  const { data } = await http.get<CollectorApiKeyStatus>('/collector/api-key/status')
+  return data
+}
+
+async function setCollectorApiKey(apiKey: string): Promise<{ success: boolean; message?: string }> {
+  const { data } = await http.post<{ success: boolean; message?: string }>('/collector/api-key', {
+    api_key: apiKey,
+  })
+  return data
+}
+
+async function geocodeCollectorRoute(payload: {
+  country?: string
+  city?: string
+  start_street?: string
+  end_street?: string
+  start_address?: string
+  end_address?: string
+}): Promise<CollectorGeocodeResponse> {
+  const { data } = await http.post<CollectorGeocodeResponse>('/collector/geocode', payload)
+  return data
+}
+
+async function focusCollectorCity(payload: {
+  country?: string
+  city?: string
+  street?: string
+  address?: string
+}): Promise<CollectorFocusResponse> {
+  const { data } = await http.post<CollectorFocusResponse>('/collector/focus', payload)
+  return data
+}
+
+async function startCollectorJob(payload: CollectorStartRequest): Promise<{ job_id: string }> {
+  const { data } = await http.post<{ job_id: string }>('/collector/start', payload)
+  return data
+}
+
+async function getCollectorJobStatus(jobId: string): Promise<CollectorJobStatus> {
+  const { data } = await http.get<CollectorJobStatus>(`/collector/status/${jobId}`)
+  return data
+}
+
+async function stopCollectorJob(jobId: string): Promise<{ success: boolean; message?: string }> {
+  const { data } = await http.post<{ success: boolean; message?: string }>(`/collector/stop/${jobId}`, {})
+  return data
+}
+
+async function testCollectorShot(payload: CollectorTestRequest): Promise<Blob> {
+  try {
+    const { data } = await http.post('/collector/test-shot', payload, {
+      responseType: 'blob',
+    })
+    return data as Blob
+  } catch (err: any) {
+    const maybeBlob = err?.response?.data
+    if (maybeBlob instanceof Blob) {
+      try {
+        const text = await maybeBlob.text()
+        const parsed = JSON.parse(text)
+        err.friendlyMessage = parsed?.detail || text || err?.friendlyMessage
+      } catch {
+        err.friendlyMessage = err?.friendlyMessage || 'Street View test request failed.'
+      }
+    }
+    throw err
+  }
+}
+
+// ─── Exported API object ─────────────────────────────────────────────────────
+
+export const api = {
+  // Dataset
+  loadDataset,
+  validateDataset,
+  startValidateDataset,
+  getValidateDatasetStatus,
+  getDatasetInfo,
+  rescanDataset,
+  getDatasetLabels,
+  extractLabelsFromPath,
+  getDefaultLabels,
+  updateDatasetLabels,
+  getClassCounts,
+  getDatasetAnalytics,
+
+  // Images
+  listImages,
+  getImageInfo,
+  getImageUrl,
+  getThumbnailUrl,
+  getMaskUrl,
+  deleteImage,
+
+  // Annotations
+  getAnnotations,
+  saveAnnotations,
+  clearAnnotations,
+  loadBoxesFromFiles,
+  loadPolygonsFromFiles,
+  generatePolygonsFromMask,
+
+  // AI
+  getAICategories,
+  getAIModels,
+  getAIConfig,
+  setAIConfig,
+  uploadCustomWeights,
+  getAIStatus,
+  predict,
+
+  // Settings
+  getSettings,
+  saveSettings,
+  getSettingsSchema,
+
+  // Export
+  syncExport,
+  getExportStatus,
+  listExportFormats,
+
+  // Health
+  health,
+
+  // Collector
+  getCollectorApiKeyStatus,
+  setCollectorApiKey,
+  focusCollectorCity,
+  geocodeCollectorRoute,
+  startCollectorJob,
+  getCollectorJobStatus,
+  stopCollectorJob,
+  testCollectorShot,
+};
+
+export default api;

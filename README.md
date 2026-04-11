@@ -1,9 +1,14 @@
 # Crack-to-Label
 
-Crack-to-Label is a desktop image annotation app that converts segmentation masks into bounding boxes, lets you edit boxes and polygons, and exports labels for training detection or segmentation models. It is optimized for pavement crack datasets but works for any object classes.
+Crack-to-Label is an image annotation app that converts segmentation masks into bounding boxes, lets you edit boxes and polygons, and exports labels for training detection or segmentation models. It is optimized for pavement crack datasets but works for any object classes.
+
+The project now includes two user interfaces that share the same Python core logic:
+- A CustomTkinter desktop app in `gui/ctk/`.
+- A local-first web stack in `gui/web/` with a FastAPI backend and a React/Vite frontend.
 
 ## Core capabilities
 - CustomTkinter desktop UI with zoom, pan, mask overlay, and keyboard shortcuts.
+- Web UI with the same core annotation workflow, backed by a local Python API.
 - Dataset indexing with caching (.crack_to_label_index.json) and split-aware paths (train/val/test).
 - Load existing annotations from YOLO (bbox or seg), Pascal VOC, COCO, or image masks.
 - Generate boxes from masks with connected-components options and polygon simplification.
@@ -11,17 +16,27 @@ Crack-to-Label is a desktop image annotation app that converts segmentation mask
 - AI-assisted detection and segmentation with multiple backends (see below).
 - Export to YOLO, COCO, Pascal VOC, plus multiple mask formats (binary, multiclass, instance, instance RGB).
 
+## UI options
+
+### Desktop UI
+
+CustomTkinter desktop app.
+
+### Web UI
+
+Local-first web stack.
+
 ## AI-assisted annotation
 Models are selectable in the UI (AI Model button) and run locally with PyTorch.
 
 Object detection:
-- YOLOv8, YOLO11 (Ultralytics)
+- YOLOv8, YOLO11, YOLO26 (Ultralytics)
 - Faster R-CNN (Torchvision)
 - RF-DETR
 
 Instance segmentation:
-- SAM, SAM 2.1, SAM 3 (prompt-based; SAM 3 supports text prompts)
-- YOLOv8 Segmentation, YOLO11 Segmentation
+- SAM, SAM 2.1, SAM 3 (default + 3.1 variants; supports text prompts)
+- YOLOv8 Segmentation, YOLO11 Segmentation, YOLO26 Segmentation
 - Mask R-CNN (Torchvision)
 - RF-DETR Segmentation
 
@@ -29,40 +44,102 @@ Notes:
 - SAM 3 does not support auto-detect mode; use prompts (boxes, points, or text) instead.
 - A Detectron2 runner exists but is not listed by default in the model picker.
 
+## Requirements
+
+- Python 3.10+ is required for the desktop app and the Python backend.
+- Node.js and npm are required for the web frontend.
+- The desktop app, shared AI backends, and web backend Python stack are included in `pyproject.toml` (`uv sync` installs all of these).
+- The web backend also has `gui/web/backend/requirements.txt` for pip-only backend installs.
+- The web frontend uses `gui/web/frontend/package.json`.
+
+Tip: the desktop UI needs torch, torchvision, opencv, Pillow, numpy, and customtkinter. AI backends add extra dependencies such as SAM, Ultralytics, RF-DETR, and Detectron2. The web UI adds FastAPI on the Python side and React/Vite, Konva, Zustand, and Electron on the frontend side.
+
 ## Installation
-Python 3.10+ is required.
 
-```
-pip install -r requirements.txt
-```
+### Recommended: uv
 
-Or install from `pyproject.toml`:
-```
-pip install -e .
-```
+Use `uv` for the main installation path.
 
-Optional (uv):
 ```
 uv sync
 ```
 
-Tip: The base UI needs torch, torchvision, opencv, Pillow, numpy, and customtkinter. AI backends add extra dependencies (SAM, Ultralytics, RF-DETR, Detectron2). See requirements.txt and pyproject.toml for the full list.
+This installs the desktop app, shared AI backends, and the web backend Python dependencies from `pyproject.toml`.
+
+### Secondary: launcher-based setup
+
+If you prefer the bundled launcher, `run.bat --ctk` or `run.bat --web` can prompt to install missing Python packages and create a local `.venv` when needed.
+
+### Fallback: manual pip installs
+
+Use these only if you do not want to use `uv` or the launcher.
+
+Desktop and shared dependencies:
+```
+pip install -r requirements.txt
+```
+
+Editable install from `pyproject.toml`:
+```
+pip install -e .
+```
+
+Web backend only:
+```
+pip install -r gui/web/backend/requirements.txt
+```
+
+### Web frontend
+
+```
+cd gui/web/frontend
+npm install
+```
 
 ## Running
+
+Preferred launchers:
 ```
-python main.py
+./run.sh --ctk
+./run.sh --web
 ```
 
 Windows:
 ```
-run.bat
+run.bat --ctk
+run.bat --web
 ```
 
-Linux/macOS:
+### Desktop app
+
 ```
-chmod +x run.sh
-./run.sh
+python main.py
 ```
+
+If you prefer the launcher, use `./run.sh --ctk` or `run.bat --ctk`.
+
+### Web app
+
+Start the backend:
+```
+python -m uvicorn gui.web.backend.main:app --host 127.0.0.1 --port 7878 --reload
+```
+
+Start the frontend dev server in another terminal:
+```
+cd gui/web/frontend
+npm run dev
+```
+
+Optional Electron desktop wrapper:
+```
+cd gui/web/frontend
+npm run desktop
+```
+
+If you prefer the launcher, use `./run.sh --web` or `run.bat --web`.
+
+The backend can also serve the compiled frontend bundle when `gui/web/frontend/dist/` exists.
 
 ## Dataset structure
 The app supports flat datasets or split datasets.
@@ -123,8 +200,11 @@ Examples:
   - output/mask/instance_rgb_mask/*.png
 
 ## Project layout
-- main.py: entry point for the CustomTkinter app
-- gui/ctk/: UI windows and dialogs
-- core/: dataset loading, annotation state, exporters, geometry, mask utilities
+- main.py: entry point for the CustomTkinter desktop app
+- gui/ctk/: desktop UI windows, dialogs, and annotation tooling
+- gui/web/backend/: FastAPI API-entry point, routers, schemas, and session helpers
+- gui/web/frontend/: React/Vite frontend, Electron wrapper, pages, components, and E2E tests
+- core/: shared dataset loading, annotation state, exporters, geometry, and mask utilities
 - models/: AI model runners (YOLO, SAM, Torchvision, RF-DETR, Detectron2)
 - assets/: sample images and masks
+- golden/: web-vs-desktop parity checks and golden dataset comparisons

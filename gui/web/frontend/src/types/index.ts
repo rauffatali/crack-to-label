@@ -1,0 +1,490 @@
+// ─── Backend entity types ────────────────────────────────────────────────────
+
+export interface ImageInfo {
+  id: number;
+  filename: string;
+  rel_path: string;
+}
+
+export interface ImageDetail extends ImageInfo {
+  width: number;
+  height: number;
+  has_mask: boolean;
+  has_box_source?: boolean;
+  has_polygon_source?: boolean;
+}
+
+export interface DatasetStats {
+  total_images: number;
+  annotated_images: number;
+  formats: string[];
+  bbox_files: number;
+  polygon_files: number;
+  mask_files: number;
+  total_boxes: number;
+  total_polygons: number;
+  formats_breakdown: Record<string, Record<string, number>>;
+}
+
+export interface DatasetLoadResponse {
+  success: boolean;
+  message: string;
+  images: ImageInfo[];
+  labels: string[];
+  stats: DatasetStats | null;
+}
+
+export interface DatasetValidateResponse {
+  valid: boolean;
+  message: string;
+  stats: DatasetStats | null;
+}
+
+export interface JobResponse {
+  job_id: string;
+}
+
+export interface DatasetValidateJobStatus {
+  progress: number;
+  message: string;
+  done: boolean;
+  error?: string | null;
+  stats?: DatasetStats | null;
+}
+
+export interface DatasetInfoResponse {
+  success: boolean;
+  message: string;
+  images: ImageInfo[];
+  labels: string[];
+  stats: DatasetStats | null;
+}
+
+export interface DatasetRescanResponse {
+  success: boolean;
+  message: string;
+  images: ImageInfo[];
+  labels: string[];
+  stats: DatasetStats | null;
+}
+
+export interface ClassCountItem {
+  label: string;
+  count: number;
+}
+
+export interface ClassCountsResponse {
+  counts: ClassCountItem[];
+  total: number;
+}
+
+export interface AnalyticsClassItem {
+  label: string;
+  total: number;
+  splits: {
+    train: number;
+    val: number;
+    test: number;
+    other: number;
+  };
+}
+
+export interface AnalyticsPoint {
+  image_id: number;
+  width: number;
+  height: number;
+  split: string;
+  objects: number;
+  class_counts: Record<string, number>;
+}
+
+export interface AnalyticsRatioBin {
+  name: string;
+  count: number;
+  ratio: number;
+}
+
+export interface AnalyticsHistogramBin {
+  label: string;
+  count: number;
+  ratio: number;
+}
+
+export interface AnalyticsHeatmapBox {
+  image_id: number;
+  split: string;
+  label: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface DatasetAnalyticsResponse {
+  generated_at: string;
+  summary: {
+    total_images: number;
+    total_annotations: number;
+    avg_annotations_per_image: number;
+    avg_image_mp: number;
+    min_image_mp: number;
+    max_image_mp: number;
+    median_image_mp: number;
+    median_width: number;
+    median_height: number;
+    median_ratio_label: string;
+    annotated_images: number;
+    missing_annotations: number;
+    null_examples: number;
+    null_label_annotations: number;
+    total_classes: number;
+  };
+  classes: {
+    has_splits: boolean;
+    items: AnalyticsClassItem[];
+  };
+  dimensions: {
+    points: AnalyticsPoint[];
+    total_points: number;
+    size_bins: AnalyticsRatioBin[];
+    aspect_bins: AnalyticsRatioBin[];
+  };
+  heatmap: {
+    grid_size: number;
+    cells: number[][];
+    boxes?: AnalyticsHeatmapBox[];
+    total_boxes?: number;
+    stats: {
+      min: number;
+      q1: number;
+      median: number;
+      q3: number;
+      max: number;
+    };
+  };
+  histogram: {
+    bins: AnalyticsHistogramBin[];
+  };
+  quality_checks: {
+    missing_annotation_images: number;
+    null_examples: number;
+    null_label_annotations: number;
+    unknown_label_annotations: number;
+    tiny_boxes: number;
+    invalid_size_images: number;
+  };
+  export_readiness: {
+    has_annotations: boolean;
+    has_boxes: boolean;
+    has_polygons: boolean;
+    detected_formats: string[];
+    recommended_formats: string[];
+    warnings: string[];
+  };
+}
+
+// ─── Annotation types ────────────────────────────────────────────────────────
+
+/** Raw annotation data as sent/received from the backend. */
+export interface AnnotationData {
+  boxes: [number, number, number, number][];   // [x1, y1, x2, y2] in image coords
+  box_labels: string[];
+  polygons: [number, number][][];              // [[x, y], …] in image coords
+  polygon_labels: string[];
+}
+
+// ─── AI types ────────────────────────────────────────────────────────────────
+
+export interface AICategory {
+  name: string;
+  available: boolean;
+}
+
+export interface AIModelInfo {
+  name: string;
+  description: string;
+  sizes: string[];
+  default_size: string;
+  size_labels: Record<string, string>;
+}
+
+export interface AIConfig {
+  category: string;
+  model: string;
+  size: string;
+  weights: string;
+  custom_path?: string;
+}
+
+export interface AIStatus {
+  loaded: boolean;
+  loading: boolean;
+  model: string | null;
+  progress: number;
+  message: string;
+  /** SAM-style models: point/box prompts supported */
+  supports_prompt?: boolean;
+}
+
+export interface SAMPromptData {
+  boxes?: [number, number, number, number][];
+  box_labels?: (string | null)[];
+  /** Optional per-box SAM prompt signs: 1=positive, 0=negative (SAM3). */
+  box_prompt_labels?: (1 | 0)[];
+  positive_points?: [number, number][];
+  negative_points?: [number, number][];
+  text_prompt?: string;
+  /** Polygon vertices (image pixel coords) to be rasterized server-side */
+  mask_polygon?: [number, number][];
+  /** Multiple polygon mask prompts for batch refinement */
+  mask_polygons?: [number, number][][];
+}
+
+export interface PredictResponse {
+  boxes: [number, number, number, number][];
+  labels: string[];
+  scores: number[];
+  polygons: [number, number][][];
+}
+
+// ─── Settings types ──────────────────────────────────────────────────────────
+
+export interface MaskSettings {
+  polygon_detail: number;
+  polygon_min_area: number;
+  use_connected_components: boolean;
+  connectivity: number;
+  min_area_px: number;
+  gap_closing: number;
+}
+
+export interface AISettings {
+  min_area: number;
+  confidence: number;
+  iou_threshold: number;
+  /** Model-specific params (from `hypes.yaml`), keyed by param key. */
+  model_params: Record<string, unknown>;
+}
+
+export interface Settings {
+  mask: MaskSettings;
+  ai: AISettings;
+}
+
+// ─── Settings schema (dynamic form rendering) ────────────────────────────────
+
+export type SettingFieldType = 'float' | 'int' | 'bool' | 'enum' | 'str';
+
+export interface SettingFieldSchema {
+  key: string;
+  label: string;
+  type: SettingFieldType;
+  default: unknown;
+  min?: number | null;
+  max?: number | null;
+  options?: unknown[] | null;
+  description?: string | null;
+}
+
+export interface SettingsGroupSchema {
+  group: string;
+  fields: SettingFieldSchema[];
+}
+
+export interface SettingsSchemaResponse {
+  groups: SettingsGroupSchema[];
+}
+
+// ─── Export types ────────────────────────────────────────────────────────────
+
+export interface ExportSyncResponse {
+  job_id: string;
+}
+
+export interface ExportStatus {
+  progress: number;
+  message: string;
+  done: boolean;
+  error?: string;
+}
+
+// ─── Health ──────────────────────────────────────────────────────────────────
+
+export interface HealthResponse {
+  status: 'ok' | string;
+  version: string;
+}
+
+// ─── Collector ───────────────────────────────────────────────────────────────
+
+export interface CollectorApiKeyStatus {
+  present: boolean;
+}
+
+export interface CollectorGeocodeResponse {
+  start_lat: number;
+  start_lon: number;
+  end_lat: number;
+  end_lon: number;
+}
+
+export interface CollectorFocusResponse {
+  lat: number;
+  lon: number;
+}
+
+export interface CollectorStartRequest {
+  dataset_path?: string;
+  start_lat: number;
+  start_lon: number;
+  end_lat: number;
+  end_lon: number;
+  interval?: number;
+  pitch_min?: number;
+  pitch_max?: number;
+  fov_min?: number;
+  fov_max?: number;
+  heading_min?: number;
+  heading_max?: number;
+  image_width?: number;
+  image_height?: number;
+  scale?: 1 | 2;
+}
+
+export interface CollectorTestRequest {
+  lat: number;
+  lon: number;
+  pitch_min?: number;
+  pitch_max?: number;
+  fov_min?: number;
+  fov_max?: number;
+  heading_min?: number;
+  heading_max?: number;
+  image_width?: number;
+  image_height?: number;
+  scale?: 1 | 2;
+}
+
+export interface CollectorJobStatus {
+  progress: number;
+  message: string;
+  done: boolean;
+  error?: string | null;
+  images_added: number;
+  stopped?: boolean;
+  collected_rel_paths?: string[];
+}
+
+// ─── UI / Client-side types ───────────────────────────────────────────────────
+
+export type Tool = 'select' | 'box' | 'polygon' | 'points';
+export type DrawingState = 'idle' | 'drawing' | 'editing';
+
+export interface PolygonMergeCandidate {
+  sourceId: string;
+  sourceVertexIndex: number;
+  targetId: string;
+  targetVertexIndex: number;
+}
+
+/** A box annotation with client-side metadata. */
+export interface BoxAnnotation {
+  /** Client-side UUID – stripped before sending to backend. */
+  id: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  label: string;
+  score?: number;
+  selected: boolean;
+}
+
+/** A polygon annotation with client-side metadata. */
+export interface PolygonAnnotation {
+  /** Client-side UUID – stripped before sending to backend. */
+  id: string;
+  points: [number, number][];
+  label: string;
+  score?: number;
+  selected: boolean;
+}
+
+/** Combined client-side representation of all annotations for one image. */
+export interface ClientAnnotations {
+  boxes: BoxAnnotation[];
+  polygons: PolygonAnnotation[];
+}
+
+/** A single undo/redo snapshot. */
+export interface HistorySnapshot {
+  boxes: BoxAnnotation[];
+  polygons: PolygonAnnotation[];
+}
+
+/** Toast notification. */
+export type ToastSeverity = 'info' | 'success' | 'warning' | 'error';
+
+export interface Toast {
+  id: string;
+  message: string;
+  severity: ToastSeverity;
+  /** Auto-dismiss after this many ms. Default 3500. */
+  duration?: number;
+}
+
+/** 2-D point in image coordinates. */
+export interface Point {
+  x: number;
+  y: number;
+}
+
+/** Axis-aligned bounding box in image coordinates. */
+export interface Rect {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+/** State of an in-progress box draw. */
+export interface DrawingBox {
+  startX: number;
+  startY: number;
+  endX: number;
+  endY: number;
+}
+
+/** State of an in-progress polygon draw. */
+export interface DrawingPolygon {
+  points: [number, number][];
+  /** Current cursor position (not yet committed). */
+  cursorX: number;
+  cursorY: number;
+}
+
+/** Canvas viewport state. */
+export interface Viewport {
+  zoom: number;
+  panX: number;
+  panY: number;
+}
+
+/** Export format identifiers. */
+export type ExportFormat =
+  | 'yolo_bbox'
+  | 'yolo_seg'
+  | 'coco'
+  | 'voc'
+  | 'voc_bbox'
+  | 'voc_seg'
+  | 'mask_binary'
+  | 'mask_multi'
+  | 'mask_instance'
+  | 'mask_rgb';
+
+/** Label colour helper – a consistent hue derived from label index. */
+export interface LabelColor {
+  hue: number;
+  hex: string;
+}

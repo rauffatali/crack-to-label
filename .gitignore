@@ -51,6 +51,8 @@ gui/tk/
 **/output/
 **/output_yolo/
 **/output_coco/
+.crack_to_label_index.json
+.crack_to_label_uploads/
 
 # Development test files
 tests/
@@ -62,3 +64,14 @@ Thumbs.db
 
 # cursor files
 .cursor/
+
+# Playwright (web E2E)
+gui/web/playwright-report/
+gui/web/test-results/
+gui/web/blob-report/
+
+# Web frontend dependencies and build outputs
+gui/web/frontend/node_modules/
+gui/web/frontend/dist/
+gui/web/frontend/.vite/
+gui/web/frontend/electron/dist/

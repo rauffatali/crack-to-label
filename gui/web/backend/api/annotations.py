@@ -1,0 +1,1207 @@
+"""
+Annotation CRUD endpoints.
+
+GET  /api/images/{image_id}/annotations  – load output-resume annotations → AppState
+PUT  /api/images/{image_id}/annotations  – save to AppState + write selected exports
+POST /api/images/{image_id}/annotations/load-boxes        – manually load boxes
+POST /api/images/{image_id}/annotations/load-polygons     – manually load polygons
+POST /api/images/{image_id}/annotations/generate-from-mask – generate boxes from mask
+DELETE /api/images/{image_id}/annotations – clear annotations for an image
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+from fastapi import APIRouter, HTTPException
+
+from ..schemas import AnnotationData, SaveAnnotationRequest, SuccessResponse
+from ..session import get_session
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(tags=["annotations"])
+
+# ---------------------------------------------------------------------------
+# Core imports (wrapped so missing optional deps don't crash the server)
+# ---------------------------------------------------------------------------
+
+try:
+    from core.io.data_loader import (
+        find_annotation_files,
+        find_output_annotation_files,
+        load_coco_annotations,
+        load_and_binarize_mask,
+        load_image_payload,
+        load_voc_annotations,
+        load_yolo_annotations,
+    )
+
+    _LOADER_OK = True
+except ImportError as _e:
+    logger.error("core.io.data_loader import failed: %s", _e)
+    _LOADER_OK = False
+
+try:
+    from core.state.app import ImageAnnotation
+
+    _STATE_OK = True
+except ImportError as _e:
+    logger.error("core.state.app import failed: %s", _e)
+    _STATE_OK = False
+
+try:
+    from core.io.export import sync_dataset_exports
+
+    _EXPORT_OK = True
+except ImportError as _e:
+    logger.error("core.io.export import failed: %s", _e)
+    _EXPORT_OK = False
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _require_session():
+    session = get_session()
+    if not session.is_loaded():
+        raise HTTPException(status_code=400, detail="No dataset loaded.")
+    return session
+
+
+def _get_rel_path(session, image_id: int) -> str:
+    if image_id < 0 or image_id >= len(session.images):
+        raise HTTPException(
+            status_code=404, detail=f"Image id {image_id} is out of range."
+        )
+    return session.images[image_id]
+
+
+def _abs_path(session, rel_path: str) -> str:
+    """Absolute path string for an image given its relative path."""
+    return str(session.dataset_path / rel_path)
+
+
+def _output_base_dir(dataset_path: str, rel_path: str) -> Path:
+    """Resolve split-aware base output directory (e.g. dataset/train/output)."""
+    parts = rel_path.replace("\\", "/").split("/")
+    parent_dir = ""
+    if len(parts) > 1 and parts[-2] == "images":
+        parent_dir = os.path.dirname(os.path.dirname(rel_path))
+    return Path(dataset_path) / parent_dir if parent_dir else Path(dataset_path)
+
+
+def _unlink_if_exists(path: Path) -> bool:
+    try:
+        if path.exists() and path.is_file():
+            path.unlink()
+            return True
+    except Exception as exc:
+        logger.warning("Could not delete '%s': %s", path, exc)
+    return False
+
+
+def _remove_output_annotations_for_image(dataset_path: str, rel_path: str) -> int:
+    """
+    Remove app-output annotation artifacts for a single image.
+
+    This makes "save empty" persistent across app restarts.
+    """
+    base_dir = _output_base_dir(dataset_path, rel_path)
+    base_name = Path(rel_path).stem
+    rel_norm = rel_path.replace("\\", "/")
+    filename = os.path.basename(rel_norm)
+    stem = os.path.splitext(filename)[0]
+    lookup_keys = {rel_norm, filename, stem}
+
+    removed = 0
+
+    # Direct per-image files
+    direct_files = [
+        base_dir / "output" / "bbox" / "yolo" / f"{base_name}.txt",
+        base_dir / "output" / "mask" / "yolo" / f"{base_name}.txt",
+        base_dir / "output" / "bbox" / "voc" / f"{base_name}.xml",
+    ]
+    for path in direct_files:
+        if _unlink_if_exists(path):
+            removed += 1
+
+    # Per-image masks
+    mask_dirs = [
+        base_dir / "output" / "mask" / "binary_mask",
+        base_dir / "output" / "mask" / "multiclass_mask",
+        base_dir / "output" / "mask" / "instance_mask",
+        base_dir / "output" / "mask" / "instance_rgb_mask",
+        base_dir / "output" / "mask" / "voc" / "SegmentationClass",
+        base_dir / "output" / "mask" / "voc" / "SegmentationObject",
+    ]
+    for mask_dir in mask_dirs:
+        if not mask_dir.exists():
+            continue
+        for candidate in mask_dir.glob(f"{base_name}.*"):
+            if _unlink_if_exists(candidate):
+                removed += 1
+
+    # COCO output files keep many images; remove only this image's records.
+    coco_dirs = [
+        base_dir / "output" / "bbox" / "coco",
+        base_dir / "output" / "instance" / "coco",
+    ]
+    coco_names = ["_annotations.coco.json", "annotations.json", "instances.json", "coco.json"]
+    for coco_dir in coco_dirs:
+        for coco_name in coco_names:
+            coco_path = coco_dir / coco_name
+            if not coco_path.exists():
+                continue
+
+            try:
+                with coco_path.open("r", encoding="utf-8") as f:
+                    data = json.load(f)
+
+                images = list(data.get("images", []))
+                annotations = list(data.get("annotations", []))
+
+                drop_ids = set()
+                kept_images = []
+                for image in images:
+                    file_name = str(image.get("file_name", "")).replace("\\", "/").strip()
+                    base = os.path.basename(file_name)
+                    name_no_ext = os.path.splitext(base)[0]
+                    if file_name in lookup_keys or base in lookup_keys or name_no_ext in lookup_keys:
+                        image_id = image.get("id")
+                        if image_id is not None:
+                            drop_ids.add(image_id)
+                    else:
+                        kept_images.append(image)
+
+                if not drop_ids and len(kept_images) == len(images):
+                    continue
+
+                kept_annotations = [ann for ann in annotations if ann.get("image_id") not in drop_ids]
+                data["images"] = kept_images
+                data["annotations"] = kept_annotations
+
+                with coco_path.open("w", encoding="utf-8") as f:
+                    json.dump(data, f, ensure_ascii=False, indent=2)
+                removed += 1
+            except Exception as exc:
+                logger.warning("Could not prune COCO output '%s': %s", coco_path, exc)
+
+    return removed
+
+
+def _image_size(dataset_path: str, rel_path: str) -> Tuple[int, int]:
+    """
+    Return (width, height) for the given image.
+    Falls back to (0, 0) if the image cannot be opened.
+    """
+    try:
+        payload = load_image_payload(dataset_path, rel_path)
+        img = payload.get("image")
+        if img is not None:
+            return img.size  # (width, height)
+    except Exception as exc:
+        logger.warning("Could not determine image size for '%s': %s", rel_path, exc)
+    return (0, 0)
+
+
+def _polygons_tuples_to_lists(
+    polygons: List[List[Tuple[int, int]]],
+) -> List[List[List[int]]]:
+    """
+    Convert load_yolo_annotations / load_coco_annotations polygon output
+    (list of lists of (x, y) tuples) to the serialised format used by
+    ImageAnnotation and the API (list of lists of [x, y] int lists).
+    """
+    result: List[List[List[int]]] = []
+    for poly in polygons:
+        serialised = []
+        for pt in poly:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                serialised.append([int(pt[0]), int(pt[1])])
+        if len(serialised) >= 3:
+            result.append(serialised)
+    return result
+
+
+def _build_annotation_entry(
+    boxes: List,
+    box_labels: List[str],
+    polygons_raw: List,
+    polygon_labels: List[str],
+) -> "ImageAnnotation":
+    """
+    Construct an ImageAnnotation from raw loader output.
+
+    Polygons from loaders come as ``List[Tuple[int,int]]`` per polygon –
+    serialise them to ``List[List[int]]`` for storage.
+    """
+    # Convert box elements to plain float lists
+    boxes_clean = [[float(v) for v in b] for b in (boxes or [])]
+
+    # Serialise polygons
+    polygons_serialised = _polygons_tuples_to_lists(polygons_raw or [])
+
+    # Ensure label lists match annotation lists in length
+    n_boxes = len(boxes_clean)
+    n_polys = len(polygons_serialised)
+
+    bl = list(box_labels or [])
+    while len(bl) < n_boxes:
+        bl.append("")
+    bl = bl[:n_boxes]
+
+    pl = list(polygon_labels or [])
+    while len(pl) < n_polys:
+        pl.append("")
+    pl = pl[:n_polys]
+
+    ann = ImageAnnotation(
+        boxes=boxes_clean,
+        labels=bl,
+        polygons=polygons_serialised,
+        polygon_labels=pl,
+    )
+    return ann
+
+
+def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
+    """Build an ImageAnnotation from API payload shape."""
+    boxes_clean = [[float(v) for v in b] for b in (body.boxes or [])]
+    box_labels = list(body.box_labels or [])
+
+    polygons_clean = []
+    for poly in body.polygons or []:
+        pts = [[int(pt[0]), int(pt[1])] for pt in poly if len(pt) >= 2]
+        if len(pts) >= 3:
+            polygons_clean.append(pts)
+    polygon_labels = list(body.polygon_labels or [])
+
+    while len(box_labels) < len(boxes_clean):
+        box_labels.append("")
+    box_labels = box_labels[: len(boxes_clean)]
+
+    while len(polygon_labels) < len(polygons_clean):
+        polygon_labels.append("")
+    polygon_labels = polygon_labels[: len(polygons_clean)]
+
+    return ImageAnnotation(
+        boxes=boxes_clean,
+        labels=box_labels,
+        polygons=polygons_clean,
+        polygon_labels=polygon_labels,
+    )
+
+
+def _load_boxes_from_annotation_files(
+    ann_files: dict,
+    rel_path: str,
+    class_labels: List[str],
+    image_width: int,
+    image_height: int,
+) -> Tuple[List, List[str]]:
+    """Load boxes with CTk-equivalent priority: YOLO_BBOX > VOC > COCO."""
+    boxes: List = []
+    box_labels: List[str] = []
+
+    if "YOLO_BBOX" in ann_files and image_width > 0 and image_height > 0:
+        try:
+            yolo_path = ann_files["YOLO_BBOX"][0]
+            b, bl, _, _ = load_yolo_annotations(
+                yolo_path,
+                image_width,
+                image_height,
+                class_labels,
+                labels_from_dataset=bool(class_labels),
+            )
+            boxes, box_labels = b, bl
+        except Exception as exc:
+            logger.warning("load_yolo_annotations (bbox) failed for '%s': %s", yolo_path, exc)
+
+    if not boxes and "VOC" in ann_files:
+        try:
+            voc_path = ann_files["VOC"][0]
+            b, bl, _, _ = load_voc_annotations(voc_path)
+            boxes, box_labels = b, bl
+        except Exception as exc:
+            logger.warning("load_voc_annotations (bbox) failed for '%s': %s", voc_path, exc)
+
+    if not boxes and "COCO" in ann_files:
+        try:
+            coco_path = ann_files["COCO"][0]
+            b, bl, _, _ = load_coco_annotations(coco_path, rel_path)
+            boxes, box_labels = b, bl
+        except Exception as exc:
+            logger.warning("load_coco_annotations (bbox) failed for '%s': %s", coco_path, exc)
+
+    return boxes, box_labels
+
+
+def _load_polygons_from_annotation_files(
+    ann_files: dict,
+    rel_path: str,
+    class_labels: List[str],
+    image_width: int,
+    image_height: int,
+    *,
+    mask_only: bool = False,
+    min_area: int = 0,
+    simplify_factor: float = 0.0007,
+) -> Tuple[List, List[str]]:
+    """Load polygons with CTk-equivalent priority and optional mask-only mode."""
+    polygons_raw: List = []
+    polygon_labels: List[str] = []
+
+    if not mask_only and "YOLO_SEG" in ann_files and image_width > 0 and image_height > 0:
+        try:
+            yolo_path = ann_files["YOLO_SEG"][0]
+            _, _, p, pl = load_yolo_annotations(
+                yolo_path,
+                image_width,
+                image_height,
+                class_labels,
+                labels_from_dataset=bool(class_labels),
+            )
+            polygons_raw, polygon_labels = p, pl
+        except Exception as exc:
+            logger.warning("load_yolo_annotations (seg) failed for '%s': %s", yolo_path, exc)
+
+    if not mask_only and not polygons_raw and "VOC_SEG" in ann_files:
+        try:
+            xml_path = ann_files.get("VOC", (None, None))[0]
+            mask_path = ann_files["VOC_SEG"][0]
+            _, _, p, pl = load_voc_annotations(xml_path, mask_path)
+            polygons_raw, polygon_labels = p, pl
+        except Exception as exc:
+            logger.warning("load_voc_annotations (seg) failed: %s", exc)
+
+    if not mask_only and not polygons_raw and "COCO_SEG" in ann_files:
+        try:
+            coco_path = ann_files["COCO_SEG"][0]
+            _, _, p, pl = load_coco_annotations(coco_path, rel_path)
+            polygons_raw, polygon_labels = p, pl
+        except Exception as exc:
+            logger.warning("load_coco_annotations (seg) failed for '%s': %s", coco_path, exc)
+
+    if not polygons_raw and "IMAGE_MASK" in ann_files and image_width > 0 and image_height > 0:
+        try:
+            import numpy as np
+            from PIL import Image
+
+            from core.services.mask import polygons_from_mask
+            from core.services.polygon import normalize_polygons
+
+            mask_path = ann_files["IMAGE_MASK"][0]
+            mask_img = load_and_binarize_mask(mask_path, orientation=1, target_size=(image_width, image_height))
+            if mask_img:
+                if isinstance(mask_img, Image.Image) and mask_img.size != (image_width, image_height):
+                    mask_img = mask_img.resize((image_width, image_height), Image.Resampling.NEAREST)
+                mask_array = np.array(mask_img)
+                polys = polygons_from_mask(
+                    mask_array=mask_array,
+                    min_area=max(0, int(min_area)),
+                    simplify_factor=max(0.0, float(simplify_factor)),
+                )
+                if polys:
+                    polygons_raw = normalize_polygons(polys)
+                    polygon_labels = ["" for _ in polygons_raw]
+        except Exception as exc:
+            logger.warning("mask→polygons failed: %s", exc)
+
+    return polygons_raw, polygon_labels
+
+
+def _load_from_disk(
+    dataset_path: str,
+    rel_path: str,
+    class_labels: List[str],
+    image_width: int,
+    image_height: int,
+    ann_finder: Callable[[str, str], dict] = find_annotation_files,
+) -> "ImageAnnotation":
+    """
+    Discover and load annotations for a single image using the same priority
+    intent as the CTk UI (`SegmentationAnnotator._hydrate_current_annotations_from_disk`):
+
+    - Boxes: YOLO_BBOX > VOC > COCO
+    - Polygons: YOLO_SEG > VOC_SEG > COCO_SEG > IMAGE_MASK
+
+    Returns an ImageAnnotation (may be empty if no files are found).
+    """
+    ann_files: dict = {}
+    try:
+        ann_files = ann_finder(rel_path, dataset_path)
+    except Exception as exc:
+        logger.warning("annotation finder raised for '%s': %s", rel_path, exc)
+
+    boxes, box_labels = _load_boxes_from_annotation_files(
+        ann_files,
+        rel_path,
+        class_labels,
+        image_width,
+        image_height,
+    )
+    polygons_raw, polygon_labels = _load_polygons_from_annotation_files(
+        ann_files,
+        rel_path,
+        class_labels,
+        image_width,
+        image_height,
+    )
+
+    return _build_annotation_entry(boxes, box_labels, polygons_raw, polygon_labels)
+
+
+def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
+    """Serialise an ImageAnnotation into the API response model."""
+    boxes = [[float(v) for v in b] for b in (ann.boxes or [])]
+    box_labels = list(ann.labels or [])
+
+    # Polygons stored in state are already [[x, y], ...] per polygon
+    polygons = []
+    for poly in ann.polygons or []:
+        pts = []
+        for pt in poly:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                pts.append([int(pt[0]), int(pt[1])])
+        if pts:
+            polygons.append(pts)
+
+    polygon_labels = list(ann.polygon_labels or [])
+
+    # Trim label lists to match
+    box_labels = box_labels[: len(boxes)]
+    while len(box_labels) < len(boxes):
+        box_labels.append("")
+
+    polygon_labels = polygon_labels[: len(polygons)]
+    while len(polygon_labels) < len(polygons):
+        polygon_labels.append("")
+
+    return AnnotationData(
+        boxes=boxes,
+        box_labels=box_labels,
+        polygons=polygons,
+        polygon_labels=polygon_labels,
+    )
+
+
+def _parse_save_formats(formats: Optional[List[str]]) -> dict:
+    """Map save-time format strings to sync_dataset_exports boolean flags."""
+    flags = {
+        "export_yolo_bbox": False,
+        "export_yolo_seg": False,
+        "export_coco": False,
+        "export_voc_bbox": False,
+        "export_voc_seg": False,
+        "export_mask_binary": False,
+        "export_mask_multiclass": False,
+        "export_mask_instance": False,
+        "export_mask_instance_rgb": False,
+    }
+
+    requested = list(formats or ["yolo_bbox"])
+    for fmt in requested:
+        key = str(fmt).strip().lower()
+        if key == "yolo_bbox":
+            flags["export_yolo_bbox"] = True
+        elif key == "yolo_seg":
+            flags["export_yolo_seg"] = True
+        elif key == "yolo":
+            flags["export_yolo_bbox"] = True
+            flags["export_yolo_seg"] = True
+        elif key == "coco":
+            flags["export_coco"] = True
+        elif key == "voc_bbox":
+            flags["export_voc_bbox"] = True
+        elif key == "voc_seg":
+            flags["export_voc_seg"] = True
+        elif key == "voc":
+            # Backward-compatible alias: enable both VOC outputs.
+            flags["export_voc_bbox"] = True
+            flags["export_voc_seg"] = True
+        elif key == "mask_binary":
+            flags["export_mask_binary"] = True
+        elif key == "mask_multiclass":
+            flags["export_mask_multiclass"] = True
+        elif key == "mask_instance":
+            flags["export_mask_instance"] = True
+        elif key in ("mask_rgb", "mask_instance_rgb"):
+            flags["export_mask_instance_rgb"] = True
+
+    if not any(flags.values()):
+        # Keep backward compatibility: legacy save path exported YOLO by default.
+        flags["export_yolo_bbox"] = True
+
+    return flags
+
+
+def _accumulate_class_counts(ann: "ImageAnnotation", counts: Dict[str, int]) -> None:
+    """Increment per-label totals from one annotation entry (boxes + polygons)."""
+    labels = list(ann.labels or []) + list(ann.polygon_labels or [])
+    for raw in labels:
+        label = str(raw or "").strip()
+        if not label:
+            continue
+        counts[label] = counts.get(label, 0) + 1
+
+
+def _accumulate_label_values(labels: List[str], counts: Dict[str, int]) -> None:
+    """Increment per-label totals from a plain string-label list."""
+    for raw in labels:
+        label = str(raw or "").strip()
+        if not label:
+            continue
+        counts[label] = counts.get(label, 0) + 1
+
+
+def _map_yolo_label_token(token: str, class_labels: List[str]) -> str:
+    """Map YOLO class token to a human label using current session labels when possible."""
+    text = str(token or "").strip()
+    if not text:
+        return ""
+    try:
+        class_id = int(float(text))
+        if 0 <= class_id < len(class_labels):
+            mapped = str(class_labels[class_id] or "").strip()
+            if mapped:
+                return mapped
+    except Exception:
+        pass
+    return text
+
+
+def _extract_yolo_labels(
+    txt_path: str,
+    class_labels: List[str],
+    *,
+    for_polygons: bool,
+) -> List[str]:
+    labels: List[str] = []
+    try:
+        with open(txt_path, "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.strip().split()
+                if not parts:
+                    continue
+                is_box = len(parts) == 5
+                is_poly = len(parts) > 5
+                if for_polygons and not is_poly:
+                    continue
+                if not for_polygons and not is_box:
+                    continue
+                mapped = _map_yolo_label_token(parts[0], class_labels)
+                if mapped:
+                    labels.append(mapped)
+    except Exception as exc:
+        logger.debug("yolo label extraction failed for '%s': %s", txt_path, exc)
+    return labels
+
+
+def _extract_voc_labels(xml_path: str, *, for_polygons: bool) -> List[str]:
+    labels: List[str] = []
+    try:
+        root = ET.parse(xml_path).getroot()
+        for obj in root.findall("object"):
+            has_box = obj.find("bndbox") is not None
+            has_poly = obj.find("polygon") is not None
+            if for_polygons and not has_poly:
+                continue
+            if not for_polygons and not has_box:
+                continue
+            name = str(obj.findtext("name", "") or "").strip()
+            if name:
+                labels.append(name)
+    except Exception as exc:
+        logger.debug("voc label extraction failed for '%s': %s", xml_path, exc)
+    return labels
+
+
+def _build_coco_cache(coco_path: str, coco_cache: Dict[str, dict]) -> Optional[dict]:
+    cached = coco_cache.get(coco_path)
+    if cached is not None:
+        return cached
+
+    try:
+        with open(coco_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        categories = {
+            int(cat.get("id")): str(cat.get("name") or "").strip()
+            for cat in (data.get("categories") or [])
+            if cat.get("id") is not None
+        }
+
+        image_keys: Dict[str, set] = {}
+        for img in data.get("images") or []:
+            image_id = img.get("id")
+            if image_id is None:
+                continue
+            file_name = str(img.get("file_name") or "").replace("\\", "/").strip()
+            if not file_name:
+                continue
+            base = os.path.basename(file_name)
+            stem = os.path.splitext(base)[0]
+            for key in (file_name, base, stem):
+                image_keys.setdefault(key, set()).add(int(image_id))
+
+        labels_by_image: Dict[int, Dict[str, List[str]]] = {}
+        for ann in data.get("annotations") or []:
+            image_id = ann.get("image_id")
+            if image_id is None:
+                continue
+
+            raw_name = categories.get(int(ann.get("category_id", -1)))
+            label = str(raw_name or ann.get("category_id") or "").strip()
+            if not label:
+                continue
+
+            bucket = labels_by_image.setdefault(int(image_id), {"boxes": [], "polygons": []})
+            bbox = ann.get("bbox")
+            seg = ann.get("segmentation")
+            has_bbox = isinstance(bbox, list) and len(bbox) >= 4
+            has_seg = (isinstance(seg, list) and len(seg) > 0) or (isinstance(seg, dict) and bool(seg))
+
+            if has_bbox:
+                bucket["boxes"].append(label)
+            if has_seg:
+                bucket["polygons"].append(label)
+
+        cached = {"image_keys": image_keys, "labels_by_image": labels_by_image}
+        coco_cache[coco_path] = cached
+        return cached
+    except Exception as exc:
+        logger.debug("coco label extraction failed for '%s': %s", coco_path, exc)
+        coco_cache[coco_path] = None
+        return None
+
+
+def _extract_coco_labels(
+    coco_path: str,
+    rel_path: str,
+    *,
+    for_polygons: bool,
+    coco_cache: Dict[str, dict],
+) -> List[str]:
+    cache_entry = _build_coco_cache(coco_path, coco_cache)
+    if not cache_entry:
+        return []
+
+    rel_norm = rel_path.replace("\\", "/")
+    base = os.path.basename(rel_norm)
+    stem = os.path.splitext(base)[0]
+    image_keys = cache_entry["image_keys"]
+    labels_by_image = cache_entry["labels_by_image"]
+
+    image_ids = set(image_keys.get(rel_norm, set()))
+    if not image_ids:
+        image_ids |= set(image_keys.get(base, set()))
+        image_ids |= set(image_keys.get(stem, set()))
+
+    out: List[str] = []
+    field = "polygons" if for_polygons else "boxes"
+    for image_id in image_ids:
+        bucket = labels_by_image.get(int(image_id), {})
+        out.extend(bucket.get(field, []))
+    return out
+
+
+def _extract_labels_from_disk_for_image(
+    dataset_path: str,
+    rel_path: str,
+    class_labels: List[str],
+    coco_cache: Dict[str, dict],
+) -> Tuple[List[str], List[str]]:
+    """
+    Extract labels for one image using the same format-precedence idea as _load_from_disk,
+    but without opening image pixels.
+    """
+    boxes: List[str] = []
+    polygons: List[str] = []
+
+    ann_files = find_annotation_files(rel_path, dataset_path)
+
+    # Box precedence: YOLO_BBOX > VOC > COCO
+    if "YOLO_BBOX" in ann_files:
+        boxes = _extract_yolo_labels(ann_files["YOLO_BBOX"][0], class_labels, for_polygons=False)
+    elif "VOC" in ann_files:
+        boxes = _extract_voc_labels(ann_files["VOC"][0], for_polygons=False)
+    elif "COCO" in ann_files:
+        boxes = _extract_coco_labels(
+            ann_files["COCO"][0],
+            rel_path,
+            for_polygons=False,
+            coco_cache=coco_cache,
+        )
+
+    # Polygon precedence: YOLO_SEG > VOC_SEG > COCO_SEG > IMAGE_MASK
+    if "YOLO_SEG" in ann_files:
+        polygons = _extract_yolo_labels(ann_files["YOLO_SEG"][0], class_labels, for_polygons=True)
+    elif "VOC_SEG" in ann_files and "VOC" in ann_files:
+        polygons = _extract_voc_labels(ann_files["VOC"][0], for_polygons=True)
+    elif "COCO_SEG" in ann_files:
+        polygons = _extract_coco_labels(
+            ann_files["COCO_SEG"][0],
+            rel_path,
+            for_polygons=True,
+            coco_cache=coco_cache,
+        )
+
+    return boxes, polygons
+
+
+# ---------------------------------------------------------------------------
+# GET /api/annotations/class-counts
+# ---------------------------------------------------------------------------
+
+
+@router.get("/api/annotations/class-counts")
+def get_class_counts() -> dict:
+    """
+    Return per-class saved annotation counts across the loaded dataset.
+
+    Notes:
+    - Counts include both box labels and polygon labels.
+    - Data comes from annotation files on disk (persisted state), not unsaved edits.
+    - Labels configured in the current session are always included with zero values.
+    """
+    if not _LOADER_OK or not _STATE_OK:
+        raise HTTPException(
+            status_code=500, detail="Required core modules are not importable."
+        )
+
+    session = _require_session()
+    dataset_path = str(session.dataset_path)
+
+    cached_payload = session.get_class_counts_cache()
+    if cached_payload is not None:
+        return cached_payload
+
+    configured_labels: List[str] = []
+    configured_set = set()
+    for raw in session.labels or []:
+        label = str(raw or "").strip()
+        if not label or label in configured_set:
+            continue
+        configured_set.add(label)
+        configured_labels.append(label)
+
+    counts: Dict[str, int] = {label: 0 for label in configured_labels}
+    coco_cache: Dict[str, dict] = {}
+    for rel_path in session.images or []:
+        try:
+            # Keep parity with Analytics page: count only persisted annotations on disk.
+            box_labels, polygon_labels = _extract_labels_from_disk_for_image(
+                dataset_path=dataset_path,
+                rel_path=rel_path,
+                class_labels=session.labels or [],
+                coco_cache=coco_cache,
+            )
+            _accumulate_label_values(box_labels, counts)
+            _accumulate_label_values(polygon_labels, counts)
+        except Exception as exc:
+            logger.warning("class-count scan failed for '%s': %s", rel_path, exc)
+
+    extra_labels = sorted(label for label in counts.keys() if label not in configured_set)
+    ordered = configured_labels + extra_labels
+
+    items = [{"label": label, "count": int(counts.get(label, 0))} for label in ordered]
+
+    payload = {
+        "counts": items,
+        "total": int(sum(item["count"] for item in items)),
+    }
+    session.set_class_counts_cache(payload)
+    return payload
+
+
+# ---------------------------------------------------------------------------
+# GET /api/images/{image_id}/annotations
+# ---------------------------------------------------------------------------
+
+
+@router.get("/api/images/{image_id}/annotations", response_model=AnnotationData)
+def get_annotations(image_id: int) -> AnnotationData:
+    """
+    Load annotations for an image.
+
+    Resume behavior mirrors CTk: hydrate from app output folders first.
+
+    If in-memory annotations already exist (e.g. from a previous PUT) they are
+    returned directly without a disk round-trip, so unsaved edits survive
+    navigation.
+    """
+    if not _LOADER_OK or not _STATE_OK:
+        raise HTTPException(
+            status_code=500, detail="Required core modules are not importable."
+        )
+
+    session = _require_session()
+    rel_path = _get_rel_path(session, image_id)
+    dataset_path = str(session.dataset_path)
+    abs_path = _abs_path(session, rel_path)
+
+    app_state = session.app_state
+
+    # ---- Return in-memory entry whenever it exists ------------------------
+    # This preserves explicit "empty" saves (all annotations deleted) and
+    # avoids resurrecting stale output files during same-session navigation.
+    existing = app_state.annotations.get(abs_path)
+    if existing is not None:
+        return _annotation_to_response(existing)
+
+    # ---- Load image dimensions (needed for YOLO de-normalisation) --------
+    iw, ih = 0, 0
+    try:
+        iw, ih = _image_size(dataset_path, rel_path)
+    except Exception as exc:
+        logger.warning("Could not get image dimensions for '%s': %s", rel_path, exc)
+
+    # ---- Load from output-disk (resume priority) --------------------------
+    ann = _load_from_disk(
+        dataset_path=dataset_path,
+        rel_path=rel_path,
+        class_labels=session.labels or [],
+        image_width=iw,
+        image_height=ih,
+        ann_finder=find_output_annotation_files,
+    )
+
+    # ---- Merge into AppState cache ---------------------------------------
+    app_state.annotations[abs_path] = ann
+
+    return _annotation_to_response(ann)
+
+
+# ---------------------------------------------------------------------------
+# PUT /api/images/{image_id}/annotations
+# ---------------------------------------------------------------------------
+
+
+@router.put("/api/images/{image_id}/annotations", response_model=SuccessResponse)
+def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessResponse:
+    """
+    Save annotations for an image.
+
+    1. Updates the in-memory ``AppState.annotations`` entry.
+    2. Writes selected export formats to disk immediately for this image
+       (YOLO / COCO / VOC / mask formats), matching the current web format
+       selection.
+    """
+    if not _STATE_OK:
+        raise HTTPException(status_code=500, detail="core.state.app is not importable.")
+
+    session = _require_session()
+    rel_path = _get_rel_path(session, image_id)
+    dataset_path = str(session.dataset_path)
+    abs_path = _abs_path(session, rel_path)
+
+    # ---- Build ImageAnnotation from the request body --------------------
+    ann = _annotation_from_payload(body)
+
+    # ---- Update in-memory state ------------------------------------------
+    session.app_state.annotations[abs_path] = ann
+    session.invalidate_class_counts()
+
+    # ---- Persist empty saves by clearing stale output artifacts -----------
+    if not ann.boxes and not ann.polygons:
+        removed_count = _remove_output_annotations_for_image(dataset_path, rel_path)
+        logger.info(
+            "Cleared %d output annotation artifact(s) for '%s' during empty save.",
+            removed_count,
+            rel_path,
+        )
+
+    # ---- Write to disk (best-effort, selected export formats) -------------
+    disk_ok = True
+    if _EXPORT_OK and _LOADER_OK:
+        try:
+            mask_settings = session.get_mask_settings()
+            polygon_detail: float = float(mask_settings.get("polygon_detail", 3.0))
+            simplify_factor: float = max(0.0, polygon_detail / 1000.0)
+            ai_settings = session.get_ai_settings()
+            min_area: int = int(ai_settings.get("min_area", 0))
+
+            flags = _parse_save_formats(body.export_formats)
+            results = sync_dataset_exports(
+                dataset_path=dataset_path,
+                image_files=[rel_path],
+                class_labels=session.labels or [],
+                labels_from_dataset=bool(session.labels),
+                in_memory_annotations={abs_path: ann},
+                export_yolo=flags["export_yolo_bbox"] or flags["export_yolo_seg"],
+                export_yolo_bbox=flags["export_yolo_bbox"],
+                export_yolo_seg=flags["export_yolo_seg"],
+                export_coco=flags["export_coco"],
+                export_voc=flags["export_voc_bbox"] or flags["export_voc_seg"],
+                export_voc_bbox=flags["export_voc_bbox"],
+                export_voc_seg=flags["export_voc_seg"],
+                export_mask_binary=flags["export_mask_binary"],
+                export_mask_multiclass=flags["export_mask_multiclass"],
+                export_mask_instance=flags["export_mask_instance"],
+                export_mask_instance_rgb=flags["export_mask_instance_rgb"],
+                min_area=min_area,
+                simplify_factor=simplify_factor,
+            )
+
+            disk_ok = bool(results) and all(ok for _, ok, _ in results)
+            if not disk_ok:
+                logger.warning("One or more save-time exports failed for '%s': %s", rel_path, results)
+        except Exception as exc:
+            logger.exception("Disk write failed for '%s'", rel_path)
+            disk_ok = False
+    else:
+        logger.warning("Disk write skipped – export modules not importable.")
+        disk_ok = False
+
+    msg = "Annotations saved."
+    if not disk_ok:
+        msg = "Annotations saved in memory only (disk write failed or unavailable)."
+
+    return SuccessResponse(success=True, message=msg)
+
+
+# ---------------------------------------------------------------------------
+# POST /api/images/{image_id}/annotations/load-boxes
+# ---------------------------------------------------------------------------
+
+
+@router.post("/api/images/{image_id}/annotations/load-boxes", response_model=AnnotationData)
+def load_boxes_from_file(image_id: int) -> AnnotationData:
+    """Manually load boxes from dataset annotation files (CTk parity)."""
+    if not _LOADER_OK or not _STATE_OK:
+        raise HTTPException(status_code=500, detail="Required core modules are not importable.")
+
+    session = _require_session()
+    rel_path = _get_rel_path(session, image_id)
+    dataset_path = str(session.dataset_path)
+    abs_path = _abs_path(session, rel_path)
+
+    iw, ih = _image_size(dataset_path, rel_path)
+    ann_files = find_annotation_files(rel_path, dataset_path)
+    boxes, box_labels = _load_boxes_from_annotation_files(
+        ann_files,
+        rel_path,
+        session.labels or [],
+        iw,
+        ih,
+    )
+    if not boxes:
+        raise HTTPException(status_code=404, detail="No boxes found in annotation files.")
+
+    existing = session.app_state.annotations.get(abs_path) or ImageAnnotation()
+    payload = AnnotationData(
+        boxes=[[float(v) for v in b] for b in boxes],
+        box_labels=list(box_labels or []),
+        polygons=[
+            [[int(pt[0]), int(pt[1])] for pt in poly if len(pt) >= 2]
+            for poly in (existing.polygons or [])
+        ],
+        polygon_labels=list(existing.polygon_labels or []),
+    )
+    ann = _annotation_from_payload(payload)
+    session.app_state.annotations[abs_path] = ann
+    session.invalidate_class_counts()
+    return _annotation_to_response(ann)
+
+
+# ---------------------------------------------------------------------------
+# POST /api/images/{image_id}/annotations/load-polygons
+# ---------------------------------------------------------------------------
+
+
+@router.post("/api/images/{image_id}/annotations/load-polygons", response_model=AnnotationData)
+def load_polygons_from_file(image_id: int) -> AnnotationData:
+    """Manually load polygons from dataset annotation files (CTk parity)."""
+    if not _LOADER_OK or not _STATE_OK:
+        raise HTTPException(status_code=500, detail="Required core modules are not importable.")
+
+    session = _require_session()
+    rel_path = _get_rel_path(session, image_id)
+    dataset_path = str(session.dataset_path)
+    abs_path = _abs_path(session, rel_path)
+
+    iw, ih = _image_size(dataset_path, rel_path)
+    ann_files = find_annotation_files(rel_path, dataset_path)
+
+    mask_settings = session.get_mask_settings()
+    min_area = int(mask_settings.get("polygon_min_area", 0))
+    polygon_detail = float(mask_settings.get("polygon_detail", 3.0))
+    simplify_factor = max(0.0, polygon_detail / 1000.0)
+
+    polygons_raw, polygon_labels = _load_polygons_from_annotation_files(
+        ann_files,
+        rel_path,
+        session.labels or [],
+        iw,
+        ih,
+        min_area=min_area,
+        simplify_factor=simplify_factor,
+    )
+    polygons = _polygons_tuples_to_lists(polygons_raw)
+    if not polygons:
+        raise HTTPException(status_code=404, detail="No polygons found in annotation or mask files.")
+
+    existing = session.app_state.annotations.get(abs_path) or ImageAnnotation()
+    payload = AnnotationData(
+        boxes=[[float(v) for v in b] for b in (existing.boxes or [])],
+        box_labels=list(existing.labels or []),
+        polygons=polygons,
+        polygon_labels=list(polygon_labels or []),
+    )
+    ann = _annotation_from_payload(payload)
+    session.app_state.annotations[abs_path] = ann
+    session.invalidate_class_counts()
+    return _annotation_to_response(ann)
+
+
+# ---------------------------------------------------------------------------
+# POST /api/images/{image_id}/annotations/generate-from-mask
+# ---------------------------------------------------------------------------
+
+
+@router.post("/api/images/{image_id}/annotations/generate-from-mask", response_model=AnnotationData)
+def generate_polygons_from_mask(image_id: int) -> AnnotationData:
+    """Generate boxes from available image mask or polygon sources."""
+    if not _LOADER_OK or not _STATE_OK:
+        raise HTTPException(status_code=500, detail="Required core modules are not importable.")
+
+    session = _require_session()
+    rel_path = _get_rel_path(session, image_id)
+    dataset_path = str(session.dataset_path)
+    abs_path = _abs_path(session, rel_path)
+
+    iw, ih = _image_size(dataset_path, rel_path)
+    ann_files = find_annotation_files(rel_path, dataset_path)
+
+    # Sources that can generate boxes:
+    # 1) Raster image masks (preferred, CTk-compatible behavior)
+    # 2) Polygon annotations from files
+    # 3) Existing in-memory polygons for the current image
+    mask_path = ann_files.get("IMAGE_MASK", (None,))[0]
+
+    try:
+        import numpy as np
+
+        from core.services.mask import mask_to_boxes
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Mask-to-box conversion is unavailable: {exc}")
+
+    mask_settings = session.get_mask_settings()
+    split_components = bool(mask_settings.get("use_connected_components", False))
+    connectivity = int(mask_settings.get("connectivity", 8))
+    min_component_area = int(mask_settings.get("min_area_px", 0))
+    gap_closing = int(mask_settings.get("gap_closing", 0))
+    min_area = int(mask_settings.get("polygon_min_area", 0))
+    polygon_detail = float(mask_settings.get("polygon_detail", 3.0))
+    simplify_factor = max(0.0, polygon_detail / 1000.0)
+
+    boxes = []
+    try:
+        if mask_path:
+            mask_img = load_and_binarize_mask(mask_path, orientation=1, target_size=(iw, ih))
+            if mask_img is not None:
+                mask_array = np.array(mask_img)
+                boxes = mask_to_boxes(
+                    mask_array,
+                    split_connected_components=split_components,
+                    connectivity=connectivity,
+                    min_component_area=max(0, min_component_area),
+                    gap_closing=max(0, gap_closing),
+                )
+
+        if not boxes:
+            polygons_raw, _ = _load_polygons_from_annotation_files(
+                ann_files,
+                rel_path,
+                session.labels or [],
+                iw,
+                ih,
+                min_area=min_area,
+                simplify_factor=simplify_factor,
+            )
+
+            if not polygons_raw:
+                existing = session.app_state.annotations.get(abs_path)
+                if existing and existing.polygons:
+                    polygons_raw = []
+                    for poly in existing.polygons:
+                        pts = []
+                        for pt in poly:
+                            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                                pts.append((int(pt[0]), int(pt[1])))
+                        if len(pts) >= 3:
+                            polygons_raw.append(pts)
+
+            if polygons_raw:
+                for poly in polygons_raw:
+                    if len(poly) < 3:
+                        continue
+                    xs = [int(pt[0]) for pt in poly]
+                    ys = [int(pt[1]) for pt in poly]
+                    x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
+                    if x2 > x1 and y2 > y1:
+                        boxes.append([x1, y1, x2, y2])
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("mask/polygon->boxes failed for '%s': %s", rel_path, exc)
+        raise HTTPException(status_code=500, detail=f"Failed to generate boxes from mask or polygons: {exc}")
+
+    if not boxes:
+        raise HTTPException(status_code=404, detail="No mask or polygon data available to generate boxes.")
+
+    boxes_clean = [[float(v) for v in b] for b in boxes]
+    box_labels = ["" for _ in boxes_clean]
+
+    existing = session.app_state.annotations.get(abs_path) or ImageAnnotation()
+    payload = AnnotationData(
+        boxes=boxes_clean,
+        box_labels=box_labels,
+        polygons=[
+            [[int(pt[0]), int(pt[1])] for pt in poly if len(pt) >= 2]
+            for poly in (existing.polygons or [])
+        ],
+        polygon_labels=list(existing.polygon_labels or []),
+    )
+    ann = _annotation_from_payload(payload)
+    session.app_state.annotations[abs_path] = ann
+    session.invalidate_class_counts()
+    return _annotation_to_response(ann)
+
+
+# ---------------------------------------------------------------------------
+# DELETE /api/images/{image_id}/annotations
+# ---------------------------------------------------------------------------
+
+
+@router.delete("/api/images/{image_id}/annotations", response_model=SuccessResponse)
+def delete_annotations(image_id: int) -> SuccessResponse:
+    """
+    Clear all annotations for the given image from the in-memory cache.
+
+    Note: this does *not* delete existing annotation files from disk.
+    """
+    if not _STATE_OK:
+        raise HTTPException(status_code=500, detail="core.state.app is not importable.")
+
+    session = _require_session()
+    rel_path = _get_rel_path(session, image_id)
+    abs_path = _abs_path(session, rel_path)
+
+    if abs_path in session.app_state.annotations:
+        # Replace with an empty entry rather than deleting the key so that the
+        # dict stays consistent for any iterators that hold a reference.
+        session.app_state.annotations[abs_path] = ImageAnnotation()
+        session.invalidate_class_counts()
+
+    return SuccessResponse(
+        success=True,
+        message=f"Annotations cleared for image id {image_id}.",
+    )

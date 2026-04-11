@@ -1,0 +1,379 @@
+import React, { useState, useCallback } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { useStore, selectCanUndo, selectCanRedo } from '../../store'
+import SettingsDialog from '../dialogs/SettingsDialog'
+import AIModelDialog from '../dialogs/AIModelDialog'
+import LabelDialog from '../dialogs/LabelDialog'
+import {
+  IcoBack,
+  IcoBox,
+  IcoCursor,
+  IcoFit,
+  IcoHelp,
+  IcoMap,
+  IcoMask,
+  IcoMinus,
+  IcoPlus,
+  IcoPoints,
+  IcoPolygon,
+  IcoChartBars,
+  IcoRedo,
+  IcoSettings,
+  IcoTag,
+  IcoTrash,
+  IcoUndo,
+  IcoRobot,
+  IcoSave,
+} from '../icons/Icons'
+
+// ─── Separator ────────────────────────────────────────────────────────────────
+
+function Sep() {
+  return <span className="toolbar-sep" aria-hidden="true" />
+}
+
+// ─── Tool button ─────────────────────────────────────────────────────────────
+
+interface ToolBtnProps {
+  label: string
+  shortcut?: string
+  active?: boolean
+  disabled?: boolean
+  onClick: (e: React.MouseEvent<HTMLButtonElement>) => void
+  children: React.ReactNode
+  variant?: 'normal' | 'danger'
+}
+
+function ToolBtn({
+  label,
+  shortcut,
+  active = false,
+  disabled = false,
+  onClick,
+  children,
+  variant = 'normal',
+}: ToolBtnProps) {
+  const cls =
+    variant === 'danger'
+      ? `toolbar-btn text-red-400 hover:text-red-300 hover:bg-red-900/30
+         ${disabled ? 'opacity-40 cursor-not-allowed' : ''}`
+      : `toolbar-btn ${active ? 'active' : ''}
+         ${disabled ? 'opacity-40 cursor-not-allowed' : ''}`
+
+  return (
+    <button
+      className={cls}
+      onClick={onClick}
+      disabled={disabled}
+      aria-pressed={active}
+      aria-label={label}
+      title={shortcut ? `${label}  [${shortcut}]` : label}
+      type="button"
+    >
+      {children}
+    </button>
+  )
+}
+
+// ─── Zoom display ─────────────────────────────────────────────────────────────
+
+function ZoomDisplay() {
+  const zoom = useStore((s) => s.zoom)
+  return (
+    <span className="text-xs text-gray-400 w-12 text-center tabular-nums select-none">
+      {Math.round(zoom * 100)}%
+    </span>
+  )
+}
+
+// ─── Props ────────────────────────────────────────────────────────────────────
+
+interface TopToolbarProps {
+  onFitToWindow: () => void
+  predictPanel?: React.ReactNode
+}
+
+// ─── TopToolbar ───────────────────────────────────────────────────────────────
+
+export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarProps) {
+  const navigate = useNavigate()
+  const aiPredictSepRef = React.useRef<HTMLSpanElement | null>(null)
+
+  // Store state
+  const activeTool         = useStore((s) => s.activeTool)
+  const showMaskOverlay    = useStore((s) => s.showMaskOverlay)
+  const hasMask            = useStore((s) => s.currentImageDetail?.has_mask ?? false)
+  const canUndo            = useStore(selectCanUndo)
+  const canRedo            = useStore(selectCanRedo)
+  const zoom               = useStore((s) => s.zoom)
+  const currentImageId     = useStore((s) => s.currentImageId)
+  const dirtyAnnotations   = useStore((s) => s.dirtyAnnotations)
+  const aiStatus           = useStore((s) => s.aiStatus)
+
+  // Store actions
+  const setActiveTool      = useStore((s) => s.setActiveTool)
+  const toggleMaskOverlay  = useStore((s) => s.toggleMaskOverlay)
+  const undo               = useStore((s) => s.undo)
+  const redo               = useStore((s) => s.redo)
+  const setZoom            = useStore((s) => s.setZoom)
+  const deleteSelected     = useStore((s) => s.deleteSelected)
+  const saveCurrentAnnotations = useStore((s) => s.saveCurrentAnnotations)
+  const setShowShortcutsHelp   = useStore((s) => s.setShowShortcutsHelp)
+  const addToast           = useStore((s) => s.addToast)
+
+  // Dialog open state
+  const [showSettings,  setShowSettings]  = useState(false)
+  const [showAIModel,   setShowAIModel]   = useState(false)
+  const [showLabelDlg,  setShowLabelDlg]  = useState(false)
+  const [dlgAnchor, setDlgAnchor] = useState<{ left: number; top: number; width: number; height: number } | null>(null)
+
+  // ── Handlers ──
+
+  const handleSave = useCallback(async () => {
+    await saveCurrentAnnotations()
+    addToast('Annotations saved', 'success', 1500)
+  }, [saveCurrentAnnotations, addToast])
+
+  const handleBackToSetup = useCallback(async () => {
+    if (dirtyAnnotations) {
+      await saveCurrentAnnotations()
+    }
+    navigate('/setup')
+  }, [dirtyAnnotations, saveCurrentAnnotations, navigate])
+
+  const handleZoomIn  = useCallback(() => setZoom(zoom * 1.25), [zoom, setZoom])
+  const handleZoomOut = useCallback(() => setZoom(zoom / 1.25), [zoom, setZoom])
+
+  // ── Render ──
+
+  return (
+    <>
+      {/* ── Top menu (nav) ── */}
+      <div
+        className="flex items-center gap-0.5 px-2 bg-gray-800 border-b border-gray-700
+                   shadow-toolbar flex-shrink-0 no-select overflow-x-auto"
+        style={{ height: 44, minHeight: 44 }}
+        role="toolbar"
+        aria-label="Top menu"
+      >
+        {/* Left-most: Setup (as requested) */}
+        <ToolBtn label="Back to Setup" onClick={() => handleBackToSetup()}>
+          <IcoBack />
+          <span className="hidden sm:inline">Setup</span>
+        </ToolBtn>
+
+        <ToolBtn label="Collector" onClick={() => navigate('/collector')}>
+          <IcoMap />
+          <span className="hidden sm:inline">Collector</span>
+        </ToolBtn>
+
+        <ToolBtn label="Analytics" onClick={() => navigate('/analytics')}>
+          <IcoChartBars />
+          <span className="hidden sm:inline">Analytics</span>
+        </ToolBtn>
+
+        <span className="flex-1" />
+
+        <span className="ml-1 mr-1 text-sm font-semibold text-gray-200 select-none">
+          Crack&nbsp;to&nbsp;Label
+        </span>
+
+        <Sep />
+
+        <ToolBtn label="Keyboard shortcuts" shortcut="?" onClick={() => setShowShortcutsHelp(true)}>
+          <IcoHelp />
+        </ToolBtn>
+      </div>
+
+      {/* ── Bottom menu (tools) ── */}
+      <div
+        className="flex items-center gap-0.5 px-2 bg-gray-800 border-b border-gray-700
+                   shadow-toolbar flex-shrink-0 no-select overflow-x-auto"
+        style={{ height: 'var(--toolbar-h, 48px)', minHeight: 'var(--toolbar-h, 48px)' }}
+        role="toolbar"
+        aria-label="Tools menu"
+      >
+
+        {/* ── Tool selection ── */}
+        <ToolBtn
+          label="Select tool"
+          shortcut="V / Esc"
+          active={activeTool === 'select'}
+          onClick={() => setActiveTool('select')}
+        >
+          <IcoCursor />
+          <span className="hidden sm:inline">Select</span>
+        </ToolBtn>
+
+        <ToolBtn
+          label="Box draw tool"
+          shortcut="B"
+          active={activeTool === 'box'}
+          disabled={currentImageId === null}
+          onClick={() => setActiveTool('box')}
+        >
+          <IcoBox />
+          <span className="hidden sm:inline">Box</span>
+        </ToolBtn>
+
+        <ToolBtn
+          label="Polygon draw tool"
+          shortcut="P"
+          active={activeTool === 'polygon'}
+          disabled={currentImageId === null}
+          onClick={() => setActiveTool('polygon')}
+        >
+          <IcoPolygon />
+          <span className="hidden sm:inline">Polygon</span>
+        </ToolBtn>
+
+        <ToolBtn
+          label="SAM prompt points (left = positive, right = negative)"
+          shortcut="I"
+          active={activeTool === 'points'}
+          disabled={currentImageId === null || !aiStatus?.loaded || !aiStatus?.supports_prompt}
+          onClick={() => setActiveTool('points')}
+        >
+          <IcoPoints />
+          <span className="hidden sm:inline">Points</span>
+        </ToolBtn>
+
+        <Sep />
+
+        {/* ── Zoom controls ── */}
+        <ToolBtn label="Zoom out" shortcut="Ctrl+–" onClick={() => handleZoomOut()} disabled={zoom <= 0.1}>
+          <IcoMinus />
+        </ToolBtn>
+
+        <ZoomDisplay />
+
+        <ToolBtn label="Zoom in" shortcut="Ctrl++" onClick={() => handleZoomIn()} disabled={zoom >= 20}>
+          <IcoPlus />
+        </ToolBtn>
+
+        <ToolBtn label="Fit to window" shortcut="Ctrl+0" onClick={onFitToWindow} disabled={currentImageId === null}>
+          <IcoFit />
+          <span className="hidden sm:inline">Fit</span>
+        </ToolBtn>
+
+        <Sep />
+
+        {/* ── Mask overlay ── */}
+        <ToolBtn
+          label="Toggle mask overlay"
+          shortcut="Ctrl+M"
+          active={showMaskOverlay && hasMask}
+          disabled={currentImageId === null || !hasMask}
+          onClick={() => toggleMaskOverlay()}
+        >
+          <IcoMask />
+          <span className="hidden sm:inline">Mask</span>
+        </ToolBtn>
+
+        <Sep />
+
+        {/* ── Edit actions ── */}
+        <ToolBtn
+          label="Undo"
+          shortcut="Ctrl+Z"
+          disabled={!canUndo}
+          onClick={() => undo()}
+        >
+          <IcoUndo />
+          <span className="hidden sm:inline">Undo</span>
+        </ToolBtn>
+
+        <ToolBtn
+          label="Redo"
+          shortcut="Ctrl+Y"
+          disabled={!canRedo}
+          onClick={() => redo()}
+        >
+          <IcoRedo />
+          <span className="hidden sm:inline">Redo</span>
+        </ToolBtn>
+
+        <ToolBtn
+          label="Delete selected"
+          shortcut="Del"
+          onClick={() => deleteSelected()}
+          variant="danger"
+          disabled={currentImageId === null}
+        >
+          <IcoTrash />
+          <span className="hidden sm:inline">Delete</span>
+        </ToolBtn>
+
+        <ToolBtn
+          label="Save annotations"
+          shortcut="S"
+          disabled={currentImageId === null}
+          onClick={() => { void handleSave() }}
+        >
+          <IcoSave />
+          <span className="hidden sm:inline">Save</span>
+        </ToolBtn>
+
+        <Sep />
+
+        {/* ── Dialogs ── */}
+        <ToolBtn label="Manage labels" onClick={() => setShowLabelDlg(true)} disabled={currentImageId === null}>
+          <IcoTag />
+          <span className="hidden sm:inline">Labels</span>
+        </ToolBtn>
+
+        <ToolBtn
+          label="Settings"
+          onClick={(e: React.MouseEvent<HTMLButtonElement>) => {
+            const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+            setDlgAnchor({ left: r.left, top: r.top, width: r.width, height: r.height })
+            setShowSettings(true)
+          }}
+        >
+          <IcoSettings />
+          <span className="hidden sm:inline">Settings</span>
+        </ToolBtn>
+
+        <ToolBtn
+          label="AI Model configuration"
+          onClick={(e: React.MouseEvent<HTMLButtonElement>) => {
+            const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
+            setDlgAnchor({ left: r.left, top: r.top, width: r.width, height: r.height })
+            setShowAIModel(true)
+          }}
+        >
+          <IcoRobot />
+          <span className="hidden sm:inline">AI&nbsp;Model</span>
+        </ToolBtn>
+
+        {/* ── AI predict inline panel ── */}
+        {predictPanel && (
+          <>
+            <span ref={aiPredictSepRef} className="toolbar-sep" aria-hidden="true" />
+            {predictPanel}
+          </>
+        )}
+
+        {/* ── Spacer ── */}
+        <span className="flex-1" />
+      </div>
+
+      {/* ── Dialogs ── */}
+      {showSettings && (
+        <SettingsDialog
+          onClose={() => setShowSettings(false)}
+          anchorRect={dlgAnchor}
+          anchorAlign="right"
+        />
+      )}
+
+      {showAIModel && (
+        <AIModelDialog onClose={() => setShowAIModel(false)} anchorRect={dlgAnchor} anchorAlign="right" />
+      )}
+
+      {showLabelDlg && (
+        <LabelDialog onClose={() => setShowLabelDlg(false)} />
+      )}
+    </>
+  )
+}

@@ -1,0 +1,209 @@
+const path = require('path')
+const http = require('http')
+const fs = require('fs')
+const { spawn, spawnSync } = require('child_process')
+const { app, BrowserWindow, ipcMain, dialog } = require('electron')
+
+const FRONTEND_URL = process.env.CTL_DESKTOP_URL || 'http://127.0.0.1:5173'
+const BACKEND_HOST = process.env.CTL_BACKEND_HOST || '127.0.0.1'
+const BACKEND_PORT = Number(process.env.CTL_BACKEND_PORT || 7878)
+const BACKEND_HEALTH = `http://${BACKEND_HOST}:${BACKEND_PORT}/api/health`
+
+const frontendDir = path.resolve(__dirname, '..')
+// frontendDir = <repo>/gui/web/frontend, so repo root is three levels up.
+const repoRoot = path.resolve(frontendDir, '..', '..', '..')
+
+let backendProc = null
+let frontendProc = null
+let mainWindow = null
+
+function killProcessTree(proc) {
+  if (!proc || proc.exitCode !== null || proc.signalCode !== null) return
+
+  const pid = proc.pid
+  if (!pid) return
+
+  if (process.platform === 'win32') {
+    try {
+      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      })
+    } catch {}
+    return
+  }
+
+  try {
+    process.kill(-pid, 'SIGTERM')
+  } catch {
+    try {
+      proc.kill('SIGTERM')
+    } catch {}
+  }
+}
+
+function stopManagedProcesses() {
+  killProcessTree(frontendProc)
+  killProcessTree(backendProc)
+  frontendProc = null
+  backendProc = null
+}
+
+function waitForHttp(url, timeoutMs = 60_000) {
+  const started = Date.now()
+  return new Promise((resolve, reject) => {
+    const tick = () => {
+      const req = http.get(url, (res) => {
+        res.resume()
+        if (res.statusCode && res.statusCode >= 200 && res.statusCode < 500) return resolve(true)
+        retry()
+      })
+      req.on('error', retry)
+      req.setTimeout(2000, () => {
+        req.destroy(new Error('timeout'))
+      })
+    }
+    const retry = () => {
+      if (Date.now() - started > timeoutMs) return reject(new Error(`Timed out waiting for ${url}`))
+      setTimeout(tick, 300)
+    }
+    tick()
+  })
+}
+
+function resolvePython() {
+  if (process.env.CTL_PYTHON && String(process.env.CTL_PYTHON).trim()) {
+    return String(process.env.CTL_PYTHON).trim()
+  }
+  // Prefer repo-local venv if present (common for local desktop usage).
+  const venvPythonWin = path.join(repoRoot, '.venv', 'Scripts', 'python.exe')
+  if (process.platform === 'win32' && fs.existsSync(venvPythonWin)) return venvPythonWin
+  const venvPythonPosix = path.join(repoRoot, '.venv', 'bin', 'python')
+  if (process.platform !== 'win32' && fs.existsSync(venvPythonPosix)) return venvPythonPosix
+  return 'python'
+}
+
+function startBackend() {
+  if (process.env.CTL_SKIP_BACKEND === '1') return
+  const python = resolvePython()
+  const args = [
+    '-m',
+    'uvicorn',
+    'gui.web.backend.main:app',
+    '--host',
+    BACKEND_HOST,
+    '--port',
+    String(BACKEND_PORT),
+  ]
+  const existingPyPath = process.env.PYTHONPATH || ''
+  const mergedPyPath = existingPyPath
+    ? `${repoRoot}${path.delimiter}${existingPyPath}`
+    : repoRoot
+
+  backendProc = spawn(python, args, {
+    cwd: repoRoot,
+    stdio: 'pipe',
+    detached: process.platform !== 'win32',
+    env: { ...process.env, PYTHONPATH: mergedPyPath },
+  })
+  backendProc.on('error', (err) => {
+    console.error('[desktop] Failed to start backend:', err)
+  })
+  backendProc.stdout.on('data', (d) => process.stdout.write(String(d)))
+  backendProc.stderr.on('data', (d) => process.stderr.write(String(d)))
+}
+
+function startFrontendDevServer() {
+  if (process.env.CTL_SKIP_FRONTEND === '1') return
+  if (process.env.CTL_DESKTOP_URL) return // user provides their own URL
+  // Start Vite dev server bound to localhost.
+  // Use shell=true for Windows reliability (avoids spawn EINVAL for .cmd resolution).
+  const cmd =
+    process.platform === 'win32'
+      ? 'npm run dev -- --host 127.0.0.1 --port 5173'
+      : 'npm run dev -- --host 127.0.0.1 --port 5173'
+
+  frontendProc = spawn(cmd, {
+    cwd: frontendDir,
+    stdio: 'pipe',
+    detached: process.platform !== 'win32',
+    env: { ...process.env },
+    shell: true,
+  })
+  frontendProc.on('error', (err) => {
+    console.error('[desktop] Failed to start frontend dev server:', err)
+  })
+  frontendProc.stdout.on('data', (d) => process.stdout.write(String(d)))
+  frontendProc.stderr.on('data', (d) => process.stderr.write(String(d)))
+}
+
+/** Create the main desktop window that hosts the existing web UI. */
+function createWindow() {
+  const win = new BrowserWindow({
+    width: 1360,
+    height: 800,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.cjs'),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  })
+
+  win.loadURL(FRONTEND_URL)
+  mainWindow = win
+}
+
+// Expose a folder picker to the renderer via IPC
+ipcMain.handle('browse-dataset-folder', async () => {
+  const result = await dialog.showOpenDialog({
+    title: 'Select dataset folder',
+    properties: ['openDirectory'],
+  })
+  if (result.canceled || !result.filePaths.length) return null
+  return result.filePaths[0]
+})
+
+ipcMain.handle('browse-weights-file', async () => {
+  const result = await dialog.showOpenDialog({
+    title: 'Select custom weights (.pt / .pth)',
+    properties: ['openFile'],
+    filters: [
+      { name: 'PyTorch weights', extensions: ['pt', 'pth'] },
+      { name: 'All files', extensions: ['*'] },
+    ],
+  })
+  if (result.canceled || !result.filePaths.length) return null
+  return result.filePaths[0]
+})
+
+app.whenReady().then(() => {
+  startBackend()
+  startFrontendDevServer()
+
+  // Wait for backend health + frontend availability before opening the window
+  Promise.all([waitForHttp(BACKEND_HEALTH, 90_000), waitForHttp(FRONTEND_URL, 90_000)])
+    .then(() => createWindow())
+    .catch((err) => {
+      console.error(err)
+      console.error(
+        '[desktop] If the backend failed with "No module named uvicorn", activate your .venv and install backend deps.',
+      )
+      // Still open the window; it will show the connection badge.
+      createWindow()
+    })
+
+  app.on('activate', () => {
+    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+  })
+})
+
+app.on('window-all-closed', () => {
+  if (process.platform !== 'darwin') {
+    app.quit()
+  }
+})
+
+app.on('before-quit', () => {
+  stopManagedProcesses()
+})
+

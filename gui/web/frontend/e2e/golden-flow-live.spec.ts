@@ -1,0 +1,32 @@
+import path from 'path'
+import { fileURLToPath } from 'url'
+import { test, expect } from '@playwright/test'
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url))
+const goldenRoot = path.join(__dirname, 'fixtures', 'golden-dataset')
+
+test.describe('Golden flow (live backend)', () => {
+  test.beforeEach(({}, testInfo) => {
+    testInfo.skip(
+      process.env.E2E_LIVE_BACKEND !== '1',
+      'Set E2E_LIVE_BACKEND=1 and run the FastAPI server on 127.0.0.1:7878 (see gui/web/backend/main.py).',
+    )
+  })
+
+  test('setup → validate → load → annotator', async ({ page }) => {
+    await page.goto('/setup')
+
+    await page.locator('#dataset-path').fill(goldenRoot)
+
+    await page.getByRole('button', { name: /Validate Path/i }).click()
+    await expect(page.getByText('Total Images')).toBeVisible({ timeout: 60_000 })
+    await expect(page.getByText('Dataset structure is valid', { exact: false })).toBeVisible({
+      timeout: 60_000,
+    })
+
+    await page.getByRole('button', { name: /Load Dataset/i }).click()
+    await page.waitForURL('**/annotate', { timeout: 120_000 })
+
+    await expect(page.getByText(/tiny\.png/).first()).toBeVisible({ timeout: 30_000 })
+  })
+})

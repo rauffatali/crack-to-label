@@ -1,0 +1,1129 @@
+import { create } from 'zustand';
+import { subscribeWithSelector } from 'zustand/middleware';
+import { api } from '../api/client';
+import type {
+  ImageInfo,
+  ImageDetail,
+  AnnotationData,
+  BoxAnnotation,
+  PolygonAnnotation,
+  ClientAnnotations,
+  HistorySnapshot,
+  Tool,
+  AIStatus,
+  AIConfig,
+  Settings,
+  DatasetStats,
+  Toast,
+  ToastSeverity,
+  PolygonMergeCandidate,
+} from '../types';
+import { persistCurrentImage, persistDatasetLoaded } from '../lib/sessionPersistence';
+
+// ─── Helpers ─────────────────────────────────────────────────────────────────
+
+const MAX_HISTORY = 50;
+let navigateRequestSeq = 0;
+
+function uuid(): string {
+  return crypto.randomUUID();
+}
+
+/** Convert backend AnnotationData → client BoxAnnotation[] + PolygonAnnotation[] */
+function fromBackend(data: AnnotationData, allowedLabels: string[] | null): ClientAnnotations {
+  const allowed = allowedLabels && allowedLabels.length ? new Set(allowedLabels) : null;
+  const norm = (lbl: string) => {
+    const x = (lbl ?? '').toString();
+    if (!x) return '';
+    if (!allowed) return x;
+    return allowed.has(x) ? x : '';
+  };
+
+  const boxes: BoxAnnotation[] = data.boxes.map((b, i) => ({
+    id: uuid(),
+    x1: b[0],
+    y1: b[1],
+    x2: b[2],
+    y2: b[3],
+    label: norm(data.box_labels[i] ?? ''),
+    selected: false,
+  }));
+
+  const polygons: PolygonAnnotation[] = data.polygons.map((pts, i) => ({
+    id: uuid(),
+    points: pts as [number, number][],
+    label: norm(data.polygon_labels[i] ?? ''),
+    selected: false,
+  }));
+
+  return { boxes, polygons };
+}
+
+/** Convert client annotations → backend AnnotationData */
+function toBackend(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): AnnotationData {
+  return {
+    boxes: boxes.map((b) => [b.x1, b.y1, b.x2, b.y2]),
+    box_labels: boxes.map((b) => b.label),
+    polygons: polygons.map((p) => p.points),
+    polygon_labels: polygons.map((p) => p.label),
+  };
+}
+
+function snapshot(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): HistorySnapshot {
+  return {
+    boxes: boxes.map((b) => ({ ...b })),
+    polygons: polygons.map((p) => ({ ...p, points: [...p.points] as [number, number][] })),
+  };
+}
+
+function splitClosedPolygon(
+  points: [number, number][],
+  firstVertex: number,
+  secondVertex: number,
+): { first: [number, number][]; second: [number, number][] } | null {
+  const n = points.length;
+  if (n < 4) return null;
+  if (firstVertex < 0 || firstVertex >= n || secondVertex < 0 || secondVertex >= n) return null;
+  if (firstVertex === secondVertex) return null;
+
+  const a = Math.min(firstVertex, secondVertex);
+  const b = Math.max(firstVertex, secondVertex);
+  if ((b - a) <= 1 || (a === 0 && b === n - 1)) return null;
+
+  const first = points.slice(a, b + 1) as [number, number][];
+  const second = [...points.slice(b), ...points.slice(0, a + 1)] as [number, number][];
+  if (first.length < 3 || second.length < 3) return null;
+  return { first, second };
+}
+
+function cutPolygonChain(points: [number, number][], anchorIdx: number): [number, number][] {
+  const n = points.length;
+  if (!n) return [];
+  const anchor = ((anchorIdx % n) + n) % n;
+  const start = (anchor + 1) % n;
+  const chain: [number, number][] = [];
+  let i = start;
+  while (true) {
+    chain.push(points[i]);
+    i = (i + 1) % n;
+    if (i === start) break;
+  }
+  return chain;
+}
+
+function dedupeVertices(points: [number, number][], closed: boolean): [number, number][] {
+  if (!points.length) return [];
+  const cleaned: [number, number][] = [points[0]];
+  for (let i = 1; i < points.length; i++) {
+    const [x, y] = points[i];
+    const [lx, ly] = cleaned[cleaned.length - 1];
+    if (x !== lx || y !== ly) cleaned.push(points[i]);
+  }
+  if (closed && cleaned.length > 2) {
+    const [fx, fy] = cleaned[0];
+    const [lx, ly] = cleaned[cleaned.length - 1];
+    if (fx === lx && fy === ly) cleaned.pop();
+  }
+  return cleaned;
+}
+
+function stitchClosedPolygons(
+  source: [number, number][],
+  target: [number, number][],
+  sourceAnchor: number,
+  targetAnchor: number,
+): [number, number][] | null {
+  const chainA = cutPolygonChain(source, sourceAnchor);
+  const chainB = cutPolygonChain(target, targetAnchor);
+  if (!chainA.length || !chainB.length) return null;
+
+  const merged = [...chainA, ...(chainB.length > 1 ? chainB.slice(0, -1) : [])] as [number, number][];
+  const cleaned = dedupeVertices(merged, true);
+  return cleaned.length >= 3 ? cleaned : null;
+}
+
+// ─── Default settings ─────────────────────────────────────────────────────────
+
+const DEFAULT_SETTINGS: Settings = {
+  mask: {
+    polygon_detail: 2.0,
+    polygon_min_area: 100,
+    use_connected_components: false,
+    connectivity: 8,
+    min_area_px: 50,
+    gap_closing: 0,
+  },
+  ai: {
+    min_area: 100,
+    confidence: 0.5,
+    iou_threshold: 0.45,
+    model_params: {},
+  },
+};
+
+// ─── Store shape ──────────────────────────────────────────────────────────────
+
+/** Single SAM prompt click (order preserved for Backspace pop). */
+export interface SamPromptEntry {
+  x: number;
+  y: number;
+  /** 1 = positive (foreground), 0 = negative */
+  sign: 1 | 0;
+}
+
+export interface AppStore {
+  // ── Dataset ──
+  datasetPath: string | null;
+  images: ImageInfo[];
+  labels: string[];
+  /** Label used for new boxes/polygons (toolbar / right panel). */
+  defaultDrawLabel: string;
+  stats: DatasetStats | null;
+  datasetVersion: number;
+
+  // ── Navigation ──
+  currentImageId: number | null;
+  currentImageDetail: ImageDetail | null;
+
+  // ── Annotations (client-side) ──
+  boxes: BoxAnnotation[];
+  polygons: PolygonAnnotation[];
+  /** Vertex handle focus for Delete / Backspace (min 3 verts). */
+  polygonVertexFocus: { id: string; vi: number } | null;
+  pendingPolygonMerge: PolygonMergeCandidate | null;
+  dirtyAnnotations: boolean;
+
+  // ── History ──
+  history: HistorySnapshot[];
+  historyIndex: number;      // points at the current state in history
+
+  // ── UI ──
+  activeTool: Tool;
+  showMaskOverlay: boolean;
+  showShortcutsHelp: boolean;
+
+  // ── Loading / saving ──
+  loadingImage: boolean;
+  loadingAnnotations: boolean;
+  savingAnnotations: boolean;
+  runningPrediction: boolean;
+
+  // ── Viewport ──
+  zoom: number;
+  panX: number;
+  panY: number;
+
+  // ── AI ──
+  aiStatus: AIStatus | null;
+  aiConfig: AIConfig | null;
+
+  /** SAM positive/negative clicks in image coordinates (cleared on image change). */
+  samPromptStack: SamPromptEntry[];
+
+  // ── Settings ──
+  settings: Settings;
+  selectedExportFormats: string[];
+
+  // ── Toast notifications ──
+  toasts: Toast[];
+
+  // ── Actions: dataset ──
+  setDataset: (
+    path: string,
+    images: ImageInfo[],
+    labels: string[],
+    stats: DatasetStats | null,
+  ) => void;
+  /** Refresh image list/stats after external dataset changes (collector). */
+  rescanDataset: () => Promise<void>;
+  setLabels: (labels: string[]) => void;
+  /** Apply ordered renames to all box/polygon labels (after LabelDialog renames). */
+  propagateLabelRenames: (log: { from: string; to: string }[]) => void;
+  /** Replace label in current image annotations (CTk remove/rename parity). */
+  replaceLabelInAnnotations: (from: string, to: string) => void;
+  setDefaultDrawLabel: (label: string) => void;
+
+  // ── Actions: navigation ──
+  navigateTo: (id: number) => Promise<void>;
+  navigatePrev: () => Promise<void>;
+  navigateNext: () => Promise<void>;
+
+  // ── Actions: annotations ──
+  setAnnotations: (data: AnnotationData) => void;
+  markDirty: () => void;
+  saveCurrentAnnotations: () => Promise<void>;
+  loadBoxesFromFiles: () => Promise<void>;
+  loadPolygonsFromFiles: () => Promise<void>;
+  generatePolygonsFromMask: () => Promise<void>;
+
+  addBox: (box: Omit<BoxAnnotation, 'id' | 'selected'>) => void;
+  updateBox: (id: string, patch: Partial<Omit<BoxAnnotation, 'id'>>) => void;
+  deleteBox: (id: string) => void;
+  removeBoxesByIds: (ids: string[]) => void;
+
+  addPolygon: (polygon: Omit<PolygonAnnotation, 'id' | 'selected'>) => void;
+  updatePolygon: (id: string, patch: Partial<Omit<PolygonAnnotation, 'id'>>) => void;
+  deletePolygon: (id: string) => void;
+  deletePolygonVertex: (id: string, vi: number) => void;
+
+  setPolygonVertexFocus: (focus: { id: string; vi: number } | null) => void;
+
+  deleteSelected: () => void;
+  assignLabelToSelected: (label: string) => void;
+
+  // ── Actions: selection ──
+  selectBox: (id: string, additive?: boolean) => void;
+  selectPolygon: (id: string, additive?: boolean) => void;
+  selectAllBoxes: () => void;
+  selectAllPolygons: () => void;
+  selectAllAnnotations: () => void;
+  splitPolygonAtVertices: (id: string, firstVertex: number, secondVertex: number) => boolean;
+  setPendingPolygonMerge: (candidate: PolygonMergeCandidate | null) => void;
+  confirmPendingPolygonMerge: () => boolean;
+  clearSelection: () => void;
+
+  // ── Actions: history ──
+  pushHistory: () => void;
+  undo: () => void;
+  redo: () => void;
+
+  // ── Actions: UI ──
+  setActiveTool: (tool: Tool) => void;
+  toggleMaskOverlay: () => void;
+  setShowShortcutsHelp: (show: boolean) => void;
+
+  // ── Actions: viewport ──
+  setZoom: (zoom: number, cx?: number, cy?: number) => void;
+  setPan: (x: number, y: number) => void;
+  fitToWindow: (canvasW: number, canvasH: number) => void;
+
+  // ── Actions: AI ──
+  loadAIStatus: () => Promise<void>;
+  setAIConfig: (cfg: AIConfig) => void;
+  addSamPromptPoint: (sign: 1 | 0, x: number, y: number) => void;
+  popLastSamPromptPoint: () => void;
+  clearSamPromptPoints: () => void;
+
+  // ── Actions: settings ──
+  setSettings: (s: Settings) => Promise<void>;
+  setSelectedExportFormats: (formats: string[]) => void;
+
+  // ── Actions: toasts ──
+  addToast: (message: string, severity?: ToastSeverity, duration?: number) => void;
+  removeToast: (id: string) => void;
+}
+
+// ─── Store implementation ─────────────────────────────────────────────────────
+
+export const useStore = create<AppStore>()(
+  subscribeWithSelector((set, get) => ({
+    // ── Initial state ──────────────────────────────────────────────────────
+
+    datasetPath: null,
+    images: [],
+    labels: [],
+    defaultDrawLabel: '',
+    stats: null,
+    datasetVersion: 0,
+
+    currentImageId: null,
+    currentImageDetail: null,
+
+    boxes: [],
+    polygons: [],
+    polygonVertexFocus: null,
+    pendingPolygonMerge: null,
+    dirtyAnnotations: false,
+
+    history: [],
+    historyIndex: -1,
+
+    activeTool: 'select',
+    showMaskOverlay: false,
+    showShortcutsHelp: false,
+
+    loadingImage: false,
+    loadingAnnotations: false,
+    savingAnnotations: false,
+    runningPrediction: false,
+
+    zoom: 1,
+    panX: 0,
+    panY: 0,
+
+    aiStatus: null,
+    aiConfig: null,
+
+    samPromptStack: [],
+
+    settings: DEFAULT_SETTINGS,
+    selectedExportFormats: [],
+
+    toasts: [],
+
+    // ── Dataset ────────────────────────────────────────────────────────────
+
+    setDataset: (path, images, labels, stats) => {
+      const nextVersion = get().datasetVersion + 1;
+      navigateRequestSeq += 1; // invalidate in-flight navigateTo responses from previous dataset
+      persistDatasetLoaded(path);
+      set({
+        datasetPath: path,
+        images,
+        labels,
+        stats,
+        datasetVersion: nextVersion,
+        defaultDrawLabel: labels[0] ?? '',
+        currentImageId: null,
+        currentImageDetail: null,
+        boxes: [],
+        polygons: [],
+        polygonVertexFocus: null,
+        samPromptStack: [],
+        pendingPolygonMerge: null,
+        dirtyAnnotations: false,
+        history: [],
+        historyIndex: -1,
+        loadingImage: false,
+        loadingAnnotations: false,
+        savingAnnotations: false,
+        runningPrediction: false,
+        activeTool: 'select',
+        showMaskOverlay: false,
+        zoom: 1,
+        panX: 0,
+        panY: 0,
+      });
+    },
+
+    rescanDataset: async () => {
+      const ds = get().datasetPath
+      if (!ds) {
+        get().addToast('No dataset loaded.', 'warning')
+        return
+      }
+      try {
+        const res = await api.rescanDataset()
+        if (!res.success) {
+          get().addToast(res.message || 'Dataset rescan failed', 'error')
+          return
+        }
+        // Keep current image id if it still exists, else clamp to first.
+        const prevId = get().currentImageId
+        set((s) => ({
+          images: res.images,
+          stats: res.stats ?? null,
+          datasetVersion: s.datasetVersion + 1,
+          labels: res.labels ?? s.labels,
+          defaultDrawLabel:
+            (res.labels ?? s.labels)?.includes(s.defaultDrawLabel) && s.defaultDrawLabel
+              ? s.defaultDrawLabel
+              : (res.labels ?? s.labels)?.[0] ?? '',
+        }))
+
+        const nextImages = res.images || []
+        const stillValid =
+          prevId !== null && nextImages.some((im) => im.id === prevId)
+        if (!stillValid) {
+          if (nextImages.length) {
+            await get().navigateTo(nextImages[0].id)
+          } else {
+            set({
+              currentImageId: null,
+              currentImageDetail: null,
+              boxes: [],
+              polygons: [],
+              history: [],
+              historyIndex: -1,
+            })
+          }
+        }
+        get().addToast(res.message || 'Dataset refreshed.', 'success')
+      } catch (err: unknown) {
+        const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Dataset rescan failed'
+        get().addToast(msg, 'error')
+      }
+    },
+
+    setLabels: (labels) =>
+      set((s) => {
+        const next =
+          labels.includes(s.defaultDrawLabel) && s.defaultDrawLabel
+            ? s.defaultDrawLabel
+            : labels[0] ?? ''
+        return { labels, defaultDrawLabel: next }
+      }),
+
+    propagateLabelRenames: (log) => {
+      if (!log.length) return
+      const relabel = (lbl: string) => {
+        let y = lbl
+        for (const { from, to } of log) {
+          if (y === from) y = to
+        }
+        return y
+      }
+      const { boxes, polygons } = get()
+      let changed = false
+      const nextBoxes = boxes.map((b) => {
+        const nl = relabel(b.label)
+        if (nl !== b.label) changed = true
+        return nl === b.label ? b : { ...b, label: nl }
+      })
+      const nextPolys = polygons.map((p) => {
+        const nl = relabel(p.label)
+        if (nl !== p.label) changed = true
+        return nl === p.label ? p : { ...p, label: nl }
+      })
+      if (!changed) return
+      get().pushHistory()
+      set({
+        boxes: nextBoxes,
+        polygons: nextPolys,
+        dirtyAnnotations: true,
+      })
+    },
+
+    replaceLabelInAnnotations: (from, to) => {
+      const f = (from ?? '').trim()
+      if (!f) return
+      const { boxes, polygons } = get()
+      let changed = false
+      const nextBoxes = boxes.map((b) => {
+        if (b.label !== f) return b
+        changed = true
+        return { ...b, label: to }
+      })
+      const nextPolys = polygons.map((p) => {
+        if (p.label !== f) return p
+        changed = true
+        return { ...p, label: to }
+      })
+      if (!changed) return
+      get().pushHistory()
+      set({ boxes: nextBoxes, polygons: nextPolys, dirtyAnnotations: true })
+    },
+
+    setDefaultDrawLabel: (label) => set({ defaultDrawLabel: label }),
+
+    // ── Navigation ────────────────────────────────────────────────────────
+
+    navigateTo: async (id: number) => {
+      const state = get();
+
+      // Auto-save if there are unsaved changes
+      if (state.dirtyAnnotations && state.currentImageId !== null) {
+        await get().saveCurrentAnnotations();
+      }
+
+      const requestSeq = ++navigateRequestSeq;
+      const datasetVersion = state.datasetVersion;
+
+      set({
+        loadingImage: true,
+        loadingAnnotations: true,
+        currentImageId: id,
+        currentImageDetail: null,
+        samPromptStack: [],
+      });
+
+      try {
+        // Load image detail and annotations in parallel
+        const [detail, annotationData] = await Promise.all([
+          api.getImageInfo(id, datasetVersion),
+          api.getAnnotations(id, datasetVersion),
+        ]);
+
+        // Ignore stale responses (newer navigation or dataset switch started).
+        if (requestSeq !== navigateRequestSeq || get().datasetVersion !== datasetVersion) {
+          return;
+        }
+
+        const { boxes, polygons } = fromBackend(annotationData, get().labels);
+        const initial = snapshot(boxes, polygons);
+
+        set({
+          currentImageDetail: detail,
+          boxes,
+          polygons,
+          polygonVertexFocus: null,
+          pendingPolygonMerge: null,
+          dirtyAnnotations: false,
+          history: [initial],
+          historyIndex: 0,
+          loadingImage: false,
+          loadingAnnotations: false,
+          samPromptStack: [],
+        });
+        persistCurrentImage(get().datasetPath, id);
+      } catch (err: unknown) {
+        if (requestSeq !== navigateRequestSeq || get().datasetVersion !== datasetVersion) {
+          return;
+        }
+        const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to load image';
+        get().addToast(msg, 'error');
+        set({ loadingImage: false, loadingAnnotations: false });
+      }
+    },
+
+    navigatePrev: async () => {
+      const { images, currentImageId } = get();
+      if (!images.length || currentImageId === null) return;
+      const idx = images.findIndex((img) => img.id === currentImageId);
+      if (idx > 0) {
+        await get().navigateTo(images[idx - 1].id);
+      }
+    },
+
+    navigateNext: async () => {
+      const { images, currentImageId } = get();
+      if (!images.length || currentImageId === null) return;
+      const idx = images.findIndex((img) => img.id === currentImageId);
+      if (idx < images.length - 1) {
+        await get().navigateTo(images[idx + 1].id);
+      }
+    },
+
+    // ── Annotations ───────────────────────────────────────────────────────
+
+    setAnnotations: (data: AnnotationData) => {
+      const { boxes, polygons } = fromBackend(data, get().labels);
+      const initial = snapshot(boxes, polygons);
+      set({
+        boxes,
+        polygons,
+        polygonVertexFocus: null,
+        pendingPolygonMerge: null,
+        dirtyAnnotations: false,
+        history: [initial],
+        historyIndex: 0,
+        samPromptStack: [],
+      });
+    },
+
+    markDirty: () => set({ dirtyAnnotations: true }),
+
+    saveCurrentAnnotations: async () => {
+      const { currentImageId, boxes, polygons, selectedExportFormats } = get();
+      if (currentImageId === null) return;
+      set({ savingAnnotations: true });
+      try {
+        await api.saveAnnotations(
+          currentImageId,
+          toBackend(boxes, polygons),
+          selectedExportFormats,
+        );
+        set({ dirtyAnnotations: false, savingAnnotations: false });
+      } catch (err: unknown) {
+        const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to save annotations';
+        get().addToast(msg, 'error');
+        set({ savingAnnotations: false });
+      }
+    },
+
+    loadBoxesFromFiles: async () => {
+      const { currentImageId } = get();
+      if (currentImageId === null) return;
+      set({ loadingAnnotations: true });
+      try {
+        const data = await api.loadBoxesFromFiles(currentImageId);
+        const { boxes, polygons } = fromBackend(data, get().labels);
+        const initial = snapshot(boxes, polygons);
+        set({
+          boxes,
+          polygons,
+          polygonVertexFocus: null,
+          pendingPolygonMerge: null,
+          dirtyAnnotations: true,
+          history: [initial],
+          historyIndex: 0,
+          loadingAnnotations: false,
+          samPromptStack: [],
+        });
+        get().addToast('Loaded boxes from annotation files.', 'success');
+      } catch (err: unknown) {
+        const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to load boxes from files';
+        get().addToast(msg, 'error');
+        set({ loadingAnnotations: false });
+      }
+    },
+
+    loadPolygonsFromFiles: async () => {
+      const { currentImageId } = get();
+      if (currentImageId === null) return;
+      set({ loadingAnnotations: true });
+      try {
+        const data = await api.loadPolygonsFromFiles(currentImageId);
+        const { boxes, polygons } = fromBackend(data, get().labels);
+        const initial = snapshot(boxes, polygons);
+        set({
+          boxes,
+          polygons,
+          polygonVertexFocus: null,
+          pendingPolygonMerge: null,
+          dirtyAnnotations: true,
+          history: [initial],
+          historyIndex: 0,
+          loadingAnnotations: false,
+          samPromptStack: [],
+        });
+        get().addToast('Loaded polygons from annotation files.', 'success');
+      } catch (err: unknown) {
+        const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to load polygons from files';
+        get().addToast(msg, 'error');
+        set({ loadingAnnotations: false });
+      }
+    },
+
+    generatePolygonsFromMask: async () => {
+      const { currentImageId } = get();
+      if (currentImageId === null) return;
+      set({ loadingAnnotations: true });
+      try {
+        const data = await api.generatePolygonsFromMask(currentImageId);
+        const { boxes, polygons } = fromBackend(data, get().labels);
+        const initial = snapshot(boxes, polygons);
+        set({
+          boxes,
+          polygons,
+          polygonVertexFocus: null,
+          pendingPolygonMerge: null,
+          dirtyAnnotations: true,
+          history: [initial],
+          historyIndex: 0,
+          loadingAnnotations: false,
+          samPromptStack: [],
+        });
+        get().addToast('Generated boxes from mask.', 'success');
+      } catch (err: unknown) {
+        const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to generate polygons from mask';
+        get().addToast(msg, 'error');
+        set({ loadingAnnotations: false });
+      }
+    },
+
+    addBox: (boxData) => {
+      get().pushHistory();
+      const newBox: BoxAnnotation = { ...boxData, id: uuid(), selected: false };
+      set((s) => ({ boxes: [...s.boxes, newBox], dirtyAnnotations: true }));
+    },
+
+    updateBox: (id, patch) => {
+      set((s) => ({
+        boxes: s.boxes.map((b) => (b.id === id ? { ...b, ...patch } : b)),
+        dirtyAnnotations: true,
+      }));
+    },
+
+    deleteBox: (id) => {
+      get().pushHistory();
+      set((s) => ({
+        boxes: s.boxes.filter((b) => b.id !== id),
+        dirtyAnnotations: true,
+      }));
+    },
+
+    removeBoxesByIds: (ids) => {
+      const idSet = new Set((ids || []).filter(Boolean));
+      if (!idSet.size) return;
+      const boxes = get().boxes;
+      if (!boxes.some((b) => idSet.has(b.id))) return;
+      get().pushHistory();
+      set((s) => ({
+        boxes: s.boxes.filter((b) => !idSet.has(b.id)),
+        dirtyAnnotations: true,
+      }));
+    },
+
+    addPolygon: (polyData) => {
+      get().pushHistory();
+      const newPoly: PolygonAnnotation = { ...polyData, id: uuid(), selected: false };
+      set((s) => ({ polygons: [...s.polygons, newPoly], dirtyAnnotations: true }));
+    },
+
+    updatePolygon: (id, patch) => {
+      set((s) => ({
+        polygons: s.polygons.map((p) => (p.id === id ? { ...p, ...patch } : p)),
+        dirtyAnnotations: true,
+      }));
+    },
+
+    deletePolygon: (id) => {
+      get().pushHistory();
+      set((s) => ({
+        polygons: s.polygons.filter((p) => p.id !== id),
+        dirtyAnnotations: true,
+        pendingPolygonMerge:
+          s.pendingPolygonMerge && (s.pendingPolygonMerge.sourceId === id || s.pendingPolygonMerge.targetId === id)
+            ? null
+            : s.pendingPolygonMerge,
+        polygonVertexFocus:
+          s.polygonVertexFocus?.id === id ? null : s.polygonVertexFocus,
+      }));
+    },
+
+    deletePolygonVertex: (id, vi) => {
+      const poly = get().polygons.find((p) => p.id === id);
+      if (!poly || vi < 0 || vi >= poly.points.length) return;
+      if (poly.points.length <= 3) return;
+      const prevFocus = get().polygonVertexFocus;
+      get().pushHistory();
+      const pts = poly.points.filter((_, i) => i !== vi) as [number, number][];
+      let nextFocus = prevFocus;
+      if (prevFocus && prevFocus.id === id) {
+        if (prevFocus.vi === vi) nextFocus = null;
+        else if (prevFocus.vi > vi) nextFocus = { id, vi: prevFocus.vi - 1 };
+      }
+      set((s) => ({
+        polygons: s.polygons.map((p) => (p.id === id ? { ...p, points: pts } : p)),
+        dirtyAnnotations: true,
+        polygonVertexFocus: nextFocus,
+      }));
+    },
+
+    setPolygonVertexFocus: (focus) => set({ polygonVertexFocus: focus }),
+
+    deleteSelected: () => {
+      const { boxes, polygons, polygonVertexFocus } = get();
+      const hasSelected = boxes.some((b) => b.selected) || polygons.some((p) => p.selected);
+      if (!hasSelected) return;
+      get().pushHistory();
+      const removedPolyIds = new Set(polygons.filter((p) => p.selected).map((p) => p.id));
+      set({
+        boxes: boxes.filter((b) => !b.selected),
+        polygons: polygons.filter((p) => !p.selected),
+        dirtyAnnotations: true,
+        pendingPolygonMerge: null,
+        polygonVertexFocus:
+          polygonVertexFocus && removedPolyIds.has(polygonVertexFocus.id)
+            ? null
+            : polygonVertexFocus,
+      });
+    },
+
+    assignLabelToSelected: (label: string) => {
+      const { boxes, polygons } = get();
+      const touched =
+        boxes.some((b) => b.selected && b.label !== label) ||
+        polygons.some((p) => p.selected && p.label !== label);
+      if (!touched) return;
+      get().pushHistory();
+      set((s) => ({
+        boxes: s.boxes.map((b) => (b.selected ? { ...b, label } : b)),
+        polygons: s.polygons.map((p) => (p.selected ? { ...p, label } : p)),
+        dirtyAnnotations: true,
+      }));
+    },
+
+    // ── Selection ─────────────────────────────────────────────────────────
+
+    selectBox: (id, additive = false) => {
+      set((s) => ({
+        boxes: s.boxes.map((b) =>
+          additive
+            ? b.id === id ? { ...b, selected: !b.selected } : b
+            : { ...b, selected: b.id === id },
+        ),
+        polygons: additive ? s.polygons : s.polygons.map((p) => ({ ...p, selected: false })),
+        polygonVertexFocus: null,
+      }));
+    },
+
+    selectPolygon: (id, additive = false) => {
+      set((s) => ({
+        polygons: s.polygons.map((p) =>
+          additive
+            ? p.id === id ? { ...p, selected: !p.selected } : p
+            : { ...p, selected: p.id === id },
+        ),
+        boxes: additive ? s.boxes : s.boxes.map((b) => ({ ...b, selected: false })),
+        polygonVertexFocus: null,
+      }));
+    },
+
+    selectAllBoxes: () => {
+      set((s) => ({
+        boxes: s.boxes.map((b) => ({ ...b, selected: true })),
+        polygons: s.polygons.map((p) => ({ ...p, selected: false })),
+        polygonVertexFocus: null,
+      }));
+    },
+
+    selectAllPolygons: () => {
+      set((s) => ({
+        polygons: s.polygons.map((p) => ({ ...p, selected: true })),
+        boxes: s.boxes.map((b) => ({ ...b, selected: false })),
+        polygonVertexFocus: null,
+      }));
+    },
+
+    selectAllAnnotations: () => {
+      set((s) => ({
+        boxes: s.boxes.map((b) => ({ ...b, selected: true })),
+        polygons: s.polygons.map((p) => ({ ...p, selected: true })),
+        polygonVertexFocus: null,
+      }));
+    },
+
+    splitPolygonAtVertices: (id, firstVertex, secondVertex) => {
+      const idx = get().polygons.findIndex((p) => p.id === id);
+      if (idx < 0) return false;
+      const poly = get().polygons[idx];
+      const split = splitClosedPolygon(poly.points, firstVertex, secondVertex);
+      if (!split) return false;
+
+      get().pushHistory();
+      set((s) => {
+        const next = s.polygons.map((p) => ({ ...p, points: [...p.points] as [number, number][] }));
+        next[idx] = {
+          ...next[idx],
+          points: split.first,
+          selected: true,
+        };
+        next.splice(idx + 1, 0, {
+          id: uuid(),
+          points: split.second,
+          label: poly.label,
+          selected: false,
+        });
+
+        return {
+          polygons: next.map((p, i) => ({ ...p, selected: i === idx })),
+          dirtyAnnotations: true,
+          polygonVertexFocus: null,
+          pendingPolygonMerge: null,
+        };
+      });
+      return true;
+    },
+
+    setPendingPolygonMerge: (candidate) => set({ pendingPolygonMerge: candidate }),
+
+    confirmPendingPolygonMerge: () => {
+      const pending = get().pendingPolygonMerge;
+      if (!pending) return false;
+
+      const sourceIndex = get().polygons.findIndex((p) => p.id === pending.sourceId);
+      const targetIndex = get().polygons.findIndex((p) => p.id === pending.targetId);
+      if (sourceIndex < 0 || targetIndex < 0 || sourceIndex === targetIndex) {
+        set({ pendingPolygonMerge: null });
+        return false;
+      }
+
+      const sourcePoly = get().polygons[sourceIndex];
+      const targetPoly = get().polygons[targetIndex];
+      const mergedPoints = stitchClosedPolygons(
+        sourcePoly.points,
+        targetPoly.points,
+        pending.sourceVertexIndex,
+        pending.targetVertexIndex,
+      );
+      if (!mergedPoints) {
+        set({ pendingPolygonMerge: null });
+        return false;
+      }
+
+      get().pushHistory();
+      set((s) => {
+        const next = s.polygons.map((p) => ({ ...p, points: [...p.points] as [number, number][] }));
+        const src = next.findIndex((p) => p.id === pending.sourceId);
+        const dst = next.findIndex((p) => p.id === pending.targetId);
+        if (src < 0 || dst < 0 || src === dst) {
+          return { pendingPolygonMerge: null };
+        }
+
+        const srcPoly = next[src];
+        const dstPoly = next[dst];
+        const keep = Math.min(src, dst);
+        const drop = Math.max(src, dst);
+        const keepBase = keep === dst ? dstPoly : srcPoly;
+
+        next[keep] = {
+          ...keepBase,
+          points: mergedPoints,
+          label: dstPoly.label || srcPoly.label,
+          selected: true,
+        };
+        next.splice(drop, 1);
+
+        return {
+          polygons: next.map((p, i) => ({ ...p, selected: i === keep })),
+          dirtyAnnotations: true,
+          polygonVertexFocus: null,
+          pendingPolygonMerge: null,
+        };
+      });
+      return true;
+    },
+
+    clearSelection: () => {
+      set((s) => ({
+        boxes: s.boxes.map((b) => ({ ...b, selected: false })),
+        polygons: s.polygons.map((p) => ({ ...p, selected: false })),
+        polygonVertexFocus: null,
+      }));
+    },
+
+    // ── History ───────────────────────────────────────────────────────────
+
+    pushHistory: () => {
+      const { history, historyIndex, boxes, polygons } = get();
+      // Discard any redo states beyond current index
+      const truncated = history.slice(0, historyIndex + 1);
+      const snap = snapshot(boxes, polygons);
+      const newHistory = [...truncated, snap].slice(-MAX_HISTORY);
+      set({ history: newHistory, historyIndex: newHistory.length - 1 });
+    },
+
+    undo: () => {
+      const { history, historyIndex } = get();
+      if (historyIndex <= 0) return;
+      const newIndex = historyIndex - 1;
+      const snap = history[newIndex];
+      set({
+        boxes: snap.boxes.map((b) => ({ ...b })),
+        polygons: snap.polygons.map((p) => ({ ...p, points: [...p.points] as [number, number][] })),
+        historyIndex: newIndex,
+        dirtyAnnotations: true,
+        polygonVertexFocus: null,
+      });
+    },
+
+    redo: () => {
+      const { history, historyIndex } = get();
+      if (historyIndex >= history.length - 1) return;
+      const newIndex = historyIndex + 1;
+      const snap = history[newIndex];
+      set({
+        boxes: snap.boxes.map((b) => ({ ...b })),
+        polygons: snap.polygons.map((p) => ({ ...p, points: [...p.points] as [number, number][] })),
+        historyIndex: newIndex,
+        dirtyAnnotations: true,
+        polygonVertexFocus: null,
+      });
+    },
+
+    // ── UI ────────────────────────────────────────────────────────────────
+
+    setActiveTool: (tool) => set({ activeTool: tool, polygonVertexFocus: null }),
+
+    toggleMaskOverlay: () => set((s) => ({ showMaskOverlay: !s.showMaskOverlay })),
+
+    setShowShortcutsHelp: (show) => set({ showShortcutsHelp: show }),
+
+
+    // ── Viewport ──────────────────────────────────────────────────────────
+
+    setZoom: (zoom, cx, cy) => {
+      const clamped = Math.min(20, Math.max(0.1, zoom));
+      if (cx !== undefined && cy !== undefined) {
+        // Zoom towards (cx, cy) in stage coordinates
+        const prev = get().zoom;
+        const { panX, panY } = get();
+        const scale = clamped / prev;
+        const newPanX = cx - scale * (cx - panX);
+        const newPanY = cy - scale * (cy - panY);
+        set({ zoom: clamped, panX: newPanX, panY: newPanY });
+      } else {
+        set({ zoom: clamped });
+      }
+    },
+
+    setPan: (x, y) => set({ panX: x, panY: y }),
+
+    fitToWindow: (canvasW, canvasH) => {
+      const { currentImageDetail } = get();
+      if (!currentImageDetail) return;
+      const { width, height } = currentImageDetail;
+      if (!width || !height) return;
+
+      const scaleX = canvasW / width;
+      const scaleY = canvasH / height;
+      const zoom = Math.min(scaleX, scaleY) * 0.95; // slight padding
+
+      const panX = (canvasW - width * zoom) / 2;
+      const panY = (canvasH - height * zoom) / 2;
+
+      set({ zoom, panX, panY });
+    },
+
+    // ── AI ────────────────────────────────────────────────────────────────
+
+    loadAIStatus: async () => {
+      try {
+        const status = await api.getAIStatus();
+        set({ aiStatus: status });
+      } catch {
+        // Silently ignore – status panel will show disconnected state
+      }
+    },
+
+    setAIConfig: (cfg) => set({ aiConfig: cfg }),
+
+    addSamPromptPoint: (sign, x, y) =>
+      set((s) => ({
+        samPromptStack: [...s.samPromptStack, { x, y, sign }],
+      })),
+
+    popLastSamPromptPoint: () =>
+      set((s) => ({
+        samPromptStack: s.samPromptStack.slice(0, -1),
+      })),
+
+    clearSamPromptPoints: () => set({ samPromptStack: [] }),
+
+    // ── Settings ──────────────────────────────────────────────────────────
+
+    setSettings: async (s: Settings) => {
+      try {
+        const saved = await api.saveSettings(s);
+        set({ settings: saved });
+      } catch (err: unknown) {
+        const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to save settings';
+        get().addToast(msg, 'error');
+      }
+    },
+
+    setSelectedExportFormats: (formats: string[]) => {
+      const normalized = (formats || [])
+        .map((f) => (f ?? '').toString().trim())
+        .filter(Boolean)
+      const hasVoc = normalized.includes('voc') || normalized.includes('voc_bbox') || normalized.includes('voc_seg')
+      const cleaned = Array.from(new Set(normalized.filter((f) => f !== 'voc_bbox' && f !== 'voc_seg')))
+      if (hasVoc && !cleaned.includes('voc')) {
+        cleaned.push('voc')
+      }
+      set({ selectedExportFormats: cleaned })
+    },
+
+    // ── Toasts ────────────────────────────────────────────────────────────
+
+    addToast: (message, severity = 'info', duration = 3500) => {
+      const id = uuid();
+      set((s) => ({ toasts: [...s.toasts, { id, message, severity, duration }] }));
+      if (duration > 0) {
+        setTimeout(() => get().removeToast(id), duration);
+      }
+    },
+
+    removeToast: (id) =>
+      set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
+  })),
+);
+
+// ─── Convenience selectors ─────────────────────────────────────────────────────
+
+export const selectCurrentIndex = (s: AppStore): number =>
+  s.images.findIndex((img) => img.id === s.currentImageId);
+
+export const selectCanUndo = (s: AppStore): boolean => s.historyIndex > 0;
+export const selectCanRedo = (s: AppStore): boolean => s.historyIndex < s.history.length - 1;
+
+export const selectSelectedBoxes = (s: AppStore): BoxAnnotation[] =>
+  s.boxes.filter((b) => b.selected);
+
+export const selectSelectedPolygons = (s: AppStore): PolygonAnnotation[] =>
+  s.polygons.filter((p) => p.selected);
+
+export const selectHasSelection = (s: AppStore): boolean =>
+  s.boxes.some((b) => b.selected) || s.polygons.some((p) => p.selected);

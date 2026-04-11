@@ -1,0 +1,624 @@
+import React, { useState, useCallback, useMemo } from 'react'
+import { Link, useNavigate } from 'react-router-dom'
+import { api } from '../api/client'
+import { useStore } from '../store'
+import type { DatasetStats } from '../types'
+import { loadWebSession } from '../lib/sessionPersistence'
+
+// ─── Small reusable pieces ────────────────────────────────────────────────────
+
+function Spinner({ size = 'sm' }: { size?: 'sm' | 'md' }) {
+  return (
+    <span
+      className={size === 'sm' ? 'spinner-sm' : 'spinner-md'}
+      role="status"
+      aria-label="Loading"
+    />
+  )
+}
+
+function StatusBanner({
+  type,
+  message,
+}: {
+  type: 'idle' | 'success' | 'error' | 'warning'
+  message: string
+}) {
+  if (type === 'idle' || !message) return null
+
+  const styles = {
+    success: 'bg-green-900/50 border-green-700 text-green-200',
+    error: 'bg-red-900/50 border-red-700 text-red-200',
+    warning: 'bg-amber-900/50 border-amber-700 text-amber-200',
+  } as const
+
+  const icons = { success: '✓', error: '✕', warning: '⚠' } as const
+
+  return (
+    <div
+      className={`flex items-start gap-2 rounded-md border px-3 py-2 text-sm
+                  ${styles[type as keyof typeof styles]}`}
+    >
+      <span className="mt-0.5 flex-shrink-0 font-bold">
+        {icons[type as keyof typeof icons]}
+      </span>
+      <span className="leading-snug">{message}</span>
+    </div>
+  )
+}
+
+function ProgressBanner({ progress, message }: { progress: number | null; message: string }) {
+  if (progress === null) return null
+  return (
+    <div className="rounded-md border border-gray-700 bg-gray-900/60 px-3 py-2 text-sm">
+      <div className="flex items-center justify-between text-[10px] text-gray-500 mb-1">
+        <span>Validating…</span>
+        <span>{Math.max(0, Math.min(100, progress))}%</span>
+      </div>
+      <div className="w-full h-2 bg-gray-800 rounded overflow-hidden">
+        <div className="h-full bg-blue-600 transition-[width] duration-200" style={{ width: `${progress}%` }} />
+      </div>
+      {message && <p className="text-xs text-gray-400 mt-1">{message}</p>}
+    </div>
+  )
+}
+
+function StatCard({
+  label,
+  value,
+}: {
+  label: string
+  value: string | number
+}) {
+  return (
+    <div className="flex flex-col items-center rounded-md bg-gray-900/60 px-4 py-3">
+      <span className="text-xl font-bold text-blue-400">{value}</span>
+      <span className="mt-0.5 text-xs text-gray-400">{label}</span>
+    </div>
+  )
+}
+
+// ─── Tooltip wrapper ──────────────────────────────────────────────────────────
+
+function Tooltip({ children, text }: { children: React.ReactNode; text: string }) {
+  const [visible, setVisible] = useState(false)
+
+  return (
+    <span
+      className="relative inline-block"
+      onMouseEnter={() => setVisible(true)}
+      onMouseLeave={() => setVisible(false)}
+    >
+      {children}
+      {visible && (
+        <span
+          className="tooltip-text bottom-full left-0 mb-1.5"
+          style={{ position: 'absolute', bottom: '100%', left: 0, marginBottom: 6 }}
+        >
+          {text}
+        </span>
+      )}
+    </span>
+  )
+}
+
+// ─── Section card ─────────────────────────────────────────────────────────────
+
+function Card({
+  title,
+  children,
+  className = '',
+}: {
+  title: string
+  children: React.ReactNode
+  className?: string
+}) {
+  return (
+    <div className={`rounded-lg bg-gray-800 border border-gray-700 overflow-hidden ${className}`}>
+      <div className="px-5 py-3 border-b border-gray-700 bg-gray-800/80">
+        <h3 className="text-sm font-semibold text-gray-200">{title}</h3>
+      </div>
+      <div className="px-5 py-4">{children}</div>
+    </div>
+  )
+}
+
+// ─── Dataset stats display ────────────────────────────────────────────────────
+
+function DatasetStatsPanel({ stats }: { stats: DatasetStats }) {
+  const fmt = stats.formats_breakdown ?? {}
+  const safe = (n: unknown) => (Number.isFinite(Number(n)) ? Number(n) : 0)
+
+  const rows: { k: string; label: string; count: number; detail?: string }[] = [
+    {
+      k: 'YOLO_BBOX',
+      label: 'YOLO (bbox)',
+      count: safe(fmt.YOLO_BBOX?.count),
+      detail: `${safe(fmt.YOLO_BBOX?.boxes)} box(es)`,
+    },
+    {
+      k: 'YOLO_SEG',
+      label: 'YOLO (seg)',
+      count: safe(fmt.YOLO_SEG?.count),
+      detail: `${safe(fmt.YOLO_SEG?.polygons)} polygon(s)`,
+    },
+    {
+      k: 'VOC',
+      label: 'VOC',
+      count: safe(fmt.VOC?.count),
+      detail: `${safe(fmt.VOC?.boxes)} box(es), ${safe(fmt.VOC?.polygons)} polygon(s)`,
+    },
+    {
+      k: 'COCO',
+      label: 'COCO',
+      count: safe(fmt.COCO?.count),
+      detail: `${safe(fmt.COCO?.boxes)} box(es), ${safe(fmt.COCO?.polygons)} polygon(s)`,
+    },
+    {
+      k: 'IMAGE_MASK',
+      label: 'Masks',
+      count: safe(fmt.IMAGE_MASK?.count),
+      detail: `${safe(stats.mask_files)} mask file(s)`,
+    },
+  ]
+
+  const hasAnyBreakdown = rows.some((r) => r.count > 0)
+
+  return (
+    <div className="space-y-3">
+      <div className="grid grid-cols-2 gap-3">
+        <StatCard label="Total Images" value={stats.total_images} />
+        <StatCard label="Annotated" value={stats.annotated_images} />
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <StatCard label="Box files" value={stats.bbox_files} />
+        <StatCard label="Polygon files" value={stats.polygon_files} />
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <StatCard label="Total boxes" value={stats.total_boxes} />
+        <StatCard label="Total polygons" value={stats.total_polygons} />
+      </div>
+
+      {stats.formats.length > 0 && (
+        <div>
+          <p className="mb-1.5 text-xs text-gray-400">Detected formats</p>
+          <div className="flex flex-wrap gap-1.5">
+            {stats.formats.map((fmt) => (
+              <span key={fmt} className="badge-blue">
+                {fmt}
+              </span>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {hasAnyBreakdown && (
+        <div className="pt-1">
+          <p className="mb-1.5 text-xs text-gray-400">Format breakdown</p>
+          <div className="space-y-1">
+            {rows
+              .filter((r) => r.count > 0)
+              .map((r) => (
+                <div
+                  key={r.k}
+                  className="flex items-center justify-between rounded border border-gray-700 bg-gray-900/40 px-2 py-1"
+                >
+                  <div className="min-w-0">
+                    <p className="text-xs text-gray-200">{r.label}</p>
+                    {r.detail && <p className="text-[10px] text-gray-500">{r.detail}</p>}
+                  </div>
+                  <span className="badge-blue">{r.count}</span>
+                </div>
+              ))}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+// ─── Main page ────────────────────────────────────────────────────────────────
+
+type BusyOp = 'validate' | 'load' | 'extract' | 'defaults' | null
+
+export default function SetupPage() {
+  const navigate = useNavigate()
+  const setDataset = useStore((s) => s.setDataset)
+
+  // ── Local state ──
+  const [datasetPath, setDatasetPath] = useState(() => loadWebSession()?.datasetPath ?? '')
+  const [labelsInput, setLabelsInput] = useState('')
+  const [validatedStats, setValidatedStats] = useState<DatasetStats | null>(null)
+  const [busyOp, setBusyOp] = useState<BusyOp>(null)
+  const [statusType, setStatusType] = useState<'idle' | 'success' | 'error' | 'warning'>('idle')
+  const [statusMessage, setStatusMessage] = useState('')
+  const [validationPassed, setValidationPassed] = useState(false)
+  const [validateProgress, setValidateProgress] = useState<number | null>(null)
+
+  const busy = busyOp !== null
+
+  // Desktop wrapper (Electron) integration: detect native browse capability.
+  const browseDatasetPath = useMemo(
+    () => (typeof window !== 'undefined' ? window.ctl?.browseDatasetPath : undefined),
+    [],
+  )
+  const canBrowse = !!browseDatasetPath && !busy
+
+  // ── Helpers ──
+
+  function setStatus(type: typeof statusType, msg: string) {
+    setStatusType(type)
+    setStatusMessage(msg)
+  }
+
+  const parseLabels = (raw: string): string[] =>
+    raw
+      .split(',')
+      .map((l) => l.trim())
+      .filter(Boolean)
+
+  // ── Actions ──
+
+  const handleValidate = useCallback(async () => {
+    if (!datasetPath.trim()) {
+      setStatus('warning', 'Please enter a dataset path first.')
+      return
+    }
+    setBusyOp('validate')
+    setValidatedStats(null)
+    setValidationPassed(false)
+    setValidateProgress(0)
+    setStatus('idle', '')
+    try {
+      // Async validate (shows progress for large datasets)
+      const { job_id } = await api.startValidateDataset(datasetPath.trim())
+      const deadline = Date.now() + 90_000
+      while (Date.now() < deadline) {
+        const st = await api.getValidateDatasetStatus(job_id)
+        setValidateProgress(Math.round((st.progress ?? 0) * 100))
+        if (st.message) setStatus('idle', st.message)
+        if (st.done) {
+          if (st.error) {
+            setStatus('error', st.message || String(st.error))
+            setValidateProgress(null)
+            break
+          }
+          setValidationPassed(true)
+          setValidatedStats(st.stats ?? null)
+          setStatus('success', st.message || 'Dataset is valid.')
+          setValidateProgress(null)
+          break
+        }
+        await new Promise((r) => setTimeout(r, 250))
+      }
+    } catch (err: unknown) {
+      const msg =
+        (err as { friendlyMessage?: string })?.friendlyMessage ??
+        'Failed to validate dataset.'
+      setStatus('error', msg)
+      setValidateProgress(null)
+    } finally {
+      setBusyOp(null)
+    }
+  }, [datasetPath])
+
+  const handleExtractLabels = useCallback(async () => {
+    if (!datasetPath.trim()) {
+      setStatus('warning', 'Please enter a dataset path first.')
+      return
+    }
+    if (!validationPassed) {
+      setStatus('warning', 'Validate the dataset path first (same as Load).')
+      return
+    }
+    setBusyOp('extract')
+    try {
+      const res = await api.extractLabelsFromPath(datasetPath.trim())
+      if (res.labels.length > 0) {
+        setLabelsInput(res.labels.join(', '))
+      }
+      if (res.ok && res.labels.length > 0) {
+        setStatus('success', res.message ?? `Extracted ${res.labels.length} label(s) from dataset.`)
+      } else {
+        setStatus(
+          res.labels.length > 0 ? 'success' : 'warning',
+          res.message ?? 'No labels found in annotation files.',
+        )
+      }
+    } catch (err: unknown) {
+      const msg =
+        (err as { friendlyMessage?: string })?.friendlyMessage ??
+        'Failed to extract labels.'
+      setStatus('error', msg)
+    } finally {
+      setBusyOp(null)
+    }
+  }, [datasetPath, validationPassed])
+
+  const handleUseDefaults = useCallback(async () => {
+    setBusyOp('defaults')
+    try {
+      const labels = await api.getDefaultLabels()
+      setLabelsInput(labels.join(', '))
+      setStatus('success', `Loaded ${labels.length} default label(s).`)
+    } catch (err: unknown) {
+      const msg =
+        (err as { friendlyMessage?: string })?.friendlyMessage ??
+        'Failed to load default labels.'
+      setStatus('error', msg)
+    } finally {
+      setBusyOp(null)
+    }
+  }, [])
+
+  const handleLoad = useCallback(async () => {
+    if (!datasetPath.trim()) {
+      setStatus('warning', 'Please enter a dataset path first.')
+      return
+    }
+    setBusyOp('load')
+    setStatus('idle', '')
+    try {
+      const result = await api.loadDataset(datasetPath.trim())
+      if (result.success) {
+        // Merge labels from input if user typed any
+        const inputLabels = parseLabels(labelsInput)
+        const finalLabels =
+          inputLabels.length > 0 ? inputLabels : result.labels
+        setDataset(datasetPath.trim(), result.images, finalLabels, result.stats)
+        setStatus('success', result.message || 'Dataset loaded successfully.')
+        setTimeout(() => navigate('/annotate'), 400)
+      } else {
+        setStatus('error', result.message || 'Failed to load dataset.')
+      }
+    } catch (err: unknown) {
+      const msg =
+        (err as { friendlyMessage?: string })?.friendlyMessage ??
+        'Failed to load dataset.'
+      setStatus('error', msg)
+    } finally {
+      setBusyOp(null)
+    }
+  }, [datasetPath, labelsInput, navigate, setDataset])
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') {
+      void handleValidate()
+    }
+  }
+
+  const handleBrowseClick = useCallback(async () => {
+    if (!browseDatasetPath) return
+    try {
+      const picked = await browseDatasetPath()
+      if (!picked) return
+      setDatasetPath(picked)
+      setValidationPassed(false)
+      setValidatedStats(null)
+    } catch {
+      // best-effort; errors surface in Electron logs
+    }
+  }, [browseDatasetPath])
+
+  // ── Render ──
+
+  return (
+    <div className="h-full flex flex-col items-center justify-start bg-gray-900 px-4 py-10 overflow-y-auto">
+      {/* ── Page header ── */}
+      <div className="mb-8 text-center">
+        <div className="inline-flex items-center justify-center h-14 w-14 rounded-2xl bg-blue-600/20 border border-blue-500/30 mb-4">
+          <span className="text-3xl" aria-hidden="true">🔍</span>
+        </div>
+        <h1 className="text-2xl font-bold text-gray-50 tracking-tight">
+          Crack&nbsp;to&nbsp;Label
+        </h1>
+        <p className="mt-1.5 text-sm text-gray-400">
+          Configure your dataset and labels to start annotating
+        </p>
+      </div>
+
+      {/* ── Main card column ── */}
+      <div className="w-full max-w-xl space-y-4">
+
+        {/* ── Dataset path ── */}
+        <Card title="Dataset Path">
+          <div className="space-y-3">
+            <p className="text-xs text-gray-400 leading-relaxed">
+              Enter the absolute path to the folder containing your images.
+              The backend will read this path directly from the filesystem.
+            </p>
+
+            <div>
+              <label htmlFor="dataset-path" className="label-text">
+                Folder path
+              </label>
+              <div className="flex gap-2">
+                <input
+                  id="dataset-path"
+                  type="text"
+                  className="input flex-1 font-mono text-xs"
+                  placeholder="e.g. C:\data\crack_images or /home/user/dataset"
+                  value={datasetPath}
+                  onChange={(e) => {
+                    setDatasetPath(e.target.value)
+                    setValidationPassed(false)
+                    setValidatedStats(null)
+                  }}
+                  onKeyDown={handleKeyDown}
+                  disabled={busy}
+                  spellCheck={false}
+                  autoComplete="off"
+                />
+
+                {canBrowse ? (
+                  <Tooltip text="Open a native folder picker (desktop mode).">
+                    <button
+                      className="btn-secondary flex-shrink-0"
+                      type="button"
+                      onClick={() => void handleBrowseClick()}
+                      aria-label="Browse for dataset folder"
+                    >
+                      📁 Browse
+                    </button>
+                  </Tooltip>
+                ) : (
+                  <Tooltip text="Browser can't open a file picker for server-side paths. Type the path manually.">
+                    <button
+                      className="btn-secondary flex-shrink-0 cursor-not-allowed opacity-50"
+                      disabled
+                      aria-label="Browse (not available in browser)"
+                      title="File browser unavailable — type the path manually"
+                    >
+                      📁 Browse
+                    </button>
+                  </Tooltip>
+                )}
+              </div>
+              {!canBrowse && (
+                <p className="mt-1 text-xs text-gray-500">
+                  ℹ The Browse button is unavailable in a normal browser — type the path above. Use the desktop
+                  launcher for native browsing.
+                </p>
+              )}
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                className="btn-primary flex-1"
+                onClick={handleValidate}
+                disabled={busy || !datasetPath.trim()}
+              >
+                {busyOp === 'validate' ? (
+                  <>
+                    <Spinner /> Validating…
+                  </>
+                ) : (
+                  '✓ Validate Path'
+                )}
+              </button>
+            </div>
+          </div>
+        </Card>
+
+        {/* ── Stats (shown after validation) ── */}
+        {validationPassed && validatedStats && (
+          <Card title="Dataset Info">
+            <DatasetStatsPanel stats={validatedStats} />
+          </Card>
+        )}
+
+        {/* ── Labels ── */}
+        <Card title="Labels">
+          <div className="space-y-3">
+            <div>
+              <label htmlFor="labels-input" className="label-text">
+                Labels (comma-separated)
+              </label>
+              <textarea
+                id="labels-input"
+                rows={3}
+                className="input resize-none font-mono text-xs"
+                placeholder="crack, spalling, delamination, corrosion"
+                value={labelsInput}
+                onChange={(e) => setLabelsInput(e.target.value)}
+                disabled={busy}
+                spellCheck={false}
+              />
+            </div>
+
+            <div className="flex gap-2">
+              <button
+                className="btn-secondary flex-1 text-xs"
+                onClick={handleUseDefaults}
+                disabled={busy}
+                title="Load the backend default labels"
+              >
+                {busyOp === 'defaults' ? (
+                  <>
+                    <Spinner /> Loading…
+                  </>
+                ) : (
+                  '⬇ Use Defaults'
+                )}
+              </button>
+
+              <button
+                className="btn-secondary flex-1 text-xs"
+                onClick={handleExtractLabels}
+                disabled={busy || !datasetPath.trim() || !validationPassed}
+                title="Extract labels from annotation files (validate path first)"
+              >
+                {busyOp === 'extract' ? (
+                  <>
+                    <Spinner /> Extracting…
+                  </>
+                ) : (
+                  '⤴ Extract from Dataset'
+                )}
+              </button>
+            </div>
+
+            {parseLabels(labelsInput).length > 0 && (
+              <div className="flex flex-wrap gap-1.5 pt-1">
+                {parseLabels(labelsInput).map((lbl, i) => {
+                  const hue = (i * 137.5) % 360
+                  return (
+                    <span
+                      key={lbl}
+                      className="badge text-xs"
+                      style={{
+                        backgroundColor: `hsla(${hue},60%,35%,0.5)`,
+                        color: `hsl(${hue},80%,80%)`,
+                        borderColor: `hsla(${hue},60%,50%,0.4)`,
+                        border: '1px solid',
+                      }}
+                    >
+                      {lbl}
+                    </span>
+                  )
+                })}
+              </div>
+            )}
+          </div>
+        </Card>
+
+        {/* ── Status banner ── */}
+        <ProgressBanner progress={busyOp === 'validate' ? validateProgress : null} message={statusType === 'idle' ? statusMessage : ''} />
+        <StatusBanner type={statusType} message={statusMessage} />
+
+        {/* ── Load button (CTk parity: validate path before starting) ── */}
+        <button
+          className="btn-primary w-full py-2.5 text-base font-semibold"
+          onClick={handleLoad}
+          disabled={busy || !datasetPath.trim() || !validationPassed}
+          title={
+            !validationPassed && datasetPath.trim()
+              ? 'Validate the dataset path first'
+              : undefined
+          }
+        >
+          {busyOp === 'load' ? (
+            <span className="flex items-center justify-center gap-2">
+              <Spinner size="md" />
+              Loading Dataset…
+            </span>
+          ) : (
+            '→ Load Dataset & Start Annotating'
+          )}
+        </button>
+
+        {/* ── Footer note ── */}
+        <p className="text-center text-xs text-gray-600">
+          You can reload or switch datasets at any time by returning to this page.
+        </p>
+        <p className="text-center text-xs text-gray-600">
+          <Link to="/collector" className="text-blue-400 hover:text-blue-300 underline">
+            Street-view collector (desktop)
+          </Link>
+        </p>
+      </div>
+    </div>
+  )
+}

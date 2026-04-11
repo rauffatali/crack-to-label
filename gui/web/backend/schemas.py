@@ -1,0 +1,333 @@
+"""
+Pydantic v2 models for all API request / response shapes.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Literal, Optional
+
+from pydantic import BaseModel, Field
+
+# ---------------------------------------------------------------------------
+# Dataset
+# ---------------------------------------------------------------------------
+
+
+class DatasetLoadRequest(BaseModel):
+    path: str
+
+
+class DatasetStats(BaseModel):
+    total_images: int
+    annotated_images: int
+    formats: List[str]
+    # Optional richer stats (used for Setup preview parity with CTk)
+    bbox_files: int = 0
+    polygon_files: int = 0
+    mask_files: int = 0
+    total_boxes: int = 0
+    total_polygons: int = 0
+    formats_breakdown: Dict[str, Dict[str, int]] = Field(default_factory=dict)
+
+
+class ImageInfo(BaseModel):
+    id: int
+    filename: str
+    rel_path: str
+
+
+class DatasetLoadResponse(BaseModel):
+    success: bool
+    message: str
+    images: List[ImageInfo]
+    labels: List[str]
+    stats: Optional[DatasetStats] = None
+
+
+class DatasetValidateResponse(BaseModel):
+    valid: bool
+    message: str
+    stats: Optional[DatasetStats] = None
+
+
+# ---------------------------------------------------------------------------
+# Annotations
+# ---------------------------------------------------------------------------
+
+
+class AnnotationData(BaseModel):
+    boxes: List[List[float]] = Field(
+        default_factory=list,
+        description="Bounding boxes in [[x1, y1, x2, y2], ...] image-pixel coords",
+    )
+    box_labels: List[str] = Field(default_factory=list)
+    polygons: List[List[List[int]]] = Field(
+        default_factory=list,
+        description="Polygons as [[[x, y], ...], ...] image-pixel coords",
+    )
+    polygon_labels: List[str] = Field(default_factory=list)
+
+
+class SaveAnnotationRequest(AnnotationData):
+    """Annotation save payload with optional export-format selection."""
+
+    export_formats: List[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# AI
+# ---------------------------------------------------------------------------
+
+
+class AICategory(BaseModel):
+    name: str
+    available: bool
+
+
+class AIModelInfo(BaseModel):
+    name: str
+    description: str
+    sizes: List[str]
+    default_size: str
+    size_labels: Dict[str, str]
+
+
+class AIConfigRequest(BaseModel):
+    category: str
+    model: str
+    size: str
+    weights: str = "pretrained"
+    custom_path: Optional[str] = None
+
+
+class SAMPromptData(BaseModel):
+    boxes: List[List[int]] = Field(default_factory=list)
+    box_labels: Optional[List[Optional[str]]] = None
+    # Optional per-box prompt signs for SAM 3: 1=positive, 0=negative.
+    box_prompt_labels: Optional[List[int]] = None
+    positive_points: List[List[int]] = Field(default_factory=list)
+    negative_points: List[List[int]] = Field(default_factory=list)
+    # Text prompt for models that support label/name prompting (CTk parity).
+    text_prompt: Optional[str] = None
+    # Polygon mask prompt (sent as polygon vertices; rasterized server-side).
+    # Used by SAM v1/v2 to refine masks; SAM 3 does not support mask prompts.
+    mask_polygon: Optional[List[List[int]]] = None
+    # Batch mask prompts (multiple polygons), each in image pixel coords.
+    mask_polygons: Optional[List[List[List[int]]]] = None
+
+
+class PredictRequest(BaseModel):
+    image_id: int
+    prompt: Optional[SAMPromptData] = None
+
+
+class PredictResponse(BaseModel):
+    boxes: List[List[float]]
+    labels: List[str]
+    scores: List[float]
+    polygons: List[List[List[int]]]
+
+
+# ---------------------------------------------------------------------------
+# Settings
+# ---------------------------------------------------------------------------
+
+
+class MaskSettings(BaseModel):
+    polygon_detail: float = 1.0
+    polygon_min_area: int = 50
+    use_connected_components: bool = False
+    connectivity: int = 8
+    min_area_px: int = 100
+    gap_closing: int = 2
+
+
+class AISettings(BaseModel):
+    min_area: int = 500
+    confidence: float = 0.25
+    iou_threshold: float = 0.45
+    # Per-model extra parameters derived from core/models/hypes.yaml.
+    # Stored as raw JSON so different models can expose different fields.
+    model_params: Dict[str, Any] = Field(default_factory=dict)
+
+
+class SettingsData(BaseModel):
+    mask: MaskSettings = Field(default_factory=MaskSettings)
+    ai: AISettings = Field(default_factory=AISettings)
+
+
+# ---------------------------------------------------------------------------
+# Export
+# ---------------------------------------------------------------------------
+
+
+class ExportRequest(BaseModel):
+    formats: List[str] = Field(
+        description=(
+            "Subset of: yolo_bbox, yolo_seg, coco, voc, "
+            "mask_binary, mask_multiclass, mask_instance, mask_rgb"
+            " (compatibility: voc_bbox and voc_seg are also accepted)"
+        )
+    )
+
+
+class JobResponse(BaseModel):
+    job_id: str
+
+
+class JobStatus(BaseModel):
+    progress: float
+    message: str
+    done: bool
+    error: Optional[str] = None
+
+
+class DatasetValidateJobStatus(JobStatus):
+    stats: Optional[DatasetStats] = None
+
+
+# ---------------------------------------------------------------------------
+# Collector
+# ---------------------------------------------------------------------------
+
+
+class CollectorApiKeyStatus(BaseModel):
+    present: bool
+
+
+class CollectorApiKeyRequest(BaseModel):
+    api_key: str
+
+
+class CollectorGeocodeRequest(BaseModel):
+    country: str = ""
+    city: str = ""
+    start_street: str = ""
+    end_street: str = ""
+    start_address: Optional[str] = None
+    end_address: Optional[str] = None
+
+
+class CollectorGeocodeResponse(BaseModel):
+    start_lat: float
+    start_lon: float
+    end_lat: float
+    end_lon: float
+
+
+class CollectorFocusRequest(BaseModel):
+    country: str = ""
+    city: str = ""
+    street: str = ""
+    address: Optional[str] = None
+
+
+class CollectorFocusResponse(BaseModel):
+    lat: float
+    lon: float
+
+
+class CollectorTestRequest(BaseModel):
+    lat: float
+    lon: float
+    pitch_min: float = -50.0
+    pitch_max: float = -50.0
+    fov_min: float = 85.0
+    fov_max: float = 85.0
+    heading_min: float = 90.0
+    heading_max: float = 90.0
+    image_width: int = Field(default=640, ge=1, le=640)
+    image_height: int = Field(default=640, ge=1, le=640)
+    scale: Literal[1, 2] = 1
+
+
+class CollectorStartRequest(BaseModel):
+    dataset_path: Optional[str] = None
+    start_lat: float
+    start_lon: float
+    end_lat: float
+    end_lon: float
+    interval: float = 10.0
+    pitch_min: float = -50.0
+    pitch_max: float = -50.0
+    fov_min: float = 85.0
+    fov_max: float = 85.0
+    heading_min: float = 90.0
+    heading_max: float = 90.0
+    image_width: int = Field(default=640, ge=1, le=640)
+    image_height: int = Field(default=640, ge=1, le=640)
+    scale: Literal[1, 2] = 1
+
+
+class CollectorJobStatus(JobStatus):
+    images_added: int = 0
+    stopped: bool = False
+    collected_rel_paths: List[str] = Field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Image metadata (extended)
+# ---------------------------------------------------------------------------
+
+
+class ImageMetadata(BaseModel):
+    id: int
+    filename: str
+    rel_path: str
+    width: int
+    height: int
+    has_mask: bool
+    has_box_source: bool = False
+    has_polygon_source: bool = False
+
+
+# ---------------------------------------------------------------------------
+# AI status
+# ---------------------------------------------------------------------------
+
+
+class AIStatusResponse(BaseModel):
+    loaded: bool
+    loading: bool
+    model: Optional[str] = None
+    progress: float
+    message: str
+    supports_prompt: bool = Field(
+        default=False,
+        description="True when the loaded model accepts box/point prompts (SAM family).",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Generic success response
+# ---------------------------------------------------------------------------
+
+
+class SuccessResponse(BaseModel):
+    success: bool = True
+    message: Optional[str] = None
+
+
+# ---------------------------------------------------------------------------
+# Settings schema (static description of all setting fields)
+# ---------------------------------------------------------------------------
+
+
+class SettingFieldSchema(BaseModel):
+    key: str
+    label: str
+    type: str  # "float" | "int" | "bool" | "enum"
+    default: Any
+    min: Optional[float] = None
+    max: Optional[float] = None
+    options: Optional[List[Any]] = None
+    description: Optional[str] = None
+
+
+class SettingsGroupSchema(BaseModel):
+    group: str
+    fields: List[SettingFieldSchema]
+
+
+class SettingsSchemaResponse(BaseModel):
+    groups: List[SettingsGroupSchema]

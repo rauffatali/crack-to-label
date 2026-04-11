@@ -1,0 +1,417 @@
+"""
+Image listing, content, thumbnail and mask endpoints.
+"""
+
+from __future__ import annotations
+
+import io
+import logging
+import os
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+from fastapi import APIRouter, HTTPException, Query, Response
+
+from ..schemas import ImageInfo, ImageMetadata, SuccessResponse
+from ..session import get_session
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/images", tags=["images"])
+
+# ---------------------------------------------------------------------------
+# Core imports (wrapped so missing optional deps don't crash the server)
+# ---------------------------------------------------------------------------
+
+try:
+    from core.io.data_loader import find_annotation_files, load_image_payload, load_images
+
+    _LOADER_OK = True
+except ImportError as _e:
+    logger.error("core.io.data_loader import failed: %s", _e)
+    _LOADER_OK = False
+
+try:
+    from core.services.mask import (
+        build_label_color_map,
+        load_and_binarize_mask,
+        mask_to_overlay_rgba,
+    )
+
+    _MASK_OK = True
+except ImportError as _e:
+    logger.error("core.services.mask import failed: %s", _e)
+    _MASK_OK = False
+
+# ---------------------------------------------------------------------------
+# Internal helpers
+# ---------------------------------------------------------------------------
+
+
+def _check_loader() -> None:
+    if not _LOADER_OK:
+        raise HTTPException(
+            status_code=500,
+            detail="core.io.data_loader is not importable – check environment.",
+        )
+
+
+def _require_session():
+    session = get_session()
+    if not session.is_loaded():
+        raise HTTPException(status_code=400, detail="No dataset loaded.")
+    return session
+
+
+def _get_rel_path(session, image_id: int) -> str:
+    """Resolve and validate an image_id → relative path string."""
+    if image_id < 0 or image_id >= len(session.images):
+        raise HTTPException(
+            status_code=404, detail=f"Image id {image_id} is out of range."
+        )
+    return session.images[image_id]
+
+
+def _pil_to_jpeg_bytes(img) -> bytes:
+    """Convert a PIL image to JPEG bytes (RGB, quality 90)."""
+    from PIL import Image
+
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=90, optimize=True)
+    return buf.getvalue()
+
+
+def _pil_to_png_bytes(img) -> bytes:
+    """Convert a PIL image to PNG bytes."""
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _parse_size(size_str: Optional[str]) -> Optional[Tuple[int, int]]:
+    """
+    Parse a ``WxH`` string (e.g. ``"1024x768"``) into ``(width, height)``.
+    Returns ``None`` when the string is absent or malformed.
+    """
+    if not size_str:
+        return None
+    size_str = size_str.strip().lower()
+    for sep in ("x", ",", " "):
+        if sep in size_str:
+            parts = size_str.split(sep, 1)
+            try:
+                w, h = int(parts[0]), int(parts[1])
+                if w > 0 and h > 0:
+                    return (w, h)
+            except ValueError:
+                pass
+    return None
+
+
+def _load_payload(session, rel_path: str) -> dict:
+    """
+    Load a single image payload, raising 404 on any failure.
+    Returns the dict from ``load_image_payload()``.
+    """
+    _check_loader()
+    try:
+        return load_image_payload(str(session.dataset_path), rel_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("load_image_payload failed for '%s'", rel_path)
+        raise HTTPException(
+            status_code=500, detail=f"Could not load image '{rel_path}': {exc}"
+        ) from exc
+
+
+def _annotation_sidecar_paths(rel_path: str, dataset_path: str) -> List[Path]:
+    """Return sidecar annotation/mask files resolved for the given image rel path."""
+    sidecars: List[Path] = []
+    try:
+        ann_files = find_annotation_files(rel_path, dataset_path)
+    except Exception:
+        ann_files = {}
+
+    for value in ann_files.values():
+        candidate = None
+        if isinstance(value, (list, tuple)) and value:
+            candidate = value[0]
+        elif isinstance(value, str):
+            candidate = value
+
+        if not candidate:
+            continue
+        p = Path(str(candidate))
+        if p.is_file():
+            sidecars.append(p)
+
+    # Preserve order while removing duplicates.
+    out: List[Path] = []
+    seen = set()
+    for p in sidecars:
+        key = str(p.resolve())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# GET /api/images
+# ---------------------------------------------------------------------------
+
+
+@router.get("", response_model=List[ImageInfo])
+def list_images() -> List[ImageInfo]:
+    """Return the list of all images in the loaded dataset."""
+    session = _require_session()
+    return [
+        ImageInfo(
+            id=idx,
+            filename=os.path.basename(rel),
+            rel_path=rel,
+        )
+        for idx, rel in enumerate(session.images)
+    ]
+
+
+# ---------------------------------------------------------------------------
+# GET /api/images/{image_id}
+# ---------------------------------------------------------------------------
+
+
+@router.get("/{image_id}", response_model=ImageMetadata)
+def image_metadata(image_id: int) -> ImageMetadata:
+    """
+    Return metadata for a single image including its pixel dimensions
+    and whether a segmentation mask file is present.
+    """
+    session = _require_session()
+    rel_path = _get_rel_path(session, image_id)
+    payload = _load_payload(session, rel_path)
+
+    img = payload["image"]
+    width, height = img.size if img else (0, 0)
+    ann_files = find_annotation_files(rel_path, str(session.dataset_path))
+
+    has_mask = payload.get("mask") is not None or "IMAGE_MASK" in ann_files
+    has_box_source = any(
+        key in ann_files for key in ("YOLO_BBOX", "VOC", "COCO")
+    )
+    has_polygon_source = any(
+        key in ann_files for key in ("YOLO_SEG", "VOC_SEG", "COCO_SEG", "IMAGE_MASK")
+    )
+
+    return ImageMetadata(
+        id=image_id,
+        filename=os.path.basename(rel_path),
+        rel_path=rel_path,
+        width=width,
+        height=height,
+        has_mask=has_mask,
+        has_box_source=has_box_source,
+        has_polygon_source=has_polygon_source,
+    )
+
+
+@router.delete("/{image_id}", response_model=SuccessResponse)
+def delete_image(image_id: int) -> SuccessResponse:
+    """Delete one image and its sidecar annotation/mask files, then refresh image index."""
+    session = _require_session()
+    rel_path = _get_rel_path(session, image_id)
+
+    if session.dataset_path is None:
+        raise HTTPException(status_code=400, detail="No dataset loaded.")
+
+    dataset_path = Path(session.dataset_path)
+    image_path = dataset_path / rel_path
+    sidecars = _annotation_sidecar_paths(rel_path, str(dataset_path))
+
+    deleted_files = 0
+    failed_paths: List[str] = []
+
+    # Delete sidecars first, then image.
+    for path in [*sidecars, image_path]:
+        try:
+            path.unlink()
+            deleted_files += 1
+        except FileNotFoundError:
+            continue
+        except Exception:
+            failed_paths.append(str(path))
+
+    if failed_paths:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to delete: {', '.join(failed_paths)}",
+        )
+
+    try:
+        session.images = load_images(str(dataset_path))
+    except Exception as exc:
+        logger.exception("load_images failed after delete for '%s'", rel_path)
+        raise HTTPException(status_code=500, detail=f"Failed to refresh dataset index: {exc}") from exc
+
+    abs_image_path = str(image_path)
+    if session.app_state is not None and hasattr(session.app_state, "annotations"):
+        try:
+            session.app_state.annotations.pop(abs_image_path, None)
+        except Exception:
+            pass
+
+    session.invalidate_class_counts()
+
+    return SuccessResponse(
+        success=True,
+        message=f"Deleted image and related files ({deleted_files} file(s) removed).",
+    )
+
+
+# ---------------------------------------------------------------------------
+# GET /api/images/{image_id}/content
+# ---------------------------------------------------------------------------
+
+
+@router.get("/{image_id}/content")
+def image_content(image_id: int) -> Response:
+    """
+    Stream the raw image as JPEG.
+
+    EXIF orientation is already corrected by ``load_image_payload()``.
+    """
+    session = _require_session()
+    rel_path = _get_rel_path(session, image_id)
+    payload = _load_payload(session, rel_path)
+
+    img = payload.get("image")
+    if img is None:
+        raise HTTPException(status_code=404, detail="Image could not be decoded.")
+
+    return Response(content=_pil_to_jpeg_bytes(img), media_type="image/jpeg")
+
+
+# ---------------------------------------------------------------------------
+# GET /api/images/{image_id}/thumbnail
+# ---------------------------------------------------------------------------
+
+
+@router.get("/{image_id}/thumbnail")
+def image_thumbnail(
+    image_id: int,
+    size: int = Query(
+        default=256, ge=16, le=2048, description="Max edge length in pixels"
+    ),
+) -> Response:
+    """
+    Return a square-fit thumbnail of the image as JPEG.
+
+    The image is resized so that its largest dimension equals *size* while
+    preserving the aspect ratio.
+    """
+    from PIL import Image
+
+    session = _require_session()
+    rel_path = _get_rel_path(session, image_id)
+    payload = _load_payload(session, rel_path)
+
+    img = payload.get("image")
+    if img is None:
+        raise HTTPException(status_code=404, detail="Image could not be decoded.")
+
+    # thumbnail() modifies in-place and keeps aspect ratio
+    thumb = img.copy()
+    thumb.thumbnail((size, size), Image.Resampling.LANCZOS)
+
+    return Response(content=_pil_to_jpeg_bytes(thumb), media_type="image/jpeg")
+
+
+# ---------------------------------------------------------------------------
+# GET /api/images/{image_id}/mask
+# ---------------------------------------------------------------------------
+
+
+@router.get("/{image_id}/mask")
+def image_mask(
+    image_id: int,
+    size: Optional[str] = Query(
+        default=None,
+        description="Desired display size as WxH (e.g. '1024x768'). Defaults to original image size.",
+    ),
+) -> Response:
+    """
+    Return an RGBA PNG overlay of the segmentation mask for the given image.
+
+    Colours are assigned per class label using ``build_label_color_map()``.
+    Pass ``?size=WxH`` to rescale the overlay to the desired display size.
+    Returns 404 when no mask file is associated with this image.
+    """
+    if not _MASK_OK:
+        raise HTTPException(
+            status_code=500, detail="core.services.mask is not importable."
+        )
+
+    session = _require_session()
+    rel_path = _get_rel_path(session, image_id)
+    payload = _load_payload(session, rel_path)
+
+    mask_img = payload.get("mask")
+    if mask_img is None:
+        ann_files = find_annotation_files(rel_path, str(session.dataset_path))
+        mask_path = ann_files.get("IMAGE_MASK", (None,))[0]
+        if mask_path:
+            source_img = payload.get("image")
+            target_size = source_img.size if source_img is not None else None
+            orientation = int(payload.get("orientation", 1) or 1)
+            raw_size = payload.get("raw_size")
+            try:
+                mask_img = load_and_binarize_mask(
+                    mask_path,
+                    orientation=orientation,
+                    target_size=target_size,
+                    raw_size=raw_size,
+                )
+            except Exception:
+                mask_img = None
+
+    if mask_img is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No mask file found for image '{os.path.basename(rel_path)}'.",
+        )
+
+    # Determine display size
+    source_img = payload.get("image")
+    if source_img is not None:
+        default_size: Tuple[int, int] = source_img.size  # (width, height)
+    else:
+        default_size = mask_img.size
+
+    display_size = _parse_size(size) or default_size
+
+    # Build colour map from current session labels
+    labels = session.labels or []
+    try:
+        color_map = build_label_color_map(labels, alpha=140)
+    except Exception as exc:
+        logger.warning("build_label_color_map failed: %s – using defaults", exc)
+        color_map = None
+
+    # Produce RGBA overlay
+    try:
+        overlay = mask_to_overlay_rgba(mask_img, display_size, color_map=color_map)
+    except Exception as exc:
+        logger.exception("mask_to_overlay_rgba failed")
+        raise HTTPException(
+            status_code=500, detail=f"Mask colourisation failed: {exc}"
+        ) from exc
+
+    if overlay is None:
+        raise HTTPException(
+            status_code=500, detail="Mask colourisation produced no output."
+        )
+
+    return Response(content=_pil_to_png_bytes(overlay), media_type="image/png")

@@ -35,7 +35,10 @@ def get_street_view_image(
     longitude, 
     pitch=DEFAULT_PITCH, 
     fov=DEFAULT_FOV, 
-    heading=0):
+    heading=DEFAULT_HEADING,
+    width=IMAGE_WIDTH,
+    height=IMAGE_HEIGHT,
+    scale=DEFAULT_SCALE):
     """
     Fetch a street view image for the given coordinates and parameters.
     Args:
@@ -46,7 +49,17 @@ def get_street_view_image(
     Returns:
         bytes or None: Image content if successful, None if failed
     """
-    LOGGER.debug(f"Fetching street view image at ({latitude}, {longitude}), pitch={pitch}, fov={fov}, heading={heading}")
+    LOGGER.debug(
+        "Fetching street view image at (%s, %s), pitch=%s, fov=%s, heading=%s, size=%sx%s, scale=%s",
+        latitude,
+        longitude,
+        pitch,
+        fov,
+        heading,
+        width,
+        height,
+        scale,
+    )
     
     api_key = os.getenv("GOOGLE_MAPS_API_KEY")
     if not api_key:
@@ -55,8 +68,31 @@ def get_street_view_image(
         LOGGER.error(msg)
         return None
     
+    try:
+        width = int(width)
+        height = int(height)
+        scale = int(scale)
+    except (TypeError, ValueError):
+        msg = "Invalid image size or scale values."
+        _set_last_street_view_error(msg)
+        LOGGER.error(msg)
+        return None
+
+    if width < 1 or width > 640 or height < 1 or height > 640:
+        msg = "Image width and height must be between 1 and 640."
+        _set_last_street_view_error(msg)
+        LOGGER.error(msg)
+        return None
+
+    if scale not in (1, 2):
+        msg = "Image scale must be 1 or 2."
+        _set_last_street_view_error(msg)
+        LOGGER.error(msg)
+        return None
+
     params = {
-        "size": f"{IMAGE_WIDTH}x{IMAGE_HEIGHT}",
+        "size": f"{width}x{height}",
+        "scale": scale,
         "location": f"{latitude},{longitude}",
         "heading": heading,
         "pitch": pitch,

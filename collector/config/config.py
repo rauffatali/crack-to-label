@@ -14,6 +14,7 @@ API_BASE_URL = "https://maps.googleapis.com/maps/api/streetview"
 # Image Parameters
 IMAGE_WIDTH = 640  # Higher resolution for better crack detection
 IMAGE_HEIGHT = 640
+DEFAULT_SCALE = 1
 DEFAULT_FOV = 85  # Narrower FOV for better road surface detail
 DEFAULT_PITCH = -50  # Steeper downward angle to focus on road surface
 DEFAULT_HEADING = 90  # Default heading angle (NW direction)

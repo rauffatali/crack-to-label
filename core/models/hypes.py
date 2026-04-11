@@ -20,6 +20,8 @@ def load_hypes(path: Path | None = None) -> Dict[str, Any]:
 def resolve_hypes_key(model_name: str, models: Dict[str, Any]) -> str:
     if model_name in models:
         return model_name
+    if model_name.startswith("SAM 3") and "SAM 3" in models:
+        return "SAM 3"
     if model_name.startswith("YOLO") and "YOLO" in models:
         return "YOLO"
     if model_name.startswith("RF-DETR") and "RF-DETR" in models:

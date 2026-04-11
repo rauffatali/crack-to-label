@@ -9,11 +9,19 @@ import numpy as np
 from core.models.weights import ensure_weights_dir
 
 
-def default_weights_path(descriptor) -> str:
+def _resolve_yolo_family(name_lower: str) -> str:
+    if "26" in name_lower:
+        return "yolo26"
+    if "11" in name_lower:
+        return "yolo11"
+    return "yolov8"
+
+
+def default_weights_path(descriptor, size_override: str | None = None) -> str:
     name_lower = descriptor.name.lower()
-    family = "yolo11" if "11" in name_lower else "yolov8"
+    family = _resolve_yolo_family(name_lower)
     is_segmentation = "seg" in name_lower
-    size_code = (descriptor.default_size or "n").lower()
+    size_code = (size_override or descriptor.default_size or "n").lower()
 
     if size_code not in ("n", "s", "m", "l", "x"):
         raise ValueError(f"Unsupported YOLO size '{size_code}'.")

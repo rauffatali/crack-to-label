@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import importlib.util
 from typing import List, Optional, Tuple
 
 import os
@@ -12,6 +13,9 @@ try:
     from huggingface_hub import hf_hub_download  # type: ignore[import]
 except ImportError:  # pragma: no cover - handled at runtime
     hf_hub_download = None
+
+if os.environ.get("HF_HUB_DISABLE_XET") is None and importlib.util.find_spec("hf_xet") is None:
+    os.environ["HF_HUB_DISABLE_XET"] = "1"
 
 from core.models.weights import ensure_weights_dir
 
@@ -50,6 +54,11 @@ CHECKPOINTS = {
             "checkpoint_url": "https://huggingface.co/facebook/sam3/resolve/main/sam3.pt",
             "repo_id": "facebook/sam3",
             "filename": "sam3.pt",
+        },
+        "3.1": {
+            "checkpoint_url": "https://huggingface.co/facebook/sam3.1/resolve/main/sam3.1_multiplex.pt",
+            "repo_id": "facebook/sam3.1",
+            "filename": "sam3.1_multiplex.pt",
         },
     },
 }
@@ -185,24 +194,45 @@ def ensure_sam3_checkpoint(info: dict) -> str:
     if destination.exists():
         return str(destination)
 
-    token = os.environ.get("HUGGINGFACE_HUB_TOKEN")
-    try:
-        hf_hub_download(
-            repo_id=repo_id,
-            filename=filename,
-            local_dir=str(weights_dir),
-            local_dir_use_symlinks=False,
-            token=token,
-        )
-    except Exception as exc:
-        raise RuntimeError(
-            "Failed to download SAM 3 checkpoint. Request access to facebook/sam3 "
-            "on Hugging Face and set HUGGINGFACE_HUB_TOKEN so the model can be fetched."
-        ) from exc
+    token = os.environ.get("HUGGINGFACE_HUB_TOKEN") or os.environ.get("HF_TOKEN")
+    repo_candidates = [repo_id]
+    if repo_id == "facebook/sam3.1":
+        repo_candidates.append("facebook/sam3")
 
-    if not destination.exists():
-        raise FileNotFoundError("SAM 3 checkpoint download did not produce the expected file.")
-    return str(destination)
+    last_error: Exception | None = None
+    for candidate_repo in repo_candidates:
+        auth_modes = [False]
+        if token:
+            auth_modes.append(token)
+
+        for auth_token in auth_modes:
+            try:
+                downloaded_path = hf_hub_download(
+                    repo_id=candidate_repo,
+                    filename=filename,
+                    local_dir=str(weights_dir),
+                    token=auth_token,
+                )
+
+                if destination.exists():
+                    return str(destination)
+
+                candidate_path = Path(downloaded_path)
+                if candidate_path.exists():
+                    return str(candidate_path)
+            except Exception as exc:
+                last_error = exc
+
+    if destination.exists():
+        return str(destination)
+
+    if last_error is not None:
+        raise RuntimeError(
+            f"Failed to download SAM checkpoint '{filename}' from '{repo_id}'. "
+            "The repository may be private/gated or temporarily unavailable."
+        ) from last_error
+
+    raise FileNotFoundError("SAM checkpoint download did not produce the expected file.")
 
 
 def filtered_params(model_params: dict, allowed: set[str]) -> dict:

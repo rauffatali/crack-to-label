@@ -58,9 +58,12 @@ AI_MODEL_LIBRARY: Dict[str, List[AIModelDescriptor]] = {
             provider="Meta",
             description="Segment Anything 3: Fast and accurate mask generator with bounding boxes, points, and prompts.",
             source="https://segment-anything.com",
-            available_sizes=("default",),
+            available_sizes=("default", "3.1"),
             default_size="default",
-            size_labels={"default": "base"},
+            size_labels={
+                "default": "base",
+                "3.1": "3.1 multiplex",
+            },
         ),
         AIModelDescriptor(
             name="Mask R-CNN (Torchvision)",
@@ -84,6 +87,21 @@ AI_MODEL_LIBRARY: Dict[str, List[AIModelDescriptor]] = {
         #         "R101-FPN": "ResNet101 with FPN",
         #     },
         # ),
+        AIModelDescriptor(
+            name="YOLO26 Segmentation",
+            provider="Ultralytics",
+            description="YOLO26 segment branch that predicts masks together with bounding boxes.",
+            source="https://docs.ultralytics.com/models/yolo26/",
+            available_sizes=("n", "s", "m", "l", "x"),
+            default_size="n",
+            size_labels={
+                "n": "nano",
+                "s": "small",
+                "m": "medium",
+                "l": "large",
+                "x": "extra large",
+            },
+        ),
         AIModelDescriptor(
             name="YOLOv8 Segmentation",
             provider="Ultralytics",
@@ -130,6 +148,21 @@ AI_MODEL_LIBRARY: Dict[str, List[AIModelDescriptor]] = {
         ),
     ],
     "Object Detection": [
+        AIModelDescriptor(
+            name="YOLO26",
+            provider="Ultralytics",
+            description="Latest YOLO series model with end-to-end, NMS-free detection.",
+            source="https://docs.ultralytics.com/models/yolo26/",
+            available_sizes=("n", "s", "m", "l", "x"),
+            default_size="n",
+            size_labels={
+                "n": "nano",
+                "s": "small",
+                "m": "medium",
+                "l": "large",
+                "x": "extra large",
+            },
+        ),
         AIModelDescriptor(
             name="YOLO11",
             provider="Ultralytics",

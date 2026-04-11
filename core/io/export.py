@@ -432,8 +432,9 @@ def export_annotations_to_voc(annotations: Dict, output_dir: str, class_labels: 
     """
     Export annotations to Pascal VOC format.
     
-    - Bounding boxes are saved to XML files in Annotations/ folder
-    - Segmentation masks (from polygons) are saved as PNG images in SegmentationClass/ folder
+        - Bounding boxes are saved as XML files under output/bbox/voc/
+        - Segmentation masks (from polygons) are saved as PNG images under
+            output/mask/voc/SegmentationClass/ and output/mask/voc/SegmentationObject/
     - The <segmented> tag indicates whether a mask exists
     
     Args:
@@ -468,7 +469,8 @@ def export_annotations_to_voc(annotations: Dict, output_dir: str, class_labels: 
                     base_output = os.path.join(dataset_path_str, "output")
 
             xml_target_dir = os.path.join(base_output, "bbox", "voc")
-            seg_target_dir = os.path.join(base_output, "mask", "voc", "SegmentationClass")
+            seg_class_target_dir = os.path.join(base_output, "mask", "voc", "SegmentationClass")
+            seg_object_target_dir = os.path.join(base_output, "mask", "voc", "SegmentationObject")
             
             os.makedirs(xml_target_dir, exist_ok=True)
 
@@ -505,24 +507,40 @@ def export_annotations_to_voc(annotations: Dict, output_dir: str, class_labels: 
             
             boxes, labels, polygons, polygon_labels = extract_annotation_data(data)
 
-            has_segmentation = include_segmentation and polygons and len(polygons) > 0
+            valid_seg_items: List[Tuple[List[Tuple[int, int]], str]] = []
+            if include_segmentation and polygons:
+                for polygon, label in zip(polygons, polygon_labels):
+                    if not label or label not in class_labels:
+                        continue
+                    if not polygon or len(polygon) < 3:
+                        continue
+                    valid_seg_items.append((polygon, label))
+
+            has_segmentation = len(valid_seg_items) > 0
             has_boxes = boxes and len(boxes) > 0
             
             ET.SubElement(root, 'segmented').text = '1' if has_segmentation else '0'
             
-            if has_boxes:
+            if has_segmentation:
+                # Keep XML object order aligned with SegmentationObject ids.
+                xml_boxes = [polygon_to_bbox(polygon) for polygon, _ in valid_seg_items]
+                xml_labels = [label for _, label in valid_seg_items]
+            elif has_boxes:
                 xml_boxes = boxes
                 xml_labels = labels
-            elif has_segmentation:
-                from core.io.export import polygon_to_bbox
-                xml_boxes = [polygon_to_bbox(p) for p in polygons]
-                xml_labels = polygon_labels
             else:
                 xml_boxes = []
                 xml_labels = []
             
             for box, label in zip(xml_boxes, xml_labels):
                 if not label or label not in class_labels:
+                    continue
+
+                x1 = max(0, min(img_width - 1, int(round(float(box[0])))))
+                y1 = max(0, min(img_height - 1, int(round(float(box[1])))))
+                x2 = max(0, min(img_width - 1, int(round(float(box[2])))))
+                y2 = max(0, min(img_height - 1, int(round(float(box[3])))))
+                if x2 <= x1 or y2 <= y1:
                     continue
                 
                 obj = ET.SubElement(root, 'object')
@@ -532,27 +550,46 @@ def export_annotations_to_voc(annotations: Dict, output_dir: str, class_labels: 
                 ET.SubElement(obj, 'difficult').text = '0'
                 
                 bndbox = ET.SubElement(obj, 'bndbox')
-                ET.SubElement(bndbox, 'xmin').text = str(box[0])
-                ET.SubElement(bndbox, 'ymin').text = str(box[1])
-                ET.SubElement(bndbox, 'xmax').text = str(box[2])
-                ET.SubElement(bndbox, 'ymax').text = str(box[3])
+                ET.SubElement(bndbox, 'xmin').text = str(x1)
+                ET.SubElement(bndbox, 'ymin').text = str(y1)
+                ET.SubElement(bndbox, 'xmax').text = str(x2)
+                ET.SubElement(bndbox, 'ymax').text = str(y2)
             
             if has_segmentation:
-                import cv2
-                
-                os.makedirs(seg_target_dir, exist_ok=True)
-                
-                mask = np.zeros((img_height, img_width), dtype=np.uint8)
-                
-                for polygon, label in zip(polygons, polygon_labels):
-                    if not label or label not in class_labels:
-                        continue
-                    
-                    class_idx = class_labels.index(label) + 1
+                os.makedirs(seg_class_target_dir, exist_ok=True)
+                os.makedirs(seg_object_target_dir, exist_ok=True)
+
+                class_mask = np.zeros((img_height, img_width), dtype=np.uint8)
+                object_mask = np.zeros((img_height, img_width), dtype=np.uint8)
+
+                class_id_map: Dict[str, int] = {}
+                next_class_id = 1
+
+                for instance_id, (polygon, label) in enumerate(valid_seg_items, start=1):
+                    if label not in class_id_map:
+                        if next_class_id <= 254:
+                            class_id_map[label] = next_class_id
+                            next_class_id += 1
+                        else:
+                            class_id_map[label] = 254
+
+                    class_idx = class_id_map[label]
+                    object_idx = instance_id if instance_id <= 254 else 254
                     pts = np.array(polygon, dtype=np.int32).reshape((-1, 1, 2))
-                    cv2.fillPoly(mask, [pts], class_idx)
-                
-                mask_pil = Image.fromarray(mask, mode='P')
+
+                    filled = np.zeros((img_height, img_width), dtype=np.uint8)
+                    cv2.fillPoly(filled, [pts], 1)
+                    region = filled > 0
+
+                    class_overlap = region & (class_mask > 0) & (class_mask != class_idx) & (class_mask != 255)
+                    class_mask[(class_mask == 0) & region] = class_idx
+                    class_mask[class_overlap] = 255
+
+                    object_overlap = region & (object_mask > 0) & (object_mask != object_idx) & (object_mask != 255)
+                    object_mask[(object_mask == 0) & region] = object_idx
+                    object_mask[object_overlap] = 255
+
+                class_mask_pil = Image.fromarray(class_mask, mode='P')
                 palette = [0, 0, 0]
                 colors = [
                     (128, 0, 0), (0, 128, 0), (128, 128, 0), (0, 0, 128),
@@ -562,10 +599,13 @@ def export_annotations_to_voc(annotations: Dict, output_dir: str, class_labels: 
                     color = colors[i % len(colors)]
                     palette.extend(color)
                 palette.extend([0] * (256 * 3 - len(palette)))
-                mask_pil.putpalette(palette)
+                class_mask_pil.putpalette(palette)
                 
-                mask_path = os.path.join(seg_target_dir, f"{base_name}.png")
-                mask_pil.save(mask_path)
+                class_mask_path = os.path.join(seg_class_target_dir, f"{base_name}.png")
+                class_mask_pil.save(class_mask_path)
+
+                object_mask_path = os.path.join(seg_object_target_dir, f"{base_name}.png")
+                Image.fromarray(object_mask, mode='L').save(object_mask_path)
             
             xml_str = ET.tostring(root, encoding='unicode')
             dom = minidom.parseString(xml_str)
@@ -652,6 +692,10 @@ def sync_dataset_exports(
     export_mask_multiclass: bool,
     export_mask_instance: bool,
     export_mask_instance_rgb: bool,
+    export_yolo_bbox: Optional[bool] = None,
+    export_yolo_seg: Optional[bool] = None,
+    export_voc_bbox: Optional[bool] = None,
+    export_voc_seg: Optional[bool] = None,
     min_area: int = 0,
     simplify_factor: float = 0.0007,
     on_image_progress: Optional[Callable[[int, int], None]] = None,
@@ -800,6 +844,12 @@ def sync_dataset_exports(
         }
 
     results: List[Tuple[str, bool, Optional[Exception]]] = []
+    yolo_bbox_enabled = export_yolo if export_yolo_bbox is None else bool(export_yolo_bbox)
+    yolo_seg_enabled = export_yolo if export_yolo_seg is None else bool(export_yolo_seg)
+    export_yolo_any = yolo_bbox_enabled or yolo_seg_enabled
+    voc_bbox_enabled = export_voc if export_voc_bbox is None else bool(export_voc_bbox)
+    voc_seg_enabled = export_voc if export_voc_seg is None else bool(export_voc_seg)
+    export_voc_any = voc_bbox_enabled or voc_seg_enabled
     export_mask = any([export_mask_binary, export_mask_multiclass, export_mask_instance, export_mask_instance_rgb])
 
     for split, split_images in images_by_split.items():
@@ -816,7 +866,7 @@ def sync_dataset_exports(
         )
         split_annotations = collected_by_split.get(split, {})
 
-        if export_yolo:
+        if export_yolo_any:
             if on_split_stage is not None:
                 on_split_stage("YOLO", split_name)
             yolo_ok = True
@@ -825,6 +875,12 @@ def sync_dataset_exports(
                 data = split_annotations.get(image_path)
                 if not data:
                     continue
+                yolo_data = {
+                    "boxes": list(data.get("boxes", [])) if yolo_bbox_enabled else [],
+                    "labels": list(data.get("labels", [])) if yolo_bbox_enabled else [],
+                    "polygons": list(data.get("polygons", [])) if yolo_seg_enabled else [],
+                    "polygon_labels": list(data.get("polygon_labels", [])) if yolo_seg_enabled else [],
+                }
                 iw = ih = None
                 try:
                     from PIL import Image
@@ -835,12 +891,13 @@ def sync_dataset_exports(
                 if not iw or not ih:
                     continue
                 ok_one = export_annotations_to_yolo(
-                    {image_path: data},
+                    {image_path: yolo_data},
                     output_root,
                     iw,
                     ih,
                     class_labels,
                     dataset_root=dataset_path,
+                    include_segmentation=yolo_seg_enabled,
                 )
                 yolo_ok = yolo_ok and ok_one
             results.append((f"YOLO ({split_name})", yolo_ok, None if yolo_ok else Exception("YOLO export failed")))
@@ -848,7 +905,9 @@ def sync_dataset_exports(
         if export_coco:
             if on_split_stage is not None:
                 on_split_stage("COCO", split_name)
-            coco_output_dir = os.path.join(output_root, "bbox", "coco")
+            has_any_polygons = any(bool(entry.get("polygons")) for entry in split_annotations.values())
+            coco_kind_dir = "instance" if has_any_polygons else "bbox"
+            coco_output_dir = os.path.join(output_root, coco_kind_dir, "coco")
             coco_ok = export_annotations_to_coco(
                 split_annotations,
                 coco_output_dir,
@@ -858,17 +917,46 @@ def sync_dataset_exports(
             )
             results.append((f"COCO ({split_name})", coco_ok, None if coco_ok else Exception("COCO export failed")))
 
-        if export_voc:
+        if export_voc_any:
             if on_split_stage is not None:
-                on_split_stage("VOC", split_name)
+                if voc_bbox_enabled and voc_seg_enabled:
+                    on_split_stage("VOC", split_name)
+                elif voc_bbox_enabled:
+                    on_split_stage("VOC Bbox", split_name)
+                else:
+                    on_split_stage("VOC Seg", split_name)
+
+            voc_annotations: Dict[str, Dict[str, object]] = {}
+            for fname in split_images:
+                image_path = os.path.normpath(os.path.join(dataset_path, fname))
+                data = split_annotations.get(image_path)
+                if not data:
+                    continue
+
+                voc_data = {
+                    "boxes": list(data.get("boxes", [])) if voc_bbox_enabled else [],
+                    "labels": list(data.get("labels", [])) if voc_bbox_enabled else [],
+                    "polygons": list(data.get("polygons", [])) if voc_seg_enabled else [],
+                    "polygon_labels": list(data.get("polygon_labels", [])) if voc_seg_enabled else [],
+                }
+                if voc_data["boxes"] or voc_data["polygons"]:
+                    voc_annotations[image_path] = voc_data
+
             voc_output_dir = os.path.join(output_root, "bbox", "voc")
             voc_ok = export_annotations_to_voc(
-                split_annotations,
+                voc_annotations,
                 voc_output_dir,
                 class_labels,
                 dataset_path,
+                include_segmentation=voc_seg_enabled,
             )
-            results.append((f"VOC ({split_name})", voc_ok, None if voc_ok else Exception("VOC export failed")))
+            if voc_bbox_enabled and voc_seg_enabled:
+                voc_part_name = "VOC"
+            elif voc_bbox_enabled:
+                voc_part_name = "VOC Bbox"
+            else:
+                voc_part_name = "VOC Seg"
+            results.append((f"{voc_part_name} ({split_name})", voc_ok, None if voc_ok else Exception("VOC export failed")))
 
         if export_mask:
             if on_split_stage is not None:

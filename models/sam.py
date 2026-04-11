@@ -58,6 +58,7 @@ else:
 from core.services.mask import mask_to_list
 from core.services.box import xywh_to_xyxy, normalize_box_cxcywh
 from core.models.sam import (
+    CHECKPOINTS,
     SAMPrompt, 
     resolve_sam_version,
     checkpoint_info, 
@@ -126,6 +127,13 @@ class SegmentAnythingModelRunner(BaseModelRunner):
             return self._last_low_res_logits[idx]
         return None
 
+    def _resolve_size_key(self, family_key: str, weights_source: str, fallback: str) -> str:
+        family = CHECKPOINTS.get(family_key, {})
+        candidate = (weights_source or "").strip()
+        if candidate in family:
+            return candidate
+        return fallback
+
     def load_weights(self, weights_source: str, custom_path: str):
         if self._sam_version == 3:
             self._load_sam3(weights_source, custom_path)
@@ -155,7 +163,11 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         if SamAutomaticMaskGenerator is None or sam_model_registry is None:
             raise ImportError("SAM 1 support requires the segment_anything package.")
 
-        model_size = self.descriptor.default_size
+        model_size = self._resolve_size_key(
+            self.SAM1_KEY,
+            weights_source,
+            self.descriptor.default_size,
+        )
         info = checkpoint_info(self.SAM1_KEY, model_size)
 
         if weights_source == "custom":
@@ -176,7 +188,11 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         if build_sam2 is None or SAM2AutomaticMaskGenerator is None:
             raise ImportError("SAM 2 support requires the sam2 package.")
 
-        model_size = self.descriptor.default_size
+        model_size = self._resolve_size_key(
+            self.SAM2_KEY,
+            weights_source,
+            self.descriptor.default_size,
+        )
         info = checkpoint_info(self.SAM2_KEY, model_size)
 
         model_params = self.model_params or {}
@@ -214,7 +230,11 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         if build_sam3_image_model is None or Sam3Processor is None:
             raise ImportError("SAM 3 support requires the sam3 package.")
 
-        size_key = self.descriptor.default_size or "default"
+        size_key = self._resolve_size_key(
+            self.SAM3_KEY,
+            weights_source,
+            self.descriptor.default_size or "default",
+        )
         info = checkpoint_info(self.SAM3_KEY, size_key)
 
         if weights_source == "custom":
@@ -232,6 +252,16 @@ class SegmentAnythingModelRunner(BaseModelRunner):
             eval_mode=True,
             load_from_HF=False,
         )
+
+        to_fn = getattr(sam3_model, "to", None)
+        if callable(to_fn):
+            moved = to_fn(self.device)
+            if moved is not None:
+                sam3_model = moved
+        eval_fn = getattr(sam3_model, "eval", None)
+        if callable(eval_fn):
+            eval_fn()
+
         self._model = sam3_model
         self._sam3_processor = Sam3Processor(
             sam3_model,
@@ -340,7 +370,64 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         mask_list = [mask.numpy() for mask in masks_tensor]
         scores = state.get("scores")
         score_list = scores_to_list(scores)
+        mask_list, score_list = self._filter_sam3_masks_by_prompt_boxes(
+            mask_list,
+            score_list,
+            prompt.boxes,
+            box_labels,
+        )
         return self._prediction_from_masks(mask_list, (img_h, img_w), score_list)
+
+    @staticmethod
+    def _point_in_xyxy_box(x: float, y: float, box: list[int] | tuple[int, ...]) -> bool:
+        try:
+            x1, y1, x2, y2 = [float(v) for v in box[:4]]
+        except Exception:
+            return False
+        left, right = (x1, x2) if x1 <= x2 else (x2, x1)
+        top, bottom = (y1, y2) if y1 <= y2 else (y2, y1)
+        return left <= x <= right and top <= y <= bottom
+
+    def _filter_sam3_masks_by_prompt_boxes(
+        self,
+        mask_list: list[np.ndarray],
+        score_list: list[float],
+        prompt_boxes: list[list[int]],
+        prompt_labels: list[int],
+    ) -> tuple[list[np.ndarray], list[float]]:
+        if not prompt_boxes:
+            return mask_list, score_list
+
+        positive_boxes = [box for box, label in zip(prompt_boxes, prompt_labels) if int(label) == 1]
+        negative_boxes = [box for box, label in zip(prompt_boxes, prompt_labels) if int(label) == 0]
+        if not positive_boxes and not negative_boxes:
+            return mask_list, score_list
+
+        kept_masks: list[np.ndarray] = []
+        kept_scores: list[float] = []
+        for idx, mask in enumerate(mask_list):
+            mask_bool = np.asarray(mask, dtype=bool)
+            if not mask_bool.any():
+                continue
+
+            ys, xs = np.nonzero(mask_bool)
+            if not ys.size or not xs.size:
+                continue
+
+            # Use predicted mask centroid as a stable assignment to prompt boxes.
+            cx = float(xs.mean())
+            cy = float(ys.mean())
+
+            if positive_boxes and not any(self._point_in_xyxy_box(cx, cy, box) for box in positive_boxes):
+                continue
+            if negative_boxes and any(self._point_in_xyxy_box(cx, cy, box) for box in negative_boxes):
+                continue
+
+            kept_masks.append(mask)
+            if idx < len(score_list):
+                kept_scores.append(score_list[idx])
+
+        return kept_masks, kept_scores
     
     def _build_prediction(self, mask_entries, image_shape):
         if not mask_entries:

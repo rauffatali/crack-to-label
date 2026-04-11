@@ -515,11 +515,11 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
                 segmented_elem = root.find('segmented')
                 if segmented_elem is not None and segmented_elem.text == '1':
                     seg_candidates = [
-                        ("SegmentationClass", os.path.join(dataset_path, parent_dir, "SegmentationClass")),
                         ("SegmentationObject", os.path.join(dataset_path, parent_dir, "SegmentationObject")),
+                        ("SegmentationClass", os.path.join(dataset_path, parent_dir, "SegmentationClass")),
                         ("masks", os.path.join(dataset_path, parent_dir, "masks")),
-                        ("output/mask/voc/SegmentationClass", os.path.join(base_dir, "output", "mask", "voc", "SegmentationClass")),
                         ("output/mask/voc/SegmentationObject", os.path.join(base_dir, "output", "mask", "voc", "SegmentationObject")),
+                        ("output/mask/voc/SegmentationClass", os.path.join(base_dir, "output", "mask", "voc", "SegmentationClass")),
                     ]
                     for mask_folder, seg_dir in seg_candidates:
                         mask_file = find_mask_file(os.path.basename(image_filename), seg_dir)
@@ -536,6 +536,7 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
         ("annotations", os.path.join(base_dir, "annotations")),
         ("Annotations", os.path.join(base_dir, "Annotations")),
         ("output/bbox/coco", os.path.join(base_dir, "output", "bbox", "coco")),
+        ("output/instance/coco", os.path.join(base_dir, "output", "instance", "coco")),
     ]
     if os.path.normpath(base_dir) != os.path.normpath(dataset_path):
         coco_sources.extend([
@@ -566,9 +567,9 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
             if has_seg:
                 results["COCO_SEG"] = (coco_path, coco_dir_name)
 
-            if has_bbox or has_seg:
+            if "COCO" in results and "COCO_SEG" in results:
                 break
-        if "COCO" in results or "COCO_SEG" in results:
+        if "COCO" in results and "COCO_SEG" in results:
             break
     
     # 4. Check image masks in standard and app output mask folders
@@ -630,8 +631,8 @@ def find_output_annotation_files(image_filename: str, dataset_path: str) -> Dict
         results["VOC"] = (voc_output_path, "output/bbox/voc")
 
     voc_seg_candidates = [
-        ("output/mask/voc/SegmentationClass", os.path.join(base_dir, "output", "mask", "voc", "SegmentationClass")),
         ("output/mask/voc/SegmentationObject", os.path.join(base_dir, "output", "mask", "voc", "SegmentationObject")),
+        ("output/mask/voc/SegmentationClass", os.path.join(base_dir, "output", "mask", "voc", "SegmentationClass")),
     ]
     for source_name, seg_dir in voc_seg_candidates:
         mask_file = find_mask_file(os.path.basename(image_filename), seg_dir)
@@ -640,28 +641,34 @@ def find_output_annotation_files(image_filename: str, dataset_path: str) -> Dict
             break
 
     # 3) COCO output files
-    coco_dir = os.path.join(base_dir, "output", "bbox", "coco")
+    coco_dirs = [
+        ("output/bbox/coco", os.path.join(base_dir, "output", "bbox", "coco")),
+        ("output/instance/coco", os.path.join(base_dir, "output", "instance", "coco")),
+    ]
     coco_filenames = ["_annotations.coco.json", "annotations.json", "instances.json", "coco.json"]
-    for coco_filename in coco_filenames:
-        coco_path = os.path.join(coco_dir, coco_filename)
-        if not os.path.exists(coco_path):
-            continue
+    for coco_dir_name, coco_dir in coco_dirs:
+        for coco_filename in coco_filenames:
+            coco_path = os.path.join(coco_dir, coco_filename)
+            if not os.path.exists(coco_path):
+                continue
 
-        try:
-            mtime_ns = os.stat(coco_path).st_mtime_ns
-        except OSError:
-            continue
+            try:
+                mtime_ns = os.stat(coco_path).st_mtime_ns
+            except OSError:
+                continue
 
-        bbox_keys, seg_keys = _coco_image_annotation_presence(coco_path, mtime_ns)
-        has_bbox = any(key in bbox_keys for key in lookup_keys)
-        has_seg = any(key in seg_keys for key in lookup_keys)
+            bbox_keys, seg_keys = _coco_image_annotation_presence(coco_path, mtime_ns)
+            has_bbox = any(key in bbox_keys for key in lookup_keys)
+            has_seg = any(key in seg_keys for key in lookup_keys)
 
-        if has_bbox:
-            results["COCO"] = (coco_path, "output/bbox/coco")
-        if has_seg:
-            results["COCO_SEG"] = (coco_path, "output/bbox/coco")
+            if has_bbox:
+                results["COCO"] = (coco_path, coco_dir_name)
+            if has_seg:
+                results["COCO_SEG"] = (coco_path, coco_dir_name)
 
-        if has_bbox or has_seg:
+            if "COCO" in results and "COCO_SEG" in results:
+                break
+        if "COCO" in results and "COCO_SEG" in results:
             break
 
     # 4) Image masks from output folders only
@@ -964,15 +971,33 @@ def load_voc_annotations(xml_path: str, mask_path: str = None) -> Tuple[List[Lis
             mask_array = np.array(mask_img)
             
             unique_classes = np.unique(mask_array)
-            unique_classes = unique_classes[unique_classes > 0]
-            
-            for class_idx in unique_classes:
+            # 0 = background, 255 = VOC void/ignore region
+            unique_classes = unique_classes[(unique_classes > 0) & (unique_classes != 255)]
+
+            mask_path_lc = str(mask_path).replace("\\", "/").lower()
+            uses_object_ids = "segmentationobject" in mask_path_lc
+
+            # Build a deterministic class-id map from XML object order.
+            # This supports SegmentationClass decoding without needing a global label list.
+            ordered_unique_labels: List[str] = []
+            for obj_name in object_names:
+                if obj_name not in ordered_unique_labels:
+                    ordered_unique_labels.append(obj_name)
+            class_id_to_label = {idx + 1: label for idx, label in enumerate(ordered_unique_labels)}
+
+            for class_idx in unique_classes.tolist():
                 class_mask = (mask_array == class_idx).astype(np.uint8) * 255
                 class_polygons = polygons_from_mask(class_mask)
-                if class_idx - 1 < len(object_names):
-                    label = object_names[class_idx - 1]
+
+                if uses_object_ids:
+                    # SegmentationObject: id maps to object slot in XML.
+                    if class_idx - 1 < len(object_names):
+                        label = object_names[class_idx - 1]
+                    else:
+                        label = f"class_{class_idx}"
                 else:
-                    label = f"class_{class_idx}"
+                    # SegmentationClass: id maps to per-class label order.
+                    label = class_id_to_label.get(class_idx, f"class_{class_idx}")
                 
                 for poly in class_polygons:
                     if len(poly) >= 3:

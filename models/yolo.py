@@ -37,7 +37,11 @@ class YOLOModelRunner(BaseModelRunner):
                 raise ValueError("Provide a path to the custom YOLO weights file.")
             weight_path = custom_path
         else:
-            weight_path = default_weights_path(self.descriptor)
+            size_override = None
+            candidate_size = (weights_source or "").strip().lower()
+            if candidate_size in {"n", "s", "m", "l", "x"}:
+                size_override = candidate_size
+            weight_path = default_weights_path(self.descriptor, size_override=size_override)
 
         self._model = YOLO(weight_path)
         self._names = getattr(self._model, "names", None)
@@ -46,12 +50,26 @@ class YOLOModelRunner(BaseModelRunner):
         if self._model is None:
             raise RuntimeError("YOLO runner was not loaded.")
 
+        model_kwargs = dict(self.model_params or {})
+        if "threshold" in model_kwargs and "conf" not in model_kwargs:
+            try:
+                model_kwargs["conf"] = float(model_kwargs.get("threshold"))
+            except Exception:
+                pass
+        model_kwargs.pop("threshold", None)
+        if "confidence_threshold" in model_kwargs and "conf" not in model_kwargs:
+            try:
+                model_kwargs["conf"] = float(model_kwargs.get("confidence_threshold"))
+            except Exception:
+                pass
+        model_kwargs.pop("confidence_threshold", None)
+
         tmp_project = tempfile.mkdtemp(prefix="ultralytics-")
         try: 
             results = self._model.predict(
                 source=image,
                 device=str(self.device),
-                **self.model_params,
+                **model_kwargs,
                 project=tmp_project,
                 verbose=False,
                 save=False,

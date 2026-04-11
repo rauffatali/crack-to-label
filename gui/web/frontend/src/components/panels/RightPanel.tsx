@@ -110,6 +110,10 @@ export default function RightPanel() {
 
   const applyPredictResult = useCallback(
     (result: PredictResponse) => {
+      if ((result.boxes?.length ?? 0) > 0 || (result.polygons?.length ?? 0) > 0) {
+        pushHistory()
+      }
+
       result.boxes.forEach((box, i) => {
         addBox({
           x1: box[0],
@@ -128,7 +132,7 @@ export default function RightPanel() {
         })
       })
     },
-    [addBox, addPolygon],
+    [addBox, addPolygon, pushHistory],
   )
 
   const filterPredictResultByPrompt = useCallback((result: PredictResponse, prompt: string): PredictResponse => {

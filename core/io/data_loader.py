@@ -436,13 +436,18 @@ def _coco_image_annotation_presence(coco_json_path: str, mtime_ns: int) -> tuple
 
             bbox = ann.get("bbox")
             seg = ann.get("segmentation")
+            has_seg = (isinstance(seg, list) and len(seg) > 0) or (
+                isinstance(seg, dict) and bool(seg)
+            )
 
+            # COCO instance annotations commonly carry both segmentation and bbox.
+            # Treat bbox as a valid box source even when segmentation exists.
             if isinstance(bbox, list) and len(bbox) >= 4:
                 bbox_keys.add(file_norm)
                 bbox_keys.add(base)
                 bbox_keys.add(stem)
 
-            if isinstance(seg, list) and len(seg) > 0:
+            if has_seg:
                 seg_keys.add(file_norm)
                 seg_keys.add(base)
                 seg_keys.add(stem)

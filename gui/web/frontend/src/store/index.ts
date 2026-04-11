@@ -703,7 +703,6 @@ export const useStore = create<AppStore>()(
     },
 
     addBox: (boxData) => {
-      get().pushHistory();
       const newBox: BoxAnnotation = { ...boxData, id: uuid(), selected: false };
       set((s) => ({ boxes: [...s.boxes, newBox], dirtyAnnotations: true }));
     },
@@ -736,7 +735,6 @@ export const useStore = create<AppStore>()(
     },
 
     addPolygon: (polyData) => {
-      get().pushHistory();
       const newPoly: PolygonAnnotation = { ...polyData, id: uuid(), selected: false };
       set((s) => ({ polygons: [...s.polygons, newPoly], dirtyAnnotations: true }));
     },

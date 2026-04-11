@@ -71,6 +71,10 @@ class AnnotationData(BaseModel):
 class SaveAnnotationRequest(AnnotationData):
     """Annotation save payload with optional export-format selection."""
 
+    # Frontend polygon edits can contain fractional coordinates; backend
+    # already normalizes to int pixels before storing/writing.
+    polygons: List[List[List[float]]] = Field(default_factory=list)
+
     export_formats: List[str] = Field(default_factory=list)
 
 

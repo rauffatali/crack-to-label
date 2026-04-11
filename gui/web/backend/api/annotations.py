@@ -335,7 +335,11 @@ def _load_boxes_from_annotation_files(
     if not boxes and "COCO" in ann_files:
         try:
             coco_path = ann_files["COCO"][0]
-            b, bl, _, _ = load_coco_annotations(coco_path, rel_path)
+            b, bl, _, _ = load_coco_annotations(
+                coco_path,
+                rel_path,
+                include_segmentation_bboxes=True,
+            )
             boxes, box_labels = b, bl
         except Exception as exc:
             logger.warning("load_coco_annotations (bbox) failed for '%s': %s", coco_path, exc)

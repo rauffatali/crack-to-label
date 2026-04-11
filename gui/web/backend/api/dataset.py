@@ -146,6 +146,14 @@ def _build_dataset_stats(info: dict) -> Optional[DatasetStats]:
     total_boxes = int(info.get("total_boxes", 0) or 0)
     total_polygons = int(info.get("total_polygons", 0) or 0)
 
+    bbox_files, polygon_files, total_boxes, total_polygons = _resolve_non_stacked_totals(
+        formats_raw=formats_raw,
+        fallback_bbox_files=bbox_files,
+        fallback_polygon_files=polygon_files,
+        fallback_total_boxes=total_boxes,
+        fallback_total_polygons=total_polygons,
+    )
+
     # NOTE: annotated_images is best-effort (we don't map annotation files to image ids here).
     annotated = max(bbox_files, polygon_files, mask_files)
 
@@ -182,6 +190,14 @@ def _build_dataset_stats_from_index(index) -> Optional[DatasetStats]:
         mask_files = int(getattr(ann, "mask_files", 0) or 0)
         total_boxes = int(getattr(ann, "total_boxes", 0) or 0)
         total_polygons = int(getattr(ann, "total_polygons", 0) or 0)
+
+        bbox_files, polygon_files, total_boxes, total_polygons = _resolve_non_stacked_totals(
+            formats_raw=formats_raw,
+            fallback_bbox_files=bbox_files,
+            fallback_polygon_files=polygon_files,
+            fallback_total_boxes=total_boxes,
+            fallback_total_polygons=total_polygons,
+        )
 
         detected_formats: List[str] = []
         for fmt_name, fmt_data in (formats_raw or {}).items():
@@ -221,6 +237,83 @@ def _build_image_list(images: List[str]) -> List[ImageInfo]:
         )
         for idx, rel in enumerate(images)
     ]
+
+
+def _fmt_metric(formats_raw: Dict[str, Any], fmt_name: str, metric: str) -> int:
+    node = formats_raw.get(fmt_name, {}) if isinstance(formats_raw, dict) else {}
+    if not isinstance(node, dict):
+        return 0
+    try:
+        return int(node.get(metric, 0) or 0)
+    except Exception:
+        return 0
+
+
+def _resolve_non_stacked_totals(
+    *,
+    formats_raw: Dict[str, Any],
+    fallback_bbox_files: int,
+    fallback_polygon_files: int,
+    fallback_total_boxes: int,
+    fallback_total_polygons: int,
+) -> Tuple[int, int, int, int]:
+    """
+    Derive headline counts without stacking multiple annotation formats.
+
+    Datasets can carry equivalent labels in YOLO/VOC/COCO simultaneously.
+    Summed counters can therefore inflate totals. For headline fields we use
+    the strongest single-source signal per annotation type while preserving
+    full per-format breakdown in `formats_breakdown`.
+    """
+    yolo_bbox_files = _fmt_metric(formats_raw, "YOLO_BBOX", "count")
+    yolo_bbox_total = _fmt_metric(formats_raw, "YOLO_BBOX", "boxes")
+    yolo_seg_files = _fmt_metric(formats_raw, "YOLO_SEG", "count")
+    yolo_seg_total = _fmt_metric(formats_raw, "YOLO_SEG", "polygons")
+
+    voc_files = _fmt_metric(formats_raw, "VOC", "count")
+    voc_boxes = _fmt_metric(formats_raw, "VOC", "boxes")
+    voc_polygons = _fmt_metric(formats_raw, "VOC", "polygons")
+
+    coco_files = _fmt_metric(formats_raw, "COCO", "count")
+    coco_boxes = _fmt_metric(formats_raw, "COCO", "boxes")
+    coco_polygons = _fmt_metric(formats_raw, "COCO", "polygons")
+
+    bbox_file_candidates = [
+        yolo_bbox_files,
+        voc_files if voc_boxes > 0 else 0,
+        min(coco_files, coco_boxes) if coco_boxes > 0 else 0,
+    ]
+    polygon_file_candidates = [
+        yolo_seg_files,
+        voc_files if voc_polygons > 0 else 0,
+        min(coco_files, coco_polygons) if coco_polygons > 0 else 0,
+    ]
+
+    box_count_candidates = [yolo_bbox_total, voc_boxes, coco_boxes]
+    polygon_count_candidates = [yolo_seg_total, voc_polygons, coco_polygons]
+
+    bbox_files = (
+        max(bbox_file_candidates)
+        if any(v > 0 for v in bbox_file_candidates)
+        else int(fallback_bbox_files or 0)
+    )
+    polygon_files = (
+        max(polygon_file_candidates)
+        if any(v > 0 for v in polygon_file_candidates)
+        else int(fallback_polygon_files or 0)
+    )
+    total_boxes = (
+        max(box_count_candidates)
+        if any(v > 0 for v in box_count_candidates)
+        else int(fallback_total_boxes or 0)
+    )
+    total_polygons = (
+        max(polygon_count_candidates)
+        if any(v > 0 for v in polygon_count_candidates)
+        else int(fallback_total_polygons or 0)
+    )
+
+    return bbox_files, polygon_files, total_boxes, total_polygons
 
 
 def _require_core():

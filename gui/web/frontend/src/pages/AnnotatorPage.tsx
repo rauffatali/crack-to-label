@@ -206,8 +206,9 @@ export default function AnnotatorPage() {
           break
 
         // Save
-        case e.key === 's' && !ctrl:
+        case e.key.toLowerCase() === 's':
           e.preventDefault()
+          if (e.repeat) break
           void saveCurrentAnnotations()
           addToast('Annotations saved', 'success', 1500)
           break

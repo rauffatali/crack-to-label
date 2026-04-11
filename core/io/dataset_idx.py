@@ -195,19 +195,39 @@ def _count_voc_annotations(xml_path: str) -> tuple:
 
 def _parse_coco_stats(json_path: str) -> dict:
     """Parse COCO JSON and return total stats."""
-    stats = {"total_boxes": 0, "total_polygons": 0, "image_count": 0}
+    stats = {
+        "total_boxes": 0,
+        "total_polygons": 0,
+        "image_count": 0,
+        "bbox_image_count": 0,
+        "polygon_image_count": 0,
+    }
     try:
         with open(json_path, 'r') as f:
             coco_data = json.load(f)
         
         stats["image_count"] = len(coco_data.get("images", []))
+        bbox_image_ids = set()
+        polygon_image_ids = set()
         
         for ann in coco_data.get("annotations", []):
+            seg = ann.get("segmentation")
+            has_segmentation = (isinstance(seg, list) and len(seg) > 0) or (
+                isinstance(seg, dict) and bool(seg)
+            )
+
             if "bbox" in ann and ann["bbox"]:
                 stats["total_boxes"] += 1
-            if "segmentation" in ann and ann["segmentation"]:
-                if isinstance(ann["segmentation"], list):
-                    stats["total_polygons"] += len(ann["segmentation"])
+                if ann.get("image_id") is not None:
+                    bbox_image_ids.add(int(ann["image_id"]))
+
+            if has_segmentation and isinstance(seg, list):
+                stats["total_polygons"] += len(seg)
+                if ann.get("image_id") is not None:
+                    polygon_image_ids.add(int(ann["image_id"]))
+
+        stats["bbox_image_count"] = len(bbox_image_ids)
+        stats["polygon_image_count"] = len(polygon_image_ids)
     except Exception:
         pass
     return stats
@@ -285,10 +305,10 @@ def _scan_annotation_stats(dataset_path: str, index: 'DatasetIndex') -> Dict:
             stats["formats"]["COCO"]["boxes"] += coco_stats["total_boxes"]
             stats["formats"]["COCO"]["polygons"] += coco_stats["total_polygons"]
             if coco_stats["total_boxes"] > 0:
-                stats["bbox_files"] += coco_stats["image_count"]
+                stats["bbox_files"] += int(coco_stats.get("bbox_image_count", 0))
                 stats["total_boxes"] += coco_stats["total_boxes"]
             if coco_stats["total_polygons"] > 0:
-                stats["polygon_files"] += coco_stats["image_count"]
+                stats["polygon_files"] += int(coco_stats.get("polygon_image_count", 0))
                 stats["total_polygons"] += coco_stats["total_polygons"]
     
     # Build annotation types summary

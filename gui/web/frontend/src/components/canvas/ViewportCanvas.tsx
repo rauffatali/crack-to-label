@@ -433,8 +433,8 @@ export default function ViewportCanvas({
       const poly = dpRef.current
       if (!poly || poly.points.length < 3) return
 
-      pushHistory()
       addPolygon({ points: poly.points, label: '' })
+      pushHistory()
       setDP(null)
       clearDraftPolygonHistory()
       if (e.detail) e.detail.handled = true
@@ -517,12 +517,14 @@ export default function ViewportCanvas({
         if (e.evt.button === 2) {
           e.evt.preventDefault()
           const ip = toImg(p.x, p.y)
-          addSamPromptPoint(0, ip.x, ip.y)
+          const [cx, cy] = clampPoint(ip.x, ip.y, imgW, imgH)
+          addSamPromptPoint(0, cx, cy)
           return
         }
         if (e.evt.button === 0) {
           const ip = toImg(p.x, p.y)
-          addSamPromptPoint(1, ip.x, ip.y)
+          const [cx, cy] = clampPoint(ip.x, ip.y, imgW, imgH)
+          addSamPromptPoint(1, cx, cy)
           return
         }
         return
@@ -535,7 +537,8 @@ export default function ViewportCanvas({
         // CTk parity: in Box tool, plain click starts a new draw even over existing annotations.
         // Ctrl/Meta/Shift clicks are reserved for edit/select behavior handled by layers.
         if (e.evt.ctrlKey || e.evt.metaKey || e.evt.shiftKey) return
-        setDB({ startX: ip.x, startY: ip.y, endX: ip.x, endY: ip.y })
+        const [cx, cy] = clampPoint(ip.x, ip.y, imgW, imgH)
+        setDB({ startX: cx, startY: cy, endX: cx, endY: cy })
         return
       }
 
@@ -587,13 +590,17 @@ export default function ViewportCanvas({
       // Box drawing preview
       const db = dbRef.current
       if (db) {
-        setDB({ ...db, endX: ip.x, endY: ip.y })
+        const [cx, cy] = clampPoint(ip.x, ip.y, imgW, imgH)
+        setDB({ ...db, endX: cx, endY: cy })
         return
       }
 
       // Polygon cursor update
       const dp = dpRef.current
-      if (dp) setDP({ ...dp, cursorX: ip.x, cursorY: ip.y })
+      if (dp) {
+        const [cx, cy] = clampPoint(ip.x, ip.y, imgW, imgH)
+        setDP({ ...dp, cursorX: cx, cursorY: cy })
+      }
 
       // Refresh box hover cursor when modifier keys change without moving the mouse.
       const modifiersActive = _e.evt.ctrlKey || _e.evt.metaKey || _e.evt.shiftKey
@@ -628,22 +635,24 @@ export default function ViewportCanvas({
       // Commit box draw
       const db = dbRef.current
       if (db) {
-        const w = Math.abs(db.endX - db.startX)
-        const h = Math.abs(db.endY - db.startY)
+        const [sx, sy] = clampPoint(db.startX, db.startY, imgW, imgH)
+        const [ex, ey] = clampPoint(db.endX, db.endY, imgW, imgH)
+        const w = Math.abs(ex - sx)
+        const h = Math.abs(ey - sy)
         if (w >= MIN_BOX_PX && h >= MIN_BOX_PX) {
-          pushHistory()
           addBox({
-            x1: Math.min(db.startX, db.endX),
-            y1: Math.min(db.startY, db.endY),
-            x2: Math.max(db.startX, db.endX),
-            y2: Math.max(db.startY, db.endY),
+            x1: Math.min(sx, ex),
+            y1: Math.min(sy, ey),
+            x2: Math.max(sx, ex),
+            y2: Math.max(sy, ey),
             label: '',
           })
+          pushHistory()
         }
         setDB(null)
       }
     },
-    [addBox, pushHistory, clearSelection, setDB, setCursor],
+    [addBox, clearSelection, imgH, imgW, pushHistory, setDB, setCursor],
   )
 
   // ── Click: add polygon vertex ─────────────────────────────────────────────────
@@ -658,7 +667,8 @@ export default function ViewportCanvas({
       const p = ptr()
       if (!p) return
       const ip = toImg(p.x, p.y)
-      const newPt: [number, number] = [ip.x, ip.y]
+      const [cx, cy] = clampPoint(ip.x, ip.y, imgW, imgH)
+      const newPt: [number, number] = [cx, cy]
 
       const poly = dpRef.current
 
@@ -678,14 +688,24 @@ export default function ViewportCanvas({
         commitDraftPolygonStep({
           ...poly,
           points: [...poly.points, newPt],
-          cursorX: ip.x,
-          cursorY: ip.y,
+          cursorX: cx,
+          cursorY: cy,
         })
       } else {
-        commitDraftPolygonStep({ points: [newPt], cursorX: ip.x, cursorY: ip.y })
+        commitDraftPolygonStep({ points: [newPt], cursorX: cx, cursorY: cy })
       }
     },
-    [imageInteractionReady, activeTool, zoom, toImg, ptr, clearDraftPolygonHistory, commitDraftPolygonStep],
+    [
+      imageInteractionReady,
+      activeTool,
+      zoom,
+      toImg,
+      ptr,
+      clearDraftPolygonHistory,
+      commitDraftPolygonStep,
+      imgW,
+      imgH,
+    ],
   )
 
   // ── Double-click: close polygon intentionally near first vertex ───────────────
@@ -700,13 +720,14 @@ export default function ViewportCanvas({
       const p = ptr()
       if (!p) return
       const ip = toImg(p.x, p.y)
+      const [cx, cy] = clampPoint(ip.x, ip.y, imgW, imgH)
       const [fx, fy] = poly.points[0]
 
       // Hard gate: only close when the user double-clicks near the first vertex.
-      if (Math.hypot(ip.x - fx, ip.y - fy) > CLOSE_DBLCLICK_PX / zoom) return
+      if (Math.hypot(cx - fx, cy - fy) > CLOSE_DBLCLICK_PX / zoom) return
 
-      pushHistory()
       addPolygon({ points: poly.points, label: '' })
+      pushHistory()
       setDP(null)
       clearDraftPolygonHistory()
     },

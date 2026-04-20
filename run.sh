@@ -11,6 +11,9 @@ FRONTEND_DIR="$REPO_ROOT/gui/web/frontend"
 usage() {
 	cat <<'EOF'
 Usage:
+	./run.sh --update
+	./run.sh --update --ctk
+	./run.sh --update --web
 	./run.sh --ctk
 	./run.sh --web
 EOF
@@ -23,6 +26,58 @@ die() {
 
 command_exists() {
 	command -v "$1" >/dev/null 2>&1
+}
+
+update_repo() {
+	if ! command_exists git; then
+		die "git is required for --update but was not found on PATH."
+	fi
+
+	cd "$REPO_ROOT"
+
+	if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+		die "This folder is not a git repository. --update requires a git checkout."
+	fi
+
+	local dirty_tracked="no"
+	while IFS= read -r line; do
+		[[ -z "$line" ]] && continue
+		if [[ "${line:0:2}" != "??" ]]; then
+			dirty_tracked="yes"
+			break
+		fi
+	done < <(git status --porcelain)
+	if [[ "$dirty_tracked" == "yes" ]]; then
+		die "Working tree has local changes. Please commit/stash them before updating."
+	fi
+
+	echo "Updating repository..."
+	git fetch --prune --tags
+
+	local stable_branch=""
+	if git show-ref --verify --quiet refs/remotes/origin/main; then
+		stable_branch="main"
+	elif git show-ref --verify --quiet refs/remotes/origin/master; then
+		stable_branch="master"
+	fi
+
+	if git rev-parse --abbrev-ref --symbolic-full-name "@{u}" >/dev/null 2>&1; then
+		git pull --ff-only
+		return 0
+	fi
+
+	if [[ -n "$stable_branch" ]]; then
+		echo "No upstream configured. Switching to $stable_branch and fast-forwarding..."
+		if git show-ref --verify --quiet "refs/heads/$stable_branch"; then
+			git checkout "$stable_branch"
+		else
+			git checkout -B "$stable_branch" "origin/$stable_branch"
+		fi
+		git pull --ff-only
+		return 0
+	fi
+
+	die "Could not determine a stable branch to update (expected origin/main or origin/master)."
 }
 
 find_system_python() {
@@ -171,19 +226,55 @@ run_web() {
 }
 
 main() {
-	case "${1:-}" in
-		--ctk)
+	local do_update="no"
+	local mode=""
+
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+			--update)
+				do_update="yes"
+				shift
+				;;
+			--ctk)
+				mode="ctk"
+				shift
+				;;
+			--web)
+				mode="web"
+				shift
+				;;
+			-h|--help|help)
+				usage
+				return 0
+				;;
+			"")
+				shift
+				;;
+			*)
+				usage
+				return 1
+				;;
+		esac
+	done
+
+	if [[ "$do_update" == "yes" ]]; then
+		update_repo
+		if [[ -z "$mode" ]]; then
+			echo "Update complete."
+			return 0
+		fi
+	fi
+
+	case "$mode" in
+		ctk)
 			run_ctk
 			;;
-		--web)
+		web)
 			run_web
 			;;
-		-h|--help|help|"")
+		"")
 			usage
-			;;
-		*)
-			usage
-			exit 1
+			return 1
 			;;
 	esac
 }

@@ -84,6 +84,7 @@ This installs the desktop app, shared AI backends, and the web backend Python de
 ### Secondary: launcher-based setup
 
 If you prefer the bundled launcher, `run.bat --ctk` or `run.bat --web` can prompt to install missing Python packages and create a local `.venv` when needed.
+To update to the latest stable version, run `run.bat --update` (or `./run.sh --update`).
 
 ### Fallback: manual pip installs
 
@@ -115,15 +116,25 @@ npm install
 
 Preferred launchers:
 ```
+./run.sh --update
+./run.sh --update --ctk
+./run.sh --update --web
 ./run.sh --ctk
 ./run.sh --web
 ```
 
 Windows:
 ```
+run.bat --update
+run.bat --update --ctk
+run.bat --update --web
 run.bat --ctk
 run.bat --web
 ```
+
+Notes:
+- `--update` requires `git` and a git checkout of this repo.
+- The updater refuses to run if you have local tracked changes (commit/stash first). Untracked files are OK.
 
 ### Desktop app
 

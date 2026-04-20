@@ -9,17 +9,94 @@ set "ROOT_REQUIREMENTS=%REPO_ROOT%\requirements.txt"
 set "WEB_BACKEND_REQUIREMENTS=%REPO_ROOT%\gui\web\backend\requirements.txt"
 set "FRONTEND_DIR=%REPO_ROOT%\gui\web\frontend"
 
-set "MODE=%~1"
+set "MODE="
+set "DO_UPDATE=0"
+
+:parse_args
+if "%~1"=="" goto :args_done
+if /I "%~1"=="--update" set "DO_UPDATE=1" & shift & goto :parse_args
+if /I "%~1"=="--ctk" set "MODE=--ctk" & shift & goto :parse_args
+if /I "%~1"=="--web" set "MODE=--web" & shift & goto :parse_args
+if /I "%~1"=="-h" goto :usage
+if /I "%~1"=="--help" goto :usage
+if /I "%~1"=="help" goto :usage
+echo Error: Unknown option "%~1"
+goto :usage
+
+:args_done
+if "%DO_UPDATE%"=="1" call :update_repo || exit /b 1
 if /I "%MODE%"=="--ctk" goto :run_ctk
 if /I "%MODE%"=="--web" goto :run_web
-if /I "%MODE%"=="-h" goto :usage
-if /I "%MODE%"=="--help" goto :usage
-if /I "%MODE%"=="help" goto :usage
+if "%DO_UPDATE%"=="1" (
+	echo Update complete.
+	popd
+	exit /b 0
+)
 goto :usage
 
 :usage
-echo Usage: run.bat --ctk ^| --web
+echo Usage: run.bat [--update] --ctk ^| --web
+echo        run.bat --update
 popd
+exit /b 1
+
+:update_repo
+where git >nul 2>nul
+if errorlevel 1 (
+	echo Error: git is required for --update but was not found on PATH.
+	exit /b 1
+)
+
+git rev-parse --is-inside-work-tree >nul 2>nul
+if errorlevel 1 (
+	echo Error: This folder is not a git repository. --update requires a git checkout.
+	exit /b 1
+)
+
+set "DIRTY_TRACKED=0"
+for /f "delims=" %%G in ('git status --porcelain') do (
+	set "LINE=%%G"
+	if /I not "!LINE:~0,2!"=="??" set "DIRTY_TRACKED=1"
+)
+if "%DIRTY_TRACKED%"=="1" (
+	echo Error: Working tree has local changes. Please commit/stash them before updating.
+	exit /b 1
+)
+
+echo Updating repository...
+git fetch --prune --tags
+if errorlevel 1 exit /b 1
+
+set "STABLE_BRANCH="
+git show-ref --verify --quiet refs/remotes/origin/main
+if not errorlevel 1 set "STABLE_BRANCH=main"
+if "%STABLE_BRANCH%"=="" (
+	git show-ref --verify --quiet refs/remotes/origin/master
+	if not errorlevel 1 set "STABLE_BRANCH=master"
+)
+
+set "UPSTREAM="
+for /f "delims=" %%U in ('git rev-parse --abbrev-ref --symbolic-full-name "@{u}" 2^>nul') do set "UPSTREAM=%%U"
+
+if not "%UPSTREAM%"=="" (
+	git pull --ff-only
+	exit /b %ERRORLEVEL%
+)
+
+if not "%STABLE_BRANCH%"=="" (
+	echo No upstream configured. Switching to %STABLE_BRANCH% and fast-forwarding...
+	git show-ref --verify --quiet refs/heads/%STABLE_BRANCH%
+	if not errorlevel 1 (
+		git checkout %STABLE_BRANCH%
+	) else (
+		git checkout -B %STABLE_BRANCH% origin/%STABLE_BRANCH%
+	)
+	if errorlevel 1 exit /b 1
+	git pull --ff-only
+	exit /b %ERRORLEVEL%
+)
+
+echo Error: Could not determine a stable branch to update (expected origin/main or origin/master).
 exit /b 1
 
 :find_python

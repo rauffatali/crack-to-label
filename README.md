@@ -22,7 +22,7 @@ The project now includes two user interfaces that share the same Python core log
 <tr>
 <td valign="top" width="50%">
 
-<h3>Desktop UI</h3>
+<h3>Desktop UI (outdated) </h3>
 
 CustomTkinter desktop app.
 
@@ -133,6 +133,7 @@ run.bat --web
 ```
 
 Notes:
+- prefer web ui to use the latest features
 - `--update` requires `git` and a git checkout of this repo.
 - The updater refuses to run if you have local tracked changes (commit/stash first). Untracked files are OK.
 

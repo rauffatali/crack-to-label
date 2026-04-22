@@ -120,6 +120,72 @@ export interface AnalyticsHeatmapBox {
   h: number;
 }
 
+export interface AnalyticsClassBalanceItem {
+  label: string;
+  images_with_class: number;
+  image_ratio: number;
+  objects: number;
+  count_per_image_avg: number;
+  area_pct_avg: number;
+}
+
+export interface AnalyticsCooccurrencePair {
+  a: string;
+  b: string;
+  count: number;
+  lift: number;
+  jaccard: number;
+}
+
+export interface AnalyticsDendrogramMerge {
+  left: number;
+  right: number;
+  distance: number;
+  size: number;
+}
+
+export interface AnalyticsCooccurrence {
+  labels: string[];
+  counts: number[][];
+  lift: number[][];
+  jaccard: number[][];
+  dendrogram_leaves: number[];
+  dendrogram_merges: AnalyticsDendrogramMerge[];
+  top_pairs: AnalyticsCooccurrencePair[];
+  avoid_pairs: AnalyticsCooccurrencePair[];
+  total_images: number;
+}
+
+export interface AnalyticsObjectDistributionClass {
+  label: string;
+  histogram: number[];
+  max_k: number;
+  median: number;
+  p90: number;
+  images_with_class: number;
+  images_without_class: number;
+}
+
+export interface AnalyticsSizeTriplet {
+  avg: number;
+  min: number;
+  max: number;
+}
+
+export interface AnalyticsClassSizeItem {
+  label: string;
+  object_count: number;
+  area_pct: AnalyticsSizeTriplet;
+  height_pct: AnalyticsSizeTriplet;
+  height_px: AnalyticsSizeTriplet;
+}
+
+export interface AnalyticsSizeInstance {
+  label: string;
+  area_pct: number;
+  height_pct: number;
+}
+
 export interface DatasetAnalyticsResponse {
   generated_at: string;
   summary: {
@@ -161,6 +227,20 @@ export interface DatasetAnalyticsResponse {
       q3: number;
       max: number;
     };
+  };
+  class_balance: {
+    items: AnalyticsClassBalanceItem[];
+  };
+  cooccurrence: AnalyticsCooccurrence;
+  object_distribution: {
+    classes: AnalyticsObjectDistributionClass[];
+    total_images: number;
+    dataset_p90: number;
+  };
+  class_size: {
+    classes: AnalyticsClassSizeItem[];
+    instances: AnalyticsSizeInstance[];
+    total_instances: number;
   };
   histogram: {
     bins: AnalyticsHistogramBin[];

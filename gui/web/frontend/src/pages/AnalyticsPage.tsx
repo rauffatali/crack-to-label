@@ -4,15 +4,21 @@ import { api } from '../api/client'
 import { formatExportLabel } from '../lib/exportFormatLabels'
 import { useStore } from '../store'
 import type {
-  AnalyticsHeatmapBox,
+  AnalyticsClassBalanceItem,
   AnalyticsClassItem,
+  AnalyticsClassSizeItem,
+  AnalyticsCooccurrence,
+  AnalyticsDendrogramMerge,
+  AnalyticsHeatmapBox,
   AnalyticsHistogramBin,
+  AnalyticsObjectDistributionClass,
   AnalyticsPoint,
+  AnalyticsSizeInstance,
   DatasetAnalyticsResponse,
 } from '../types'
 
 const HIST_LABELS = ['0', '1', '2-4', '5-7', '8-10', '11-13', '14+']
-const HEATMAP_GRID_OPTIONS = [20, 30, 40, 50, 60, 80, 100]
+const HEATMAP_GRID_OPTIONS = [10, 20, 30, 40, 50, 60, 80, 100]
 
 function bucketCount(v: number): string {
   if (v <= 0) return '0'
@@ -318,23 +324,25 @@ function DimensionMap({
 
 function heatColor(value: number, max: number): string {
   const t = max > 0 ? Math.max(0, Math.min(1, value / max)) : 0
-  const c1 = [228, 238, 246] // cold
-  const c2 = [59, 130, 246]  // mid
-  const c3 = [249, 115, 22]  // warm
-  let r = 0
-  let g = 0
-  let b = 0
-  if (t < 0.6) {
-    const k = t / 0.6
-    r = Math.round(c1[0] * (1 - k) + c2[0] * k)
-    g = Math.round(c1[1] * (1 - k) + c2[1] * k)
-    b = Math.round(c1[2] * (1 - k) + c2[2] * k)
-  } else {
-    const k = (t - 0.6) / 0.4
-    r = Math.round(c2[0] * (1 - k) + c3[0] * k)
-    g = Math.round(c2[1] * (1 - k) + c3[1] * k)
-    b = Math.round(c2[2] * (1 - k) + c3[2] * k)
-  }
+  // 4-stop density gradient: white -> blue -> orange -> red.
+  // Stops are evenly spaced at t = 0, 1/3, 2/3, 1 so cell colours match the
+  // legend strip shown below the heatmap canvas.
+  const stops: Array<[number, number, number]> = [
+    [255, 255, 255], // 0.00 - white  (no / very few annotations)
+    [48, 132, 206],  // 0.33 - blue   (low density)
+    [255, 127, 14],  // 0.67 - orange (high density)
+    [214, 39, 40],   // 1.00 - red    (max density)
+  ]
+
+  const segments = stops.length - 1
+  const scaled = t * segments
+  const i = Math.min(segments - 1, Math.max(0, Math.floor(scaled)))
+  const k = scaled - i
+  const [r1, g1, b1] = stops[i]
+  const [r2, g2, b2] = stops[i + 1]
+  const r = Math.round(r1 * (1 - k) + r2 * k)
+  const g = Math.round(g1 * (1 - k) + g2 * k)
+  const b = Math.round(b1 * (1 - k) + b2 * k)
   return `rgb(${r}, ${g}, ${b})`
 }
 
@@ -366,7 +374,7 @@ function HeatmapCanvas({
     const ch = h / rows
 
     ctx.clearRect(0, 0, w, h)
-    ctx.fillStyle = 'rgb(3, 7, 18)'
+    ctx.fillStyle = 'rgb(255, 255, 255)'
     ctx.fillRect(0, 0, w, h)
 
     for (let y = 0; y < rows; y += 1) {
@@ -427,6 +435,924 @@ function HeatmapCanvas({
       className="mx-auto w-full max-w-[760px] aspect-square rounded border border-gray-700 bg-gray-950/70"
       aria-label="Annotation heat map"
     />
+  )
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Enriched analytics visualizations (between Heat Map and Histogram)
+// Four high-density, relationship-first charts:
+//   1. ClassBubbleQuadrant  — class balance (frequency × density × size plane)
+//   2. LiftDendrogramMatrix — class co-occurrence (lift + hierarchical cluster)
+//   3. ObjectDistributionCdf — per-class CDF + tail fingerprints
+//   4. SizeEllipseOverlay   — per-class 1σ ellipses in area × height space
+// ────────────────────────────────────────────────────────────────────────────
+
+// Deterministic, colorblind-friendly class palette (categorical).
+const CLASS_PALETTE = [
+  '#60a5fa', '#f97316', '#34d399', '#f472b6', '#fbbf24',
+  '#a78bfa', '#22d3ee', '#fb7185', '#4ade80', '#c084fc',
+  '#38bdf8', '#facc15', '#fb923c', '#818cf8', '#2dd4bf',
+  '#e879f9', '#f87171', '#84cc16', '#06b6d4', '#eab308',
+]
+
+function classColor(label: string, index: number): string {
+  if (index >= 0 && index < CLASS_PALETTE.length) return CLASS_PALETTE[index]
+  let hash = 0
+  for (let i = 0; i < label.length; i += 1) {
+    hash = (hash * 31 + label.charCodeAt(i)) | 0
+  }
+  return CLASS_PALETTE[Math.abs(hash) % CLASS_PALETTE.length]
+}
+
+function shortLabel(label: string, max = 14): string {
+  if (label.length <= max) return label
+  return label.slice(0, Math.max(1, max - 1)) + '…'
+}
+
+// ── Section 1: Class Bubble Quadrant ─────────────────────────────────────────
+
+function ClassBubbleQuadrant({ items }: { items: AnalyticsClassBalanceItem[] }) {
+  const data = items.filter((it) => it.images_with_class > 0)
+
+  // Legend lives in a separate strip below the chart, so the plot area gets
+  // the full SVG width (no squeezed right gutter competing with right-edge
+  // bubbles and their labels).
+  const W = 940
+  const H = 460
+  const M = { top: 30, right: 24, bottom: 54, left: 68 }
+  const plotW = W - M.left - M.right
+  const plotH = H - M.top - M.bottom
+
+  const log10 = (v: number) => Math.log(Math.max(1e-6, v)) / Math.LN10
+
+  if (data.length === 0) {
+    return (
+      <div className="text-sm text-gray-500 text-center py-10">
+        No class data to display.
+      </div>
+    )
+  }
+
+  const xs = data.map((d) => d.images_with_class)
+  const ys = data.map((d) => Math.max(0.001, d.area_pct_avg))
+  const xMin = Math.max(1, Math.min(...xs))
+  const xMax = Math.max(xMin * 1.2, Math.max(...xs))
+  const yMin = Math.max(0.001, Math.min(...ys))
+  const yMax = Math.max(yMin * 1.2, Math.max(...ys))
+
+  const lxMin = log10(xMin)
+  const lxMax = log10(xMax)
+  const lyMin = log10(yMin)
+  const lyMax = log10(yMax)
+  const lxSpan = Math.max(1e-6, lxMax - lxMin)
+  const lySpan = Math.max(1e-6, lyMax - lyMin)
+
+  const fx = (v: number) => M.left + ((log10(v) - lxMin) / lxSpan) * plotW
+  const fy = (v: number) => M.top + plotH - ((log10(v) - lyMin) / lySpan) * plotH
+
+  // Bubble radius from total object count (sqrt area scaling).
+  const objMax = Math.max(1, ...data.map((d) => d.objects))
+  const rMin = 6
+  const rMax = 23
+  const radius = (n: number) => {
+    const t = Math.sqrt(n) / Math.sqrt(objMax)
+    return rMin + t * (rMax - rMin)
+  }
+
+  // Color from count-per-image (sequential cyan → amber).
+  const cpiMax = Math.max(1, ...data.map((d) => d.count_per_image_avg))
+  const bubbleFill = (v: number) => {
+    const t = Math.max(0, Math.min(1, v / cpiMax))
+    const stops: Array<[number, number, number]> = [
+      [96, 165, 250],   // sky-400
+      [251, 191, 36],   // amber-400
+      [239, 68, 68],    // red-500
+    ]
+    const segs = stops.length - 1
+    const s = t * segs
+    const i = Math.min(segs - 1, Math.max(0, Math.floor(s)))
+    const k = s - i
+    const a = stops[i]
+    const b = stops[i + 1]
+    return `rgb(${Math.round(a[0] * (1 - k) + b[0] * k)}, ${Math.round(a[1] * (1 - k) + b[1] * k)}, ${Math.round(a[2] * (1 - k) + b[2] * k)})`
+  }
+
+  // Quadrant dividers at log-medians.
+  const medX = data.map((d) => d.images_with_class).sort((a, b) => a - b)[Math.floor(data.length / 2)]
+  const medY = data.map((d) => Math.max(0.001, d.area_pct_avg)).sort((a, b) => a - b)[Math.floor(data.length / 2)]
+
+  // Tick helpers: powers of 10 within range.
+  const xTicks: number[] = []
+  for (let p = Math.floor(lxMin); p <= Math.ceil(lxMax); p += 1) xTicks.push(10 ** p)
+  const yTicks: number[] = []
+  for (let p = Math.floor(lyMin); p <= Math.ceil(lyMax); p += 1) yTicks.push(10 ** p)
+
+  return (
+    <div className="w-full">
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto">
+        <defs>
+          <linearGradient id="quadBgV" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stopColor="rgba(15,23,42,0.0)" />
+            <stop offset="100%" stopColor="rgba(15,23,42,0.35)" />
+          </linearGradient>
+        </defs>
+
+        <rect x={M.left} y={M.top} width={plotW} height={plotH} fill="rgba(15,23,42,0.5)" stroke="rgba(71,85,105,0.7)" />
+        <rect x={M.left} y={M.top} width={plotW} height={plotH} fill="url(#quadBgV)" />
+
+        {yTicks.map((t) => (
+          <g key={`gy${t}`}>
+            <line x1={M.left} x2={M.left + plotW} y1={fy(t)} y2={fy(t)} stroke="rgba(71,85,105,0.3)" strokeDasharray="2 3" />
+            <text x={M.left - 8} y={fy(t) + 3.5} fontSize={10} fill="#94a3b8" textAnchor="end">{t >= 1 ? t : t.toFixed(2)}%</text>
+          </g>
+        ))}
+        {xTicks.map((t) => (
+          <g key={`gx${t}`}>
+            <line x1={fx(t)} x2={fx(t)} y1={M.top} y2={M.top + plotH} stroke="rgba(71,85,105,0.3)" strokeDasharray="2 3" />
+            <text x={fx(t)} y={M.top + plotH + 14} fontSize={10} fill="#94a3b8" textAnchor="middle">{t.toLocaleString()}</text>
+          </g>
+        ))}
+
+        {medX > xMin && medX < xMax && (
+          <line x1={fx(medX)} x2={fx(medX)} y1={M.top} y2={M.top + plotH} stroke="rgba(148,163,184,0.5)" strokeDasharray="4 3" />
+        )}
+        {medY > yMin && medY < yMax && (
+          <line x1={M.left} x2={M.left + plotW} y1={fy(medY)} y2={fy(medY)} stroke="rgba(148,163,184,0.5)" strokeDasharray="4 3" />
+        )}
+
+        {/* Quadrant annotations — lifted away from plot borders so they
+            don't compete with right-edge bubbles or axis ticks. */}
+        {[
+          { anchor: 'start' as const, x: M.left + 14, y: M.top + 18, label: 'rare & big' },
+          { anchor: 'end' as const, x: M.left + plotW - 14, y: M.top + 18, label: 'common & big' },
+          { anchor: 'start' as const, x: M.left + 14, y: M.top + plotH - 10, label: 'rare & small' },
+          { anchor: 'end' as const, x: M.left + plotW - 14, y: M.top + plotH - 10, label: 'common & small' },
+        ].map((q) => (
+          <g key={`q-${q.label}`}>
+            <rect
+              x={q.anchor === 'start' ? q.x - 4 : q.x - 6 - q.label.length * 5.6}
+              y={q.y - 11}
+              width={q.label.length * 5.6 + 10}
+              height={15}
+              rx={3}
+              fill="rgba(15,23,42,0.65)"
+              stroke="rgba(71,85,105,0.6)"
+            />
+            <text x={q.x} y={q.y} fontSize={10} fill="#cbd5e1" textAnchor={q.anchor} fontWeight={500}>{q.label}</text>
+          </g>
+        ))}
+
+        <text x={M.left + plotW / 2} y={H - 14} fontSize={11} fill="#cbd5e1" textAnchor="middle">Images containing class (log)</text>
+        <text x={16} y={M.top + plotH / 2} fontSize={11} fill="#cbd5e1" textAnchor="middle" transform={`rotate(-90 16 ${M.top + plotH / 2})`}>Avg area on image (%, log)</text>
+
+        {data.map((d) => {
+          const cx = fx(Math.max(xMin, d.images_with_class))
+          const cy = fy(Math.max(yMin, d.area_pct_avg))
+          const r = radius(d.objects)
+          // Flip label to the bubble's left when it would spill past the
+          // right edge of the plot (no legend column to hide behind now).
+          const flip = cx > M.left + plotW * 0.88
+          const labelX = flip ? cx - r - 4 : cx + r + 4
+          const anchor = flip ? 'end' : 'start'
+          return (
+            <g key={`bubble-${d.label}`}>
+              <circle cx={cx} cy={cy} r={r} fill={bubbleFill(d.count_per_image_avg)} fillOpacity={0.55} stroke={bubbleFill(d.count_per_image_avg)} strokeOpacity={0.95} strokeWidth={1.25}>
+                <title>{`${d.label}\nImages: ${d.images_with_class.toLocaleString()}\nObjects: ${d.objects.toLocaleString()}\nCount / image: ${d.count_per_image_avg.toFixed(2)}\nAvg area %: ${d.area_pct_avg.toFixed(2)}`}</title>
+              </circle>
+              <text x={labelX} y={cy + 3.5} fontSize={10.5} fill="#e2e8f0" textAnchor={anchor} style={{ pointerEvents: 'none', paintOrder: 'stroke' }} stroke="rgba(15,23,42,0.85)" strokeWidth={2.5} strokeLinejoin="round">
+                {shortLabel(d.label, 18)}
+              </text>
+            </g>
+          )
+        })}
+
+      </svg>
+
+      <BubbleChartLegend
+        rMin={rMin}
+        rMax={rMax}
+        objMax={objMax}
+      />
+    </div>
+  )
+}
+
+function BubbleChartLegend({
+  rMin,
+  rMax,
+  objMax,
+}: {
+  rMin: number
+  rMax: number
+  objMax: number
+}) {
+  // Three reference bubbles with their values rendered INSIDE each circle.
+  // No more "1 · 1,213 · 2,425" separate number line — the eye can match
+  // diameter to value in a single glance.
+  const mid = Math.round(objMax / 2)
+  const rMid = (rMin + rMax) / 2
+  const pad = 8
+  const gap = 10
+  const xSmall = rMin + pad
+  const xMid = xSmall + rMin + rMid + gap
+  const xLarge = xMid + rMid + rMax + gap
+  const stripW = xLarge + rMax + pad
+  const stripH = rMax * 2 + 8
+  return (
+    <div className="mt-3 flex flex-wrap items-center gap-x-8 gap-y-3 rounded border border-gray-700/80 bg-gray-900/40 px-4 py-3 text-xs text-gray-300">
+      <div className="flex items-center gap-3">
+        <div>
+          <div className="font-semibold text-gray-200 leading-tight">Bubble area</div>
+          <div className="text-[11px] text-gray-400">∝ total objects</div>
+        </div>
+        <svg width={stripW} height={stripH} viewBox={`0 0 ${stripW} ${stripH}`} className="shrink-0">
+          <g transform={`translate(0, ${stripH / 2})`}>
+            <circle cx={xSmall} cy={0} r={rMin} fill="rgba(148,163,184,0.30)" stroke="#94a3b8" />
+            <text x={xSmall} y={3.5} fontSize={10.5} fill="#f8fafc" textAnchor="middle" className="tabular-nums" fontWeight={600}>1</text>
+
+            <circle cx={xMid} cy={0} r={rMid} fill="rgba(148,163,184,0.30)" stroke="#94a3b8" />
+            <text x={xMid} y={3.5} fontSize={11} fill="#f8fafc" textAnchor="middle" className="tabular-nums" fontWeight={600}>
+              {mid.toLocaleString()}
+            </text>
+
+            <circle cx={xLarge} cy={0} r={rMax} fill="rgba(148,163,184,0.30)" stroke="#94a3b8" />
+            <text x={xLarge} y={3.5} fontSize={11} fill="#f8fafc" textAnchor="middle" className="tabular-nums" fontWeight={600}>
+              {objMax.toLocaleString()}
+            </text>
+          </g>
+        </svg>
+      </div>
+      <div className="flex items-center gap-3">
+        <div>
+          <div className="font-semibold text-gray-200 leading-tight">Fill color</div>
+          <div className="text-[11px] text-gray-400">count / image (avg)</div>
+        </div>
+        <div className="flex flex-col gap-1">
+          <svg width={180} height={14} viewBox="0 0 180 14" className="shrink-0">
+            <defs>
+              <linearGradient id="cpiGradStrip" x1="0" y1="0" x2="1" y2="0">
+                <stop offset="0%" stopColor="rgb(96,165,250)" />
+                <stop offset="50%" stopColor="rgb(251,191,36)" />
+                <stop offset="100%" stopColor="rgb(239,68,68)" />
+              </linearGradient>
+            </defs>
+            <rect x={0} y={3} width={180} height={8} rx={2} fill="url(#cpiGradStrip)" />
+          </svg>
+          <div className="flex justify-between text-[10px] text-gray-400">
+            <span>low</span>
+            <span>high</span>
+          </div>
+        </div>
+      </div>
+    </div>
+  )
+}
+
+// ── Section 2: Lift + Dendrogram Matrix ──────────────────────────────────────
+
+function computeDendrogramCoords(
+  leafOrder: number[],
+  merges: AnalyticsDendrogramMerge[],
+  n: number,
+): { nodeX: number[]; nodeY: Map<number, number>; maxDist: number } {
+  // Leaves get y = 0..n-1 in leafOrder. Internal nodes (id >= n) are mid-y
+  // of their two children; x = merge distance.
+  const nodeX: number[] = new Array(n + merges.length).fill(0)
+  const nodeY = new Map<number, number>()
+  leafOrder.forEach((leaf, idx) => nodeY.set(leaf, idx))
+  merges.forEach((m, i) => {
+    const id = n + i
+    const yL = nodeY.get(m.left) ?? 0
+    const yR = nodeY.get(m.right) ?? 0
+    nodeY.set(id, (yL + yR) / 2)
+    nodeX[id] = m.distance
+  })
+  const maxDist = merges.reduce((a, m) => Math.max(a, m.distance), 0)
+  return { nodeX, nodeY, maxDist: Math.max(1e-6, maxDist) }
+}
+
+function LiftDendrogramMatrix({ cooc }: { cooc: AnalyticsCooccurrence }) {
+  const { labels, counts, lift, dendrogram_leaves: leaves, dendrogram_merges: merges } = cooc
+  const n = labels.length
+
+  if (n < 2) {
+    return (
+      <div className="text-sm text-gray-500 text-center py-10">
+        Co-occurrence needs at least 2 classes.
+      </div>
+    )
+  }
+
+  // Order labels by dendrogram leaf order so clusters sit adjacent.
+  const order = leaves && leaves.length === n ? leaves : labels.map((_, i) => i)
+  const orderedLabels = order.map((i) => labels[i])
+
+  // Layout is laid out left-to-right with no filler gaps:
+  //   [ dendroW ][ tickW ][ rowLabelW ][ gap ][ matrix ]
+  //   └─ column header height above matrix reserved for rotated class names.
+  const longestLabelChars = Math.min(
+    14,
+    Math.max(3, ...orderedLabels.map((l) => shortLabel(l, 18).length)),
+  )
+  const dendroW = Math.max(60, Math.min(90, 10 * n))
+  const tickW = 8
+  const rowLabelW = Math.max(30, longestLabelChars * 5.8 + 6)
+  const colGap = 6
+  const cell = Math.max(28, Math.min(62, Math.floor(440 / n)))
+  const labelAngleRad = (50 * Math.PI) / 180
+  const colHeaderH = Math.max(
+    56,
+    Math.min(96, Math.ceil(longestLabelChars * 6.2 * Math.sin(labelAngleRad)) + 18),
+  )
+  const matrixSize = cell * n
+  const matrixX = dendroW + tickW + rowLabelW + colGap
+  const W = matrixX + matrixSize + 15
+  const H = colHeaderH + matrixSize + 20
+
+  const { nodeX, nodeY, maxDist } = computeDendrogramCoords(order, merges, n)
+
+  const dendroCurveK = 2
+  const dendroX = (d: number) => {
+    const t = Math.min(1, Math.max(0, d / maxDist))
+    return dendroW - Math.pow(t, dendroCurveK) * (dendroW - 4)
+  }
+  const leafY = (i: number) => colHeaderH + i * cell + cell / 2
+
+  // Diverging color ramp for lift (1 = neutral white; >1 blue, <1 amber).
+  const liftColor = (v: number): string => {
+    if (!Number.isFinite(v) || v <= 0) return 'rgba(75,85,99,0.25)'
+    const logV = Math.log(v)
+    const t = Math.max(-1, Math.min(1, logV / Math.log(3)))
+    if (t >= 0) {
+      const k = t
+      return `rgb(${Math.round(248 * (1 - k) + 59 * k)}, ${Math.round(250 * (1 - k) + 130 * k)}, ${Math.round(252 * (1 - k) + 246 * k)})`
+    }
+    const k = -t
+    return `rgb(${Math.round(248 * (1 - k) + 251 * k)}, ${Math.round(250 * (1 - k) + 146 * k)}, ${Math.round(252 * (1 - k) + 60 * k)})`
+  }
+
+  const textOnFill = (v: number): string => {
+    if (!Number.isFinite(v) || v <= 0) return '#cbd5e1'
+    const t = Math.max(-1, Math.min(1, Math.log(v) / Math.log(3)))
+    return Math.abs(t) > 0.55 ? '#f8fafc' : '#0f172a'
+  }
+
+  return (
+    <div className="w-full min-w-0 flex justify-center">
+      {/* Cap slightly above natural size so the SVG stays dense and doesn't
+          over-stretch to the full column width (which would inflate the top
+          header into a visible gap between the subtitle and the matrix). */}
+      <svg
+        viewBox={`0 0 ${W} ${H}`}
+        className="h-auto"
+        style={{ width: '100%', maxWidth: `${Math.min(650, W * 1.15)}px` }}
+      >
+        {/* Dendrogram (left) + tick connectors flush to row labels */}
+        <g>
+          {order.map((leaf, i) => {
+            const y = leafY(i)
+            return (
+              <g key={`leaf-${leaf}`}>
+                <circle cx={dendroW} cy={y} r={2.4} fill="#94a3b8" />
+                <line x1={dendroW} y1={y} x2={dendroW + tickW} y2={y} stroke="rgba(148,163,184,0.55)" strokeWidth={1} />
+              </g>
+            )
+          })}
+          {merges.map((m, i) => {
+            const id = n + i
+            const x = dendroX(nodeX[id] || 0)
+            const yL = colHeaderH + (nodeY.get(m.left) ?? 0) * cell + cell / 2
+            const yR = colHeaderH + (nodeY.get(m.right) ?? 0) * cell + cell / 2
+            const xL = m.left < n ? dendroW : dendroX(nodeX[m.left] || 0)
+            const xR = m.right < n ? dendroW : dendroX(nodeX[m.right] || 0)
+            return (
+              <g key={`merge-${i}`} stroke="#94a3b8" strokeWidth={1.2} fill="none">
+                <path d={`M ${xL} ${yL} L ${x} ${yL} L ${x} ${yR} L ${xR} ${yR}`} />
+              </g>
+            )
+          })}
+          <text x={4} y={colHeaderH - 10} fontSize={10} fill="#94a3b8">hierarchical cluster</text>
+          <text x={4} y={colHeaderH} fontSize={10} fill="#94a3b8">(1 - Jaccard)</text>
+        </g>
+
+        {/* Column labels — rotated so each label's END sits right at the top
+            centre of its column. Using text-anchor="end" + rotate(-50) makes
+            the label lean into the column from the upper-left, so the visual
+            anchor unambiguously aligns with the column below. */}
+        <g transform={`translate(${matrixX}, 0)`}>
+          {orderedLabels.map((lbl, j) => {
+            const x = j * cell + cell / 2
+            return (
+              <g key={`col-${lbl}`} transform={`translate(${x}, ${colHeaderH - 10})`}>
+                <text x={0} y={0} fontSize={10.5} fill="#e2e8f0" textAnchor="start" dominantBaseline="middle">
+                  {shortLabel(lbl, 18)}
+                </text>
+              </g>
+            )
+          })}
+        </g>
+
+        {/* Row labels — right-anchored and vertically centred on row mid-line
+            via dominantBaseline so the label's visual centre lines up with
+            the matching matrix row instead of drifting off by a baseline. */}
+        <g transform={`translate(${dendroW + tickW}, 0)`}>
+          {orderedLabels.map((lbl, i) => (
+            <text
+              key={`row-${lbl}`}
+              x={rowLabelW - 2}
+              y={leafY(i)}
+              fontSize={11}
+              fill="#e2e8f0"
+              textAnchor="end"
+              dominantBaseline="middle"
+            >
+              {shortLabel(lbl, 18)}
+            </text>
+          ))}
+        </g>
+
+        {/* Matrix */}
+        <g transform={`translate(${matrixX}, ${colHeaderH})`}>
+          {order.map((oi, i) => (
+            <g key={`row-m-${i}`}>
+              {order.map((oj, j) => {
+                const liftV = lift[oi][oj]
+                const countV = counts[oi][oj]
+                const isDiag = oi === oj
+                const fill = isDiag ? 'rgba(59,130,246,0.22)' : liftColor(liftV)
+                const stroke = isDiag ? 'rgba(59,130,246,0.55)' : 'rgba(15,23,42,0.6)'
+                return (
+                  <g key={`cell-${i}-${j}`}>
+                    <rect x={j * cell} y={i * cell} width={cell} height={cell} fill={fill} stroke={stroke} strokeWidth={0.7}>
+                      <title>{isDiag ? `${labels[oi]}\nImages with class: ${countV.toLocaleString()}` : `${labels[oi]} ∩ ${labels[oj]}\nImages: ${countV.toLocaleString()}\nLift: ${Number.isFinite(liftV) ? liftV.toFixed(2) : '—'}`}</title>
+                    </rect>
+                    <text x={j * cell + cell / 2} y={i * cell + cell / 2 - 2} fontSize={Math.min(11, cell / 4)} fill={isDiag ? '#bfdbfe' : textOnFill(liftV)} textAnchor="middle" dominantBaseline="middle">
+                      {countV >= 1000 ? `${(countV / 1000).toFixed(countV >= 10000 ? 0 : 1)}k` : countV.toLocaleString()}
+                    </text>
+                    {!isDiag && (
+                      <text x={j * cell + cell / 2} y={i * cell + cell / 2 + Math.min(11, cell / 4) + 1} fontSize={Math.min(9.5, cell / 5)} fill={textOnFill(liftV)} textAnchor="middle" dominantBaseline="middle" fillOpacity={0.85}>
+                        {Number.isFinite(liftV) && liftV > 0 ? `×${liftV >= 10 ? liftV.toFixed(0) : liftV.toFixed(2)}` : '—'}
+                      </text>
+                    )}
+                  </g>
+                )
+              })}
+            </g>
+          ))}
+        </g>
+      </svg>
+    </div>
+  )
+}
+
+function CooccurrencePairStrips({ cooc }: { cooc: AnalyticsCooccurrence }) {
+  const { top_pairs: topPairs, avoid_pairs: avoidPairs } = cooc
+  if (topPairs.length === 0 && avoidPairs.length === 0) return null
+  // flex-1 on each strip distributes any extra vertical space so the right
+  // column fills the same height as the matrix on the left — no more
+  // "strips hug the top, empty gap below" imbalance.
+  return (
+    <div className="flex flex-col gap-3 min-w-0 xl:self-stretch h-full">
+      <PairStrip title="Avoid each other" tone="amber" pairs={avoidPairs} className="flex-1" />
+      <PairStrip title="Appear together more than chance" tone="blue" pairs={topPairs} className="flex-1" />
+    </div>
+  )
+}
+
+function PairStrip({
+  title,
+  pairs,
+  tone,
+  className = '',
+}: {
+  title: string
+  pairs: Array<{ a: string; b: string; count: number; lift: number }>
+  tone: 'blue' | 'amber'
+  className?: string
+}) {
+  if (!pairs || pairs.length === 0) {
+    return (
+      <div className={`rounded border border-gray-700 bg-gray-900/40 p-3 ${className}`}>
+        <p className="text-xs text-gray-400 font-semibold">{title}</p>
+        <p className="text-xs text-gray-500 mt-1">Not enough co-occurring pairs to report.</p>
+      </div>
+    )
+  }
+  const maxLift = Math.max(1, ...pairs.map((p) => Math.abs(Math.log(Math.max(1e-6, p.lift)))))
+  const barColor = tone === 'blue' ? 'bg-sky-500/70' : 'bg-amber-500/70'
+  return (
+    <div className={`rounded border border-gray-700 bg-gray-900/40 p-3 flex flex-col ${className}`}>
+      <p className="text-xs text-gray-400 font-semibold">{title}</p>
+      {/* flex + justify-center centres the list of pairs vertically within
+          whatever height flex-1 grants this strip, so the rows sit in the
+          middle of the panel instead of hugging the top. */}
+      <ul className="mt-2 flex-1 flex flex-col justify-center gap-1.5">
+        {pairs.map((p) => {
+          const mag = Math.abs(Math.log(Math.max(1e-6, p.lift))) / maxLift
+          return (
+            <li key={`${p.a}-${p.b}`} className="grid grid-cols-[1fr_auto] gap-2 items-center">
+              <div>
+                <div className="text-[12px] text-gray-200 truncate">
+                  <span className="text-gray-400">{shortLabel(p.a, 18)}</span>
+                  <span className="text-gray-500"> × </span>
+                  <span className="text-gray-400">{shortLabel(p.b, 18)}</span>
+                </div>
+                <div className="progress-track mt-1 h-1.5">
+                  <div className={`h-full rounded ${barColor}`} style={{ width: `${Math.max(4, mag * 100)}%` }} />
+                </div>
+              </div>
+              <div className="text-[11px] tabular-nums text-gray-300 text-right">
+                ×{Number.isFinite(p.lift) ? p.lift.toFixed(2) : '—'}
+                <div className="text-[10px] text-gray-500">{p.count.toLocaleString()}</div>
+              </div>
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
+}
+
+// ── Section 3: Object Distribution CDF + Fingerprints ────────────────────────
+
+function ObjectDistributionCdf({
+  payload,
+  datasetP90,
+}: {
+  payload: { classes: AnalyticsObjectDistributionClass[]; total_images: number }
+  datasetP90: number
+}) {
+  const classes = payload.classes
+  if (classes.length === 0) {
+    return (
+      <div className="text-sm text-gray-500 text-center py-10">
+        No per-class object distribution to show.
+      </div>
+    )
+  }
+
+  const W = 700
+  const H = 360
+  const M = { top: 18, right: 20, bottom: 42, left: 52 }
+  const plotW = W - M.left - M.right
+  const plotH = H - M.top - M.bottom
+
+  const maxK = Math.max(1, ...classes.map((c) => Math.max(1, c.max_k)))
+  const fx = (k: number) => M.left + (k / maxK) * plotW
+  const fy = (p: number) => M.top + plotH - p * plotH
+
+  // Build CDF values.
+  const cdfs = classes.map((c, idx) => {
+    const total = c.histogram.reduce((a, b) => a + b, 0)
+    const cum: number[] = []
+    let acc = 0
+    c.histogram.forEach((v) => {
+      acc += v
+      cum.push(total > 0 ? acc / total : 0)
+    })
+    // Extend to maxK with final value.
+    while (cum.length <= maxK) cum.push(cum[cum.length - 1] ?? 1)
+    return { ...c, cdf: cum, color: classColor(c.label, idx) }
+  })
+
+  const xTickStep = maxK <= 10 ? 1 : maxK <= 20 ? 2 : maxK <= 50 ? 5 : 10
+  const xTicks: number[] = []
+  for (let k = 0; k <= maxK; k += xTickStep) xTicks.push(k)
+
+  return (
+    <div className="grid grid-cols-1 xl:grid-cols-[1fr_280px] gap-4">
+      <div className="panel p-3 bg-gray-900/40">
+        <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto">
+          <rect x={M.left} y={M.top} width={plotW} height={plotH} fill="rgba(15,23,42,0.5)" stroke="rgba(71,85,105,0.7)" />
+
+          {[0, 0.25, 0.5, 0.75, 1].map((p) => (
+            <g key={`yg${p}`}>
+              <line x1={M.left} x2={M.left + plotW} y1={fy(p)} y2={fy(p)} stroke={p === 0.5 || p === 0.9 ? 'rgba(148,163,184,0.35)' : 'rgba(71,85,105,0.25)'} strokeDasharray={p === 0.5 ? '4 3' : '2 3'} />
+              <text x={M.left - 6} y={fy(p) + 3.5} fontSize={10} fill="#94a3b8" textAnchor="end">{(p * 100).toFixed(0)}%</text>
+            </g>
+          ))}
+          <line x1={M.left} x2={M.left + plotW} y1={fy(0.9)} y2={fy(0.9)} stroke="rgba(251,191,36,0.45)" strokeDasharray="3 3" />
+          <text x={M.left + plotW - 4} y={fy(0.9) - 3} fontSize={9.5} fill="rgba(251,191,36,0.9)" textAnchor="end">P90</text>
+
+          {datasetP90 > 0 && datasetP90 <= maxK && (
+            <>
+              <line x1={fx(datasetP90)} x2={fx(datasetP90)} y1={M.top} y2={M.top + plotH} stroke="rgba(251,191,36,0.35)" strokeDasharray="3 3" />
+              <text x={fx(datasetP90) + 4} y={M.top + 12} fontSize={9.5} fill="rgba(251,191,36,0.9)">dataset P90: {datasetP90.toFixed(1)}</text>
+            </>
+          )}
+
+          {xTicks.map((k) => (
+            <g key={`xt${k}`}>
+              <line x1={fx(k)} x2={fx(k)} y1={M.top + plotH} y2={M.top + plotH + 3} stroke="#94a3b8" />
+              <text x={fx(k)} y={M.top + plotH + 14} fontSize={10} fill="#94a3b8" textAnchor="middle">{k}</text>
+            </g>
+          ))}
+          <text x={M.left + plotW / 2} y={H - 6} fontSize={11} fill="#cbd5e1" textAnchor="middle">objects per image (k)</text>
+          <text x={14} y={M.top + plotH / 2} fontSize={11} fill="#cbd5e1" textAnchor="middle" transform={`rotate(-90 14 ${M.top + plotH / 2})`}>% of images with ≤ k</text>
+
+          {cdfs.map((c) => {
+            const path = c.cdf
+              .map((p, k) => `${k === 0 ? 'M' : 'L'} ${fx(k)} ${fy(p)}`)
+              .join(' ')
+            return (
+              <g key={`cdf-${c.label}`}>
+                <path d={path} fill="none" stroke={c.color} strokeWidth={2} strokeOpacity={0.9}>
+                  <title>{`${c.label}\nmedian k = ${c.median.toFixed(1)}\nP90 k = ${c.p90.toFixed(1)}\nmax k = ${c.max_k}`}</title>
+                </path>
+              </g>
+            )
+          })}
+        </svg>
+      </div>
+
+      <div className="rounded-l border border-gray-800 space-y-2 overflow-auto pr-1 xl:max-h-[580px] xl:self-stretch">
+        <p className="pl-2 text-xs text-gray-400 font-semibold sticky top-0 bg-gray-900/60 backdrop-blur-sm py-1 z-10">Per-class fingerprints</p>
+        {cdfs.map((c) => (
+          <Fingerprint key={c.label} item={c} datasetP90={datasetP90} color={c.color} />
+        ))}
+      </div>
+    </div>
+  )
+}
+
+function Fingerprint({
+  item,
+  datasetP90,
+  color,
+}: {
+  item: AnalyticsObjectDistributionClass
+  datasetP90: number
+  color: string
+}) {
+  const hist = item.histogram
+  const total = hist.reduce((a, b) => a + b, 0)
+  const nonZeroMax = Math.max(1, ...hist.slice(1))
+  const anomaly = item.p90 > datasetP90 && datasetP90 > 0
+  const W = 240
+  const H = 28
+  const plotH = H - 2
+  const stepX = hist.length > 1 ? W / (hist.length - 1) : W
+
+  return (
+    <div className={`rounded border p-2 ${anomaly ? 'border-amber-500/60 bg-amber-500/5' : 'border-gray-700 bg-gray-900/40'}`}>
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-2 min-w-0">
+          <span className="inline-block h-2 w-2 rounded-full flex-shrink-0" style={{ backgroundColor: color }} />
+          <span className="text-[12px] text-gray-200 truncate">{item.label}</span>
+        </div>
+        {anomaly && <span className="badge-gray bg-amber-500/15 text-amber-200 border border-amber-500/40 text-[10px]">long tail</span>}
+      </div>
+      <div className="mt-1.5 grid grid-cols-3 gap-1 text-[10px] text-gray-400 tabular-nums">
+        <span>med {item.median.toFixed(1)}</span>
+        <span className="text-center">P90 {item.p90.toFixed(1)}</span>
+        <span className="text-right">max {item.max_k}</span>
+      </div>
+      <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-4 mt-1">
+        <rect x={0} y={0} width={W} height={H} fill="rgba(15,23,42,0.5)" />
+        {hist.map((v, k) => {
+          if (k === 0) return null
+          const h = (v / nonZeroMax) * plotH
+          const x = k * stepX - stepX * 0.45
+          return <rect key={`bar-${k}`} x={x} y={H - h - 1} width={Math.max(0.75, stepX * 0.9)} height={h} fill={color} fillOpacity={0.7} />
+        })}
+      </svg>
+      <div className="text-[10px] text-gray-500 mt-0.5">
+        {item.images_with_class.toLocaleString()} imgs · 0-bucket {total > 0 ? `${Math.round((hist[0] / total) * 100)}%` : '—'}
+      </div>
+    </div>
+  )
+}
+
+// ── Section 4: Size Ellipse Overlay ──────────────────────────────────────────
+
+type Ellipse = { cx: number; cy: number; rx: number; ry: number; theta: number; sx: number; sy: number }
+
+function fitEllipseFromPoints(pts: Array<{ x: number; y: number }>): Ellipse | null {
+  const n = pts.length
+  if (n < 3) return null
+  const mx = pts.reduce((a, p) => a + p.x, 0) / n
+  const my = pts.reduce((a, p) => a + p.y, 0) / n
+  let sxx = 0, syy = 0, sxy = 0
+  for (const p of pts) {
+    const dx = p.x - mx
+    const dy = p.y - my
+    sxx += dx * dx
+    syy += dy * dy
+    sxy += dx * dy
+  }
+  sxx /= n; syy /= n; sxy /= n
+  // Eigendecomposition of 2x2 covariance.
+  const t = (sxx + syy) / 2
+  const d = Math.sqrt(Math.max(0, ((sxx - syy) / 2) ** 2 + sxy * sxy))
+  const l1 = t + d
+  const l2 = Math.max(0, t - d)
+  const theta = 0.5 * Math.atan2(2 * sxy, sxx - syy)
+  return {
+    cx: mx,
+    cy: my,
+    rx: Math.sqrt(Math.max(1e-6, l1)),
+    ry: Math.sqrt(Math.max(1e-6, l2)),
+    theta,
+    sx: Math.sqrt(Math.max(1e-6, sxx)),
+    sy: Math.sqrt(Math.max(1e-6, syy)),
+  }
+}
+
+function SizeEllipseOverlay({
+  payload,
+}: {
+  payload: { classes: AnalyticsClassSizeItem[]; instances: AnalyticsSizeInstance[] }
+}) {
+  const classes = payload.classes
+  const instances = payload.instances
+  if (classes.length === 0) {
+    return (
+      <div className="text-sm text-gray-500 text-center py-10">
+        No class size statistics available.
+      </div>
+    )
+  }
+
+  const W = 640
+  const H = 440
+  const M = { top: 22, right: 16, bottom: 46, left: 56 }
+  const plotW = W - M.left - M.right
+  const plotH = H - M.top - M.bottom
+
+  const log10 = (v: number) => Math.log(Math.max(0.01, v)) / Math.LN10
+
+  // X axis: height_pct linear 0..100. Y axis: area_pct log 0.01..100.
+  const yMin = 0.01
+  const yMax = 100
+  const lyMin = log10(yMin)
+  const lyMax = log10(yMax)
+  const lySpan = lyMax - lyMin
+  const fx = (hpct: number) => M.left + (Math.max(0, Math.min(100, hpct)) / 100) * plotW
+  const fy = (apct: number) => M.top + plotH - ((log10(apct) - lyMin) / lySpan) * plotH
+
+  // Group instances by class.
+  const byClass = new Map<string, Array<{ x: number; y: number }>>()
+  instances.forEach((p) => {
+    if (!Number.isFinite(p.area_pct) || !Number.isFinite(p.height_pct)) return
+    const arr = byClass.get(p.label) ?? []
+    arr.push({ x: fx(p.height_pct), y: fy(Math.max(yMin, p.area_pct)) })
+    byClass.set(p.label, arr)
+  })
+
+  const colorMap = new Map<string, string>()
+  classes.forEach((c, idx) => colorMap.set(c.label, classColor(c.label, idx)))
+
+  const xTicks = [0, 20, 40, 60, 80, 100]
+  const yTicks: number[] = []
+  for (let p = Math.floor(lyMin); p <= Math.ceil(lyMax); p += 1) yTicks.push(10 ** p)
+
+  return (
+    <div className="grid grid-cols-1 xl:grid-cols-[1fr_320px] gap-4">
+      <div className="panel p-3 bg-gray-900/40">
+        <svg viewBox={`0 0 ${W} ${H}`} className="w-full h-auto">
+          <rect x={M.left} y={M.top} width={plotW} height={plotH} fill="rgba(15,23,42,0.5)" stroke="rgba(71,85,105,0.7)" />
+          {yTicks.map((t) => (
+            <g key={`yt${t}`}>
+              <line x1={M.left} x2={M.left + plotW} y1={fy(t)} y2={fy(t)} stroke="rgba(71,85,105,0.3)" strokeDasharray="2 3" />
+              <text x={M.left - 8} y={fy(t) + 3.5} fontSize={10} fill="#94a3b8" textAnchor="end">{t < 1 ? t.toString() : t.toLocaleString()}%</text>
+            </g>
+          ))}
+          {xTicks.map((t) => (
+            <g key={`xt${t}`}>
+              <line x1={fx(t)} x2={fx(t)} y1={M.top} y2={M.top + plotH} stroke="rgba(71,85,105,0.3)" strokeDasharray="2 3" />
+              <text x={fx(t)} y={M.top + plotH + 14} fontSize={10} fill="#94a3b8" textAnchor="middle">{t}%</text>
+            </g>
+          ))}
+
+          <text x={M.left + plotW / 2} y={H - 10} fontSize={11} fill="#cbd5e1" textAnchor="middle">height of object (% of image)</text>
+          <text x={14} y={M.top + plotH / 2} fontSize={11} fill="#cbd5e1" textAnchor="middle" transform={`rotate(-90 14 ${M.top + plotH / 2})`}>area of object (% of image, log)</text>
+
+          {/* Points (behind ellipses) */}
+          {instances.map((p, i) => {
+            if (!Number.isFinite(p.area_pct) || !Number.isFinite(p.height_pct)) return null
+            return (
+              <circle
+                key={`pt-${i}`}
+                cx={fx(p.height_pct)}
+                cy={fy(Math.max(yMin, p.area_pct))}
+                r={1.6}
+                fill={colorMap.get(p.label) || '#94a3b8'}
+                fillOpacity={0.35}
+              />
+            )
+          })}
+
+          {/* Ellipses (1σ covariance) per class */}
+          {classes.map((c) => {
+            const pts = byClass.get(c.label)
+            if (!pts || pts.length < 3) return null
+            const e = fitEllipseFromPoints(pts)
+            if (!e) return null
+            const color = colorMap.get(c.label) || '#94a3b8'
+            return (
+              <g key={`ell-${c.label}`}>
+                <ellipse
+                  cx={e.cx}
+                  cy={e.cy}
+                  rx={Math.max(6, e.rx)}
+                  ry={Math.max(6, e.ry)}
+                  transform={`rotate(${(e.theta * 180) / Math.PI} ${e.cx} ${e.cy})`}
+                  fill={color}
+                  fillOpacity={0.12}
+                  stroke={color}
+                  strokeOpacity={0.9}
+                  strokeWidth={1.5}
+                />
+                <circle cx={e.cx} cy={e.cy} r={3} fill={color} stroke="#0f172a" strokeWidth={0.7} />
+                <text x={e.cx + 5} y={e.cy - 5} fontSize={10.5} fill={color} fontWeight={600} style={{ pointerEvents: 'none' }}>
+                  {shortLabel(c.label, 16)}
+                </text>
+              </g>
+            )
+          })}
+        </svg>
+      </div>
+
+      <div className="rounded-l border border-gray-800 space-y-2 overflow-auto pr-1 xl:max-h-[730px] xl:self-stretch">
+        <p className="pl-2 text-xs text-gray-400 font-semibold sticky top-0 bg-gray-900/60 backdrop-blur-sm py-1 z-10">Size signatures</p>
+        <SizeSignatureRows classes={classes} colorMap={colorMap} />
+      </div>
+    </div>
+  )
+}
+
+function SizeSignatureRows({
+  classes,
+  colorMap,
+}: {
+  classes: AnalyticsClassSizeItem[]
+  colorMap: Map<string, string>
+}) {
+  const areaMax = Math.max(0.1, ...classes.map((c) => c.area_pct.max))
+  const heightMax = Math.max(0.1, ...classes.map((c) => c.height_pct.max))
+  const sorted = [...classes].sort((a, b) => b.area_pct.avg - a.area_pct.avg)
+
+  return (
+    <div className="space-y-2">
+      {sorted.map((c) => (
+        <div key={c.label} className="rounded border border-gray-700 bg-gray-900/40 p-2">
+          <div className="flex items-center justify-between">
+            <div className="flex items-center gap-2 min-w-0">
+              <span className="inline-block h-2 w-2 rounded-full flex-shrink-0" style={{ backgroundColor: colorMap.get(c.label) || '#94a3b8' }} />
+              <span className="text-[12px] text-gray-200 truncate">{c.label}</span>
+            </div>
+            <span className="text-[10px] text-gray-500 tabular-nums">n = {c.object_count.toLocaleString()}</span>
+          </div>
+          <RangeBar label="area %" triplet={c.area_pct} axisMax={areaMax} color={colorMap.get(c.label) || '#94a3b8'} unit="%" />
+          <RangeBar label="height %" triplet={c.height_pct} axisMax={heightMax} color={colorMap.get(c.label) || '#94a3b8'} unit="%" />
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function RangeBar({
+  label,
+  triplet,
+  axisMax,
+  color,
+  unit,
+}: {
+  label: string
+  triplet: { avg: number; min: number; max: number }
+  axisMax: number
+  color: string
+  unit: string
+}) {
+  const pctOf = (v: number) => Math.max(0, Math.min(100, (v / Math.max(0.0001, axisMax)) * 100))
+  const a = pctOf(triplet.min)
+  const b = pctOf(triplet.max)
+  const avg = pctOf(triplet.avg)
+  return (
+    <div className="mt-1.5">
+      <div className="flex justify-between text-[10px] text-gray-400">
+        <span>{label}</span>
+        <span className="tabular-nums">
+          {triplet.min.toFixed(triplet.min < 1 ? 2 : 1)}{unit} · <span className="text-gray-200">{triplet.avg.toFixed(triplet.avg < 1 ? 2 : 1)}{unit}</span> · {triplet.max.toFixed(triplet.max < 1 ? 2 : 1)}{unit}
+        </span>
+      </div>
+      <div className="relative h-2 mt-1 rounded bg-gray-800">
+        <div
+          className="absolute top-0 h-full rounded"
+          style={{
+            left: `${a}%`,
+            width: `${Math.max(0.8, b - a)}%`,
+            backgroundColor: color,
+            opacity: 0.55,
+          }}
+        />
+        <div
+          className="absolute top-[-2px] h-[12px] w-[2px] rounded"
+          style={{ left: `calc(${avg}% - 1px)`, backgroundColor: color }}
+          aria-label={`avg ${label}`}
+        />
+      </div>
+    </div>
   )
 }
 
@@ -725,7 +1651,7 @@ function HistogramImagePanel({
   onReset: () => void
 }) {
   return (
-    <div className="panel p-3 bg-gray-900/40 h-[380px] min-h-0 flex flex-col">
+    <div className="panel p-3 bg-gray-900/40 h-[500px] min-h-0 flex flex-col">
       <div className="flex items-center justify-between gap-3">
         <h3 className="text-base font-semibold text-gray-100">Images</h3>
         {selectedBucket && (
@@ -819,7 +1745,7 @@ export default function AnalyticsPage() {
   const [heatmapGridSize, setHeatmapGridSize] = useState(50)
   const [showHeatmapBoxes, setShowHeatmapBoxes] = useState(false)
 
-  const fetchAnalytics = useCallback(async () => {
+  const fetchAnalytics = useCallback(async (options?: { force?: boolean }) => {
     if (!datasetPath) return
     setLoading(true)
     setError(null)
@@ -828,6 +1754,7 @@ export default function AnalyticsPage() {
         gridSize: heatmapGridSize,
         maxPoints: 5000,
         className: heatmapClass === '__all__' ? undefined : heatmapClass,
+        force: options?.force,
       })
       setAnalytics(payload)
     } catch (err: unknown) {
@@ -994,7 +1921,7 @@ export default function AnalyticsPage() {
           <button
             type="button"
             className="btn-primary"
-            onClick={() => { void fetchAnalytics() }}
+            onClick={() => { void fetchAnalytics({ force: true }) }}
             disabled={loading}
           >
             {loading ? 'Regenerating…' : 'Regenerate'}
@@ -1125,7 +2052,7 @@ export default function AnalyticsPage() {
                 <div className="flex items-start justify-between gap-3">
                   <div>
                     <h2 className="text-xl font-semibold text-gray-100">Annotation Heat Map</h2>
-                    <p className="text-sm text-gray-400">Shows where annotations are concentrated. Color gradients reflect annotations per grid cell.</p>
+                    <p className="text-sm text-gray-400">Spatial density of annotations in normalised image space. Each cell is coloured by how many annotations overlap it (coverage count).</p>
                   </div>
 
                   <select
@@ -1153,7 +2080,7 @@ export default function AnalyticsPage() {
                 </div>
 
                 <div className="rounded-lg border border-gray-700 bg-gray-900/30 p-3 space-y-3">
-                  <p className="text-center text-sm font-semibold text-gray-200">Legend (# of annotations per grid)</p>
+                  <p className="text-center text-sm font-semibold text-gray-200">Legend (overlapping annotations per cell)</p>
 
                   <div className="grid grid-cols-5 gap-2 text-[11px] text-gray-400">
                     <div>Min ({analytics.heatmap.stats.min})</div>
@@ -1167,7 +2094,7 @@ export default function AnalyticsPage() {
                     className="h-4 w-full rounded-full border border-gray-700"
                     style={{
                       background:
-                        'linear-gradient(90deg, rgb(255,255,255) 0%, rgb(173,216,230) 25%, rgb(48,132,206) 50%, rgb(255,127,14) 75%, rgb(214,39,40) 100%)',
+                        'linear-gradient(90deg, rgb(255,255,255) 0%, rgb(48,132,206) 33%, rgb(255,127,14) 67%, rgb(214,39,40) 100%)',
                     }}
                   />
 
@@ -1212,6 +2139,57 @@ export default function AnalyticsPage() {
               </div>
             </section>
 
+            <section className="space-y-4">
+              <div className="panel p-4 space-y-3">
+                <div>
+                  <h2 className="text-xl font-semibold text-gray-100">Class Balance</h2>
+                  <p className="text-sm text-gray-400">
+                    Every class plotted by how often it appears versus how big it is when it does.
+                    Bubble size = total objects; fill = objects per image. Quadrants divide at the median class.
+                  </p>
+                </div>
+                <ClassBubbleQuadrant items={analytics.class_balance.items} />
+              </div>
+
+              <div className="panel p-4 space-y-3">
+                <div>
+                  <h2 className="text-xl font-semibold text-gray-100">Class Co-occurrence</h2>
+                  <p className="text-sm text-gray-400">
+                    Upper-triangle lift matrix (×{'>'}1 = appear together more than chance, ×{'<'}1 = avoid).
+                    Rows ordered by hierarchical clustering on Jaccard distance so related classes sit adjacent.
+                  </p>
+                </div>
+                <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_320px] gap-4">
+                  <LiftDendrogramMatrix cooc={analytics.cooccurrence} />
+                  <CooccurrencePairStrips cooc={analytics.cooccurrence} />
+                </div>
+              </div>
+
+              <div className="panel p-4 space-y-3">
+                <div>
+                  <h2 className="text-xl font-semibold text-gray-100">Object Distribution</h2>
+                  <p className="text-sm text-gray-400">
+                    Per-class CDFs of objects per image on a shared axis. Classes whose P90 exceeds the dataset P90 are flagged as long-tail.
+                  </p>
+                </div>
+                <ObjectDistributionCdf
+                  payload={analytics.object_distribution}
+                  datasetP90={analytics.object_distribution.dataset_p90}
+                />
+              </div>
+
+              <div className="panel p-4 space-y-3">
+                <div>
+                  <h2 className="text-xl font-semibold text-gray-100">Class Size Statistics</h2>
+                  <p className="text-sm text-gray-400">
+                    Each class drawn as a 1σ covariance ellipse in (height%, area%) space — overlapping ellipses indicate classes a size-only model would confuse.
+                    Signatures on the right show min · avg · max ranges per class.
+                  </p>
+                </div>
+                <SizeEllipseOverlay payload={analytics.class_size} />
+              </div>
+            </section>
+
             <section className="panel p-4 space-y-3">
               <h2 className="text-xl font-semibold text-gray-100">Histogram of Object Count by Image</h2>
               <p className="text-sm text-gray-400">
@@ -1219,7 +2197,7 @@ export default function AnalyticsPage() {
               </p>
 
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-                <div className="panel p-2 bg-gray-900/40 h-[380px] min-h-0">
+                <div className="panel p-2 bg-gray-900/40 h-[500px] min-h-0">
                   <div className="h-full w-full flex items-center justify-center">
                     <div className="h-full w-full max-w-[680px] translate-y-2">
                       <Histogram

@@ -141,13 +141,14 @@ async function getClassCounts(): Promise<ClassCountsResponse> {
 }
 
 async function getDatasetAnalytics(
-  params?: { gridSize?: number; maxPoints?: number; className?: string },
+  params?: { gridSize?: number; maxPoints?: number; className?: string; force?: boolean },
 ): Promise<DatasetAnalyticsResponse> {
   const { data } = await http.get<DatasetAnalyticsResponse>('/dataset/analytics', {
     params: {
       grid_size: params?.gridSize,
       max_points: params?.maxPoints,
       class_name: params?.className,
+      force: params?.force ? true : undefined,
     },
     timeout: 120_000,
   });

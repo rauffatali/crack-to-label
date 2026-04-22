@@ -61,6 +61,16 @@ class SessionState:
     class_counts_cache: Optional[Dict[str, Any]] = None
     class_counts_cache_dirty: bool = True
 
+    # Cached dataset-analytics payloads keyed by (grid_size, max_points, class_filter).
+    # The cache is invalidated by bumping `annotation_mutation_ts` on every
+    # annotation save/delete. Each entry stores
+    #   {"ts": int, "payload": Dict}
+    # and is considered fresh when entry["ts"] == annotation_mutation_ts.
+    analytics_cache: Dict[Any, Dict[str, Any]] = field(default_factory=dict)
+    # Monotonic counter bumped every time an annotation file is written or
+    # deleted on disk. Used as a cache key component.
+    annotation_mutation_ts: int = 0
+
     # Thread-safety lock (excluded from repr/eq to avoid issues)
     _lock: threading.Lock = field(
         default_factory=threading.Lock,
@@ -169,9 +179,45 @@ class SessionState:
             self.ai_loading_progress = 1.0 if runner is not None else 0.0
 
     def invalidate_class_counts(self) -> None:
-        """Mark cached class counts as stale after dataset/annotation mutations."""
+        """Mark cached class counts as stale after dataset/annotation mutations.
+
+        Also bumps ``annotation_mutation_ts`` so any cached analytics payloads
+        are invalidated. This is called whenever annotation files are written,
+        deleted, or otherwise mutated on disk.
+        """
         with self._lock:
             self.class_counts_cache_dirty = True
+            self.annotation_mutation_ts += 1
+            # Analytics cache is purged eagerly: size is small (a handful of
+            # param combinations) and purging here keeps memory flat.
+            self.analytics_cache = {}
+
+    def get_analytics_cache(self, key: Any) -> Optional[Dict[str, Any]]:
+        """Return a cached analytics payload if its timestamp is still current."""
+        with self._lock:
+            entry = self.analytics_cache.get(key)
+            if entry is None:
+                return None
+            if entry.get("ts") != self.annotation_mutation_ts:
+                return None
+            payload = entry.get("payload")
+            return payload if isinstance(payload, dict) else None
+
+    def set_analytics_cache(self, key: Any, payload: Dict[str, Any]) -> None:
+        """Store an analytics payload tagged with the current mutation timestamp."""
+        with self._lock:
+            # Cap cache at 16 entries — plenty for the (grid_size, max_points,
+            # class_filter) matrix the page emits.
+            if len(self.analytics_cache) >= 16:
+                # Evict oldest (arbitrary: drop an entry).
+                try:
+                    self.analytics_cache.pop(next(iter(self.analytics_cache)))
+                except StopIteration:
+                    pass
+            self.analytics_cache[key] = {
+                "ts": self.annotation_mutation_ts,
+                "payload": payload,
+            }
 
     def get_class_counts_cache(self) -> Optional[Dict[str, Any]]:
         """Return cached class-count payload when still valid."""
@@ -204,6 +250,8 @@ class SessionState:
             self.collector_jobs = {}
             self.class_counts_cache = None
             self.class_counts_cache_dirty = True
+            self.analytics_cache = {}
+            self.annotation_mutation_ts = 0
             # settings intentionally preserved across dataset loads
 
 

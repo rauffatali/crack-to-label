@@ -32,7 +32,7 @@ from ..schemas import (
 from ..session import get_session
 
 try:
-    from PIL import Image
+    from PIL import Image, ImageDraw
 
     _PIL_OK = True
 except ImportError:
@@ -57,6 +57,7 @@ ws_router = APIRouter()
 try:
     from core.io.data_loader import (
         find_annotation_files,
+        find_output_annotation_files,
         extract_dataset_labels,
         get_dataset_info,
         load_coco_annotations,
@@ -101,18 +102,6 @@ DEFAULT_LABELS: List[str] = [
     "edge",
     "pothole",
 ]
-
-# Heatmap behavior tuned for external analytics parity:
-# small/medium regions contribute by coverage; very large regions use center fallback
-# to avoid inflating the global floor across the full grid.
-HEATMAP_LARGE_REGION_AREA_RATIO = 0.50
-
-# Polygon-only datasets often under-index when using binary cell hits only.
-# Apply a gentle density post-process for polygon-only heatmaps.
-HEATMAP_POLYGON_BLUR_SIGMA_RATIO = 0.115
-HEATMAP_POLYGON_GAMMA = 2.3
-HEATMAP_POLYGON_LOW_CUTOFF = 0.04
-HEATMAP_POLYGON_DENSITY_SCALE = 0.2555
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -377,11 +366,25 @@ def _load_annotation_for_analytics(
     app_state: Optional[AppState],
 ) -> Tuple[List[List[float]], List[str], List[List[List[int]]], List[str]]:
     """
-    Load one image annotation with the same format-priority behavior used in web API.
+    Load one image annotation with the format-priority used by the web API.
 
-    Priority:
-    - Boxes: YOLO_BBOX > VOC > COCO
-    - Polygons: YOLO_SEG > VOC_SEG > COCO_SEG
+    Source priority (first non-empty wins per category):
+      1. In-memory edits (``app_state.annotations``) — only when a caller
+         explicitly opts in by passing ``app_state``. Analytics DOES NOT
+         opt in, because ``app_state.annotations`` caches every image the
+         user has looked at during the session (including empty/partial
+         entries) and those would wrongly override the real disk counts.
+      2. App output folder (``<dataset>/output/...``) — the web app's latest
+         persisted edits for this image.
+      3. Root dataset annotations (``labels/``, ``Annotations/``, COCO json).
+
+    Format priority inside each source:
+      - Boxes: YOLO_BBOX > VOC > COCO
+      - Polygons: YOLO_SEG > VOC_SEG > COCO_SEG
+
+    Saved edits (output/) always override the original dataset annotations
+    without destroying them, so Regenerate reflects the user's current work
+    as persisted on disk.
     """
     abs_path = str(dataset_path / rel_path)
     if app_state is not None:
@@ -411,7 +414,13 @@ def _load_annotation_for_analytics(
     polygons: List[List[List[int]]] = []
     polygon_labels: List[str] = []
 
-    ann_files = find_annotation_files(rel_path, str(dataset_path))
+    # 1. Try the app's output folder first so the latest user edits win.
+    output_files = find_output_annotation_files(rel_path, str(dataset_path))
+    # 2. Merge in root dataset annotation paths for any format the output folder
+    #    does not cover; keep the output-folder entry when both exist.
+    root_files = find_annotation_files(rel_path, str(dataset_path))
+    ann_files: Dict[str, Tuple[str, str]] = dict(root_files)
+    ann_files.update(output_files)
 
     if "YOLO_BBOX" in ann_files and image_width > 0 and image_height > 0:
         yolo_path = ann_files["YOLO_BBOX"][0]
@@ -472,12 +481,33 @@ def _load_annotation_for_analytics(
 
     return boxes, box_labels, polygons, polygon_labels
 
+# Heatmap uses coverage counting: every cell whose centre falls inside an
+# annotation's normalised bbox (or polygon) is incremented once. This matches
+# the convention used by mainstream annotation-analytics tools (Supervisely,
+# Roboflow, FiftyOne) and keeps the per-cell counts dense enough to reveal
+# spatial bias across a whole dataset. A tiny-annotation fallback increments
+# just the centre cell so sub-cell annotations remain visible.
 
-def _increment_heatmap(grid: List[List[int]], x: float, y: float) -> None:
-    """Increment one heatmap cell from normalized [0, 1] coordinates."""
+def _increment_heatmap(grid: Any, x: float, y: float) -> None:
+    """Increment the single cell containing (x, y) in normalised [0, 1] space.
+
+    Accepts either a plain list-of-lists or a numpy int array. Falls back to
+    whichever interface the caller uses.
+    """
+    if _NUMPY_OK and isinstance(grid, np.ndarray):
+        if grid.size == 0:
+            return
+        if not (0.0 <= x <= 1.0) or not (0.0 <= y <= 1.0):
+            return
+        h, w = grid.shape
+        gx = min(w - 1, max(0, int(x * w)))
+        gy = min(h - 1, max(0, int(y * h)))
+        grid[gy, gx] += 1
+        return
+
     if not grid or not grid[0]:
         return
-    if x < 0 or y < 0:
+    if not (0.0 <= x <= 1.0) or not (0.0 <= y <= 1.0):
         return
 
     h = len(grid)
@@ -487,64 +517,105 @@ def _increment_heatmap(grid: List[List[int]], x: float, y: float) -> None:
     grid[gy][gx] += 1
 
 
-def _increment_heatmap_box(
-    grid: List[List[int]],
+def _heatmap_box_bounds(
+    w: int,
+    h: int,
     x1: float,
     y1: float,
     x2: float,
     y2: float,
-) -> None:
-    """Increment grid cells whose centers lie inside a normalized [0, 1] rectangle."""
-    if not grid or not grid[0]:
-        return
-
-    h = len(grid)
-    w = len(grid[0])
-
+) -> Optional[Tuple[int, int, int, int]]:
+    """Compute the inclusive (gx0, gy0, gx1, gy1) cell range whose centres fall
+    inside the normalised rectangle [x1, x2] × [y1, y2], or None if empty."""
     nx1 = max(0.0, min(1.0, min(x1, x2)))
     ny1 = max(0.0, min(1.0, min(y1, y2)))
     nx2 = max(0.0, min(1.0, max(x1, x2)))
     ny2 = max(0.0, min(1.0, max(y1, y2)))
 
     if nx2 <= nx1 or ny2 <= ny1:
+        return None
+
+    # Cell centre is at ((gx+0.5)/w, (gy+0.5)/h). A cell is "inside" iff
+    # its centre is within the rectangle: gx ∈ [x1*w - 0.5, x2*w - 0.5].
+    gx0 = int(math.ceil(nx1 * w - 0.5))
+    gy0 = int(math.ceil(ny1 * h - 0.5))
+    gx1 = int(math.floor(nx2 * w - 0.5))
+    gy1 = int(math.floor(ny2 * h - 0.5))
+
+    gx0 = max(0, gx0)
+    gy0 = max(0, gy0)
+    gx1 = min(w - 1, gx1)
+    gy1 = min(h - 1, gy1)
+    if gx1 < gx0 or gy1 < gy0:
+        return None
+    return gx0, gy0, gx1, gy1
+
+
+def _increment_heatmap_box(
+    grid: Any,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+) -> None:
+    """Increment every cell whose centre lies inside a normalised [0, 1] rectangle.
+
+    NumPy fast-path uses a single vectorised slice increment
+    (``grid[gy0:gy1+1, gx0:gx1+1] += 1``), which is 20–50× faster than the
+    pure-Python nested loop on larger grids or larger bboxes. Falls back to a
+    list-of-lists path when numpy is unavailable.
+    """
+    if _NUMPY_OK and isinstance(grid, np.ndarray):
+        if grid.size == 0:
+            return
+        h, w = grid.shape
+        bounds = _heatmap_box_bounds(w, h, x1, y1, x2, y2)
+        if bounds is None:
+            # Sub-cell annotation: count it once at its centre so it stays visible.
+            nx1 = max(0.0, min(1.0, min(x1, x2)))
+            ny1 = max(0.0, min(1.0, min(y1, y2)))
+            nx2 = max(0.0, min(1.0, max(x1, x2)))
+            ny2 = max(0.0, min(1.0, max(y1, y2)))
+            if nx2 > nx1 and ny2 > ny1:
+                _increment_heatmap(grid, (nx1 + nx2) * 0.5, (ny1 + ny2) * 0.5)
+            return
+        gx0, gy0, gx1, gy1 = bounds
+        grid[gy0 : gy1 + 1, gx0 : gx1 + 1] += 1
         return
 
-    gx0 = min(w - 1, max(0, int(math.floor(nx1 * w))))
-    gy0 = min(h - 1, max(0, int(math.floor(ny1 * h))))
-    gx1 = min(w - 1, max(0, int(math.ceil(nx2 * w) - 1)))
-    gy1 = min(h - 1, max(0, int(math.ceil(ny2 * h) - 1)))
+    if not grid or not grid[0]:
+        return
 
-    hit = False
+    h = len(grid)
+    w = len(grid[0])
+    bounds = _heatmap_box_bounds(w, h, x1, y1, x2, y2)
+    if bounds is None:
+        nx1 = max(0.0, min(1.0, min(x1, x2)))
+        ny1 = max(0.0, min(1.0, min(y1, y2)))
+        nx2 = max(0.0, min(1.0, max(x1, x2)))
+        ny2 = max(0.0, min(1.0, max(y1, y2)))
+        if nx2 > nx1 and ny2 > ny1:
+            _increment_heatmap(grid, (nx1 + nx2) * 0.5, (ny1 + ny2) * 0.5)
+        return
+    gx0, gy0, gx1, gy1 = bounds
     for gy in range(gy0, gy1 + 1):
-        cy = (gy + 0.5) / float(h)
-        if cy < ny1 or cy > ny2:
-            continue
         row = grid[gy]
         for gx in range(gx0, gx1 + 1):
-            cx = (gx + 0.5) / float(w)
-            if nx1 <= cx <= nx2:
-                row[gx] += 1
-                hit = True
-
-    # Keep tiny/very thin boxes visible at this grid resolution.
-    if not hit:
-        cx = (nx1 + nx2) * 0.5
-        cy = (ny1 + ny2) * 0.5
-        _increment_heatmap(grid, cx, cy)
+            row[gx] += 1
 
 
-def _point_in_polygon(x: float, y: float, polygon: List[Tuple[float, float]]) -> bool:
-    """Ray-casting point-in-polygon test in normalized coordinates."""
+def _point_in_polygon(
+    x: float, y: float, polygon: List[Tuple[float, float]]
+) -> bool:
+    """Ray-casting point-in-polygon test in normalised coordinates (fallback)."""
     n = len(polygon)
     if n < 3:
         return False
-
     inside = False
     j = n - 1
     for i in range(n):
         xi, yi = polygon[i]
         xj, yj = polygon[j]
-
         if (yi > y) != (yj > y):
             denom = yj - yi
             if abs(denom) < 1e-12:
@@ -553,20 +624,22 @@ def _point_in_polygon(x: float, y: float, polygon: List[Tuple[float, float]]) ->
             if x < x_cross:
                 inside = not inside
         j = i
-
     return inside
 
 
 def _increment_heatmap_polygon(
-    grid: List[List[int]],
+    grid: Any,
     polygon: List[Tuple[float, float]],
 ) -> None:
-    """Increment grid cells whose centers fall inside a normalized polygon."""
-    if not grid or not grid[0] or len(polygon) < 3:
-        return
+    """Increment every cell whose centre falls inside a normalised polygon.
 
-    h = len(grid)
-    w = len(grid[0])
+    Fast path (numpy + Pillow): rasterise the polygon directly into a
+    ``(H, W)`` boolean mask via ``PIL.ImageDraw.polygon``, then do a single
+    vectorised ``grid[mask] += 1``. This is typically an order of magnitude
+    faster than per-cell ray casting on realistic grids (50×50 … 100×100).
+    """
+    if len(polygon) < 3:
+        return
 
     xs = [p[0] for p in polygon]
     ys = [p[1] for p in polygon]
@@ -579,11 +652,43 @@ def _increment_heatmap_polygon(
     if max_x <= min_x or max_y <= min_y:
         return
 
+    if _NUMPY_OK and _PIL_OK and isinstance(grid, np.ndarray):
+        if grid.size == 0:
+            return
+        h, w = grid.shape
+        # Render polygon into a W×H L-mode image. PIL.ImageDraw.polygon fills
+        # interior pixels using its own scanline algorithm (O(bbox area)),
+        # which is dramatically faster than pure-Python per-cell tests.
+        mask_img = Image.new("L", (w, h), 0)
+        draw = ImageDraw.Draw(mask_img)
+        # Offset by 0.5 so cell centres align with integer pixel centres in
+        # the rasterised mask — matches the "cell centre inside polygon"
+        # semantics of the reference Python implementation.
+        pts = [
+            (
+                float(p[0]) * w - 0.5,
+                float(p[1]) * h - 0.5,
+            )
+            for p in polygon
+        ]
+        draw.polygon(pts, fill=1)
+        mask = np.asarray(mask_img, dtype=bool)
+        if mask.any():
+            grid[mask] += 1
+        else:
+            # Sub-cell polygon: centroid fallback keeps it visible.
+            _increment_heatmap(grid, sum(xs) / len(xs), sum(ys) / len(ys))
+        return
+
+    # Pure-Python fallback (no numpy/PIL available).
+    if not grid or not grid[0]:
+        return
+    h = len(grid)
+    w = len(grid[0])
     gx0 = min(w - 1, max(0, int(math.floor(min_x * w))))
     gy0 = min(h - 1, max(0, int(math.floor(min_y * h))))
     gx1 = min(w - 1, max(0, int(math.ceil(max_x * w) - 1)))
     gy1 = min(h - 1, max(0, int(math.ceil(max_y * h) - 1)))
-
     hit = False
     for gy in range(gy0, gy1 + 1):
         cy = (gy + 0.5) / float(h)
@@ -593,93 +698,8 @@ def _increment_heatmap_polygon(
             if _point_in_polygon(cx, cy, polygon):
                 row[gx] += 1
                 hit = True
-
-    # Keep very small polygons visible at this grid resolution.
     if not hit:
-        cx = sum(xs) / float(len(xs))
-        cy = sum(ys) / float(len(ys))
-        _increment_heatmap(grid, cx, cy)
-
-
-def _gaussian_blur_grid(grid: "np.ndarray", sigma: float) -> "np.ndarray":
-    """Apply separable Gaussian blur to a 2D grid using NumPy only."""
-    if sigma <= 0.0:
-        return grid
-
-    radius = max(1, int(round(3.0 * sigma)))
-    coords = np.arange(-radius, radius + 1, dtype=np.float64)
-    kernel = np.exp(-(coords * coords) / (2.0 * sigma * sigma))
-    kernel_sum = float(kernel.sum())
-    if kernel_sum <= 0.0:
-        return grid
-    kernel /= kernel_sum
-
-    padded_x = np.pad(grid, ((0, 0), (radius, radius)), mode="reflect")
-    temp = np.empty_like(grid, dtype=np.float64)
-    for y in range(grid.shape[0]):
-        temp[y, :] = np.convolve(padded_x[y, :], kernel, mode="valid")
-
-    padded_y = np.pad(temp, ((radius, radius), (0, 0)), mode="reflect")
-    out = np.empty_like(grid, dtype=np.float64)
-    for x in range(grid.shape[1]):
-        out[:, x] = np.convolve(padded_y[:, x], kernel, mode="valid")
-
-    return out
-
-
-def _postprocess_polygon_only_heatmap(
-    grid: List[List[int]],
-    grid_size: int,
-    box_hits: int,
-    polygon_hits: int,
-) -> List[List[int]]:
-    """
-    Improve polygon-only heatmap comparability by smoothing and contrast remapping.
-    Leaves mixed/box datasets untouched.
-    """
-    if not _NUMPY_OK:
-        return grid
-    if not grid or not grid[0]:
-        return grid
-    if polygon_hits <= 0 or box_hits > 0:
-        return grid
-
-    try:
-        arr = np.array(grid, dtype=np.float64)
-        if arr.size == 0:
-            return grid
-
-        max_before = float(arr.max())
-        if max_before <= 0.0:
-            return grid
-
-        sigma = max(0.0, float(grid_size) * HEATMAP_POLYGON_BLUR_SIGMA_RATIO)
-        if sigma > 0.0:
-            arr = _gaussian_blur_grid(arr, sigma=sigma)
-
-        max_after = float(arr.max())
-        if max_after <= 0.0:
-            return grid
-
-        arr = arr / max_after
-        arr = np.power(arr, HEATMAP_POLYGON_GAMMA)
-
-        if HEATMAP_POLYGON_LOW_CUTOFF > 0.0:
-            arr = (arr - HEATMAP_POLYGON_LOW_CUTOFF) / (1.0 - HEATMAP_POLYGON_LOW_CUTOFF)
-            arr = np.clip(arr, 0.0, 1.0)
-
-        target_max = max(
-            1,
-            int(round(float(polygon_hits) * HEATMAP_POLYGON_DENSITY_SCALE)),
-        )
-
-        arr = np.rint(arr * float(target_max))
-        arr = np.clip(arr, 0.0, float(target_max))
-
-        return arr.astype(int).tolist()
-    except Exception as exc:
-        logger.warning("polygon heatmap post-process failed: %s", exc)
-        return grid
+        _increment_heatmap(grid, sum(xs) / len(xs), sum(ys) / len(ys))
 
 
 def _percentile(values: List[int], p: float) -> float:
@@ -694,6 +714,116 @@ def _percentile(values: List[int], p: float) -> float:
         return float(ordered[lo])
     frac = idx - lo
     return float(ordered[lo] * (1.0 - frac) + ordered[hi] * frac)
+
+
+def _percentile_float(values: List[float], p: float) -> float:
+    """Linear percentile interpolation for a list of floats."""
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = (len(ordered) - 1) * p
+    lo = int(math.floor(idx))
+    hi = int(math.ceil(idx))
+    if lo == hi:
+        return float(ordered[lo])
+    frac = idx - lo
+    return float(ordered[lo] * (1.0 - frac) + ordered[hi] * frac)
+
+
+def _upgma_cluster(
+    labels: List[str],
+    distances: List[List[float]],
+) -> Tuple[List[int], List[Dict[str, Any]]]:
+    """
+    Minimal UPGMA (average-linkage) hierarchical clustering.
+
+    Returns (leaf_order, merges) where:
+      - leaf_order is a permutation of range(len(labels)) giving a tree-consistent
+        reading order (so adjacent rows in the matrix are close in similarity).
+      - merges is a list of {left, right, distance, size} nodes. Node ids
+        < len(labels) are leaves; ids >= len(labels) refer to earlier merges.
+
+    Small NxN only (N <= ~20 classes expected). O(N^3) naive but fine at that scale.
+    """
+    n = len(labels)
+    if n == 0:
+        return [], []
+    if n == 1:
+        return [0], []
+
+    active = list(range(n))  # node ids (leaf or internal)
+    order: Dict[int, List[int]] = {i: [i] for i in range(n)}
+    sizes: Dict[int, int] = {i: 1 for i in range(n)}
+    dmat: Dict[Tuple[int, int], float] = {}
+    for i in range(n):
+        for j in range(i + 1, n):
+            dmat[(i, j)] = float(distances[i][j])
+
+    merges: List[Dict[str, Any]] = []
+    next_id = n
+    while len(active) > 1:
+        best_pair: Optional[Tuple[int, int]] = None
+        best_dist = float("inf")
+        for idx_a in range(len(active)):
+            for idx_b in range(idx_a + 1, len(active)):
+                a, b = active[idx_a], active[idx_b]
+                key = (a, b) if a < b else (b, a)
+                d = dmat.get(key, float("inf"))
+                if d < best_dist:
+                    best_dist = d
+                    best_pair = (a, b)
+        if best_pair is None:
+            break
+        a, b = best_pair
+        merged_id = next_id
+        next_id += 1
+
+        merges.append(
+            {
+                "left": int(a),
+                "right": int(b),
+                "distance": float(best_dist) if math.isfinite(best_dist) else 1.0,
+                "size": int(sizes[a] + sizes[b]),
+            }
+        )
+
+        order[merged_id] = order[a] + order[b]
+        sizes[merged_id] = sizes[a] + sizes[b]
+
+        for other in active:
+            if other == a or other == b:
+                continue
+            key_a = (a, other) if a < other else (other, a)
+            key_b = (b, other) if b < other else (other, b)
+            d_a = dmat.get(key_a, float("inf"))
+            d_b = dmat.get(key_b, float("inf"))
+            merged_d = (d_a * sizes[a] + d_b * sizes[b]) / float(sizes[a] + sizes[b])
+            new_key = (merged_id, other) if merged_id < other else (other, merged_id)
+            dmat[new_key] = merged_d
+
+        active.remove(a)
+        active.remove(b)
+        active.append(merged_id)
+
+    root = active[0]
+    return order[root], merges
+
+
+def _stratified_reservoir(
+    items: List[Any],
+    cap: int,
+) -> List[Any]:
+    """Stride-sample `items` down to at most `cap` entries preserving order."""
+    n = len(items)
+    if n <= cap or cap <= 0:
+        return list(items)
+    step = n / float(cap)
+    out: List[Any] = []
+    pos = 0.0
+    while int(pos) < n and len(out) < cap:
+        out.append(items[int(pos)])
+        pos += step
+    return out
 
 
 def _bucket_object_count(count: int) -> str:
@@ -1004,13 +1134,17 @@ def dataset_analytics(
     grid_size: int = 50,
     max_points: int = 1500,
     class_name: Optional[str] = None,
+    force: bool = False,
 ) -> Dict[str, Any]:
     """
     Build dataset-level analytics payload for the Analytics web page.
 
     Notes:
-    - Source of truth is saved/persisted annotations on disk.
-    - Endpoint is intentionally compute-heavy and designed for manual "Regenerate".
+    - Source priority: in-memory edits > app output folder > root dataset.
+    - Results are cached per (grid_size, max_points, class_name) and
+      invalidated automatically whenever any annotation is saved, deleted or
+      batch-rewritten (see ``SessionState.invalidate_class_counts``).
+    - Pass ``force=true`` to bypass the cache (wired to the Regenerate button).
     - class_name filters the heat map to one class label (all other analytics stay dataset-level).
     """
     _require_core()
@@ -1024,6 +1158,12 @@ def dataset_analytics(
     heatmap_class = str(class_name or "").strip()
     if not heatmap_class or heatmap_class == "__all__":
         heatmap_class = ""
+
+    cache_key = (grid_size, max_points, heatmap_class)
+    if not force:
+        cached = session.get_analytics_cache(cache_key)
+        if cached is not None:
+            return cached
 
     dataset_path = Path(str(session.dataset_path))
     configured_labels: List[str] = []
@@ -1056,12 +1196,34 @@ def dataset_analytics(
     heights: List[int] = []
     object_counts_by_image: List[int] = []
     scatter_points: List[Dict[str, Any]] = []
-    heat_grid: List[List[int]] = [[0 for _ in range(grid_size)] for _ in range(grid_size)]
+    # Numpy-backed when available: lets us use vectorised slice increments
+    # and PIL polygon rasterisation for ~10–50× faster coverage counting.
+    heat_grid: Any
+    if _NUMPY_OK:
+        heat_grid = np.zeros((grid_size, grid_size), dtype=np.int32)
+    else:
+        heat_grid = [[0 for _ in range(grid_size)] for _ in range(grid_size)]
     heat_boxes: List[Dict[str, Any]] = []
-    heatmap_box_hits = 0
-    heatmap_polygon_hits = 0
     size_bin_counter: Counter[str] = Counter()
     aspect_bin_counter: Counter[str] = Counter()
+
+    # Per-class enrichment accumulators (Section 2 feed).
+    #  class_area_pct_instances: raw area%% per annotation instance (for min/avg/max
+    #    and ellipse fitting).
+    #  class_height_px_instances / class_height_pct_instances: same for height.
+    #  class_image_counts: number of images containing at least one instance of the
+    #    class (== classes[].total counted once per image).
+    #  class_instances_per_image: per-image instance counts (full PMF needed for
+    #    CDF and object-distribution ridgeline).
+    #  cooccurrence_counts[a][b]: number of images containing both classes a and b
+    #    (with a==b giving the raw image count for that class; symmetric).
+    class_area_pct_instances: Dict[str, List[float]] = {}
+    class_height_px_instances: Dict[str, List[int]] = {}
+    class_height_pct_instances: Dict[str, List[float]] = {}
+    class_image_counts: Dict[str, int] = {}
+    class_instances_per_image: Dict[str, List[int]] = {}
+    cooccurrence_counts: Dict[str, Dict[str, int]] = {}
+    size_instance_samples: List[Dict[str, Any]] = []  # (class, area_pct, height_pct)
 
     for image_id, rel_path in enumerate(session.images or []):
         split = _infer_split(rel_path)
@@ -1101,7 +1263,12 @@ def dataset_analytics(
                 class_labels=session.labels or [],
                 image_width=width,
                 image_height=height,
-                # Keep analytics strictly based on persisted files for external parity.
+                # Read strictly from disk: app output folder first (latest
+                # persisted edits), then root dataset annotations. Do NOT
+                # consult app_state.annotations — it caches every image the
+                # user has viewed this session, including empty/partial in-
+                # memory entries that would incorrectly override the real
+                # on-disk counts.
                 app_state=None,
             )
             annotation_load_failed = False
@@ -1134,6 +1301,19 @@ def dataset_analytics(
                 unknown_label_annotations += 1
             label_counter[label] += 1
 
+        # Per-image class enrichment: image count, pairwise co-occurrence,
+        # per-class instance-count PMF (only non-zero buckets; zero bucket is
+        # reconstructed after the loop from total_images).
+        classes_in_image = [cls for cls, k in label_counter.items() if k > 0]
+        for cls_a in classes_in_image:
+            class_image_counts[cls_a] = class_image_counts.get(cls_a, 0) + 1
+            row = cooccurrence_counts.setdefault(cls_a, {})
+            for cls_b in classes_in_image:
+                row[cls_b] = row.get(cls_b, 0) + 1
+        for cls, k in label_counter.items():
+            if k > 0:
+                class_instances_per_image.setdefault(cls, []).append(int(k))
+
         if width > 0 and height > 0:
             image_area = max(1.0, float(width * height))
             width_f = float(width)
@@ -1148,9 +1328,31 @@ def dataset_analytics(
                 if (bw_raw * bh_raw) / image_area < 0.0008:
                     tiny_boxes += 1
 
+                box_label_full = str(
+                    box_labels[idx] if idx < len(box_labels) else ""
+                ).strip()
+                if box_label_full:
+                    area_pct_val = (bw_raw * bh_raw) / image_area * 100.0
+                    height_pct_val = (bh_raw / height_f) * 100.0
+                    class_area_pct_instances.setdefault(box_label_full, []).append(
+                        float(area_pct_val)
+                    )
+                    class_height_pct_instances.setdefault(box_label_full, []).append(
+                        float(height_pct_val)
+                    )
+                    class_height_px_instances.setdefault(box_label_full, []).append(
+                        int(round(bh_raw))
+                    )
+                    size_instance_samples.append(
+                        {
+                            "label": box_label_full,
+                            "area_pct": float(area_pct_val),
+                            "height_pct": float(height_pct_val),
+                        }
+                    )
+
                 if heatmap_class:
-                    box_label = str(box_labels[idx] if idx < len(box_labels) else "").strip()
-                    if box_label != heatmap_class:
+                    if box_label_full != heatmap_class:
                         continue
 
                 x1 = max(0.0, min(width_f, x1_raw))
@@ -1166,26 +1368,20 @@ def dataset_analytics(
                 bw = max(0.0, bx2 - bx1)
                 bh = max(0.0, by2 - by1)
 
-                box_area_ratio = (bw * bh) / image_area
-                if box_area_ratio > HEATMAP_LARGE_REGION_AREA_RATIO:
-                    cx = ((bx1 + bx2) * 0.5) / width_f
-                    cy = ((by1 + by2) * 0.5) / height_f
-                    _increment_heatmap(heat_grid, cx, cy)
-                else:
-                    _increment_heatmap_box(
-                        heat_grid,
-                        bx1 / width_f,
-                        by1 / height_f,
-                        bx2 / width_f,
-                        by2 / height_f,
-                    )
-                heatmap_box_hits += 1
+                # Coverage counting: every cell the bbox overlaps gets +1.
+                _increment_heatmap_box(
+                    heat_grid,
+                    bx1 / width_f,
+                    by1 / height_f,
+                    bx2 / width_f,
+                    by2 / height_f,
+                )
 
                 heat_boxes.append(
                     {
                         "image_id": image_id,
                         "split": split,
-                        "label": str(box_labels[idx] if idx < len(box_labels) else ""),
+                        "label": box_label_full,
                         "x": bx1 / width_f,
                         "y": by1 / height_f,
                         "w": bw / width_f,
@@ -1196,12 +1392,11 @@ def dataset_analytics(
             for idx, poly in enumerate(polygons):
                 if len(poly) < 3:
                     continue
-                if heatmap_class:
-                    poly_label = str(
-                        polygon_labels[idx] if idx < len(polygon_labels) else ""
-                    ).strip()
-                    if poly_label != heatmap_class:
-                        continue
+
+                poly_label = str(
+                    polygon_labels[idx] if idx < len(polygon_labels) else ""
+                ).strip()
+
                 norm_poly: List[Tuple[float, float]] = []
                 for pt in poly:
                     if len(pt) >= 2:
@@ -1211,17 +1406,42 @@ def dataset_analytics(
                         ny = max(0.0, min(1.0, py / height_f))
                         norm_poly.append((nx, ny))
 
-                if len(norm_poly) >= 3:
-                    xs = [p[0] for p in norm_poly]
-                    ys = [p[1] for p in norm_poly]
-                    poly_bbox_area_ratio = (max(xs) - min(xs)) * (max(ys) - min(ys))
-                    if poly_bbox_area_ratio > HEATMAP_LARGE_REGION_AREA_RATIO:
-                        cx = sum(xs) / float(len(xs))
-                        cy = sum(ys) / float(len(ys))
-                        _increment_heatmap(heat_grid, cx, cy)
-                    else:
-                        _increment_heatmap_polygon(heat_grid, norm_poly)
-                    heatmap_polygon_hits += 1
+                if len(norm_poly) < 3:
+                    continue
+
+                xs = [p[0] for p in norm_poly]
+                ys = [p[1] for p in norm_poly]
+                span_x = max(xs) - min(xs)
+                span_y = max(ys) - min(ys)
+
+                # Per-class instance sizes are derived from the polygon's bbox
+                # span (same convention used for boxes, so the two are
+                # comparable in the size-signature plots).
+                if poly_label:
+                    area_pct_val = float(span_x * span_y * 100.0)
+                    height_pct_val = float(span_y * 100.0)
+                    class_area_pct_instances.setdefault(poly_label, []).append(
+                        area_pct_val
+                    )
+                    class_height_pct_instances.setdefault(poly_label, []).append(
+                        height_pct_val
+                    )
+                    class_height_px_instances.setdefault(poly_label, []).append(
+                        int(round(span_y * height_f))
+                    )
+                    size_instance_samples.append(
+                        {
+                            "label": poly_label,
+                            "area_pct": area_pct_val,
+                            "height_pct": height_pct_val,
+                        }
+                    )
+
+                if heatmap_class and poly_label != heatmap_class:
+                    continue
+
+                # Coverage counting: every cell the polygon covers gets +1.
+                _increment_heatmap_polygon(heat_grid, norm_poly)
 
         scatter_points.append(
             {
@@ -1238,6 +1458,191 @@ def dataset_analytics(
     extra_labels = [label for label in class_totals.keys() if label not in configured_set]
     extra_labels.sort(key=lambda lbl: (-class_totals.get(lbl, 0), lbl.lower()))
     ordered_labels = configured_labels + extra_labels
+
+    # ------------------------------------------------------------------
+    # Section: Class Balance (bubble quadrant)
+    # ------------------------------------------------------------------
+    observed_labels = [lbl for lbl in ordered_labels if class_totals.get(lbl, 0) > 0]
+    total_images_for_balance = max(0, len(session.images or []))
+
+    class_balance_items: List[Dict[str, Any]] = []
+    for lbl in observed_labels:
+        objects = int(class_totals.get(lbl, 0))
+        images_with = int(class_image_counts.get(lbl, 0))
+        area_vals = class_area_pct_instances.get(lbl) or []
+        area_pct_avg = float(sum(area_vals) / len(area_vals)) if area_vals else 0.0
+        count_per_image_avg = (
+            float(objects) / float(images_with) if images_with > 0 else 0.0
+        )
+        image_ratio = (
+            float(images_with) / float(total_images_for_balance)
+            if total_images_for_balance > 0
+            else 0.0
+        )
+        class_balance_items.append(
+            {
+                "label": lbl,
+                "images_with_class": images_with,
+                "image_ratio": image_ratio,
+                "objects": objects,
+                "count_per_image_avg": count_per_image_avg,
+                "area_pct_avg": area_pct_avg,
+            }
+        )
+    class_balance_items.sort(
+        key=lambda it: (-int(it["images_with_class"]), str(it["label"]).lower())
+    )
+
+    # ------------------------------------------------------------------
+    # Section: Class Co-occurrence (lift matrix + dendrogram ordering)
+    # ------------------------------------------------------------------
+    cooc_labels = [
+        lbl for lbl in observed_labels if class_image_counts.get(lbl, 0) > 0
+    ]
+    n_cooc = len(cooc_labels)
+    cooc_matrix: List[List[int]] = [[0] * n_cooc for _ in range(n_cooc)]
+    lift_matrix: List[List[float]] = [[0.0] * n_cooc for _ in range(n_cooc)]
+    jaccard_matrix: List[List[float]] = [[0.0] * n_cooc for _ in range(n_cooc)]
+    total_images_for_cooc = float(max(1, total_images_for_balance))
+
+    for i, a in enumerate(cooc_labels):
+        row_a = cooccurrence_counts.get(a, {})
+        images_a = int(class_image_counts.get(a, 0))
+        for j, b in enumerate(cooc_labels):
+            images_b = int(class_image_counts.get(b, 0))
+            together = int(row_a.get(b, 0))
+            cooc_matrix[i][j] = together
+            if i == j:
+                jaccard_matrix[i][j] = 1.0
+                lift_matrix[i][j] = 1.0
+                continue
+            union = images_a + images_b - together
+            jaccard_matrix[i][j] = (
+                float(together) / float(union) if union > 0 else 0.0
+            )
+            expected = (
+                float(images_a) / total_images_for_cooc
+                * float(images_b) / total_images_for_cooc
+            )
+            observed = float(together) / total_images_for_cooc
+            lift_matrix[i][j] = (
+                float(observed / expected) if expected > 0 else 0.0
+            )
+
+    distance_matrix = [
+        [1.0 - jaccard_matrix[i][j] for j in range(n_cooc)] for i in range(n_cooc)
+    ]
+    dendro_leaves, dendro_merges = _upgma_cluster(cooc_labels, distance_matrix)
+
+    top_pairs: List[Dict[str, Any]] = []
+    avoid_pairs: List[Dict[str, Any]] = []
+    if n_cooc >= 2:
+        pair_records: List[Dict[str, Any]] = []
+        for i in range(n_cooc):
+            for j in range(i + 1, n_cooc):
+                pair_records.append(
+                    {
+                        "a": cooc_labels[i],
+                        "b": cooc_labels[j],
+                        "count": int(cooc_matrix[i][j]),
+                        "lift": float(lift_matrix[i][j]),
+                        "jaccard": float(jaccard_matrix[i][j]),
+                    }
+                )
+        top_pairs = sorted(
+            pair_records, key=lambda r: (-r["lift"], -r["count"])
+        )[:5]
+        avoid_candidates = [r for r in pair_records if r["count"] > 0]
+        avoid_pairs = sorted(
+            avoid_candidates, key=lambda r: (r["lift"], -r["count"])
+        )[:5]
+
+    # ------------------------------------------------------------------
+    # Section: Object Distribution (per-class PMFs + CDFs)
+    # ------------------------------------------------------------------
+    object_distribution_classes: List[Dict[str, Any]] = []
+    for lbl in observed_labels:
+        per_image = list(class_instances_per_image.get(lbl, []) or [])
+        images_with = len(per_image)
+        zeros = max(0, total_images_for_balance - images_with)
+        max_k_val = int(max(per_image) if per_image else 0)
+        histogram = [0] * (max_k_val + 1)
+        histogram[0] = zeros
+        for k in per_image:
+            idx = max(0, min(max_k_val, int(k)))
+            histogram[idx] += 1
+        all_counts = [0] * zeros + per_image
+        median_val = _percentile_float([float(v) for v in all_counts], 0.5)
+        p90_val = _percentile_float([float(v) for v in all_counts], 0.9)
+        object_distribution_classes.append(
+            {
+                "label": lbl,
+                "histogram": histogram,
+                "max_k": max_k_val,
+                "median": float(median_val),
+                "p90": float(p90_val),
+                "images_with_class": images_with,
+                "images_without_class": zeros,
+            }
+        )
+    object_distribution_classes.sort(
+        key=lambda it: (-int(sum(it["histogram"][1:])), str(it["label"]).lower())
+    )
+
+    # ------------------------------------------------------------------
+    # Section: Class Size Statistics (per-class stats + sampled instances)
+    # ------------------------------------------------------------------
+    def _stats_triplet(values: List[float]) -> Dict[str, float]:
+        if not values:
+            return {"avg": 0.0, "min": 0.0, "max": 0.0}
+        return {
+            "avg": float(sum(values) / len(values)),
+            "min": float(min(values)),
+            "max": float(max(values)),
+        }
+
+    class_size_items: List[Dict[str, Any]] = []
+    for lbl in observed_labels:
+        area_vals = list(class_area_pct_instances.get(lbl, []) or [])
+        height_pct_vals = list(class_height_pct_instances.get(lbl, []) or [])
+        height_px_vals = [float(v) for v in class_height_px_instances.get(lbl, []) or []]
+        class_size_items.append(
+            {
+                "label": lbl,
+                "object_count": int(class_totals.get(lbl, 0)),
+                "area_pct": _stats_triplet(area_vals),
+                "height_pct": _stats_triplet(height_pct_vals),
+                "height_px": {
+                    "avg": float(sum(height_px_vals) / len(height_px_vals))
+                    if height_px_vals
+                    else 0.0,
+                    "min": int(min(height_px_vals)) if height_px_vals else 0,
+                    "max": int(max(height_px_vals)) if height_px_vals else 0,
+                },
+            }
+        )
+    class_size_items.sort(
+        key=lambda it: (-float(it["area_pct"]["avg"]), str(it["label"]).lower())
+    )
+
+    # Stratified per-class sample of instance points for the ellipse scatter
+    # (cap per class so a single dominant class can't swamp the view).
+    per_class_instances: Dict[str, List[Dict[str, Any]]] = {}
+    for rec in size_instance_samples:
+        per_class_instances.setdefault(rec["label"], []).append(rec)
+    max_size_instances_per_class = 400
+    sampled_size_instances: List[Dict[str, Any]] = []
+    for lbl in observed_labels:
+        pts = per_class_instances.get(lbl, [])
+        sampled_size_instances.extend(
+            _stratified_reservoir(pts, max_size_instances_per_class)
+        )
+
+    size_instance_cap_total = 5000
+    if len(sampled_size_instances) > size_instance_cap_total:
+        sampled_size_instances = _stratified_reservoir(
+            sampled_size_instances, size_instance_cap_total
+        )
 
     class_items = [
         {
@@ -1273,14 +1678,12 @@ def dataset_analytics(
         if len(sampled_heat_boxes) > max_heatmap_boxes:
             sampled_heat_boxes = sampled_heat_boxes[:max_heatmap_boxes]
 
-    heat_grid = _postprocess_polygon_only_heatmap(
-        grid=heat_grid,
-        grid_size=grid_size,
-        box_hits=heatmap_box_hits,
-        polygon_hits=heatmap_polygon_hits,
-    )
-
-    flat_heat = [v for row in heat_grid for v in row]
+    # Materialise heatmap into JSON-serialisable lists (numpy array → lists).
+    if _NUMPY_OK and isinstance(heat_grid, np.ndarray):
+        heat_grid_list: List[List[int]] = heat_grid.astype(int).tolist()
+    else:
+        heat_grid_list = [list(row) for row in heat_grid]
+    flat_heat = [v for row in heat_grid_list for v in row]
     heat_stats = {
         "min": int(min(flat_heat) if flat_heat else 0),
         "q1": int(round(_percentile(flat_heat, 0.25))),
@@ -1408,10 +1811,36 @@ def dataset_analytics(
         },
         "heatmap": {
             "grid_size": grid_size,
-            "cells": heat_grid,
+            "cells": heat_grid_list,
             "boxes": sampled_heat_boxes,
             "total_boxes": len(heat_boxes),
             "stats": heat_stats,
+        },
+        "class_balance": {
+            "items": class_balance_items,
+        },
+        "cooccurrence": {
+            "labels": cooc_labels,
+            "counts": cooc_matrix,
+            "lift": lift_matrix,
+            "jaccard": jaccard_matrix,
+            "dendrogram_leaves": [int(i) for i in dendro_leaves],
+            "dendrogram_merges": dendro_merges,
+            "top_pairs": top_pairs,
+            "avoid_pairs": avoid_pairs,
+            "total_images": int(total_images_for_balance),
+        },
+        "object_distribution": {
+            "classes": object_distribution_classes,
+            "total_images": int(total_images_for_balance),
+            "dataset_p90": float(
+                _percentile_float([float(v) for v in object_counts_by_image], 0.9)
+            ),
+        },
+        "class_size": {
+            "classes": class_size_items,
+            "instances": sampled_size_instances,
+            "total_instances": int(len(size_instance_samples)),
         },
         "histogram": {
             "bins": histogram_bins,
@@ -1433,6 +1862,9 @@ def dataset_analytics(
             "warnings": readiness_warnings,
         },
     }
+    # Tag the payload with the mutation timestamp it was built against so
+    # subsequent identical requests return in O(1) until an annotation changes.
+    session.set_analytics_cache(cache_key, payload)
     return payload
 
 

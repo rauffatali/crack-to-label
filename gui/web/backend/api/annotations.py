@@ -1,12 +1,12 @@
 """
 Annotation CRUD endpoints.
 
-GET  /api/images/{image_id}/annotations  – load output-resume annotations → AppState
-PUT  /api/images/{image_id}/annotations  – save to AppState + write selected exports
-POST /api/images/{image_id}/annotations/load-boxes        – manually load boxes
-POST /api/images/{image_id}/annotations/load-polygons     – manually load polygons
-POST /api/images/{image_id}/annotations/generate-from-mask – generate boxes from mask
-DELETE /api/images/{image_id}/annotations – clear annotations for an image
+GET  /api/images/{image_id}/annotations  - load output-resume annotations → AppState
+PUT  /api/images/{image_id}/annotations  - save to AppState + write selected exports
+POST /api/images/{image_id}/annotations/load-boxes        - manually load boxes
+POST /api/images/{image_id}/annotations/load-polygons     - manually load polygons
+POST /api/images/{image_id}/annotations/generate-from-mask - generate boxes from mask
+DELETE /api/images/{image_id}/annotations  - clear annotations for an image
 """
 
 from __future__ import annotations

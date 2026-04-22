@@ -121,6 +121,33 @@ function DrawBoxPreview({ d, zoom }: { d: DrawingBox; zoom: number }) {
 
 function DrawPolyPreview({ d, zoom }: { d: DrawingPolygon; zoom: number }) {
   const { points, cursorX, cursorY } = d
+
+  const canClose = points.length >= 3
+  const first = points[0]
+  const nearFirst =
+    canClose &&
+    !!first &&
+    Math.hypot(cursorX - first[0], cursorY - first[1]) <= CLOSE_PX / zoom
+
+  // Smoothly pulse the first-vertex indicator while the cursor hovers near it
+  // so the user gets a clear "click here to close" affordance (Label Studio style).
+  const [pulse, setPulse] = useState(0)
+  useEffect(() => {
+    if (!nearFirst) {
+      setPulse(0)
+      return
+    }
+    let raf = 0
+    const start = performance.now()
+    const tick = (t: number) => {
+      const elapsed = (t - start) / 1000
+      setPulse((Math.sin(elapsed * Math.PI * 2) + 1) / 2)
+      raf = requestAnimationFrame(tick)
+    }
+    raf = requestAnimationFrame(tick)
+    return () => cancelAnimationFrame(raf)
+  }, [nearFirst])
+
   if (points.length === 0) return null
 
   const sw   = 1.5 / zoom
@@ -128,6 +155,12 @@ function DrawPolyPreview({ d, zoom }: { d: DrawingPolygon; zoom: number }) {
   const cr   = Math.max(5, 10 / zoom)
   const flat = points.flatMap(([x, y]) => [x, y])
   const last = points[points.length - 1]
+
+  const firstVertexRadius = nearFirst ? vr * (1.5 + pulse * 0.5) : vr
+  const haloRadius = nearFirst ? cr * (1.0 + pulse * 0.25) : cr
+  const haloFill = nearFirst
+    ? `rgba(16,185,129,${0.2 + pulse * 0.25})`
+    : 'rgba(16,185,129,0.15)'
 
   return (
     <>
@@ -141,33 +174,55 @@ function DrawPolyPreview({ d, zoom }: { d: DrawingPolygon; zoom: number }) {
         />
       )}
 
-      {/* Dashed guide from last vertex to cursor */}
-      <Line
-        points={[last[0], last[1], cursorX, cursorY]}
-        stroke="rgba(59,130,246,0.6)" strokeWidth={sw}
-        dash={[5 / zoom, 3 / zoom]}
-        listening={false} perfectDrawEnabled={false}
-      />
-
-      {/* Vertex dots */}
-      {points.map(([x, y], i) => (
-        <Circle
-          key={i} x={x} y={y} radius={vr}
-          fill="#3b82f6" stroke="#fff" strokeWidth={1 / zoom}
-          listening={false} perfectDrawEnabled={false}
-        />
-      ))}
-
-      {/* Green halo on first vertex when closeable */}
-      {points.length >= 3 && (
-        <Circle
-          x={points[0][0]} y={points[0][1]} radius={cr}
-          fill="rgba(16,185,129,0.15)"
-          stroke="#10b981" strokeWidth={1.5 / zoom}
-          dash={[4 / zoom, 3 / zoom]}
+      {/* Dashed guide from last vertex to cursor (hidden when snapping to close) */}
+      {!nearFirst && (
+        <Line
+          points={[last[0], last[1], cursorX, cursorY]}
+          stroke="rgba(59,130,246,0.6)" strokeWidth={sw}
+          dash={[5 / zoom, 3 / zoom]}
           listening={false} perfectDrawEnabled={false}
         />
       )}
+
+      {/* Dashed guide from last vertex back to first when snapping to close */}
+      {nearFirst && points.length > 1 && (
+        <Line
+          points={[last[0], last[1], first[0], first[1]]}
+          stroke="rgba(16,185,129,0.75)" strokeWidth={sw}
+          dash={[5 / zoom, 3 / zoom]}
+          listening={false} perfectDrawEnabled={false}
+        />
+      )}
+
+      {/* Vertex dots (skip first; rendered separately below with hover state) */}
+      {points.map(([x, y], i) =>
+        i === 0 ? null : (
+          <Circle
+            key={i} x={x} y={y} radius={vr}
+            fill="#3b82f6" stroke="#fff" strokeWidth={1 / zoom}
+            listening={false} perfectDrawEnabled={false}
+          />
+        ),
+      )}
+
+      {/* Green halo on first vertex when closeable; grows/pulses when hovered */}
+      {canClose && (
+        <Circle
+          x={first[0]} y={first[1]} radius={haloRadius}
+          fill={haloFill}
+          stroke="#10b981" strokeWidth={(nearFirst ? 2 : 1.5) / zoom}
+          dash={nearFirst ? undefined : [4 / zoom, 3 / zoom]}
+          listening={false} perfectDrawEnabled={false}
+        />
+      )}
+
+      {/* First vertex dot (enlarges while cursor is near it) */}
+      <Circle
+        x={points[0][0]} y={points[0][1]} radius={firstVertexRadius}
+        fill={nearFirst ? '#10b981' : '#3b82f6'}
+        stroke="#fff" strokeWidth={(nearFirst ? 1.5 : 1) / zoom}
+        listening={false} perfectDrawEnabled={false}
+      />
     </>
   )
 }
@@ -600,6 +655,13 @@ export default function ViewportCanvas({
       if (dp) {
         const [cx, cy] = clampPoint(ip.x, ip.y, imgW, imgH)
         setDP({ ...dp, cursorX: cx, cursorY: cy })
+        // Show a pointer when hovering over the first vertex so the user
+        // knows a click there will close the polygon.
+        if (dp.points.length >= 3) {
+          const [fx, fy] = dp.points[0]
+          const near = Math.hypot(cx - fx, cy - fy) <= CLOSE_PX / zoom
+          setCursor(near ? 'pointer' : '')
+        }
       }
 
       // Refresh box hover cursor when modifier keys change without moving the mouse.
@@ -664,6 +726,10 @@ export default function ViewportCanvas({
       // Modifier clicks are reserved for selecting/editing existing polygons.
       if (e.evt.ctrlKey || e.evt.metaKey || e.evt.shiftKey) return
 
+      // Clicks on edit handles of a selected polygon drive editing, not drawing.
+      const targetName = e.target.getAttr('name') as string | undefined
+      if (targetName === 'polygon-vertex' || targetName === 'polygon-midpoint') return
+
       const p = ptr()
       if (!p) return
       const ip = toImg(p.x, p.y)
@@ -676,10 +742,14 @@ export default function ViewportCanvas({
       // vertices from noisy mouse switches.
       if (e.evt.detail >= 2) return
 
-      // Near the first vertex: wait for an explicit double-click close.
+      // Near the first vertex: a single click closes the polygon (Label Studio style).
       if (poly && poly.points.length >= 3) {
         const [fx, fy] = poly.points[0]
         if (Math.hypot(ip.x - fx, ip.y - fy) <= CLOSE_PX / zoom) {
+          addPolygon({ points: poly.points, label: '' })
+          pushHistory()
+          setDP(null)
+          clearDraftPolygonHistory()
           return
         }
       }
@@ -701,6 +771,9 @@ export default function ViewportCanvas({
       zoom,
       toImg,
       ptr,
+      addPolygon,
+      pushHistory,
+      setDP,
       clearDraftPolygonHistory,
       commitDraftPolygonStep,
       imgW,
@@ -839,7 +912,7 @@ export default function ViewportCanvas({
 
   const onPolyDblClickImage = useCallback(
     (id: string, ix: number, iy: number) => {
-      if (activeTool !== 'select' || imgW <= 0 || imgH <= 0) return
+      if ((activeTool !== 'select' && activeTool !== 'polygon') || imgW <= 0 || imgH <= 0) return
       const poly = useStore.getState().polygons.find((p) => p.id === id)
       if (!poly) return
       const [cx, cy] = clampPoint(ix, iy, imgW, imgH)
@@ -867,7 +940,7 @@ export default function ViewportCanvas({
 
   const onInsertEdgeMidpoint = useCallback(
     (id: string, edgeIdx: number) => {
-      if (activeTool !== 'select' || imgW <= 0 || imgH <= 0) return
+      if ((activeTool !== 'select' && activeTool !== 'polygon') || imgW <= 0 || imgH <= 0) return
       const poly = useStore.getState().polygons.find((p) => p.id === id)
       if (!poly) return
       const a = poly.points[edgeIdx]

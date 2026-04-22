@@ -109,14 +109,14 @@ export const IcoMask = () => (
 export const IcoUndo = () => (
   <Icon>
     <path d="M9 14l-4-4 4-4" />
-    <path d="M20 20a8 8 0 0 0-8-8H5" />
+    <path d="M20 18a8 8 0 0 0-8-8H5" />
   </Icon>
 )
 
 export const IcoRedo = () => (
   <Icon>
     <path d="M15 6l4 4-4 4" />
-    <path d="M4 20a8 8 0 0 1 8-8h7" />
+    <path d="M4 18a8 8 0 0 1 8-8h7" />
   </Icon>
 )
 

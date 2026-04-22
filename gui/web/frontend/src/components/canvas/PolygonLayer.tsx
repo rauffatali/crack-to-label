@@ -2,7 +2,7 @@
 import { Group, Line, Circle, Text, Rect } from 'react-konva'
 import type { KonvaEventObject } from 'konva/lib/Node'
 import type { PolygonAnnotation, Tool, PolygonMergeCandidate } from '../../types'
-import { clampPoint, translatePolygonPoints } from '../../lib/polygonGeometry'
+import { clampPoint, findClosestEdge, translatePolygonPoints } from '../../lib/polygonGeometry'
 import { labelToFill, labelToStroke } from '../../lib/labelColors'
 import { useStore } from '../../store'
 
@@ -129,11 +129,13 @@ const SinglePolygon = React.memo(function SinglePolygon({
     [panX, panY, zoom],
   )
 
+  const editModeActive = selected && (activeTool === 'select' || activeTool === 'polygon')
+
   const onVertexMouseDown = useCallback(
     (vi: number, e: KonvaEventObject<MouseEvent>) => {
       if (e.evt.button !== 0) return
 
-      if (activeTool === 'select' && selected && e.evt.shiftKey) {
+      if (editModeActive && e.evt.shiftKey) {
         e.cancelBubble = true
         onPendingMergeChange(null)
         pendingMergeRef.current = null
@@ -152,7 +154,7 @@ const SinglePolygon = React.memo(function SinglePolygon({
         return
       }
 
-      if (activeTool !== 'select' || !selected) return
+      if (!editModeActive) return
       e.cancelBubble = true
       const stage = e.target.getStage()
       if (!stage) return
@@ -223,8 +225,7 @@ const SinglePolygon = React.memo(function SinglePolygon({
       stage.on('mouseup', onUp)
     },
     [
-      activeTool,
-      selected,
+      editModeActive,
       id,
       zoom,
       imageWidth,
@@ -247,6 +248,28 @@ const SinglePolygon = React.memo(function SinglePolygon({
       // CTk parity in Polygon tool: plain clicks should pass through to stage drawing,
       // including clicks inside existing polygons.
       if (!canEdit) return
+
+      // Polygon tool + Ctrl/Meta-click on an edge of a (now-selected) polygon inserts
+      // a new vertex at that point instead of starting a body drag. This is the
+      // "add points to an already-drawn polygon" gesture without switching to Select.
+      const ctrlLike = (e.evt.ctrlKey || e.evt.metaKey) && !e.evt.shiftKey
+      if (activeTool === 'polygon' && ctrlLike) {
+        const stage = e.target.getStage()
+        const pos = stage?.getPointerPosition()
+        if (stage && pos) {
+          const { x: ix, y: iy } = toImage(pos.x, pos.y)
+          const edgeTol = 12
+          const edge = findClosestEdge(pointsRef.current, ix, iy, edgeTol)
+          if (edge) {
+            e.cancelBubble = true
+            onPendingMergeChange(null)
+            pendingMergeRef.current = null
+            if (!selected) onSelect(id, true)
+            onPolygonDblClickImage(id, ix, iy)
+            return
+          }
+        }
+      }
 
       e.cancelBubble = true
       onPendingMergeChange(null)
@@ -286,34 +309,47 @@ const SinglePolygon = React.memo(function SinglePolygon({
       stage.on('mousemove', onMove)
       stage.on('mouseup', onUp)
     },
-    [id, activeTool, zoom, imageWidth, imageHeight, onSelect, onSetPolygonPoints, pushHistory, onPendingMergeChange],
+    [
+      id,
+      activeTool,
+      selected,
+      zoom,
+      imageWidth,
+      imageHeight,
+      onSelect,
+      onSetPolygonPoints,
+      pushHistory,
+      onPendingMergeChange,
+      onPolygonDblClickImage,
+      toImage,
+    ],
   )
 
   const onLineDblClick = useCallback(
     (e: KonvaEventObject<MouseEvent>) => {
       e.cancelBubble = true
-      if (activeTool !== 'select' || !selected) return
+      if (!editModeActive) return
       const stage = e.target.getStage()
       const pos = stage?.getPointerPosition()
       if (!pos) return
       const { x, y } = toImage(pos.x, pos.y)
       onPolygonDblClickImage(id, x, y)
     },
-    [activeTool, selected, id, toImage, onPolygonDblClickImage],
+    [editModeActive, id, toImage, onPolygonDblClickImage],
   )
 
   const onMidpointDblClick = useCallback(
     (edgeIdx: number, e: KonvaEventObject<MouseEvent>) => {
       e.cancelBubble = true
-      if (activeTool !== 'select' || !selected) return
+      if (!editModeActive) return
       onInsertEdgeMidpoint(id, edgeIdx)
     },
-    [activeTool, selected, id, onInsertEdgeMidpoint],
+    [editModeActive, id, onInsertEdgeMidpoint],
   )
 
   const vertexRadius = Math.max(3, 5 / zoom)
   const hitExpand = 8 / zoom
-  const editVertices = selected && activeTool === 'select'
+  const editVertices = editModeActive
 
   return (
     <Group>
@@ -336,7 +372,9 @@ const SinglePolygon = React.memo(function SinglePolygon({
             stage.container().style.cursor = ''
             return
           }
-          stage.container().style.cursor = selected && activeTool === 'select' ? 'move' : 'pointer'
+          const canMove =
+            selected && (activeTool === 'select' || (activeTool === 'polygon' && additive))
+          stage.container().style.cursor = canMove ? 'move' : 'pointer'
         }}
         onMouseLeave={(ev) => {
           const stage = ev.target.getStage()

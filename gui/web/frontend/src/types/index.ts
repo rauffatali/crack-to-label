@@ -397,8 +397,16 @@ export interface HealthResponse {
 
 // ─── Collector ───────────────────────────────────────────────────────────────
 
+export type CollectorProvider = 'google' | 'mapillary' | 'kartaview';
+
 export interface CollectorApiKeyStatus {
   present: boolean;
+}
+
+export interface CollectorProvidersStatus {
+  google: boolean;
+  mapillary: boolean;
+  kartaview: boolean;
 }
 
 export interface CollectorGeocodeResponse {
@@ -413,13 +421,34 @@ export interface CollectorFocusResponse {
   lon: number;
 }
 
+export type MapillaryResolution = '256' | '1024' | '2048' | 'original';
+export type KartaViewResolution = 'thumbnail' | 'large' | 'original';
+
+export interface MapillaryCaptureSettings {
+  radius?: number;
+  resolution?: MapillaryResolution;
+  is_pano?: boolean | null;
+  start_captured_at?: string | null;
+  end_captured_at?: string | null;
+  max_images?: number;
+}
+
+export interface KartaViewCaptureSettings {
+  radius?: number;
+  resolution?: KartaViewResolution;
+  date?: string | null;
+  max_images?: number;
+}
+
 export interface CollectorStartRequest {
+  provider?: CollectorProvider;
   dataset_path?: string;
   start_lat: number;
   start_lon: number;
   end_lat: number;
   end_lon: number;
   interval?: number;
+  /** Google Street View angles (ignored for other providers). */
   pitch_min?: number;
   pitch_max?: number;
   fov_min?: number;
@@ -429,9 +458,12 @@ export interface CollectorStartRequest {
   image_width?: number;
   image_height?: number;
   scale?: 1 | 2;
+  mapillary?: MapillaryCaptureSettings;
+  kartaview?: KartaViewCaptureSettings;
 }
 
 export interface CollectorTestRequest {
+  provider?: CollectorProvider;
   lat: number;
   lon: number;
   pitch_min?: number;
@@ -443,6 +475,8 @@ export interface CollectorTestRequest {
   image_width?: number;
   image_height?: number;
   scale?: 1 | 2;
+  mapillary?: MapillaryCaptureSettings;
+  kartaview?: KartaViewCaptureSettings;
 }
 
 export interface CollectorJobStatus {

@@ -195,12 +195,26 @@ class DatasetValidateJobStatus(JobStatus):
 # ---------------------------------------------------------------------------
 
 
+CollectorProvider = Literal["google", "mapillary", "kartaview"]
+
+
 class CollectorApiKeyStatus(BaseModel):
+    """Legacy single-provider status (retained for backward compat)."""
+
     present: bool
+
+
+class CollectorProvidersStatus(BaseModel):
+    """Per-provider API credential presence."""
+
+    google: bool = False
+    mapillary: bool = False
+    kartaview: bool = False
 
 
 class CollectorApiKeyRequest(BaseModel):
     api_key: str
+    provider: CollectorProvider = "google"
 
 
 class CollectorGeocodeRequest(BaseModel):
@@ -231,9 +245,10 @@ class CollectorFocusResponse(BaseModel):
     lon: float
 
 
-class CollectorTestRequest(BaseModel):
-    lat: float
-    lon: float
+# --- Provider-specific capture settings -----------------------------------
+
+
+class GoogleCaptureSettings(BaseModel):
     pitch_min: float = -50.0
     pitch_max: float = -50.0
     fov_min: float = 85.0
@@ -245,13 +260,58 @@ class CollectorTestRequest(BaseModel):
     scale: Literal[1, 2] = 1
 
 
+class MapillaryCaptureSettings(BaseModel):
+    radius: float = Field(default=10.0, ge=1.0, le=25.0)
+    resolution: Literal["256", "1024", "2048", "original"] = "1024"
+    is_pano: Optional[bool] = None
+    start_captured_at: Optional[str] = None
+    end_captured_at: Optional[str] = None
+    max_images: int = Field(default=0, ge=0)
+
+
+class KartaViewCaptureSettings(BaseModel):
+    radius: float = Field(default=25.0, ge=1.0, le=5000.0)
+    resolution: Literal["thumbnail", "large", "original"] = "large"
+    date: Optional[str] = None
+    max_images: int = Field(default=0, ge=0)
+
+
+# --- Test / start payloads -------------------------------------------------
+
+
+class CollectorTestRequest(BaseModel):
+    """Single-image preview. For Google the lat/lon + camera angles apply.
+    For Mapillary / KartaView only lat/lon + per-provider settings apply.
+    """
+
+    provider: CollectorProvider = "google"
+    lat: float
+    lon: float
+    # Google-only angles (kept optional for BC with existing clients)
+    pitch_min: float = -50.0
+    pitch_max: float = -50.0
+    fov_min: float = 85.0
+    fov_max: float = 85.0
+    heading_min: float = 90.0
+    heading_max: float = 90.0
+    image_width: int = Field(default=640, ge=1, le=640)
+    image_height: int = Field(default=640, ge=1, le=640)
+    scale: Literal[1, 2] = 1
+    # Provider-specific extras
+    mapillary: Optional[MapillaryCaptureSettings] = None
+    kartaview: Optional[KartaViewCaptureSettings] = None
+
+
 class CollectorStartRequest(BaseModel):
+    provider: CollectorProvider = "google"
     dataset_path: Optional[str] = None
     start_lat: float
     start_lon: float
     end_lat: float
     end_lon: float
     interval: float = 10.0
+
+    # Google settings (kept top-level for BC with existing clients)
     pitch_min: float = -50.0
     pitch_max: float = -50.0
     fov_min: float = 85.0
@@ -261,6 +321,10 @@ class CollectorStartRequest(BaseModel):
     image_width: int = Field(default=640, ge=1, le=640)
     image_height: int = Field(default=640, ge=1, le=640)
     scale: Literal[1, 2] = 1
+
+    # Provider-specific settings
+    mapillary: Optional[MapillaryCaptureSettings] = None
+    kartaview: Optional[KartaViewCaptureSettings] = None
 
 
 class CollectorJobStatus(JobStatus):

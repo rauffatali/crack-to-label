@@ -5,8 +5,15 @@ import type { LeafletMouseEvent } from 'leaflet'
 import { api } from '../api/client'
 import { useStore } from '../store'
 import ModalShell from '../components/dialogs/ModalShell'
+import type {
+  CollectorProvider,
+  CollectorProvidersStatus,
+  KartaViewResolution,
+  MapillaryResolution,
+} from '../types'
 
 type MapPickTarget = 'start' | 'end'
+type PanoFilter = 'any' | 'pano' | 'flat'
 
 type CollectedReviewImage = {
   id: number
@@ -23,6 +30,7 @@ type TestPreviewImage = {
   pitch: number
   fov: number
   heading: number
+  provider: CollectorProvider
 }
 
 const DEFAULT_COUNTRY = ''
@@ -36,6 +44,57 @@ const DEFAULT_IMAGE_WIDTH = 640
 const DEFAULT_IMAGE_HEIGHT = 640
 const DEFAULT_IMAGE_SCALE: 1 | 2 = 1
 const TEST_PREVIEW_COUNT = 5
+
+type ProviderMeta = {
+  id: CollectorProvider
+  label: string
+  short: string
+  keyLabel: string
+  keyPlaceholder: string
+  keyRequired: boolean
+  keyDocsUrl: string
+  blurb: string
+}
+
+const PROVIDERS: ProviderMeta[] = [
+  {
+    id: 'google',
+    label: 'Google Street View',
+    short: 'Google',
+    keyLabel: 'Google Maps API key',
+    keyPlaceholder: 'AIza...',
+    keyRequired: true,
+    keyDocsUrl: 'https://console.cloud.google.com/',
+    blurb:
+      'Synthesises a virtual street view image from any pitch, FOV and heading you specify. Requires an API key with Street View Static API enabled.',
+  },
+  {
+    id: 'mapillary',
+    label: 'Mapillary',
+    short: 'Mapillary',
+    keyLabel: 'Mapillary access token',
+    keyPlaceholder: 'MLY|client_id|client_token',
+    keyRequired: true,
+    keyDocsUrl: 'https://www.mapillary.com/dashboard/developers',
+    blurb:
+      'Downloads real, community-captured imagery near each sampled point. Camera pitch/FOV/heading are fixed per upload — you pick a thumbnail size and optional filters instead.',
+  },
+  {
+    id: 'kartaview',
+    label: 'KartaView',
+    short: 'KartaView',
+    keyLabel: 'KartaView access token (optional)',
+    keyPlaceholder: 'Leave blank for public access',
+    keyRequired: false,
+    keyDocsUrl: 'https://kartaview.org/doc/authentication',
+    blurb:
+      'Downloads openly-licensed KartaView imagery near each sampled point. Public reads work without a token; authentication is only required for user-scoped operations.',
+  },
+]
+
+function getProviderMeta(provider: CollectorProvider): ProviderMeta {
+  return PROVIDERS.find((p) => p.id === provider) ?? PROVIDERS[0]
+}
 
 function MapClickCapture({
   onPick,
@@ -65,8 +124,9 @@ function MapRecenter({ center, zoom }: { center: [number, number]; zoom: number 
 }
 
 /**
- * Web-native collector workflow.
- * Runs collection via backend API jobs and saves directly into the loaded dataset.
+ * Web-native multi-provider collector workflow.
+ * Supports Google Street View (image synthesis), Mapillary (pre-captured imagery),
+ * and KartaView (pre-captured imagery) as interchangeable sources.
  */
 export default function CollectorPage() {
   const datasetPath = useStore((s) => s.datasetPath)
@@ -74,8 +134,13 @@ export default function CollectorPage() {
   const rescanDataset = useStore((s) => s.rescanDataset)
   const [collectorDatasetPath, setCollectorDatasetPath] = useState(() => datasetPath ?? '')
 
-  const [apiKeyStatusLoading, setApiKeyStatusLoading] = useState(true)
-  const [apiKeyPresent, setApiKeyPresent] = useState(false)
+  const [provider, setProvider] = useState<CollectorProvider>('google')
+  const [providersStatus, setProvidersStatus] = useState<CollectorProvidersStatus>({
+    google: false,
+    mapillary: false,
+    kartaview: false,
+  })
+  const [providersStatusLoading, setProvidersStatusLoading] = useState(true)
   const [apiKeyInput, setApiKeyInput] = useState('')
   const [savingApiKey, setSavingApiKey] = useState(false)
 
@@ -92,7 +157,10 @@ export default function CollectorPage() {
   const [startPickedOnMap, setStartPickedOnMap] = useState(false)
   const [endPickedOnMap, setEndPickedOnMap] = useState(false)
 
+  // Shared capture settings
   const [interval, setIntervalM] = useState('10')
+
+  // Google-specific capture settings
   const [pitchMin, setPitchMin] = useState(String(DEFAULT_PITCH))
   const [pitchMax, setPitchMax] = useState(String(DEFAULT_PITCH))
   const [fovMin, setFovMin] = useState(String(DEFAULT_FOV))
@@ -102,6 +170,20 @@ export default function CollectorPage() {
   const [imageWidth, setImageWidth] = useState(String(DEFAULT_IMAGE_WIDTH))
   const [imageHeight, setImageHeight] = useState(String(DEFAULT_IMAGE_HEIGHT))
   const [imageScale, setImageScale] = useState<'1' | '2'>(String(DEFAULT_IMAGE_SCALE) as '1' | '2')
+
+  // Mapillary-specific capture settings
+  const [mlyRadius, setMlyRadius] = useState('10')
+  const [mlyResolution, setMlyResolution] = useState<MapillaryResolution>('1024')
+  const [mlyPano, setMlyPano] = useState<PanoFilter>('any')
+  const [mlyStartDate, setMlyStartDate] = useState('')
+  const [mlyEndDate, setMlyEndDate] = useState('')
+  const [mlyMaxImages, setMlyMaxImages] = useState('0')
+
+  // KartaView-specific capture settings
+  const [kvRadius, setKvRadius] = useState('25')
+  const [kvResolution, setKvResolution] = useState<KartaViewResolution>('large')
+  const [kvDate, setKvDate] = useState('')
+  const [kvMaxImages, setKvMaxImages] = useState('0')
 
   const [jobId, setJobId] = useState<string | null>(null)
   const [jobProgress, setJobProgress] = useState(0)
@@ -132,6 +214,8 @@ export default function CollectorPage() {
   const [showRefresh, setShowRefresh] = useState(false)
   const doneNotifiedRef = useRef(false)
   const focusRequestSeqRef = useRef(0)
+
+  const providerMeta = getProviderMeta(provider)
 
   const browseDatasetPath = useMemo(
     () => (typeof window !== 'undefined' ? window.ctl?.browseDatasetPath : undefined),
@@ -175,10 +259,12 @@ export default function CollectorPage() {
   const imageHeightNum = toNum(imageHeight)
   const imageScaleNum = Number(imageScale)
   const imageScaleValue: 1 | 2 = imageScaleNum === 2 ? 2 : 1
+  const intervalNum = toNum(interval)
 
   const isWholeInRange = (value: number | null, min: number, max: number) =>
     value !== null && Number.isInteger(value) && value >= min && value <= max
 
+  // Google validation
   const pitchMinValid = inRange(pitchMinNum, -90, 90)
   const pitchMaxValid = inRange(pitchMaxNum, -90, 90)
   const fovMinValid = inRange(fovMinNum, 10, 120)
@@ -188,15 +274,39 @@ export default function CollectorPage() {
   const imageWidthValid = isWholeInRange(imageWidthNum, 1, 640)
   const imageHeightValid = isWholeInRange(imageHeightNum, 1, 640)
   const imageScaleValid = imageScaleNum === 1 || imageScaleNum === 2
-  const captureRangesValid =
+  const intervalValid = intervalNum !== null && intervalNum > 0
+  const googleCaptureValid =
     pitchMinValid &&
     pitchMaxValid &&
     fovMinValid &&
     fovMaxValid &&
     headingMinValid &&
-    headingMaxValid
-  const imageOptionsValid = imageWidthValid && imageHeightValid && imageScaleValid
-  const captureSettingsValid = captureRangesValid && imageOptionsValid
+    headingMaxValid &&
+    imageWidthValid &&
+    imageHeightValid &&
+    imageScaleValid &&
+    intervalValid
+
+  // Mapillary validation
+  const mlyRadiusNum = toNum(mlyRadius)
+  const mlyMaxImagesNum = toNum(mlyMaxImages)
+  const mlyRadiusValid = inRange(mlyRadiusNum, 1, 25)
+  const mlyMaxImagesValid = mlyMaxImagesNum !== null && mlyMaxImagesNum >= 0
+  const mapillaryCaptureValid = mlyRadiusValid && mlyMaxImagesValid && intervalValid
+
+  // KartaView validation
+  const kvRadiusNum = toNum(kvRadius)
+  const kvMaxImagesNum = toNum(kvMaxImages)
+  const kvRadiusValid = inRange(kvRadiusNum, 1, 5000)
+  const kvMaxImagesValid = kvMaxImagesNum !== null && kvMaxImagesNum >= 0
+  const kartaviewCaptureValid = kvRadiusValid && kvMaxImagesValid && intervalValid
+
+  const captureSettingsValid =
+    provider === 'google'
+      ? googleCaptureValid
+      : provider === 'mapillary'
+      ? mapillaryCaptureValid
+      : kartaviewCaptureValid
 
   const coordsReady = Boolean(startPoint && endPoint)
 
@@ -214,9 +324,17 @@ export default function CollectorPage() {
     targetPath && datasetPath && normalizePath(targetPath) === normalizePath(datasetPath),
   )
 
+  const providerKeyPresent =
+    provider === 'google'
+      ? providersStatus.google
+      : provider === 'mapillary'
+      ? providersStatus.mapillary
+      : providersStatus.kartaview
+  const providerReady = providerMeta.keyRequired ? providerKeyPresent : true
+
   const canStart =
     Boolean(targetPath) &&
-    apiKeyPresent &&
+    providerReady &&
     coordsReady &&
     captureSettingsValid &&
     !collectorRunning
@@ -248,14 +366,25 @@ export default function CollectorPage() {
   }, [targetPath])
 
   useEffect(() => {
-    setApiKeyStatusLoading(true)
-    void api.getCollectorApiKeyStatus()
-      .then((s) => setApiKeyPresent(Boolean(s.present)))
+    setProvidersStatusLoading(true)
+    void api
+      .getCollectorProvidersStatus()
+      .then((s) => setProvidersStatus(s))
       .catch((e: unknown) => {
-        addToast((e as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to read collector API key status.', 'error')
+        addToast(
+          (e as { friendlyMessage?: string })?.friendlyMessage ??
+            'Failed to read collector provider status.',
+          'error',
+        )
       })
-      .finally(() => setApiKeyStatusLoading(false))
+      .finally(() => setProvidersStatusLoading(false))
   }, [addToast])
+
+  // Reset the input whenever the active provider changes so the user
+  // doesn't accidentally paste a Google key while editing the Mapillary one.
+  useEffect(() => {
+    setApiKeyInput('')
+  }, [provider])
 
   useEffect(() => {
     if (!jobId || jobDone) return
@@ -439,13 +568,55 @@ export default function CollectorPage() {
     }
   }
 
+  const buildProviderTestPayload = (lat: number, lon: number, pitch: number, fov: number, heading: number) => {
+    const base = {
+      provider,
+      lat,
+      lon,
+      image_width: imageWidthNum ?? DEFAULT_IMAGE_WIDTH,
+      image_height: imageHeightNum ?? DEFAULT_IMAGE_HEIGHT,
+      scale: imageScaleValue,
+      pitch_min: pitch,
+      pitch_max: pitch,
+      fov_min: fov,
+      fov_max: fov,
+      heading_min: heading,
+      heading_max: heading,
+    }
+    if (provider === 'mapillary') {
+      return {
+        ...base,
+        mapillary: {
+          radius: mlyRadiusNum ?? 10,
+          resolution: mlyResolution,
+          is_pano: mlyPano === 'any' ? null : mlyPano === 'pano',
+          start_captured_at: mlyStartDate.trim() || null,
+          end_captured_at: mlyEndDate.trim() || null,
+          max_images: mlyMaxImagesNum ?? 0,
+        },
+      }
+    }
+    if (provider === 'kartaview') {
+      return {
+        ...base,
+        kartaview: {
+          radius: kvRadiusNum ?? 25,
+          resolution: kvResolution,
+          date: kvDate.trim() || null,
+          max_images: kvMaxImagesNum ?? 0,
+        },
+      }
+    }
+    return base
+  }
+
   const testSingleImage = async () => {
-    if (!apiKeyPresent) {
-      addToast('Set GOOGLE_MAPS_API_KEY first.', 'warning')
+    if (providerMeta.keyRequired && !providerKeyPresent) {
+      addToast(`Save your ${providerMeta.keyLabel} first.`, 'warning')
       return
     }
     if (!captureSettingsValid) {
-      addToast('Fix invalid capture/image settings before testing.', 'warning')
+      addToast('Fix invalid capture settings before testing.', 'warning')
       return
     }
     if (!coordsReady || !startPoint || !endPoint) {
@@ -465,7 +636,9 @@ export default function CollectorPage() {
       const [startLatNum, startLonNum] = startPoint
       const [endLatNum, endLonNum] = endPoint
 
-      const requests = Array.from({ length: TEST_PREVIEW_COUNT }, async (_unused, index) => {
+      const previewCount = provider === 'google' ? TEST_PREVIEW_COUNT : 3
+
+      const requests = Array.from({ length: previewCount }, async (_unused, index) => {
         const t = Math.random()
         const lat = startLatNum + (endLatNum - startLatNum) * t
         const lon = startLonNum + (endLonNum - startLonNum) * t
@@ -473,19 +646,9 @@ export default function CollectorPage() {
         const fov = randomIntBetween(fovMinNum ?? DEFAULT_FOV, fovMaxNum ?? DEFAULT_FOV)
         const heading = randomIntBetween(headingMinNum ?? DEFAULT_HEADING, headingMaxNum ?? DEFAULT_HEADING)
 
-        const blob = await api.testCollectorShot({
-          lat,
-          lon,
-          pitch_min: pitch,
-          pitch_max: pitch,
-          fov_min: fov,
-          fov_max: fov,
-          heading_min: heading,
-          heading_max: heading,
-          image_width: imageWidthNum ?? DEFAULT_IMAGE_WIDTH,
-          image_height: imageHeightNum ?? DEFAULT_IMAGE_HEIGHT,
-          scale: imageScaleValue,
-        })
+        const blob = await api.testCollectorShot(
+          buildProviderTestPayload(lat, lon, pitch, fov, heading),
+        )
 
         return {
           id: `${Date.now()}-${index}-${Math.random().toString(36).slice(2, 8)}`,
@@ -495,6 +658,7 @@ export default function CollectorPage() {
           pitch,
           fov,
           heading,
+          provider,
         } as TestPreviewImage
       })
 
@@ -688,6 +852,163 @@ export default function CollectorPage() {
     }
   }
 
+  const saveCurrentApiKey = async () => {
+    const trimmed = apiKeyInput.trim()
+    if (!trimmed && providerMeta.keyRequired) {
+      addToast(`Paste a ${providerMeta.keyLabel} first.`, 'warning')
+      return
+    }
+    try {
+      setSavingApiKey(true)
+      const res = await api.setCollectorApiKey(trimmed, provider)
+      if (!res.success) {
+        addToast(res.message || 'Failed to save API key.', 'error')
+        return
+      }
+      setProvidersStatus((prev) => ({ ...prev, [provider]: Boolean(trimmed) }))
+      setApiKeyInput('')
+      addToast(
+        trimmed
+          ? `${providerMeta.short} API key saved.`
+          : `${providerMeta.short} API key cleared.`,
+        'success',
+        2000,
+      )
+    } catch (e: unknown) {
+      addToast((e as { friendlyMessage?: string })?.friendlyMessage ?? String(e), 'error')
+    } finally {
+      setSavingApiKey(false)
+    }
+  }
+
+  const startCollection = async () => {
+    if (!targetPath) {
+      addToast('Select a dataset target path first.', 'warning')
+      return
+    }
+    if (providerMeta.keyRequired && !providerKeyPresent) {
+      addToast(`Save your ${providerMeta.keyLabel} first.`, 'warning')
+      return
+    }
+    if (!captureSettingsValid) {
+      addToast('Fix invalid capture/image settings before starting.', 'warning')
+      return
+    }
+
+    const common = {
+      provider,
+      dataset_path: targetPath,
+      start_lat: toNum(startLat)!,
+      start_lon: toNum(startLon)!,
+      end_lat: toNum(endLat)!,
+      end_lon: toNum(endLon)!,
+      interval: intervalNum ?? 10,
+    }
+
+    const payload =
+      provider === 'google'
+        ? {
+            ...common,
+            pitch_min: toNum(pitchMin) ?? DEFAULT_PITCH,
+            pitch_max: toNum(pitchMax) ?? DEFAULT_PITCH,
+            fov_min: toNum(fovMin) ?? DEFAULT_FOV,
+            fov_max: toNum(fovMax) ?? DEFAULT_FOV,
+            heading_min: toNum(headingMin) ?? DEFAULT_HEADING,
+            heading_max: toNum(headingMax) ?? DEFAULT_HEADING,
+            image_width: imageWidthNum ?? DEFAULT_IMAGE_WIDTH,
+            image_height: imageHeightNum ?? DEFAULT_IMAGE_HEIGHT,
+            scale: imageScaleValue,
+          }
+        : provider === 'mapillary'
+        ? {
+            ...common,
+            mapillary: {
+              radius: mlyRadiusNum ?? 10,
+              resolution: mlyResolution,
+              is_pano: mlyPano === 'any' ? null : mlyPano === 'pano',
+              start_captured_at: mlyStartDate.trim() || null,
+              end_captured_at: mlyEndDate.trim() || null,
+              max_images: mlyMaxImagesNum ?? 0,
+            },
+          }
+        : {
+            ...common,
+            kartaview: {
+              radius: kvRadiusNum ?? 25,
+              resolution: kvResolution,
+              date: kvDate.trim() || null,
+              max_images: kvMaxImagesNum ?? 0,
+            },
+          }
+
+    try {
+      doneNotifiedRef.current = false
+      setShowRefresh(false)
+      setJobDone(false)
+      setJobError(null)
+      setJobStopped(false)
+      setJobProgress(0)
+      setJobMessage('Queued…')
+      setJobImagesAdded(0)
+      setCollectedRelPaths([])
+      setStoppingCollector(false)
+      const r = await api.startCollectorJob(payload)
+      setJobId(r.job_id)
+      addToast(`${providerMeta.short} collector job started.`, 'success', 1800)
+    } catch (e: unknown) {
+      addToast((e as { friendlyMessage?: string })?.friendlyMessage ?? String(e), 'error')
+    }
+  }
+
+  // -------------------------------------------------------------- UI helpers
+
+  const ProviderTab = ({ p }: { p: ProviderMeta }) => {
+    const active = p.id === provider
+    const configured =
+      p.id === 'google'
+        ? providersStatus.google
+        : p.id === 'mapillary'
+        ? providersStatus.mapillary
+        : providersStatus.kartaview
+    const dotColor = configured
+      ? 'bg-green-400'
+      : p.keyRequired
+      ? 'bg-amber-400'
+      : 'bg-gray-400'
+    const dotRing = configured
+      ? 'ring-green-400/40'
+      : p.keyRequired
+      ? 'ring-amber-400/40'
+      : 'ring-gray-400/40'
+    const statusLabel = configured
+      ? 'configured'
+      : p.keyRequired
+      ? 'key needed'
+      : 'public access'
+    return (
+      <button
+        type="button"
+        onClick={() => setProvider(p.id)}
+        disabled={collectorRunning}
+        className={`relative flex-1 px-3 py-2 text-xs font-medium rounded-md transition-colors border ${
+          active
+            ? 'bg-blue-600/80 border-blue-400 text-white shadow-sm'
+            : 'bg-gray-800/40 border-gray-700 text-gray-300 hover:bg-gray-700/60 hover:text-white'
+        } ${collectorRunning ? 'opacity-60 cursor-not-allowed' : ''}`}
+        title={`${p.label} — ${statusLabel}. ${p.blurb}`}
+        aria-label={`${p.label}, ${statusLabel}`}
+      >
+        <span className="inline-flex items-center gap-1.5">
+          <span
+            className={`h-2 w-2 rounded-full ring-2 ${dotColor} ${dotRing}`}
+            aria-hidden="true"
+          />
+          <span>{p.label}</span>
+        </span>
+      </button>
+    )
+  }
+
   return (
     <div className="h-full overflow-y-auto bg-gray-900 text-gray-200">
       <div className="max-w-6xl mx-auto px-4 py-6 space-y-4">
@@ -704,7 +1025,8 @@ export default function CollectorPage() {
           <h1 className="text-2xl font-bold text-gray-50">Street-view collector</h1>
           <div className="flex items-start gap-4 mt-1.5">
             <p className="flex-1 text-sm text-gray-400 leading-relaxed">
-              Capture Street View images on your route and enrich you dataset by saving them directly to your data root.
+              Capture street-level imagery on your route and enrich your dataset. Choose between
+              Google Street View, Mapillary, and KartaView — the workflow adapts to the selected source.
             </p>
             <button
               type="button"
@@ -718,54 +1040,14 @@ export default function CollectorPage() {
           </div>
         </div>
 
-        {apiKeyStatusLoading ? (
+        {providersStatusLoading ? (
           <div className="rounded-lg border border-gray-700 bg-gray-800/60 p-5 space-y-2 text-sm">
             <h2 className="font-semibold text-gray-200">Checking collector setup</h2>
-            <p className="text-gray-400">Verifying whether GOOGLE_MAPS_API_KEY is already configured.</p>
-          </div>
-        ) : !apiKeyPresent ? (
-          <div className="rounded-lg border border-yellow-700/60 bg-yellow-900/20 p-5 space-y-4 text-sm max-w-2xl">
-            <h2 className="font-semibold text-yellow-200">Google Maps API key required</h2>
-            <p className="text-yellow-100/80 leading-relaxed">
-              Collector follows the desktop flow: if no API key is configured, setup is shown first. After saving
-              the key, the main collector window is unlocked.
-            </p>
-            <div className="flex flex-wrap items-center gap-3">
-              <input
-                type="password"
-                className="input flex-1 min-w-[260px] font-mono text-xs"
-                value={apiKeyInput}
-                onChange={(e) => setApiKeyInput(e.target.value)}
-                placeholder="AIza..."
-              />
-              <button
-                type="button"
-                className="btn-primary"
-                disabled={savingApiKey || !apiKeyInput.trim()}
-                onClick={async () => {
-                  try {
-                    setSavingApiKey(true)
-                    const res = await api.setCollectorApiKey(apiKeyInput.trim())
-                    if (!res.success) {
-                      addToast(res.message || 'Failed to save API key.', 'error')
-                    } else {
-                      setApiKeyPresent(true)
-                      setApiKeyInput('')
-                      addToast('Collector API key saved. Collector is ready.', 'success', 2200)
-                    }
-                  } catch (e: unknown) {
-                    addToast((e as { friendlyMessage?: string })?.friendlyMessage ?? String(e), 'error')
-                  } finally {
-                    setSavingApiKey(false)
-                  }
-                }}
-              >
-                {savingApiKey ? 'Saving…' : 'Save key'}
-              </button>
-            </div>
+            <p className="text-gray-400">Verifying API credentials for each supported provider.</p>
           </div>
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-stretch">
+            {/* ───── Collector setup ──────────────────────────────── */}
             <div className="rounded-lg border border-gray-700 bg-gray-800/60 p-4 space-y-3 text-sm h-full min-h-[320px]">
               <div className="flex items-center justify-between gap-3">
                 <h2 className="font-semibold text-gray-200">Collector setup</h2>
@@ -773,20 +1055,61 @@ export default function CollectorPage() {
                   type="button"
                   className="btn-ghost h-7 w-7 rounded-full border border-gray-600 text-xs text-gray-300"
                   onClick={() => setShowApiKeyHelpModal(true)}
-                  title="How to get API key"
+                  title={`How to get a ${providerMeta.short} key`}
                   aria-label="Show API key help"
                 >
                   i
                 </button>
               </div>
-              <p className="text-gray-400">Configure API access and dataset target before running collection.</p>
+              <p className="text-gray-400">
+                Pick an image source, configure its credentials, and choose a dataset target.
+              </p>
 
+              {/* Provider selector */}
+              <div className="rounded-md border border-gray-700 bg-gray-900/50 p-3 space-y-2">
+                <p className="text-xs text-gray-300 font-semibold">Image source</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {PROVIDERS.map((p) => (
+                    <ProviderTab key={p.id} p={p} />
+                  ))}
+                </div>
+                <p className="text-[11px] text-gray-400 leading-relaxed">{providerMeta.blurb}</p>
+              </div>
+
+              {/* API key panel (per provider) */}
               <div className="rounded-md border border-gray-700 bg-gray-900/50 p-3 space-y-2.5">
-                <p className="text-xs text-gray-300 font-semibold">
-                  API key settings ({apiKeyPresent ? 'configured' : 'missing'})
-                </p>
+                <div className="flex items-center justify-between gap-2">
+                  <p className="text-xs text-gray-300 font-semibold">
+                    {providerMeta.keyLabel}{' '}
+                    <span
+                      className={`ml-1 inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] ${
+                        providerKeyPresent
+                          ? 'bg-green-500/20 text-green-300 border border-green-600/50'
+                          : providerMeta.keyRequired
+                          ? 'bg-amber-500/20 text-amber-300 border border-amber-600/50'
+                          : 'bg-gray-500/20 text-gray-300 border border-gray-600/60'
+                      }`}
+                    >
+                      {providerKeyPresent
+                        ? 'configured'
+                        : providerMeta.keyRequired
+                        ? 'missing'
+                        : 'optional'}
+                    </span>
+                  </p>
+                  <a
+                    href={providerMeta.keyDocsUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="text-[11px] text-blue-400 hover:text-blue-300 underline"
+                  >
+                    Get a key ↗
+                  </a>
+                </div>
                 <p className="text-xs text-gray-400">
-                  Used for Google Street View requests. Change only if you need a different project key.
+                  {providerMeta.keyRequired
+                    ? 'Required to contact the provider. Change only if you need a different project key.'
+                    : 'Optional – required for authenticated endpoints only. Leave blank for public access.'}
                 </p>
                 <div className="flex flex-wrap items-center gap-2">
                   <input
@@ -794,34 +1117,25 @@ export default function CollectorPage() {
                     className="input flex-1 min-w-[230px] font-mono text-xs"
                     value={apiKeyInput}
                     onChange={(e) => setApiKeyInput(e.target.value)}
-                    placeholder="Paste API key"
+                    placeholder={providerMeta.keyPlaceholder}
                   />
                   <button
                     type="button"
                     className="btn-primary"
-                    disabled={savingApiKey || !apiKeyInput.trim()}
-                    onClick={async () => {
-                      try {
-                        setSavingApiKey(true)
-                        const res = await api.setCollectorApiKey(apiKeyInput.trim())
-                        if (!res.success) {
-                          addToast(res.message || 'Failed to save API key.', 'error')
-                        } else {
-                          setApiKeyInput('')
-                          addToast('Collector API key updated.', 'success', 1800)
-                        }
-                      } catch (e: unknown) {
-                        addToast((e as { friendlyMessage?: string })?.friendlyMessage ?? String(e), 'error')
-                      } finally {
-                        setSavingApiKey(false)
-                      }
-                    }}
+                    disabled={savingApiKey || (providerMeta.keyRequired && !apiKeyInput.trim())}
+                    onClick={() => void saveCurrentApiKey()}
                   >
-                    {savingApiKey ? 'Saving…' : 'Save key'}
+                    {savingApiKey ? 'Saving…' : apiKeyInput.trim() ? 'Save key' : 'Clear key'}
                   </button>
                 </div>
+                {providerMeta.keyRequired && !providerKeyPresent && (
+                  <p className="text-[11px] text-amber-300">
+                    {providerMeta.short} requests will be rejected until a key is saved.
+                  </p>
+                )}
               </div>
 
+              {/* Dataset target */}
               <div className="rounded-md border border-gray-700 bg-gray-900/50 p-3 space-y-2.5">
                 <p className="text-xs text-gray-300 font-semibold">Dataset target settings</p>
                 <p className="text-gray-400 text-xs">Choose where new collected images will be written.</p>
@@ -872,86 +1186,261 @@ export default function CollectorPage() {
               </div>
             </div>
 
+            {/* ───── Capture settings (adapts per provider) ───────── */}
             <div className="rounded-lg border border-gray-700 bg-gray-800/60 p-4 space-y-3 text-sm h-full min-h-[320px]">
-              <h2 className="font-semibold text-gray-200">Capture settings</h2>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1">
-                  <p className="text-xs font-semibold text-gray-200">Interval (meters)</p>
-                  <p className="text-[11px] text-gray-400">Distance between sampling points. Applied as both lower and upper bound (fixed value).</p>
-                  <input className="input" type="number" value={interval} onChange={(e) => setIntervalM(e.target.value)} placeholder="e.g. 10" />
-                </div>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-semibold text-gray-200">Capture settings</h2>
+                <span className="rounded border border-gray-600 bg-gray-900/60 px-2 py-0.5 text-[11px] text-gray-300">
+                  {providerMeta.short}
+                </span>
+              </div>
 
-                <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1">
-                  <p className="text-xs font-semibold text-gray-200">Pitch range (degrees)</p>
-                  <p className="text-[11px] text-gray-400">Camera up/down angle. Allowed bounds: -90 to 90.</p>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input className={rangeClass(pitchMinValid)} type="number" value={pitchMin} onChange={(e) => setPitchMin(e.target.value)} placeholder="Lower bound" />
-                    <input className={rangeClass(pitchMaxValid)} type="number" value={pitchMax} onChange={(e) => setPitchMax(e.target.value)} placeholder="Upper bound" />
+              {/* Shared: Interval */}
+              <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1">
+                <p className="text-xs font-semibold text-gray-200">Sampling interval (meters)</p>
+                <p className="text-[11px] text-gray-400">
+                  Distance between consecutive sampling points along the route.
+                </p>
+                <input
+                  className={rangeClass(intervalValid)}
+                  type="number"
+                  min={1}
+                  value={interval}
+                  onChange={(e) => setIntervalM(e.target.value)}
+                  placeholder="e.g. 10"
+                />
+              </div>
+
+              {provider === 'google' && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1">
+                    <p className="text-xs font-semibold text-gray-200">Pitch range (degrees)</p>
+                    <p className="text-[11px] text-gray-400">Camera up/down angle. Bounds: -90 to 90.</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input className={rangeClass(pitchMinValid)} type="number" value={pitchMin} onChange={(e) => setPitchMin(e.target.value)} placeholder="Lower" />
+                      <input className={rangeClass(pitchMaxValid)} type="number" value={pitchMax} onChange={(e) => setPitchMax(e.target.value)} placeholder="Upper" />
+                    </div>
+                  </div>
+
+                  <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1">
+                    <p className="text-xs font-semibold text-gray-200">FOV range (degrees)</p>
+                    <p className="text-[11px] text-gray-400">Field of view bounds: 10 to 120.</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input className={rangeClass(fovMinValid)} type="number" value={fovMin} onChange={(e) => setFovMin(e.target.value)} placeholder="Lower" />
+                      <input className={rangeClass(fovMaxValid)} type="number" value={fovMax} onChange={(e) => setFovMax(e.target.value)} placeholder="Upper" />
+                    </div>
+                  </div>
+
+                  <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1">
+                    <p className="text-xs font-semibold text-gray-200">Heading range (degrees)</p>
+                    <p className="text-[11px] text-gray-400">Direction bounds: 0 to 360.</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input className={rangeClass(headingMinValid)} type="number" value={headingMin} onChange={(e) => setHeadingMin(e.target.value)} placeholder="Lower" />
+                      <input className={rangeClass(headingMaxValid)} type="number" value={headingMax} onChange={(e) => setHeadingMax(e.target.value)} placeholder="Upper" />
+                    </div>
+                  </div>
+
+                  <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1">
+                    <p className="text-xs font-semibold text-gray-200">Image size and scale</p>
+                    <p className="text-[11px] text-gray-400">Max 640 x 640. Scale 2 doubles the effective output.</p>
+                    <div className="grid grid-cols-3 gap-2">
+                      <input
+                        className={rangeClass(imageWidthValid)}
+                        type="number"
+                        min={1}
+                        max={640}
+                        step={1}
+                        value={imageWidth}
+                        onChange={(e) => setImageWidth(e.target.value)}
+                        placeholder="Width"
+                      />
+                      <input
+                        className={rangeClass(imageHeightValid)}
+                        type="number"
+                        min={1}
+                        max={640}
+                        step={1}
+                        value={imageHeight}
+                        onChange={(e) => setImageHeight(e.target.value)}
+                        placeholder="Height"
+                      />
+                      <select
+                        className={rangeClass(imageScaleValid)}
+                        value={imageScale}
+                        onChange={(e) => setImageScale(e.target.value as '1' | '2')}
+                      >
+                        <option value="1">Scale 1</option>
+                        <option value="2">Scale 2</option>
+                      </select>
+                    </div>
                   </div>
                 </div>
+              )}
 
-                <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1">
-                  <p className="text-xs font-semibold text-gray-200">FOV range (degrees)</p>
-                  <p className="text-[11px] text-gray-400">Field of view bounds: 10 to 120 (lower is zoomed in, higher is wider).</p>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input className={rangeClass(fovMinValid)} type="number" value={fovMin} onChange={(e) => setFovMin(e.target.value)} placeholder="Lower bound" />
-                    <input className={rangeClass(fovMaxValid)} type="number" value={fovMax} onChange={(e) => setFovMax(e.target.value)} placeholder="Upper bound" />
-                  </div>
-                </div>
-
-                <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1">
-                  <p className="text-xs font-semibold text-gray-200">Heading range (degrees)</p>
-                  <p className="text-[11px] text-gray-400">Direction bounds: 0 to 360. 0/360 north, 90 east, 180 south, 270 west.</p>
-                  <div className="grid grid-cols-2 gap-2">
-                    <input className={rangeClass(headingMinValid)} type="number" value={headingMin} onChange={(e) => setHeadingMin(e.target.value)} placeholder="Lower bound" />
-                    <input className={rangeClass(headingMaxValid)} type="number" value={headingMax} onChange={(e) => setHeadingMax(e.target.value)} placeholder="Upper bound" />
-                  </div>
-                </div>
-
-                <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1 md:col-span-2">
-                  <p className="text-xs font-semibold text-gray-200">Image size and scale</p>
-                  <p className="text-[11px] text-gray-400">Max accepted size is 640 x 640. Use scale 2 for higher effective output.</p>
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+              {provider === 'mapillary' && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1">
+                    <p className="text-xs font-semibold text-gray-200">Search radius (meters)</p>
+                    <p className="text-[11px] text-gray-400">
+                      Max accepted by Mapillary is 25. Larger values are clamped server-side.
+                    </p>
                     <input
-                      className={rangeClass(imageWidthValid)}
+                      className={rangeClass(mlyRadiusValid)}
                       type="number"
                       min={1}
-                      max={640}
+                      max={25}
                       step={1}
-                      value={imageWidth}
-                      onChange={(e) => setImageWidth(e.target.value)}
-                      placeholder="Width"
+                      value={mlyRadius}
+                      onChange={(e) => setMlyRadius(e.target.value)}
+                      placeholder="e.g. 10"
                     />
-                    <input
-                      className={rangeClass(imageHeightValid)}
-                      type="number"
-                      min={1}
-                      max={640}
-                      step={1}
-                      value={imageHeight}
-                      onChange={(e) => setImageHeight(e.target.value)}
-                      placeholder="Height"
-                    />
+                  </div>
+
+                  <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1">
+                    <p className="text-xs font-semibold text-gray-200">Thumbnail resolution</p>
+                    <p className="text-[11px] text-gray-400">
+                      Larger thumbnails consume more quota and take longer to download.
+                    </p>
                     <select
-                      className={rangeClass(imageScaleValid)}
-                      value={imageScale}
-                      onChange={(e) => setImageScale(e.target.value as '1' | '2')}
+                      className="input"
+                      value={mlyResolution}
+                      onChange={(e) => setMlyResolution(e.target.value as MapillaryResolution)}
                     >
-                      <option value="1">Scale 1</option>
-                      <option value="2">Scale 2</option>
+                      <option value="256">256 px</option>
+                      <option value="1024">1024 px</option>
+                      <option value="2048">2048 px</option>
+                      <option value="original">Original</option>
                     </select>
                   </div>
+
+                  <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1">
+                    <p className="text-xs font-semibold text-gray-200">Panorama filter</p>
+                    <p className="text-[11px] text-gray-400">Restrict to panoramic or flat imagery.</p>
+                    <select
+                      className="input"
+                      value={mlyPano}
+                      onChange={(e) => setMlyPano(e.target.value as PanoFilter)}
+                    >
+                      <option value="any">Any (panoramas + flat)</option>
+                      <option value="flat">Flat only</option>
+                      <option value="pano">Panoramic only</option>
+                    </select>
+                  </div>
+
+                  <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1">
+                    <p className="text-xs font-semibold text-gray-200">Max images (0 = unlimited)</p>
+                    <p className="text-[11px] text-gray-400">Stop after this many collected images.</p>
+                    <input
+                      className={rangeClass(mlyMaxImagesValid)}
+                      type="number"
+                      min={0}
+                      step={1}
+                      value={mlyMaxImages}
+                      onChange={(e) => setMlyMaxImages(e.target.value)}
+                      placeholder="e.g. 50"
+                    />
+                  </div>
+
+                  <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1 md:col-span-2">
+                    <p className="text-xs font-semibold text-gray-200">Capture date range (optional)</p>
+                    <p className="text-[11px] text-gray-400">
+                      ISO-8601 timestamps, e.g. 2022-08-16T16:42:46Z. Leave blank to accept any date.
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <input
+                        className="input font-mono text-xs"
+                        type="text"
+                        value={mlyStartDate}
+                        onChange={(e) => setMlyStartDate(e.target.value)}
+                        placeholder="Start (start_captured_at)"
+                      />
+                      <input
+                        className="input font-mono text-xs"
+                        type="text"
+                        value={mlyEndDate}
+                        onChange={(e) => setMlyEndDate(e.target.value)}
+                        placeholder="End (end_captured_at)"
+                      />
+                    </div>
+                  </div>
                 </div>
-              </div>
-              <p className="text-xs text-gray-500">
+              )}
+
+              {provider === 'kartaview' && (
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                  <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1">
+                    <p className="text-xs font-semibold text-gray-200">Search radius (meters)</p>
+                    <p className="text-[11px] text-gray-400">
+                      How far from each sampled point to look for KartaView imagery.
+                    </p>
+                    <input
+                      className={rangeClass(kvRadiusValid)}
+                      type="number"
+                      min={1}
+                      max={5000}
+                      step={1}
+                      value={kvRadius}
+                      onChange={(e) => setKvRadius(e.target.value)}
+                      placeholder="e.g. 25"
+                    />
+                  </div>
+
+                  <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1">
+                    <p className="text-xs font-semibold text-gray-200">Image size</p>
+                    <p className="text-[11px] text-gray-400">
+                      KartaView serves multiple thumbnail sizes – pick the one you want to keep.
+                    </p>
+                    <select
+                      className="input"
+                      value={kvResolution}
+                      onChange={(e) => setKvResolution(e.target.value as KartaViewResolution)}
+                    >
+                      <option value="thumbnail">Thumbnail</option>
+                      <option value="large">Large</option>
+                      <option value="original">Original</option>
+                    </select>
+                  </div>
+
+                  <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1">
+                    <p className="text-xs font-semibold text-gray-200">Max images (0 = unlimited)</p>
+                    <p className="text-[11px] text-gray-400">Stop after this many collected images.</p>
+                    <input
+                      className={rangeClass(kvMaxImagesValid)}
+                      type="number"
+                      min={0}
+                      step={1}
+                      value={kvMaxImages}
+                      onChange={(e) => setKvMaxImages(e.target.value)}
+                      placeholder="e.g. 50"
+                    />
+                  </div>
+
+                  <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-1">
+                    <p className="text-xs font-semibold text-gray-200">Date filter (optional)</p>
+                    <p className="text-[11px] text-gray-400">
+                      Restrict to photos taken on/after this date (YYYY-MM-DD).
+                    </p>
+                    <input
+                      className="input font-mono text-xs"
+                      type="text"
+                      value={kvDate}
+                      onChange={(e) => setKvDate(e.target.value)}
+                      placeholder="YYYY-MM-DD"
+                    />
+                  </div>
+                </div>
+              )}
+
+              <p className="text-[11px] text-gray-500">
                 Inputs in range are highlighted blue; out-of-range values are highlighted red.
               </p>
             </div>
 
+            {/* ───── Route (shared) ───────────────────────────────── */}
             <div className="rounded-lg border border-gray-700 bg-gray-800/60 p-4 space-y-3 text-sm xl:col-span-2 min-h-[620px]">
               <h2 className="font-semibold text-gray-200">Route</h2>
               <p className="text-xs text-gray-400">
-                Country, city, and street inputs focus the map in real time.
+                Country, city, and street inputs focus the map in real time. Works for every provider.
               </p>
 
               <div className="grid grid-cols-1 xl:grid-cols-[0.95fr_1.25fr] gap-4 items-stretch">
@@ -1058,7 +1547,6 @@ export default function CollectorPage() {
                       </div>
                     </div>
                   </div>
-
                 </div>
 
                 <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-2 min-h-[500px] flex flex-col">
@@ -1116,16 +1604,24 @@ export default function CollectorPage() {
               </div>
             </div>
 
+            {/* ───── Test + Run (shared) ──────────────────────────── */}
             <div className="rounded-lg border border-gray-700 bg-gray-800/60 p-4 space-y-4 text-sm xl:col-span-2">
-              <h2 className="font-semibold text-gray-200">Test and Run Collector</h2>
+              <h2 className="font-semibold text-gray-200">Test and run collector</h2>
 
               <div className="rounded border border-gray-700 bg-gray-900/40 p-2.5 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <p className="text-xs font-semibold text-gray-200">Test preview</p>
+                  <p className="text-xs font-semibold text-gray-200">
+                    Test preview ({providerMeta.short})
+                  </p>
                   <button
                     type="button"
                     className="btn-secondary text-xs"
-                    disabled={testingShot || !apiKeyPresent || !captureSettingsValid || !coordsReady}
+                    disabled={
+                      testingShot ||
+                      (providerMeta.keyRequired && !providerKeyPresent) ||
+                      !captureSettingsValid ||
+                      !coordsReady
+                    }
                     onClick={() => {
                       void testSingleImage()
                     }}
@@ -1134,7 +1630,9 @@ export default function CollectorPage() {
                   </button>
                 </div>
                 <p className="text-[11px] text-gray-400">
-                  Sends random test requests between start/end points using random values from your configured ranges.
+                  {provider === 'google'
+                    ? 'Sends random test requests between start/end points using random values from your configured ranges.'
+                    : 'Samples random points between start/end and downloads the first nearby image found at each one.'}
                 </p>
                 {testPreviewImages.length > 0 ? (
                   <div className="space-y-2">
@@ -1149,15 +1647,17 @@ export default function CollectorPage() {
                               setActiveTestPreviewIndex(index)
                               setShowTestPreviewModal(true)
                             }}
-                            title={`Lat ${item.lat.toFixed(5)}, Lon ${item.lon.toFixed(5)} | pitch ${item.pitch}, fov ${item.fov}, heading ${item.heading}`}
+                            title={`Lat ${item.lat.toFixed(5)}, Lon ${item.lon.toFixed(5)}`}
                           >
                             <img
                               src={item.url}
-                              alt={`Street View test preview ${index + 1}`}
+                              alt={`${item.provider} test preview ${index + 1}`}
                               className="h-44 w-56 object-cover rounded"
                             />
                             <p className="mt-1 text-[10px] text-gray-400">
-                              #{index + 1} p:{item.pitch} f:{item.fov} h:{item.heading}
+                              #{index + 1} · {item.provider}
+                              {item.provider === 'google' &&
+                                ` · p:${item.pitch} f:${item.fov} h:${item.heading}`}
                             </p>
                           </button>
                         ))}
@@ -1174,58 +1674,13 @@ export default function CollectorPage() {
                   type="button"
                   className="btn-primary w-full"
                   disabled={!canStart}
-                  onClick={async () => {
-                    if (!targetPath) {
-                      addToast('Select a dataset target path first.', 'warning')
-                      return
-                    }
-                    if (!apiKeyPresent) {
-                      addToast('Set GOOGLE_MAPS_API_KEY first.', 'warning')
-                      return
-                    }
-                    if (!captureSettingsValid) {
-                      addToast('Fix invalid capture/image settings before starting.', 'warning')
-                      return
-                    }
-
-                    const payload = {
-                      dataset_path: targetPath,
-                      start_lat: toNum(startLat)!,
-                      start_lon: toNum(startLon)!,
-                      end_lat: toNum(endLat)!,
-                      end_lon: toNum(endLon)!,
-                      interval: toNum(interval) ?? 10,
-                      pitch_min: toNum(pitchMin) ?? DEFAULT_PITCH,
-                      pitch_max: toNum(pitchMax) ?? DEFAULT_PITCH,
-                      fov_min: toNum(fovMin) ?? DEFAULT_FOV,
-                      fov_max: toNum(fovMax) ?? DEFAULT_FOV,
-                      heading_min: toNum(headingMin) ?? DEFAULT_HEADING,
-                      heading_max: toNum(headingMax) ?? DEFAULT_HEADING,
-                      image_width: imageWidthNum ?? DEFAULT_IMAGE_WIDTH,
-                      image_height: imageHeightNum ?? DEFAULT_IMAGE_HEIGHT,
-                      scale: imageScaleValue,
-                    }
-
-                    try {
-                      doneNotifiedRef.current = false
-                      setShowRefresh(false)
-                      setJobDone(false)
-                      setJobError(null)
-                      setJobStopped(false)
-                      setJobProgress(0)
-                      setJobMessage('Queued…')
-                      setJobImagesAdded(0)
-                      setCollectedRelPaths([])
-                      setStoppingCollector(false)
-                      const r = await api.startCollectorJob(payload)
-                      setJobId(r.job_id)
-                      addToast('Collector job started.', 'success', 1800)
-                    } catch (e: unknown) {
-                      addToast((e as { friendlyMessage?: string })?.friendlyMessage ?? String(e), 'error')
-                    }
+                  onClick={() => {
+                    void startCollection()
                   }}
                 >
-                  {collectorRunning ? 'Collector running…' : 'Start collection'}
+                  {collectorRunning
+                    ? 'Collector running…'
+                    : `Start ${providerMeta.short} collection`}
                 </button>
 
                 <button
@@ -1320,7 +1775,7 @@ export default function CollectorPage() {
 
             {showTestPreviewModal && activeTestPreviewImage && (
               <ModalShell
-                title="Test preview image"
+                title={`${getProviderMeta(activeTestPreviewImage.provider).short} test preview image`}
                 onClose={() => setShowTestPreviewModal(false)}
                 widthClass="max-w-6xl"
               >
@@ -1330,13 +1785,15 @@ export default function CollectorPage() {
                       {activeTestPreviewIndex + 1} / {testPreviewImages.length}
                     </span>
                     <span className="font-mono">
-                      {activeTestPreviewImage.lat.toFixed(5)}, {activeTestPreviewImage.lon.toFixed(5)} | p:{activeTestPreviewImage.pitch} f:{activeTestPreviewImage.fov} h:{activeTestPreviewImage.heading}
+                      {activeTestPreviewImage.lat.toFixed(5)}, {activeTestPreviewImage.lon.toFixed(5)}
+                      {activeTestPreviewImage.provider === 'google' &&
+                        ` | p:${activeTestPreviewImage.pitch} f:${activeTestPreviewImage.fov} h:${activeTestPreviewImage.heading}`}
                     </span>
                   </div>
                   <div className="rounded border border-gray-700 bg-gray-950/60 p-2">
                     <img
                       src={activeTestPreviewImage.url}
-                      alt="Full Street View test preview"
+                      alt="Full test preview"
                       className="w-full max-h-[78vh] object-contain rounded"
                     />
                   </div>
@@ -1467,28 +1924,59 @@ export default function CollectorPage() {
                 widthClass="max-w-lg"
               >
                 <div className="space-y-2 text-sm text-gray-300">
-                  <p>1) Map recenters automatically as you type country, city, and streets.</p>
-                  <p>2) Click map to place start/end quickly; use Pick start/Pick end toggles.</p>
-                  <p>3) Keep interval around 10-15 m for balanced coverage and speed.</p>
-                  <p>4) Use Stop collection if you want to end a long run early.</p>
+                  <p>1) Pick an image source at the top of "Collector setup". The capture options update to match.</p>
+                  <p>2) Save a key for each provider you plan to use — they are stored independently.</p>
+                  <p>3) Google synthesises images from your angles; Mapillary and KartaView download real imagery near the route.</p>
+                  <p>4) Keep interval around 10-15 m for balanced coverage and speed.</p>
+                  <p>5) Use Stop collection to end a long run early.</p>
                 </div>
               </ModalShell>
             )}
             {showApiKeyHelpModal && (
               <ModalShell
-                title="Google Street View API key"
+                title={`${providerMeta.short} API key`}
                 onClose={() => setShowApiKeyHelpModal(false)}
                 widthClass="max-w-md"
               >
                 <div className="space-y-3 text-sm text-gray-300">
-                  <p><strong>How to obtain an API key:</strong></p>
-                  <ol className="space-y-2 ml-4 list-decimal">
-                    <li>Go to <a href="https://console.cloud.google.com/" target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:text-blue-300 underline">Google Cloud Console</a></li>
-                    <li>Create a new project or select an existing one</li>
-                    <li>Enable the <strong>Street View Static API</strong> and <strong>Maps Static API</strong></li>
-                    <li>Go to Credentials and create an API key (restrict it to IP addresses for security)</li>
-                    <li>Copy the key and paste it above in the API key field</li>
-                  </ol>
+                  {provider === 'google' && (
+                    <>
+                      <p><strong>How to obtain a Google Maps API key:</strong></p>
+                      <ol className="space-y-2 ml-4 list-decimal">
+                        <li>Go to <a href="https://console.cloud.google.com/" target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:text-blue-300 underline">Google Cloud Console</a></li>
+                        <li>Create a new project or select an existing one.</li>
+                        <li>Enable the <strong>Street View Static API</strong> and <strong>Maps Static API</strong>.</li>
+                        <li>Open Credentials and create an API key (restrict it to IP addresses for security).</li>
+                        <li>Paste the key above and save.</li>
+                      </ol>
+                    </>
+                  )}
+                  {provider === 'mapillary' && (
+                    <>
+                      <p><strong>How to obtain a Mapillary access token:</strong></p>
+                      <ol className="space-y-2 ml-4 list-decimal">
+                        <li>Sign in at <a href="https://www.mapillary.com/dashboard/developers" target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:text-blue-300 underline">mapillary.com/dashboard/developers</a>.</li>
+                        <li>Create an application. Choose at minimum the <strong>read</strong> scope.</li>
+                        <li>Copy the <strong>Client token</strong> (format: <code className="text-[11px]">MLY|client_id|client_token</code>).</li>
+                        <li>Paste it above and save. Tile and image read operations should now work immediately.</li>
+                      </ol>
+                    </>
+                  )}
+                  {provider === 'kartaview' && (
+                    <>
+                      <p><strong>About KartaView authentication:</strong></p>
+                      <p>
+                        KartaView's public imagery endpoints (photo search, sequence listing, imagery
+                        download) do <em>not</em> require authentication. You can use the collector
+                        without saving any token.
+                      </p>
+                      <p>
+                        An access token is only needed for user-scoped operations. To obtain one,
+                        authenticate through OSM/Google/Facebook OAuth following the instructions in
+                        the <a href="https://kartaview.org/doc/authentication" target="_blank" rel="noopener noreferrer" className="text-blue-400 hover:text-blue-300 underline">KartaView authentication docs</a>.
+                      </p>
+                    </>
+                  )}
                 </div>
               </ModalShell>
             )}

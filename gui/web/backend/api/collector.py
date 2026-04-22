@@ -2,9 +2,10 @@
 Web-native collector endpoints.
 
 Replaces desktop launcher dependency for the web Collector page by exposing:
-  - API key status + save
+  - API key status + save (per provider: google / mapillary / kartaview)
   - Street geocoding for start/end
   - Background collection job start + progress polling/ws
+  - Works with Google Street View, Mapillary, and KartaView providers
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Tuple
 
-from fastapi import APIRouter, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
 
 from ..schemas import (
     CollectorApiKeyRequest,
@@ -29,6 +30,7 @@ from ..schemas import (
     CollectorGeocodeRequest,
     CollectorGeocodeResponse,
     CollectorJobStatus,
+    CollectorProvidersStatus,
     CollectorStartRequest,
     CollectorTestRequest,
     JobResponse,
@@ -38,7 +40,6 @@ from ..session import get_session
 
 logger = logging.getLogger(__name__)
 
-# Keep consecutive route frames together to reduce near-duplicate leakage across splits.
 SPLIT_GROUP_SIZE = 4
 
 router = APIRouter(prefix="/api/collector", tags=["collector"])
@@ -46,17 +47,46 @@ ws_router = APIRouter(tags=["collector-ws"])
 
 
 def _repo_root() -> Path:
-    # gui/web/backend/api/collector.py -> crack-to-label/
     return Path(__file__).resolve().parents[4]
+
+
+# --- Env var mapping per provider ------------------------------------------
+
+_ENV_VAR_BY_PROVIDER: dict[str, str] = {
+    "google": "GOOGLE_MAPS_API_KEY",
+    "mapillary": "MAPILLARY_ACCESS_TOKEN",
+    "kartaview": "KARTAVIEW_ACCESS_TOKEN",
+}
+
+
+def _env_var_for(provider: str) -> str:
+    key = (provider or "google").strip().lower()
+    if key not in _ENV_VAR_BY_PROVIDER:
+        raise HTTPException(status_code=400, detail=f"Unknown collector provider: {provider!r}")
+    return _ENV_VAR_BY_PROVIDER[key]
 
 
 _COLLECTOR_OK = True
 try:
     from dotenv import load_dotenv
     from collector.api import get_last_street_view_error, get_street_view_image
+    from collector.api.mapillary import (
+        download_image_bytes as mapillary_download,
+        get_last_mapillary_error,
+        search_images_near_point as mapillary_search,
+    )
+    from collector.api.kartaview import (
+        download_image_bytes as kartaview_download,
+        get_last_kartaview_error,
+        search_photos_near_point as kartaview_search,
+    )
     from collector.config.config import SAVE_FORMAT
     from collector.utils.collection_utils import collect_road_images
     from collector.utils.geo_utils import GeocodingError, geocode_address
+    from collector.utils.multi_provider_collection import (
+        collect_from_kartaview,
+        collect_from_mapillary,
+    )
 except Exception as exc:
     _COLLECTOR_OK = False
     _COLLECTOR_IMPORT_ERR = str(exc)
@@ -71,7 +101,6 @@ def _ensure_env_loaded() -> None:
     try:
         load_dotenv(dotenv_path=env_path, override=True)
     except Exception:
-        # Best-effort; env var may already be present.
         pass
 
 
@@ -86,7 +115,8 @@ def _require_collector() -> None:
         )
 
 
-def _persist_api_key(api_key: str) -> None:
+def _persist_api_key(provider: str, api_key: str) -> None:
+    env_var = _env_var_for(provider)
     env_path = _repo_root() / ".env"
     lines = []
     if env_path.exists():
@@ -95,14 +125,14 @@ def _persist_api_key(api_key: str) -> None:
     key_updated = False
     out = []
     for line in lines:
-        if line.startswith("GOOGLE_MAPS_API_KEY="):
-            out.append(f"GOOGLE_MAPS_API_KEY={api_key}")
+        if line.startswith(f"{env_var}="):
+            out.append(f"{env_var}={api_key}")
             key_updated = True
         else:
             out.append(line)
 
     if not key_updated:
-        out.append(f"GOOGLE_MAPS_API_KEY={api_key}")
+        out.append(f"{env_var}={api_key}")
 
     env_path.write_text("\n".join(out).rstrip("\n") + "\n", encoding="utf-8")
 
@@ -282,15 +312,19 @@ class _OutputPathAllocator:
         return str(final_path)
 
 
+# --- Background job runners ------------------------------------------------
+
+
 def _run_collect_job(job_id: str, params: dict) -> None:
     session = get_session()
+    provider = (params.get("provider") or "google").lower()
 
     def _update(**kwargs) -> None:
         session.update_collector_job(job_id, **kwargs)
 
     _update(
         progress=0.01,
-        message="Starting collector…",
+        message=f"Starting {provider} collector…",
         done=False,
         error=None,
         images_added=0,
@@ -314,30 +348,74 @@ def _run_collect_job(job_id: str, params: dict) -> None:
         pct = max(0.02, min(0.98, float(progress)))
         _update(
             progress=pct,
-            message=f"Collecting… {int(round(progress * 100))}%",
+            message=f"Collecting ({provider})… {int(round(progress * 100))}%",
             images_added=allocator.images_added,
         )
 
     try:
-        result = collect_road_images(
-            params["start_lat"],
-            params["start_lon"],
-            params["end_lat"],
-            params["end_lon"],
-            interval=params["interval"],
-            pitch_min=params["pitch_min"],
-            pitch_max=params["pitch_max"],
-            fov_min=params["fov_min"],
-            fov_max=params["fov_max"],
-            heading_min=params["heading_min"],
-            heading_max=params["heading_max"],
-            image_width=params["image_width"],
-            image_height=params["image_height"],
-            scale=params["scale"],
-            progress_callback=_progress_cb,
-            output_path_callback=allocator.next_path,
-            should_stop_callback=_should_stop,
-        )
+        if provider == "google":
+            result = collect_road_images(
+                params["start_lat"],
+                params["start_lon"],
+                params["end_lat"],
+                params["end_lon"],
+                interval=params["interval"],
+                pitch_min=params["pitch_min"],
+                pitch_max=params["pitch_max"],
+                fov_min=params["fov_min"],
+                fov_max=params["fov_max"],
+                heading_min=params["heading_min"],
+                heading_max=params["heading_max"],
+                image_width=params["image_width"],
+                image_height=params["image_height"],
+                scale=params["scale"],
+                progress_callback=_progress_cb,
+                output_path_callback=allocator.next_path,
+                should_stop_callback=_should_stop,
+            )
+        elif provider == "mapillary":
+            settings = params.get("mapillary") or {}
+            token = os.getenv("MAPILLARY_ACCESS_TOKEN", "").strip()
+            if not token:
+                raise RuntimeError("MAPILLARY_ACCESS_TOKEN is missing.")
+            result = collect_from_mapillary(
+                access_token=token,
+                start_lat=params["start_lat"],
+                start_lon=params["start_lon"],
+                end_lat=params["end_lat"],
+                end_lon=params["end_lon"],
+                interval=params["interval"],
+                radius=float(settings.get("radius", 10.0) or 10.0),
+                resolution=str(settings.get("resolution", "1024") or "1024"),
+                is_pano=settings.get("is_pano"),
+                start_captured_at=settings.get("start_captured_at"),
+                end_captured_at=settings.get("end_captured_at"),
+                max_images=int(settings.get("max_images", 0) or 0),
+                progress_callback=_progress_cb,
+                output_path_callback=allocator.next_path,
+                should_stop_callback=_should_stop,
+            )
+        elif provider == "kartaview":
+            settings = params.get("kartaview") or {}
+            token = os.getenv("KARTAVIEW_ACCESS_TOKEN", "").strip() or None
+            result = collect_from_kartaview(
+                access_token=token,
+                start_lat=params["start_lat"],
+                start_lon=params["start_lon"],
+                end_lat=params["end_lat"],
+                end_lon=params["end_lon"],
+                interval=params["interval"],
+                radius=float(settings.get("radius", 25.0) or 25.0),
+                resolution=str(settings.get("resolution", "large") or "large"),
+                date=settings.get("date"),
+                max_images=int(settings.get("max_images", 0) or 0),
+                progress_callback=_progress_cb,
+                output_path_callback=allocator.next_path,
+                should_stop_callback=_should_stop,
+            )
+        else:
+            raise RuntimeError(f"Unknown provider: {provider}")
+
         stopped = bool((result or {}).get("stopped", False)) if isinstance(result, dict) else False
         if stopped:
             _update(
@@ -373,27 +451,57 @@ def _run_collect_job(job_id: str, params: dict) -> None:
         )
 
 
+# --- API-key management ----------------------------------------------------
+
+
 @router.get("/api-key/status", response_model=CollectorApiKeyStatus)
-def collector_api_key_status() -> CollectorApiKeyStatus:
+def collector_api_key_status(
+    provider: str = Query(default="google"),
+) -> CollectorApiKeyStatus:
     _require_collector()
     _ensure_env_loaded()
-    present = bool(os.getenv("GOOGLE_MAPS_API_KEY", "").strip())
+    env_var = _env_var_for(provider)
+    present = bool(os.getenv(env_var, "").strip())
     return CollectorApiKeyStatus(present=present)
+
+
+@router.get("/providers/status", response_model=CollectorProvidersStatus)
+def collector_providers_status() -> CollectorProvidersStatus:
+    """Report API-key presence for every supported provider at once."""
+    _require_collector()
+    _ensure_env_loaded()
+    return CollectorProvidersStatus(
+        google=bool(os.getenv("GOOGLE_MAPS_API_KEY", "").strip()),
+        mapillary=bool(os.getenv("MAPILLARY_ACCESS_TOKEN", "").strip()),
+        kartaview=bool(os.getenv("KARTAVIEW_ACCESS_TOKEN", "").strip()),
+    )
 
 
 @router.post("/api-key", response_model=SuccessResponse)
 def collector_set_api_key(body: CollectorApiKeyRequest) -> SuccessResponse:
     _require_collector()
     api_key = body.api_key.strip()
+    provider = body.provider or "google"
+    env_var = _env_var_for(provider)
+
     if not api_key:
-        raise HTTPException(status_code=400, detail="api_key must not be empty.")
+        # Allow clearing a key (useful for KartaView which can be anonymous).
+        try:
+            _persist_api_key(provider, "")
+            os.environ.pop(env_var, None)
+            return SuccessResponse(success=True, message=f"{provider} API key cleared.")
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to clear API key: {exc}") from exc
 
     try:
-        _persist_api_key(api_key)
-        os.environ["GOOGLE_MAPS_API_KEY"] = api_key
-        return SuccessResponse(success=True, message="API key saved.")
+        _persist_api_key(provider, api_key)
+        os.environ[env_var] = api_key
+        return SuccessResponse(success=True, message=f"{provider} API key saved.")
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to save API key: {exc}") from exc
+
+
+# --- Geocoding / focus -----------------------------------------------------
 
 
 @router.post("/geocode", response_model=CollectorGeocodeResponse)
@@ -464,7 +572,6 @@ def collector_focus(body: CollectorFocusRequest) -> CollectorFocusResponse:
     if country:
         raw_candidates.append(country)
 
-    # Preserve order while removing duplicates.
     candidates = []
     seen = set()
     for query in raw_candidates:
@@ -494,11 +601,11 @@ def collector_focus(body: CollectorFocusRequest) -> CollectorFocusResponse:
     raise HTTPException(status_code=400, detail=f"Could not focus map on '{focus_label}'.{extra}")
 
 
-@router.post("/test-shot")
-def collector_test_shot(body: CollectorTestRequest) -> Response:
-    _require_collector()
-    _ensure_env_loaded()
+# --- Test-shot per provider -----------------------------------------------
 
+
+def _google_test_shot(body: CollectorTestRequest) -> bytes:
+    _ensure_env_loaded()
     api_key = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
     if not api_key:
         raise HTTPException(
@@ -523,8 +630,94 @@ def collector_test_shot(body: CollectorTestRequest) -> Response:
     if not image_data:
         error_text = get_last_street_view_error() or "Street View request failed."
         raise HTTPException(status_code=400, detail=error_text)
+    return image_data
 
-    return Response(content=image_data, media_type="image/jpeg")
+
+def _mapillary_test_shot(body: CollectorTestRequest) -> bytes:
+    _ensure_env_loaded()
+    token = os.getenv("MAPILLARY_ACCESS_TOKEN", "").strip()
+    if not token:
+        raise HTTPException(
+            status_code=400,
+            detail="MAPILLARY_ACCESS_TOKEN is missing. Set it in Collector page first.",
+        )
+    settings = body.mapillary.model_dump() if body.mapillary else {}
+    results = mapillary_search(
+        lat=body.lat,
+        lon=body.lon,
+        access_token=token,
+        radius=float(settings.get("radius", 10.0) or 10.0),
+        resolution=str(settings.get("resolution", "1024") or "1024"),
+        is_pano=settings.get("is_pano"),
+        limit=5,
+        start_captured_at=settings.get("start_captured_at"),
+        end_captured_at=settings.get("end_captured_at"),
+    )
+    if not results:
+        raise HTTPException(
+            status_code=404,
+            detail=get_last_mapillary_error() or "No Mapillary images found near this point.",
+        )
+    image_bytes: Optional[bytes] = None
+    for candidate in results:
+        image_bytes = mapillary_download(candidate.get("thumb_url") or "")
+        if image_bytes:
+            break
+    if not image_bytes:
+        raise HTTPException(
+            status_code=400,
+            detail=get_last_mapillary_error() or "Mapillary image download failed.",
+        )
+    return image_bytes
+
+
+def _kartaview_test_shot(body: CollectorTestRequest) -> bytes:
+    _ensure_env_loaded()
+    token = os.getenv("KARTAVIEW_ACCESS_TOKEN", "").strip() or None
+    settings = body.kartaview.model_dump() if body.kartaview else {}
+    results = kartaview_search(
+        lat=body.lat,
+        lon=body.lon,
+        radius=float(settings.get("radius", 25.0) or 25.0),
+        access_token=token,
+        resolution=str(settings.get("resolution", "large") or "large"),
+        limit=5,
+        date=settings.get("date"),
+    )
+    if not results:
+        raise HTTPException(
+            status_code=404,
+            detail=get_last_kartaview_error() or "No KartaView images found near this point.",
+        )
+    image_bytes: Optional[bytes] = None
+    for candidate in results:
+        image_bytes = kartaview_download(candidate.get("thumb_url") or "")
+        if image_bytes:
+            break
+    if not image_bytes:
+        raise HTTPException(
+            status_code=400,
+            detail=get_last_kartaview_error() or "KartaView image download failed.",
+        )
+    return image_bytes
+
+
+@router.post("/test-shot")
+def collector_test_shot(body: CollectorTestRequest) -> Response:
+    _require_collector()
+    provider = (body.provider or "google").lower()
+    if provider == "google":
+        data = _google_test_shot(body)
+    elif provider == "mapillary":
+        data = _mapillary_test_shot(body)
+    elif provider == "kartaview":
+        data = _kartaview_test_shot(body)
+    else:
+        raise HTTPException(status_code=400, detail=f"Unknown provider: {provider!r}")
+    return Response(content=data, media_type="image/jpeg")
+
+
+# --- Start / stop / status -------------------------------------------------
 
 
 @router.post("/start", response_model=JobResponse)
@@ -532,12 +725,24 @@ def collector_start(body: CollectorStartRequest) -> JobResponse:
     _require_collector()
     _ensure_env_loaded()
 
-    api_key = os.getenv("GOOGLE_MAPS_API_KEY", "").strip()
-    if not api_key:
-        raise HTTPException(
-            status_code=400,
-            detail="GOOGLE_MAPS_API_KEY is missing. Set it in Collector page first.",
-        )
+    provider = (body.provider or "google").lower()
+    if provider == "google":
+        if not os.getenv("GOOGLE_MAPS_API_KEY", "").strip():
+            raise HTTPException(
+                status_code=400,
+                detail="GOOGLE_MAPS_API_KEY is missing. Set it in Collector page first.",
+            )
+    elif provider == "mapillary":
+        if not os.getenv("MAPILLARY_ACCESS_TOKEN", "").strip():
+            raise HTTPException(
+                status_code=400,
+                detail="MAPILLARY_ACCESS_TOKEN is missing. Set it in Collector page first.",
+            )
+    elif provider == "kartaview":
+        # Token is optional for KartaView (public imagery is readable).
+        pass
+    else:
+        raise HTTPException(status_code=400, detail=f"Unknown provider: {provider!r}")
 
     session = get_session()
     raw_path = (body.dataset_path or "").strip()
@@ -552,6 +757,7 @@ def collector_start(body: CollectorStartRequest) -> JobResponse:
 
     params = body.model_dump()
     params["dataset_path"] = str(dataset_path)
+    params["provider"] = provider
 
     job_id = uuid.uuid4().hex
     session.update_collector_job(

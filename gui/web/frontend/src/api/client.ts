@@ -25,6 +25,8 @@ import type {
   CollectorApiKeyStatus,
   CollectorFocusResponse,
   CollectorGeocodeResponse,
+  CollectorProvider,
+  CollectorProvidersStatus,
   CollectorStartRequest,
   CollectorTestRequest,
   CollectorJobStatus,
@@ -314,14 +316,27 @@ async function health(): Promise<HealthResponse> {
 
 // ─── Collector ──────────────────────────────────────────────────────────────
 
-async function getCollectorApiKeyStatus(): Promise<CollectorApiKeyStatus> {
-  const { data } = await http.get<CollectorApiKeyStatus>('/collector/api-key/status')
+async function getCollectorApiKeyStatus(
+  provider: CollectorProvider = 'google',
+): Promise<CollectorApiKeyStatus> {
+  const { data } = await http.get<CollectorApiKeyStatus>('/collector/api-key/status', {
+    params: { provider },
+  })
   return data
 }
 
-async function setCollectorApiKey(apiKey: string): Promise<{ success: boolean; message?: string }> {
+async function getCollectorProvidersStatus(): Promise<CollectorProvidersStatus> {
+  const { data } = await http.get<CollectorProvidersStatus>('/collector/providers/status')
+  return data
+}
+
+async function setCollectorApiKey(
+  apiKey: string,
+  provider: CollectorProvider = 'google',
+): Promise<{ success: boolean; message?: string }> {
   const { data } = await http.post<{ success: boolean; message?: string }>('/collector/api-key', {
     api_key: apiKey,
+    provider,
   })
   return data
 }
@@ -441,6 +456,7 @@ export const api = {
 
   // Collector
   getCollectorApiKeyStatus,
+  getCollectorProvidersStatus,
   setCollectorApiKey,
   focusCollectorCity,
   geocodeCollectorRoute,

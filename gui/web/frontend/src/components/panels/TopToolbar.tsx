@@ -24,6 +24,7 @@ import {
   IcoUndo,
   IcoRobot,
   IcoSave,
+  IcoWand,
 } from '../icons/Icons'
 
 // ─── Separator ────────────────────────────────────────────────────────────────
@@ -148,7 +149,6 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
 
   return (
     <>
-      {/* ── Top menu (nav) ── */}
       <div
         className="flex items-center gap-0.5 px-2 bg-gray-800 border-b border-gray-700
                    shadow-toolbar flex-shrink-0 no-select overflow-x-auto"
@@ -156,7 +156,6 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
         role="toolbar"
         aria-label="Top menu"
       >
-        {/* Left-most: Setup (as requested) */}
         <ToolBtn label="Back to Setup" onClick={() => handleBackToSetup()}>
           <IcoBack />
           <span className="hidden sm:inline">Setup</span>
@@ -185,7 +184,6 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
         </ToolBtn>
       </div>
 
-      {/* ── Bottom menu (tools) ── */}
       <div
         className="flex items-center gap-0.5 px-2 bg-gray-800 border-b border-gray-700
                    shadow-toolbar flex-shrink-0 no-select overflow-x-auto"
@@ -194,7 +192,6 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
         aria-label="Tools menu"
       >
 
-        {/* ── Tool selection ── */}
         <ToolBtn
           label="Select tool"
           shortcut="V / Esc"
@@ -228,7 +225,7 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
         </ToolBtn>
 
         <ToolBtn
-          label="SAM prompt points (left = positive, right = negative)"
+          label="Points tool — manual SAM prompts (left = positive, right = negative). Run AI Predict from the right panel to apply them."
           shortcut="I"
           active={activeTool === 'points'}
           disabled={currentImageId === null || !aiStatus?.loaded || !aiStatus?.supports_prompt}
@@ -238,9 +235,23 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
           <span className="hidden sm:inline">Points</span>
         </ToolBtn>
 
+        <ToolBtn
+          label="Smart tool — click to segment automatically. Add left-clicks to extend, right-clicks to refine, then press Enter to accept."
+          shortcut="Shift+I"
+          active={activeTool === 'smart'}
+          disabled={
+            currentImageId === null
+            || !aiStatus?.loaded
+            || !aiStatus?.supports_prompt
+          }
+          onClick={() => setActiveTool('smart')}
+        >
+          <IcoWand />
+          <span className="hidden sm:inline">Smart</span>
+        </ToolBtn>
+
         <Sep />
 
-        {/* ── Zoom controls ── */}
         <ToolBtn label="Zoom out" shortcut="Ctrl+–" onClick={() => handleZoomOut()} disabled={zoom <= 0.1}>
           <IcoMinus />
         </ToolBtn>
@@ -258,7 +269,6 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
 
         <Sep />
 
-        {/* ── Mask overlay ── */}
         <ToolBtn
           label="Toggle mask overlay"
           shortcut="Ctrl+M"
@@ -272,7 +282,6 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
 
         <Sep />
 
-        {/* ── Edit actions ── */}
         <ToolBtn
           label="Undo"
           shortcut="Ctrl+Z"
@@ -316,7 +325,6 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
 
         <Sep />
 
-        {/* ── Dialogs ── */}
         <ToolBtn label="Manage labels" onClick={() => setShowLabelDlg(true)} disabled={currentImageId === null}>
           <IcoTag />
           <span className="hidden sm:inline">Labels</span>
@@ -346,7 +354,6 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
           <span className="hidden sm:inline">AI&nbsp;Model</span>
         </ToolBtn>
 
-        {/* ── AI predict inline panel ── */}
         {predictPanel && (
           <>
             <span ref={aiPredictSepRef} className="toolbar-sep" aria-hidden="true" />
@@ -354,11 +361,9 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
           </>
         )}
 
-        {/* ── Spacer ── */}
         <span className="flex-1" />
       </div>
 
-      {/* ── Dialogs ── */}
       {showSettings && (
         <SettingsDialog
           onClose={() => setShowSettings(false)}

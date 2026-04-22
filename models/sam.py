@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 import torch
 import numpy as np
 from PIL import Image
+
+logger = logging.getLogger(__name__)
 
 try:
     from segment_anything import SamAutomaticMaskGenerator, SamPredictor, sam_model_registry
@@ -69,6 +72,7 @@ from core.models.sam import (
     prepare_prompt_mask,
     prepare_prompt_box,
     normalize_box_prompt_labels,
+    prepare_sam3_points,
     filtered_params
 )
 from core.models.utils import scores_to_list, low_res_to_list, ensure_checkpoint
@@ -104,11 +108,22 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         )
         self._sam3_state = None
         self._sam3_state_image_id = None
-    
+        # Predictor image-cache key (skip re-encoding when unchanged).
+        self._last_set_image_key: str | None = None
+        self._pending_prompt_image_key: str | None = None
+        # Low-res logits for interactive refinement (fed back as mask_input).
+        self._last_interactive_logit: np.ndarray | None = None
+        self._interactive_prompt: bool = False
+
     @property
     def sam_version(self) -> int:
         return self._sam_version
-    
+
+    def mark_prompt_image(self, image_key: str | None, *, interactive: bool = False) -> None:
+        """Set prompt image cache key (interactive reuses prior mask logits)."""
+        self._pending_prompt_image_key = image_key
+        self._interactive_prompt = bool(interactive)
+
     def ensure_model_device(self) -> bool:
         changed = super().ensure_model_device()
         if changed and self._sam3_processor is not None and Sam3Processor is not None:
@@ -119,6 +134,10 @@ class SegmentAnythingModelRunner(BaseModelRunner):
             )
             self._sam3_state = None
             self._sam3_state_image_id = None
+        if changed:
+            # Any device change invalidates the predictor-level image cache.
+            self._last_set_image_key = None
+            self._last_interactive_logit = None
         return changed
 
     def low_res_logits_for_instance(self, instance_id: int):
@@ -135,6 +154,13 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         return fallback
 
     def load_weights(self, weights_source: str, custom_path: str):
+        # Fresh weights ⇒ discard any cached image embeddings.
+        self._last_set_image_key = None
+        self._last_interactive_logit = None
+        # Clear cached logits so we never return stale instance data.
+        self._last_low_res_logits = []
+        self._sam3_state = None
+        self._sam3_state_image_id = None
         if self._sam_version == 3:
             self._load_sam3(weights_source, custom_path)
         elif self._sam_version == 2:
@@ -288,55 +314,108 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         mask_entries = self._sam2_mask_generator.generate(rgb)
         return self._build_prediction(mask_entries, rgb.shape[:2])
 
+    def _predict_with_sam3(self, image: Image.Image) -> ModelPrediction:
+        """SAM 3 requires a prompt; automatic mask generation is unsupported."""
+        if self._sam3_processor is None:
+            raise RuntimeError("SAM 3 runner was not loaded.")
+        raise NotImplementedError(
+            "SAM 3 does not support automatic mask generation. Provide a text, "
+            "box, or point prompt before calling predict()."
+        )
+
+    def _ensure_prompt_image_set(self, predictor, image: Image.Image) -> tuple[tuple[int, int], bool]:
+        """Install image onto predictor and return ((H,W), cache_hit)."""
+        pending = self._pending_prompt_image_key
+        if pending is not None and pending == self._last_set_image_key:
+            return (image.height, image.width), True
+
+        rgb = np.array(image.convert("RGB"))
+        predictor.set_image(rgb)
+        self._last_set_image_key = pending  # None forces re-encode next call
+        # Fresh encode invalidates cached interactive mask.
+        self._last_interactive_logit = None
+        return rgb.shape[:2], False
+
+    def _resolve_interactive_mask_input(
+        self,
+        user_mask_input,
+        *,
+        cache_hit: bool,
+        has_points: bool,
+    ):
+        """Decide whether to reuse cached low-res logits as mask_input."""
+        if user_mask_input is not None:
+            return user_mask_input, False
+        if not (self._interactive_prompt and cache_hit and has_points):
+            return None, False
+        if self._last_interactive_logit is None:
+            return None, False
+        return self._last_interactive_logit, True
+
     def _predict_with_sam1_prompt(self, image: Image.Image, prompt: SAMPrompt) -> ModelPrediction:
         if self._sam1_predictor is None:
             raise RuntimeError("SAM 1 prompt predictor is unavailable.")
 
-        rgb = np.array(image.convert("RGB"))
-        self._sam1_predictor.set_image(rgb)
+        image_shape, cache_hit = self._ensure_prompt_image_set(self._sam1_predictor, image)
 
         point_coords, point_labels = prepare_prompt_points(prompt)
-        mask_input = prepare_prompt_mask(self._sam1_predictor, prompt.mask)
+        user_mask_input = prepare_prompt_mask(self._sam1_predictor, prompt.mask)
+        mask_input, used_prev_logit = self._resolve_interactive_mask_input(
+            user_mask_input,
+            cache_hit=cache_hit,
+            has_points=point_coords is not None,
+        )
         box = prepare_prompt_box(prompt)
 
         return self._predict_with_prompt_batch(
             self._sam1_predictor,
-            rgb.shape[:2],
+            image_shape,
             box=box,
             point_coords=point_coords,
             point_labels=point_labels,
             mask_input=mask_input,
+            track_interactive=(self._interactive_prompt and point_coords is not None),
+            interactive_refine=used_prev_logit,
         )
 
     def _predict_with_sam2_prompt(self, image: Image.Image, prompt: SAMPrompt) -> ModelPrediction:
         if self._sam2_predictor is None:
             raise RuntimeError("SAM 2 prompt predictor is unavailable.")
 
-        rgb = np.array(image.convert("RGB"))
-        self._sam2_predictor.set_image(rgb)
+        image_shape, cache_hit = self._ensure_prompt_image_set(self._sam2_predictor, image)
 
         point_coords, point_labels = prepare_prompt_points(prompt)
-        mask_input = prepare_prompt_mask(self._sam2_predictor, prompt.mask)
+        user_mask_input = prepare_prompt_mask(self._sam2_predictor, prompt.mask)
+        mask_input, used_prev_logit = self._resolve_interactive_mask_input(
+            user_mask_input,
+            cache_hit=cache_hit,
+            has_points=point_coords is not None,
+        )
         box = prepare_prompt_box(prompt)
 
         return self._predict_with_prompt_batch(
             self._sam2_predictor,
-            rgb.shape[:2],
+            image_shape,
             box=box,
             point_coords=point_coords,
             point_labels=point_labels,
             mask_input=mask_input,
+            track_interactive=(self._interactive_prompt and point_coords is not None),
+            interactive_refine=used_prev_logit,
         )
 
     def _predict_with_sam3_prompt(self, image: Image.Image, prompt: SAMPrompt) -> ModelPrediction:
         if self._sam3_processor is None:
             raise RuntimeError("SAM 3 processor is unavailable.")
 
+        # Prefer caller-supplied cache key to reuse encoding across identical images.
+        cache_key = self._pending_prompt_image_key if self._pending_prompt_image_key is not None else id(image)
+
         with torch.inference_mode():
-            if self._sam3_state is None or self._sam3_state_image_id != id(image):
+            if self._sam3_state is None or self._sam3_state_image_id != cache_key:
                 base_state = self._sam3_processor.set_image(image)
                 self._sam3_state = base_state
-                self._sam3_state_image_id = id(image)
+                self._sam3_state_image_id = cache_key
             else:
                 base_state = self._sam3_state
 
@@ -362,6 +441,18 @@ class SegmentAnythingModelRunner(BaseModelRunner):
                 state=state,
             )
 
+        # Emulate point prompts for SAM 3 via geometric_prompt.append_points.
+        point_prompts = prepare_sam3_points(prompt, img_w, img_h)
+        if point_prompts:
+            state = self._append_sam3_point_prompts(state, point_prompts)
+
+        # SAM 3 does not support mask prompts; warn if a caller provides one.
+        if prompt.mask is not None and np.asarray(prompt.mask).any():
+            logger.warning(
+                "SAM 3 does not support mask prompts; ignoring SAMPrompt.mask. "
+                "Use boxes, points, or text prompts instead."
+            )
+
         masks_tensor = state.get("masks")
         if masks_tensor is None or masks_tensor.numel() == 0:
             return ModelPrediction(boxes=[], labels=[])
@@ -370,13 +461,60 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         mask_list = [mask.numpy() for mask in masks_tensor]
         scores = state.get("scores")
         score_list = scores_to_list(scores)
-        mask_list, score_list = self._filter_sam3_masks_by_prompt_boxes(
+        mask_list, score_list = self._filter_sam3_masks_by_prompts(
             mask_list,
             score_list,
             prompt.boxes,
             box_labels,
+            prompt.positive_points or [],
+            prompt.negative_points or [],
         )
+
+        # Interactive refinement expects a single best mask per click sequence.
+        if (
+            self._interactive_prompt
+            and (prompt.positive_points or prompt.negative_points)
+            and len(mask_list) > 1
+        ):
+            best_idx = 0
+            if score_list:
+                try:
+                    best_idx = int(np.argmax(np.asarray(score_list, dtype=float)))
+                except Exception:
+                    best_idx = 0
+            mask_list = [mask_list[best_idx]]
+            score_list = [score_list[best_idx]] if best_idx < len(score_list) else score_list
+
         return self._prediction_from_masks(mask_list, (img_h, img_w), score_list)
+
+    @torch.inference_mode()
+    def _append_sam3_point_prompts(self, state, point_prompts):
+        """Append point prompts to SAM 3 state and refresh grounding outputs."""
+        processor = self._sam3_processor
+        model = processor.model
+        device = processor.device
+
+        backbone_out = state.get("backbone_out")
+        if backbone_out is None:
+            raise RuntimeError("SAM 3 state missing backbone features — call set_image first.")
+
+        # If missing language features, inject a dummy "visual" prompt.
+        if "language_features" not in backbone_out:
+            dummy_text = model.backbone.forward_text(["visual"], device=device)
+            backbone_out.update(dummy_text)
+
+        if "geometric_prompt" not in state:
+            state["geometric_prompt"] = model._get_dummy_prompt()
+
+        coords = [list(p) for p, _ in point_prompts]
+        labels = [bool(pos) for _, pos in point_prompts]
+
+        # append_points expects (seq_len,batch,2) coords and (seq_len,batch) labels.
+        pts_tensor = torch.tensor(coords, device=device, dtype=torch.float32).view(len(coords), 1, 2)
+        labels_tensor = torch.tensor(labels, device=device, dtype=torch.bool).view(len(labels), 1)
+        state["geometric_prompt"].append_points(pts_tensor, labels_tensor)
+
+        return processor._forward_grounding(state)
 
     @staticmethod
     def _point_in_xyxy_box(x: float, y: float, box: list[int] | tuple[int, ...]) -> bool:
@@ -388,20 +526,44 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         top, bottom = (y1, y2) if y1 <= y2 else (y2, y1)
         return left <= x <= right and top <= y <= bottom
 
-    def _filter_sam3_masks_by_prompt_boxes(
+    @staticmethod
+    def _mask_covers_point(mask_bool: np.ndarray, point) -> bool:
+        """True when pixel ``point`` falls inside the boolean mask."""
+        try:
+            x = int(round(float(point[0])))
+            y = int(round(float(point[1])))
+        except (TypeError, ValueError, IndexError):
+            return False
+        h, w = mask_bool.shape[:2]
+        if x < 0 or y < 0 or x >= w or y >= h:
+            return False
+        return bool(mask_bool[y, x])
+
+    def _filter_sam3_masks_by_prompts(
         self,
         mask_list: list[np.ndarray],
         score_list: list[float],
         prompt_boxes: list[list[int]],
         prompt_labels: list[int],
+        positive_points: list,
+        negative_points: list,
     ) -> tuple[list[np.ndarray], list[float]]:
-        if not prompt_boxes:
+        """Narrow SAM 3's multi-instance output to masks that agree with the user prompt.
+
+        * Box prompts: a mask must have its centroid inside at least one
+          positive box and outside every negative box.
+        * Point prompts: a mask must cover every positive point and must not
+          cover any negative point. Positive clicks are treated as an AND
+          constraint so magic-wand refinement consistently produces a mask
+          containing all foreground clicks.
+        """
+        has_box_prompts = bool(prompt_boxes)
+        has_point_prompts = bool(positive_points or negative_points)
+        if not has_box_prompts and not has_point_prompts:
             return mask_list, score_list
 
         positive_boxes = [box for box, label in zip(prompt_boxes, prompt_labels) if int(label) == 1]
         negative_boxes = [box for box, label in zip(prompt_boxes, prompt_labels) if int(label) == 0]
-        if not positive_boxes and not negative_boxes:
-            return mask_list, score_list
 
         kept_masks: list[np.ndarray] = []
         kept_scores: list[float] = []
@@ -414,13 +576,17 @@ class SegmentAnythingModelRunner(BaseModelRunner):
             if not ys.size or not xs.size:
                 continue
 
-            # Use predicted mask centroid as a stable assignment to prompt boxes.
-            cx = float(xs.mean())
-            cy = float(ys.mean())
+            if has_box_prompts:
+                cx = float(xs.mean())
+                cy = float(ys.mean())
+                if positive_boxes and not any(self._point_in_xyxy_box(cx, cy, box) for box in positive_boxes):
+                    continue
+                if negative_boxes and any(self._point_in_xyxy_box(cx, cy, box) for box in negative_boxes):
+                    continue
 
-            if positive_boxes and not any(self._point_in_xyxy_box(cx, cy, box) for box in positive_boxes):
+            if positive_points and not all(self._mask_covers_point(mask_bool, pt) for pt in positive_points):
                 continue
-            if negative_boxes and any(self._point_in_xyxy_box(cx, cy, box) for box in negative_boxes):
+            if negative_points and any(self._mask_covers_point(mask_bool, pt) for pt in negative_points):
                 continue
 
             kept_masks.append(mask)
@@ -480,9 +646,10 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         point_coords,
         point_labels,
         mask_input,
+        track_interactive: bool = False,
+        interactive_refine: bool = False,
     ) -> ModelPrediction:
         if isinstance(box, np.ndarray) and box.ndim == 2 and box.shape[0] > 1:
-            import torch
             can_batch = (
                 hasattr(predictor, "predict_torch")
                 and hasattr(predictor, "transform")
@@ -538,16 +705,31 @@ class SegmentAnythingModelRunner(BaseModelRunner):
             self._last_low_res_logits = filtered_low_res
             return self._prediction_from_masks(filtered_masks, image_shape, filtered_scores)
 
+        # Interactive magic-wand: multimask on first click; single-mask on refinements.
+        use_multimask = bool(track_interactive and not interactive_refine)
+
         masks, scores, low_res = predictor.predict(
             point_coords=point_coords,
             point_labels=point_labels,
             box=box,
             mask_input=mask_input,
-            multimask_output=False,
+            multimask_output=use_multimask,
         )
         mask_list = mask_to_list(masks)
         score_list = scores_to_list(scores)
         low_res_list = low_res_to_list(low_res)
+
+        if use_multimask and mask_list:
+            # Keep best mask so we can feed its logits back on the next click.
+            best_idx = 0
+            if score_list:
+                try:
+                    best_idx = int(np.argmax(np.asarray(score_list, dtype=float)))
+                except Exception:
+                    best_idx = 0
+            mask_list = [mask_list[best_idx]]
+            score_list = [score_list[best_idx]] if best_idx < len(score_list) else score_list
+            low_res_list = [low_res_list[best_idx]] if best_idx < len(low_res_list) else low_res_list
 
         filtered_masks = []
         filtered_scores = []
@@ -562,6 +744,15 @@ class SegmentAnythingModelRunner(BaseModelRunner):
                 filtered_low_res.append(low_res_list[i])
 
         self._last_low_res_logits = filtered_low_res
+        if track_interactive and filtered_low_res:
+            # Cache logits in (1,H',W') shape for next interactive refinement.
+            logit = np.asarray(filtered_low_res[0], dtype=np.float32)
+            if logit.ndim == 2:
+                logit = logit[None, :, :]
+            self._last_interactive_logit = logit
+        elif track_interactive:
+            # No mask produced: clear interactive cache so next click starts fresh.
+            self._last_interactive_logit = None
         return self._prediction_from_masks(filtered_masks, image_shape, filtered_scores)
 
     def _prediction_from_masks(self, mask_arrays, image_shape, scores=None):

@@ -56,7 +56,7 @@ Instance segmentation:
 - RF-DETR Segmentation
 
 Notes:
-- SAM 3 does not support auto-detect mode; use prompts (boxes, points, or text) instead.
+- SAM 3 is prompt-only: it supports boxes, points (positive/negative), and text prompts, but **not** automatic mask generation or mask-based refinement prompts. Use SAM / SAM 2.1 for those.
 - A Detectron2 runner exists but is not listed by default in the model picker.
 
 ## Requirements

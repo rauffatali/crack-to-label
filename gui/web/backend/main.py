@@ -14,34 +14,18 @@ import logging
 import sys
 from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# Ensure the project root (crack-to-label/) is on sys.path so that
-# ``from core.xxx import ...`` imports work correctly regardless of the
-# working directory from which uvicorn is invoked.
-# ---------------------------------------------------------------------------
-
+# Ensure project root is on sys.path so `core.*` imports work regardless of CWD.
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
-# Resolves:  gui/web/backend/main.py
-#         →  gui/web/backend/
-#         →  gui/web/
-#         →  gui/
-#         →  crack-to-label/   (project root)
 
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-# ---------------------------------------------------------------------------
-# Standard library / third-party imports (after path fix)
-# ---------------------------------------------------------------------------
-
+# Third-party imports (after path fix)
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
-# ---------------------------------------------------------------------------
-# Internal routers
-# ---------------------------------------------------------------------------
 from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     ai,
     annotations,
@@ -114,7 +98,6 @@ app.include_router(settings.router)
 app.include_router(export.router)
 app.include_router(collector.router)
 
-# WebSocket routers (paths like /ws/ai/progress, /ws/export/{job_id})
 app.include_router(ai.ws_router)
 app.include_router(export.ws_router)
 app.include_router(dataset.ws_router)
@@ -158,7 +141,6 @@ FRONTEND_DIST = Path(__file__).parent.parent / "frontend" / "dist"
 if FRONTEND_DIST.exists():
     logger.info("Serving frontend SPA from: %s", FRONTEND_DIST)
 
-    # Mount the compiled assets (JS/CSS chunks)
     assets_dir = FRONTEND_DIST / "assets"
     if assets_dir.exists():
         app.mount(
@@ -167,16 +149,9 @@ if FRONTEND_DIST.exists():
             name="assets",
         )
 
-    # Catch-all: serve index.html for any path that doesn't match an API route
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str) -> FileResponse:
-        """
-        Single-page application fallback.
-
-        Any request that reaches this handler (i.e. did not match an /api/*
-        or /ws/* route) receives the compiled index.html so that the frontend
-        router can handle it.
-        """
+        """Single-page app fallback (serve index.html for non-API routes)."""
         index_html = FRONTEND_DIST / "index.html"
         if index_html.exists():
             return FileResponse(str(index_html))

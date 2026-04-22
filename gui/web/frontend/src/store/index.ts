@@ -163,62 +163,90 @@ const DEFAULT_SETTINGS: Settings = {
 
 // ─── Store shape ──────────────────────────────────────────────────────────────
 
-/** Single SAM prompt click (order preserved for Backspace pop). */
+// Single SAM prompt click (order preserved for Backspace pop).
 export interface SamPromptEntry {
   x: number;
   y: number;
-  /** 1 = positive (foreground), 0 = negative */
+  // 1 = positive (foreground), 0 = negative
   sign: 1 | 0;
 }
 
+// Live SAM preview while clicking prompt points (not yet committed).
+export interface SamPreviewState {
+  // Image-space polygon vertices.
+  points: [number, number][];
+  // Optional alternative polygons (e.g. extra predictions).
+  extras?: [number, number][][];
+  // Image this preview corresponds to.
+  imageId: number;
+  // Request/response sequence id.
+  seq: number;
+  // Optional confidence score, 0..1.
+  score?: number;
+}
+
 export interface AppStore {
-  // ── Dataset ──
+  // Dataset
   datasetPath: string | null;
   images: ImageInfo[];
   labels: string[];
-  /** Label used for new boxes/polygons (toolbar / right panel). */
+  // Label used for new boxes/polygons (toolbar / right panel).
   defaultDrawLabel: string;
   stats: DatasetStats | null;
   datasetVersion: number;
 
-  // ── Navigation ──
+  // Navigation
   currentImageId: number | null;
   currentImageDetail: ImageDetail | null;
 
-  // ── Annotations (client-side) ──
+  // Annotations (client-side)
   boxes: BoxAnnotation[];
   polygons: PolygonAnnotation[];
-  /** Vertex handle focus for Delete / Backspace (min 3 verts). */
+  // Vertex handle focus for Delete / Backspace (min 3 verts).
   polygonVertexFocus: { id: string; vi: number } | null;
   pendingPolygonMerge: PolygonMergeCandidate | null;
   dirtyAnnotations: boolean;
 
-  // ── History ──
+  // History
   history: HistorySnapshot[];
   historyIndex: number;      // points at the current state in history
 
-  // ── UI ──
+  // UI
   activeTool: Tool;
+  // When non-null, temporary-select mode is active and activeTool is forced to 'select'.
+  persistentTool: Tool | null;
   showMaskOverlay: boolean;
   showShortcutsHelp: boolean;
 
-  // ── Loading / saving ──
+  // Loading / saving
   loadingImage: boolean;
   loadingAnnotations: boolean;
   savingAnnotations: boolean;
   runningPrediction: boolean;
 
-  // ── Viewport ──
+  // Viewport
   zoom: number;
   panX: number;
   panY: number;
 
-  // ── AI ──
+  // AI
   aiStatus: AIStatus | null;
   aiConfig: AIConfig | null;
 
-  /** SAM positive/negative clicks in image coordinates (cleared on image change). */
+  // SAM clicks in image coordinates (cleared on image change).
   samPromptStack: SamPromptEntry[];
+
+  // Live preview polygon produced by the Smart tool predict loop.
+  samPreview: SamPreviewState | null;
+
+  /** True while a Smart Auto predict request is in flight. */
+  samPreviewPending: boolean;
+
+  /**
+   * Monotonically increasing id for Smart Auto predict requests. Used by the
+   * request/response plumbing to drop stale responses.
+   */
+  samPreviewSeq: number;
 
   // ── Settings ──
   settings: Settings;
@@ -289,6 +317,10 @@ export interface AppStore {
 
   // ── Actions: UI ──
   setActiveTool: (tool: Tool) => void;
+  /** Temporarily force activeTool='select' while remembering the current tool. */
+  enterTemporarySelect: () => void;
+  /** Restore activeTool to the remembered persistentTool (no-op if not active). */
+  exitTemporarySelect: () => void;
   toggleMaskOverlay: () => void;
   setShowShortcutsHelp: (show: boolean) => void;
 
@@ -303,6 +335,21 @@ export interface AppStore {
   addSamPromptPoint: (sign: 1 | 0, x: number, y: number) => void;
   popLastSamPromptPoint: () => void;
   clearSamPromptPoints: () => void;
+
+  // ── Actions: Smart tool (magic-wand style AI-assisted segmentation) ──
+  clearSamPreview: () => void;
+  /**
+   * Fire a SAM predict request using the current prompt stack and install the
+   * returned polygon as the `samPreview`. Stale responses are dropped. Safe to
+   * call rapidly; callers should debounce if they want lighter server load.
+   */
+  runSamPreview: () => Promise<void>;
+  /**
+   * Turn the current `samPreview` into a committed polygon annotation with the
+   * given label, then clear the preview and prompt stack. Returns true on
+   * success.
+   */
+  commitSamPreview: (label?: string) => boolean;
 
   // ── Actions: settings ──
   setSettings: (s: Settings) => Promise<void>;
@@ -339,6 +386,7 @@ export const useStore = create<AppStore>()(
     historyIndex: -1,
 
     activeTool: 'select',
+    persistentTool: null,
     showMaskOverlay: false,
     showShortcutsHelp: false,
 
@@ -355,6 +403,9 @@ export const useStore = create<AppStore>()(
     aiConfig: null,
 
     samPromptStack: [],
+    samPreview: null,
+    samPreviewPending: false,
+    samPreviewSeq: 0,
 
     settings: DEFAULT_SETTINGS,
     selectedExportFormats: [],
@@ -380,6 +431,8 @@ export const useStore = create<AppStore>()(
         polygons: [],
         polygonVertexFocus: null,
         samPromptStack: [],
+        samPreview: null,
+        samPreviewPending: false,
         pendingPolygonMerge: null,
         dirtyAnnotations: false,
         history: [],
@@ -389,6 +442,7 @@ export const useStore = create<AppStore>()(
         savingAnnotations: false,
         runningPrediction: false,
         activeTool: 'select',
+        persistentTool: null,
         showMaskOverlay: false,
         zoom: 1,
         panX: 0,
@@ -511,8 +565,17 @@ export const useStore = create<AppStore>()(
     navigateTo: async (id: number) => {
       const state = get();
 
+      // Auto-commit Smart preview before leaving the image.
+      if (
+        state.samPreview
+        && state.samPreview.points.length >= 3
+        && state.samPreview.imageId === state.currentImageId
+      ) {
+        get().commitSamPreview();
+      }
+
       // Auto-save if there are unsaved changes
-      if (state.dirtyAnnotations && state.currentImageId !== null) {
+      if (get().dirtyAnnotations && get().currentImageId !== null) {
         await get().saveCurrentAnnotations();
       }
 
@@ -525,6 +588,8 @@ export const useStore = create<AppStore>()(
         currentImageId: id,
         currentImageDetail: null,
         samPromptStack: [],
+        samPreview: null,
+        samPreviewPending: false,
       });
 
       try {
@@ -554,6 +619,8 @@ export const useStore = create<AppStore>()(
           loadingImage: false,
           loadingAnnotations: false,
           samPromptStack: [],
+          samPreview: null,
+          samPreviewPending: false,
         });
         persistCurrentImage(get().datasetPath, id);
       } catch (err: unknown) {
@@ -598,6 +665,8 @@ export const useStore = create<AppStore>()(
         history: [initial],
         historyIndex: 0,
         samPromptStack: [],
+        samPreview: null,
+        samPreviewPending: false,
       });
     },
 
@@ -639,6 +708,8 @@ export const useStore = create<AppStore>()(
           historyIndex: 0,
           loadingAnnotations: false,
           samPromptStack: [],
+          samPreview: null,
+          samPreviewPending: false,
         });
         get().addToast('Loaded boxes from annotation files.', 'success');
       } catch (err: unknown) {
@@ -666,6 +737,8 @@ export const useStore = create<AppStore>()(
           historyIndex: 0,
           loadingAnnotations: false,
           samPromptStack: [],
+          samPreview: null,
+          samPreviewPending: false,
         });
         get().addToast('Loaded polygons from annotation files.', 'success');
       } catch (err: unknown) {
@@ -693,6 +766,8 @@ export const useStore = create<AppStore>()(
           historyIndex: 0,
           loadingAnnotations: false,
           samPromptStack: [],
+          samPreview: null,
+          samPreviewPending: false,
         });
         get().addToast('Generated boxes from mask.', 'success');
       } catch (err: unknown) {
@@ -1003,7 +1078,25 @@ export const useStore = create<AppStore>()(
 
     // ── UI ────────────────────────────────────────────────────────────────
 
-    setActiveTool: (tool) => set({ activeTool: tool, polygonVertexFocus: null }),
+    setActiveTool: (tool) =>
+      set({ activeTool: tool, persistentTool: null, polygonVertexFocus: null }),
+
+    enterTemporarySelect: () =>
+      set((s) => {
+        if (s.persistentTool !== null) return {};
+        if (s.activeTool === 'select') return {};
+        return {
+          activeTool: 'select',
+          persistentTool: s.activeTool,
+          polygonVertexFocus: null,
+        };
+      }),
+
+    exitTemporarySelect: () =>
+      set((s) => {
+        if (s.persistentTool === null) return {};
+        return { activeTool: s.persistentTool, persistentTool: null };
+      }),
 
     toggleMaskOverlay: () => set((s) => ({ showMaskOverlay: !s.showMaskOverlay })),
 
@@ -1064,11 +1157,115 @@ export const useStore = create<AppStore>()(
       })),
 
     popLastSamPromptPoint: () =>
-      set((s) => ({
-        samPromptStack: s.samPromptStack.slice(0, -1),
-      })),
+      set((s) => {
+        const nextStack = s.samPromptStack.slice(0, -1);
+        return {
+          samPromptStack: nextStack,
+          samPreview: nextStack.length === 0 ? null : s.samPreview,
+        };
+      }),
 
-    clearSamPromptPoints: () => set({ samPromptStack: [] }),
+    clearSamPromptPoints: () =>
+      set({ samPromptStack: [], samPreview: null, samPreviewPending: false }),
+
+    // ── Smart tool (magic-wand) ───────────────────────────────────────────
+
+    clearSamPreview: () => set({ samPreview: null, samPreviewPending: false }),
+
+    runSamPreview: async () => {
+      const { currentImageId, samPromptStack, aiStatus, activeTool } = get();
+      if (activeTool !== 'smart') return;
+      if (currentImageId === null) return;
+      if (!aiStatus?.loaded || !aiStatus?.supports_prompt) return;
+      if (samPromptStack.length === 0) {
+        set({ samPreview: null, samPreviewPending: false });
+        return;
+      }
+
+      const seq = get().samPreviewSeq + 1;
+      set({ samPreviewSeq: seq, samPreviewPending: true });
+
+      const prompt = {
+        positive_points: samPromptStack
+          .filter((p) => p.sign === 1)
+          .map((p) => [Math.round(p.x), Math.round(p.y)] as [number, number]),
+        negative_points: samPromptStack
+          .filter((p) => p.sign === 0)
+          .map((p) => [Math.round(p.x), Math.round(p.y)] as [number, number]),
+      };
+
+      try {
+        // ``interactive: true`` tells the backend to reuse the previous mask
+        // as refinement context so consecutive clicks *refine* the current
+        // prediction instead of jumping to a different object each call.
+        const result = await api.predict(currentImageId, prompt, { interactive: true });
+        const latest = get();
+        // Drop stale responses (newer request, image change, or tool switch).
+        if (
+          seq !== latest.samPreviewSeq
+          || latest.currentImageId !== currentImageId
+          || latest.activeTool !== 'smart'
+        ) {
+          return;
+        }
+
+        const rawPolygons = (result.polygons || []) as [number, number][][];
+        if (!rawPolygons.length) {
+          set({ samPreview: null, samPreviewPending: false });
+          return;
+        }
+
+        // Prefer the largest-area polygon as the primary preview (SAM1/2
+        // prompt-predict typically returns a single mask; SAM3 may return many).
+        const polygonArea = (pts: [number, number][]): number => {
+          if (pts.length < 3) return 0;
+          let a = 0;
+          for (let i = 0; i < pts.length; i++) {
+            const [x1, y1] = pts[i];
+            const [x2, y2] = pts[(i + 1) % pts.length];
+            a += x1 * y2 - x2 * y1;
+          }
+          return Math.abs(a) * 0.5;
+        };
+        const sorted = [...rawPolygons].sort((a, b) => polygonArea(b) - polygonArea(a));
+        const primary = sorted[0];
+        const extras = sorted.slice(1);
+        const scores = result.scores || [];
+        const primaryScore =
+          typeof scores[0] === 'number' && Number.isFinite(scores[0]) ? scores[0] : undefined;
+
+        set({
+          samPreview: {
+            points: primary,
+            extras: extras.length ? extras : undefined,
+            imageId: currentImageId,
+            seq,
+            score: primaryScore,
+          },
+          samPreviewPending: false,
+        });
+      } catch (err: unknown) {
+        // Drop stale errors; surface fresh ones as a toast.
+        if (seq !== get().samPreviewSeq) return;
+        set({ samPreviewPending: false });
+        const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Smart prediction failed';
+        get().addToast(msg, 'error', 3000);
+      }
+    },
+
+    commitSamPreview: (label) => {
+      const { samPreview, defaultDrawLabel } = get();
+      if (!samPreview || samPreview.points.length < 3) return false;
+      get().pushHistory();
+      const finalLabel = (label ?? defaultDrawLabel ?? '').toString();
+      get().addPolygon({ points: samPreview.points, label: finalLabel });
+      set({
+        samPreview: null,
+        samPreviewPending: false,
+        samPromptStack: [],
+      });
+      return true;
+    },
 
     // ── Settings ──────────────────────────────────────────────────────────
 

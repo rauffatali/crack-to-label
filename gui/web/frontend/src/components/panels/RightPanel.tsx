@@ -403,7 +403,7 @@ export default function RightPanel() {
                 pushHistory()
                 assignLabelToSelected(v)
                 markDirty()
-                // Keep it as the default too (so next drawn shapes match).
+                // Also update the default so the next drawn shapes match.
                 setDefaultDrawLabel(v)
               } else {
                 setDefaultDrawLabel(v)
@@ -549,7 +549,6 @@ export default function RightPanel() {
         </button>
         {jobMsg && <p className="text-[10px] text-gray-500 font-mono leading-snug break-words">{jobMsg}</p>}
       </div>
-      {/* AI model info popover (fixed, not clipped by panel) */}
       {showAIInfo && aiInfoPos && (
         <div
           ref={aiInfoPopRef}

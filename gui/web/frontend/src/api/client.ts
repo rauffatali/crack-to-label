@@ -33,13 +33,11 @@ import type {
 } from '../types';
 
 function resolveApiBase(): string {
-  // Desktop wrapper can inject an absolute backend base (e.g. http://127.0.0.1:7878/api)
+  // Resolve backend base URL (desktop injection, env override, or /api).
   const injected = (globalThis as unknown as { window?: any })?.window?.ctl?.apiBase;
   if (typeof injected === 'string' && injected.trim()) return injected.trim();
-  // Vite env (optional)
   const envBase = (import.meta as any)?.env?.VITE_API_BASE;
   if (typeof envBase === 'string' && envBase.trim()) return envBase.trim();
-  // Default for browser/dev proxy
   return '/api';
 }
 
@@ -57,7 +55,7 @@ const http = axios.create({
   headers: { 'Content-Type': 'application/json' },
 });
 
-// ─── Response interceptor for uniform error handling ─────────────────────────
+// Response interceptor for uniform error handling.
 
 http.interceptors.response.use(
   (res) => res,
@@ -266,9 +264,13 @@ async function getAIStatus(): Promise<AIStatus> {
 async function predict(
   imageId: number,
   prompt?: SAMPromptData,
+  options?: { interactive?: boolean },
 ): Promise<PredictResponse> {
-  const body: { image_id: number; prompt?: SAMPromptData } = { image_id: imageId };
+  const body: { image_id: number; prompt?: SAMPromptData; interactive?: boolean } = {
+    image_id: imageId,
+  };
   if (prompt) body.prompt = prompt;
+  if (options?.interactive) body.interactive = true;
   const { data } = await http.post<PredictResponse>('/ai/predict', body);
   return data;
 }

@@ -1,12 +1,12 @@
 """
 Export endpoints.
 
-POST /api/export/sync           – trigger dataset-wide export in a background thread
-GET  /api/export/status/{job_id} – poll export-job progress
-GET  /api/export/formats        – list supported export format identifiers
+POST /api/export/sync            - trigger dataset-wide export in a background thread
+GET  /api/export/status/{job_id} - poll export-job progress
+GET  /api/export/formats         - list supported export format identifiers
 
 WebSocket (no prefix):
-WS   /ws/export/{job_id}        – stream real-time progress for an export job
+WS   /ws/export/{job_id}         - stream real-time progress for an export job
 """
 
 from __future__ import annotations
@@ -32,10 +32,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/export", tags=["export"])
 ws_router = APIRouter(tags=["export-ws"])
 
-# ---------------------------------------------------------------------------
-# Supported format identifiers and their mapping to sync_dataset_exports flags
-# ---------------------------------------------------------------------------
-
+# Supported format identifiers (sync_dataset_exports flags).
 #: Canonical set of recognised format strings (lowercase).
 SUPPORTED_FORMATS: List[str] = [
     "yolo_bbox",
@@ -50,13 +47,7 @@ SUPPORTED_FORMATS: List[str] = [
 
 
 def _parse_formats(formats: List[str]) -> Dict[str, bool]:
-    """
-    Map a list of user-supplied format strings to the boolean flags expected
-    by ``sync_dataset_exports``.
-
-    ``yolo_bbox`` and ``yolo_seg`` are tracked independently so callers can
-    export either one or both.
-    """
+    """Map user-supplied format strings to `sync_dataset_exports` boolean flags."""
     flags: Dict[str, bool] = {
         "export_yolo_bbox": False,
         "export_yolo_seg": False,
@@ -127,12 +118,7 @@ def _run_export(
     min_area: int,
     simplify_factor: float,
 ) -> None:
-    """
-    Execute ``sync_dataset_exports`` in a background thread.
-
-    Progress events are written to ``session.export_jobs[job_id]`` so that
-    both the polling endpoint and the WebSocket can read them.
-    """
+    """Run `sync_dataset_exports` in a background thread and report progress."""
 
     def _update(**kwargs: Any) -> None:
         session.update_export_job(job_id, **kwargs)
@@ -282,20 +268,7 @@ def list_formats() -> dict:
 
 @router.post("/sync", response_model=JobResponse)
 def start_export(body: ExportRequest) -> JobResponse:
-    """
-    Start an asynchronous dataset export job.
-
-    Supported format strings (any combination):
-    ``yolo_bbox``, ``yolo_seg``, ``coco``, ``voc``,
-    ``mask_binary``, ``mask_multiclass``, ``mask_instance``, ``mask_rgb``
-
-    Compatibility note: ``voc_bbox`` and ``voc_seg`` are still accepted and
-    map to internal VOC split behavior.
-
-    Returns a ``job_id`` that can be used to poll
-    ``GET /api/export/status/{job_id}`` or connect to
-    ``WS /ws/export/{job_id}``.
-    """
+    """Start an async export job and return a job_id for status/WS streaming."""
     session = get_session()
 
     if not session.is_loaded():
@@ -362,11 +335,7 @@ def start_export(body: ExportRequest) -> JobResponse:
 
 @router.get("/status/{job_id}", response_model=JobStatus)
 def export_status(job_id: str) -> JobStatus:
-    """
-    Poll the status of an export job.
-
-    Returns 404 if the job_id is not recognised.
-    """
+    """Poll export job status (404 if job_id is unknown)."""
     session = get_session()
 
     with session._lock:
@@ -441,22 +410,7 @@ def delete_job(job_id: str) -> SuccessResponse:
 
 @ws_router.websocket("/ws/export/{job_id}")
 async def ws_export_progress(websocket: WebSocket, job_id: str) -> None:
-    """
-    Stream real-time export progress for ``job_id`` as JSON messages.
-
-    Each message has the shape::
-
-        {
-            "job_id":   str,
-            "progress": float,   // 0.0 – 1.0
-            "message":  str,
-            "done":     bool,
-            "error":    str | null
-        }
-
-    The connection is closed by the server once the job completes or fails.
-    The client may disconnect at any time.
-    """
+    """Stream export progress for job_id as JSON messages; closes when done."""
     await websocket.accept()
 
     session = get_session()

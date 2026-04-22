@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/images", tags=["images"])
 
 # ---------------------------------------------------------------------------
-# Core imports (wrapped so missing optional deps don't crash the server)
+# Core imports
 # ---------------------------------------------------------------------------
 
 try:
@@ -91,10 +91,7 @@ def _pil_to_png_bytes(img) -> bytes:
 
 
 def _parse_size(size_str: Optional[str]) -> Optional[Tuple[int, int]]:
-    """
-    Parse a ``WxH`` string (e.g. ``"1024x768"``) into ``(width, height)``.
-    Returns ``None`` when the string is absent or malformed.
-    """
+    """Parse a `WxH` string (e.g. `1024x768`) into `(width, height)`."""
     if not size_str:
         return None
     size_str = size_str.strip().lower()
@@ -111,10 +108,7 @@ def _parse_size(size_str: Optional[str]) -> Optional[Tuple[int, int]]:
 
 
 def _load_payload(session, rel_path: str) -> dict:
-    """
-    Load a single image payload, raising 404 on any failure.
-    Returns the dict from ``load_image_payload()``.
-    """
+    """Load a single image payload (404 on missing)."""
     _check_loader()
     try:
         return load_image_payload(str(session.dataset_path), rel_path)
@@ -186,10 +180,7 @@ def list_images() -> List[ImageInfo]:
 
 @router.get("/{image_id}", response_model=ImageMetadata)
 def image_metadata(image_id: int) -> ImageMetadata:
-    """
-    Return metadata for a single image including its pixel dimensions
-    and whether a segmentation mask file is present.
-    """
+    """Return image metadata (dimensions + sidecar/mask presence)."""
     session = _require_session()
     rel_path = _get_rel_path(session, image_id)
     payload = _load_payload(session, rel_path)
@@ -278,11 +269,7 @@ def delete_image(image_id: int) -> SuccessResponse:
 
 @router.get("/{image_id}/content")
 def image_content(image_id: int) -> Response:
-    """
-    Stream the raw image as JPEG.
-
-    EXIF orientation is already corrected by ``load_image_payload()``.
-    """
+    """Stream the raw image as JPEG (EXIF already corrected in loader)."""
     session = _require_session()
     rel_path = _get_rel_path(session, image_id)
     payload = _load_payload(session, rel_path)
@@ -306,12 +293,7 @@ def image_thumbnail(
         default=256, ge=16, le=2048, description="Max edge length in pixels"
     ),
 ) -> Response:
-    """
-    Return a square-fit thumbnail of the image as JPEG.
-
-    The image is resized so that its largest dimension equals *size* while
-    preserving the aspect ratio.
-    """
+    """Return a square-fit JPEG thumbnail (largest edge = size)."""
     from PIL import Image
 
     session = _require_session()
@@ -342,13 +324,7 @@ def image_mask(
         description="Desired display size as WxH (e.g. '1024x768'). Defaults to original image size.",
     ),
 ) -> Response:
-    """
-    Return an RGBA PNG overlay of the segmentation mask for the given image.
-
-    Colours are assigned per class label using ``build_label_color_map()``.
-    Pass ``?size=WxH`` to rescale the overlay to the desired display size.
-    Returns 404 when no mask file is associated with this image.
-    """
+    """Return an RGBA PNG mask overlay (optional `?size=WxH`; 404 if no mask)."""
     if not _MASK_OK:
         raise HTTPException(
             status_code=500, detail="core.services.mask is not importable."

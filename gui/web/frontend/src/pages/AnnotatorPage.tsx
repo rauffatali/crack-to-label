@@ -26,31 +26,26 @@ function StatusBar({ cursorX, cursorY }: StatusBarProps) {
                  text-xs text-gray-400 flex-shrink-0 no-select"
       style={{ height: 'var(--statusbar-h, 28px)' }}
     >
-      {/* Image path */}
       <span className="flex-1 truncate font-mono">
         {currentImageDetail ? currentImageDetail.rel_path : '—'}
       </span>
 
-      {/* Image dimensions */}
       {currentImageDetail && (
         <span className="flex-shrink-0 text-gray-500">
           {currentImageDetail.width} × {currentImageDetail.height}
         </span>
       )}
 
-      {/* Cursor position */}
       <span className="flex-shrink-0 w-28 text-right font-mono">
         {cursorX !== null && cursorY !== null
           ? `x: ${Math.round(cursorX)}  y: ${Math.round(cursorY)}`
           : 'x: —  y: —'}
       </span>
 
-      {/* Zoom */}
       <span className="flex-shrink-0 w-16 text-right">
         {Math.round(zoom * 100)}%
       </span>
 
-      {/* Dirty / saving indicator */}
       <span className="flex-shrink-0 w-16 text-right">
         {savingAnnotations ? (
           <span className="text-blue-400 animate-pulse">saving…</span>
@@ -64,14 +59,11 @@ function StatusBar({ cursorX, cursorY }: StatusBarProps) {
   )
 }
 
-// ─── AI Predict button (lives in toolbar area but logic here) ─────────────────
-
 // ─── Main page ────────────────────────────────────────────────────────────────
 
 export default function AnnotatorPage() {
   const navigate = useNavigate()
 
-  // Store selectors
   const images = useStore((s) => s.images)
   const currentImageId = useStore((s) => s.currentImageId)
   const loadingImage = useStore((s) => s.loadingImage)
@@ -87,7 +79,12 @@ export default function AnnotatorPage() {
   const setZoom = useStore((s) => s.setZoom)
   const zoom = useStore((s) => s.zoom)
   const activeTool = useStore((s) => s.activeTool)
+  const persistentTool = useStore((s) => s.persistentTool)
   const setActiveTool = useStore((s) => s.setActiveTool)
+  const enterTemporarySelect = useStore((s) => s.enterTemporarySelect)
+  const exitTemporarySelect = useStore((s) => s.exitTemporarySelect)
+  // Stable tool identity across temporary Ctrl-hold Select.
+  const userSelectedTool = persistentTool ?? activeTool
   const undo = useStore((s) => s.undo)
   const redo = useStore((s) => s.redo)
   const canUndo = useStore(selectCanUndo)
@@ -97,35 +94,33 @@ export default function AnnotatorPage() {
   const loadAIStatus = useStore((s) => s.loadAIStatus)
   const addToast = useStore((s) => s.addToast)
   const popLastSamPromptPoint = useStore((s) => s.popLastSamPromptPoint)
+  const clearSamPromptPoints = useStore((s) => s.clearSamPromptPoints)
+  const clearSamPreview = useStore((s) => s.clearSamPreview)
+  const commitSamPreview = useStore((s) => s.commitSamPreview)
   const currentImageDetail = useStore((s) => s.currentImageDetail)
   const hasMask = useStore((s) => s.currentImageDetail?.has_mask ?? false)
 
-  // Canvas container ref for fitToWindow
   const canvasContainerRef = useRef<HTMLDivElement>(null)
   const fitToWindow = useStore((s) => s.fitToWindow)
 
-  // Local UI state
   const [cursorPos, setCursorPos] = useState<{ x: number | null; y: number | null }>({
     x: null,
     y: null,
   })
   const [canvasImageSettled, setCanvasImageSettled] = useState(false)
 
-  // ── Redirect if no dataset ──────────────────────────────────────────────────
   useEffect(() => {
     if (images.length === 0) {
       navigate('/setup', { replace: true })
     }
   }, [images, navigate])
 
-  // ── Navigate to first image on mount ───────────────────────────────────────
   useEffect(() => {
     if (images.length > 0 && currentImageId === null) {
       void navigateTo(images[0].id)
     }
   }, [images, currentImageId, navigateTo])
 
-  // ── Poll AI status + hydrate saved AI config from backend ───────────────────
   useEffect(() => {
     void loadAIStatus()
     void api.getAIConfig().then((cfg) => {
@@ -135,15 +130,56 @@ export default function AnnotatorPage() {
     return () => clearInterval(t)
   }, [loadAIStatus])
 
-  // Drop Points tool when model is not SAM (supports_prompt false)
   const aiStatus = useStore((s) => s.aiStatus)
   useEffect(() => {
-    if (activeTool === 'points' && aiStatus && !aiStatus.supports_prompt) {
+    if (
+      (userSelectedTool === 'points' || userSelectedTool === 'smart')
+      && aiStatus
+      && !aiStatus.supports_prompt
+    ) {
       setActiveTool('select')
     }
-  }, [activeTool, aiStatus, setActiveTool])
+  }, [userSelectedTool, aiStatus, setActiveTool])
 
-  // ── Fit to window when image changes and when container resizes ───────────
+  // Manage SAM preview/prompt stack when the user-selected tool changes.
+  useEffect(() => {
+    const st = useStore.getState()
+    const hasCommittablePreview =
+      !!st.samPreview
+      && st.samPreview.points.length >= 3
+      && st.samPreview.imageId === st.currentImageId
+
+    if (userSelectedTool !== 'points' && userSelectedTool !== 'smart') {
+      if (hasCommittablePreview) {
+        if (st.commitSamPreview()) {
+          addToast('Mask committed', 'success', 1500)
+        }
+      } else if (st.samPreview) {
+        clearSamPreview()
+      }
+      if (useStore.getState().samPromptStack.length > 0) {
+        clearSamPromptPoints()
+      }
+      return
+    }
+
+    if (userSelectedTool === 'smart') {
+      if (st.samPromptStack.length > 0 && !st.samPreview) {
+        void st.runSamPreview()
+      }
+      return
+    }
+
+    // Points tool: keep clicks for manual refinement; auto-commit any carried preview.
+    if (hasCommittablePreview) {
+      if (st.commitSamPreview()) {
+        addToast('Mask committed', 'success', 1500)
+      }
+    } else if (st.samPreview) {
+      clearSamPreview()
+    }
+  }, [userSelectedTool, clearSamPreview, clearSamPromptPoints, addToast])
+
   useEffect(() => {
     const el = canvasContainerRef.current
     if (!currentImageDetail || !el) return
@@ -182,12 +218,43 @@ export default function AnnotatorPage() {
     setCanvasImageSettled(false)
   }, [currentImageId])
 
-  // NOTE: AI predict results are now applied from the RightPanel (AI Model section).
+  // Ctrl/Meta hold: temporarily switch to Select.
+  useEffect(() => {
+    const isEditable = (el: EventTarget | null): boolean => {
+      if (!(el instanceof HTMLElement)) return false
+      const tag = el.tagName
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable
+    }
 
-  // ── Keyboard shortcuts ─────────────────────────────────────────────────────
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Control' && e.key !== 'Meta') return
+      if (e.repeat) return
+      if (isEditable(e.target)) return
+      enterTemporarySelect()
+    }
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.key !== 'Control' && e.key !== 'Meta') return
+      // If the *other* modifier is still held, stay in temp-select.
+      if (e.key === 'Control' && e.metaKey) return
+      if (e.key === 'Meta' && e.ctrlKey) return
+      exitTemporarySelect()
+    }
+
+    const onBlur = () => exitTemporarySelect()
+
+    window.addEventListener('keydown', onKeyDown)
+    window.addEventListener('keyup', onKeyUp)
+    window.addEventListener('blur', onBlur)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('keyup', onKeyUp)
+      window.removeEventListener('blur', onBlur)
+    }
+  }, [enterTemporarySelect, exitTemporarySelect])
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // Don't trigger shortcuts when typing in an input/textarea
       const tag = (e.target as HTMLElement).tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
 
@@ -195,7 +262,6 @@ export default function AnnotatorPage() {
       const shift = e.shiftKey
 
       switch (true) {
-        // Navigation
         case e.key === 'ArrowLeft' || (e.key === 'a' && !ctrl):
           e.preventDefault()
           void navigatePrev()
@@ -205,7 +271,6 @@ export default function AnnotatorPage() {
           void navigateNext()
           break
 
-        // Save
         case e.key.toLowerCase() === 's':
           e.preventDefault()
           if (e.repeat) break
@@ -213,7 +278,6 @@ export default function AnnotatorPage() {
           addToast('Annotations saved', 'success', 1500)
           break
 
-        // Undo / redo
         case ctrl && e.key === 'z' && !shift:
           e.preventDefault()
           {
@@ -233,13 +297,20 @@ export default function AnnotatorPage() {
           if (canRedo) redo()
           break
 
-        // Delete selected (Points tool: Backspace pops last SAM click first)
+        // Delete selected (Backspace pops last SAM click in prompt tools).
         case e.key === 'Delete' || e.key === 'Backspace':
           e.preventDefault()
-          if (e.key === 'Backspace' && activeTool === 'points') {
+          if (
+            e.key === 'Backspace'
+            && (userSelectedTool === 'points' || userSelectedTool === 'smart')
+          ) {
             const st = useStore.getState()
             if (st.samPromptStack.length > 0) {
               popLastSamPromptPoint()
+              // Refresh Smart preview after popping a click.
+              if (userSelectedTool === 'smart') {
+                void useStore.getState().runSamPreview()
+              }
               break
             }
           }
@@ -262,20 +333,23 @@ export default function AnnotatorPage() {
           {
             const st = useStore.getState()
             if (!st.aiStatus?.loaded || !st.aiStatus?.supports_prompt) {
-              addToast('Points tool requires a loaded SAM model.', 'warning', 2500)
+              addToast(
+                `${shift ? 'Smart' : 'Points'} tool requires a loaded SAM model.`,
+                'warning',
+                2500,
+              )
               break
             }
-            setActiveTool('points')
+            // Shift+I → Smart tool (magic wand), plain I → Points tool (manual).
+            setActiveTool(shift ? 'smart' : 'points')
           }
           break
 
-        // Select all annotations (CTk parity)
         case ctrl && e.key === 'a':
           e.preventDefault()
           selectAllAnnotations()
           break
 
-        // Confirm pending polygon merge
         case (e.key === 'm' || e.key === 'M') && !ctrl:
           e.preventDefault()
           if (confirmPendingPolygonMerge()) {
@@ -283,9 +357,19 @@ export default function AnnotatorPage() {
           }
           break
 
-        // Finish in-progress polygon draft
+        // Finish polygon draft or commit Smart preview.
         case e.key === 'Enter' && !ctrl:
-          if (activeTool !== 'polygon') break
+          if (userSelectedTool === 'smart') {
+            const st = useStore.getState()
+            if (st.samPreview && st.samPreview.imageId === st.currentImageId) {
+              e.preventDefault()
+              if (commitSamPreview()) {
+                addToast('Mask committed', 'success', 1500)
+              }
+              break
+            }
+          }
+          if (userSelectedTool !== 'polygon') break
           e.preventDefault()
           {
             const req = { handled: false }
@@ -293,26 +377,22 @@ export default function AnnotatorPage() {
           }
           break
 
-        // Mask overlay (disabled while manual session is active — mask is forced off)
         case ctrl && e.key === 'm':
           e.preventDefault()
           if (!hasMask) break
           toggleMaskOverlay()
           break
 
-        // Zoom in
         case ctrl && (e.key === '+' || e.key === '='):
           e.preventDefault()
           setZoom(zoom * 1.25)
           break
 
-        // Zoom out
         case ctrl && e.key === '-':
           e.preventDefault()
           setZoom(zoom / 1.25)
           break
 
-        // Fit to window
         case ctrl && e.key === '0': {
           e.preventDefault()
           const el = canvasContainerRef.current
@@ -320,7 +400,6 @@ export default function AnnotatorPage() {
           break
         }
 
-        // Tool shortcuts
         case e.key === 'b':
           e.preventDefault()
           setActiveTool('box')
@@ -329,12 +408,23 @@ export default function AnnotatorPage() {
           e.preventDefault()
           setActiveTool('polygon')
           break
-        case e.key === 'v' || e.key === 'Escape':
+        case e.key === 'v' || e.key === 'Escape': {
           e.preventDefault()
+          const st = useStore.getState()
+          // In prompt tools, Escape clears preview/clicks without leaving tool.
+          if (
+            e.key === 'Escape'
+            && (userSelectedTool === 'points' || userSelectedTool === 'smart')
+            && (st.samPreview || st.samPromptStack.length > 0)
+          ) {
+            clearSamPreview()
+            clearSamPromptPoints()
+            break
+          }
           setActiveTool('select')
           break
+        }
 
-        // Help
         case e.key === '?':
           e.preventDefault()
           setShowShortcutsHelp(true)
@@ -365,13 +455,16 @@ export default function AnnotatorPage() {
     fitToWindow,
     setActiveTool,
     activeTool,
+    userSelectedTool,
     setShowShortcutsHelp,
     addToast,
     popLastSamPromptPoint,
+    clearSamPromptPoints,
+    clearSamPreview,
+    commitSamPreview,
     hasMask,
   ])
 
-  // ── Loading overlay (full-page, first navigation) ───────────────────────────
   if (images.length === 0) return null // will redirect
 
   const noImage = currentImageId === null && !loadingImage
@@ -379,7 +472,6 @@ export default function AnnotatorPage() {
 
   return (
     <div className="flex flex-col w-full h-full overflow-hidden bg-gray-900">
-      {/* ── Top toolbar ── */}
       <TopToolbar
         onFitToWindow={() => {
           const el = canvasContainerRef.current
@@ -387,18 +479,14 @@ export default function AnnotatorPage() {
         }}
       />
 
-      {/* ── Main content row ── */}
       <div className="flex flex-1 min-h-0 overflow-hidden">
-        {/* Left panel */}
         <LeftPanel currentIndex={currentIndex} />
 
-        {/* Canvas area */}
         <div
           ref={canvasContainerRef}
           className={`canvas-container flex-1 relative overflow-hidden bg-gray-950
                       tool-${activeTool}`}
         >
-          {/* Loading overlay */}
           {showLoadingOverlay && (
             <div className="fill-parent flex items-center justify-center bg-gray-950/80 z-10">
               <div className="flex flex-col items-center gap-3">
@@ -408,7 +496,6 @@ export default function AnnotatorPage() {
             </div>
           )}
 
-          {/* No-image placeholder */}
           {noImage && (
             <div className="fill-parent flex items-center justify-center">
               <div className="text-center space-y-2">
@@ -418,7 +505,6 @@ export default function AnnotatorPage() {
             </div>
           )}
 
-          {/* Actual canvas */}
           {!noImage && (
             <>
               <ViewportCanvas
@@ -426,16 +512,56 @@ export default function AnnotatorPage() {
                 onCursorMove={(x, y) => setCursorPos({ x, y })}
                 onImageSettledChange={setCanvasImageSettled}
               />
+              <SmartToolHint />
             </>
           )}
         </div>
 
-        {/* Right panel */}
         <RightPanel />
       </div>
 
-      {/* ── Status bar ── */}
       <StatusBar cursorX={cursorPos.x} cursorY={cursorPos.y} />
+    </div>
+  )
+}
+
+// Floating hint while Smart tool has a live preview.
+function SmartToolHint() {
+  const activeTool = useStore((s) => s.activeTool)
+  const samPreview = useStore((s) => s.samPreview)
+  const samPreviewPending = useStore((s) => s.samPreviewPending)
+  const samPromptStack = useStore((s) => s.samPromptStack)
+  const currentImageId = useStore((s) => s.currentImageId)
+
+  if (activeTool !== 'smart') return null
+  if (currentImageId === null) return null
+
+  const hasClicks = samPromptStack.length > 0
+  const hasPreview =
+    !!samPreview
+    && samPreview.imageId === currentImageId
+    && samPreview.points.length >= 3
+
+  if (!hasClicks && !hasPreview) return null
+
+  let message: string
+  if (samPreviewPending) {
+    message = 'Predicting… add more clicks to refine'
+  } else if (hasPreview) {
+    message = 'Enter to accept  •  Left-click to extend  •  Right-click to refine  •  Esc to cancel'
+  } else {
+    message = 'Add more clicks to refine the mask'
+  }
+
+  return (
+    <div
+      className="pointer-events-none absolute left-1/2 bottom-4 -translate-x-1/2 z-20
+                 px-3 py-1.5 rounded-md bg-gray-900/90 border border-gray-700
+                 text-xs text-gray-200 shadow-lg whitespace-nowrap no-select"
+      role="status"
+      aria-live="polite"
+    >
+      {message}
     </div>
   )
 }

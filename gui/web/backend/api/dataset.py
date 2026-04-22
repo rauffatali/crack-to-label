@@ -50,10 +50,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/dataset", tags=["dataset"])
 ws_router = APIRouter()
 
-# ---------------------------------------------------------------------------
-# Core imports (wrapped so missing optional deps don't break the whole server)
-# ---------------------------------------------------------------------------
-
+# Optional core imports (keep server running without optional deps).
 try:
     from core.io.data_loader import (
         find_annotation_files,
@@ -160,11 +157,7 @@ def _build_dataset_stats(info: dict) -> Optional[DatasetStats]:
 
 
 def _build_dataset_stats_from_index(index) -> Optional[DatasetStats]:
-    """
-    Build DatasetStats directly from the DatasetIndex returned by
-    core.io.data_loader.validate_dataset_structure.
-    This avoids a second scan via get_dataset_info() and is more robust for /validate.
-    """
+    """Build DatasetStats from validate_dataset_structure() index (avoid rescans)."""
     if not index:
         return None
     try:
@@ -246,14 +239,7 @@ def _resolve_non_stacked_totals(
     fallback_total_boxes: int,
     fallback_total_polygons: int,
 ) -> Tuple[int, int, int, int]:
-    """
-    Derive headline counts without stacking multiple annotation formats.
-
-    Datasets can carry equivalent labels in YOLO/VOC/COCO simultaneously.
-    Summed counters can therefore inflate totals. For headline fields we use
-    the strongest single-source signal per annotation type while preserving
-    full per-format breakdown in `formats_breakdown`.
-    """
+    """Derive headline counts without double-counting across multiple formats."""
     yolo_bbox_files = _fmt_metric(formats_raw, "YOLO_BBOX", "count")
     yolo_bbox_total = _fmt_metric(formats_raw, "YOLO_BBOX", "boxes")
     yolo_seg_files = _fmt_metric(formats_raw, "YOLO_SEG", "count")
@@ -365,27 +351,7 @@ def _load_annotation_for_analytics(
     image_height: int,
     app_state: Optional[AppState],
 ) -> Tuple[List[List[float]], List[str], List[List[List[int]]], List[str]]:
-    """
-    Load one image annotation with the format-priority used by the web API.
-
-    Source priority (first non-empty wins per category):
-      1. In-memory edits (``app_state.annotations``) — only when a caller
-         explicitly opts in by passing ``app_state``. Analytics DOES NOT
-         opt in, because ``app_state.annotations`` caches every image the
-         user has looked at during the session (including empty/partial
-         entries) and those would wrongly override the real disk counts.
-      2. App output folder (``<dataset>/output/...``) — the web app's latest
-         persisted edits for this image.
-      3. Root dataset annotations (``labels/``, ``Annotations/``, COCO json).
-
-    Format priority inside each source:
-      - Boxes: YOLO_BBOX > VOC > COCO
-      - Polygons: YOLO_SEG > VOC_SEG > COCO_SEG
-
-    Saved edits (output/) always override the original dataset annotations
-    without destroying them, so Regenerate reflects the user's current work
-    as persisted on disk.
-    """
+    """Load one image annotation using the API's source/format priority rules."""
     abs_path = str(dataset_path / rel_path)
     if app_state is not None:
         existing = (app_state.annotations or {}).get(abs_path)
@@ -636,7 +602,7 @@ def _increment_heatmap_polygon(
     Fast path (numpy + Pillow): rasterise the polygon directly into a
     ``(H, W)`` boolean mask via ``PIL.ImageDraw.polygon``, then do a single
     vectorised ``grid[mask] += 1``. This is typically an order of magnitude
-    faster than per-cell ray casting on realistic grids (50×50 … 100×100).
+    faster than per-cell ray casting on realistic grids (50x50 … 100x100).
     """
     if len(polygon) < 3:
         return

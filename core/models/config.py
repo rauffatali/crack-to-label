@@ -56,7 +56,12 @@ AI_MODEL_LIBRARY: Dict[str, List[AIModelDescriptor]] = {
         AIModelDescriptor(
             name="SAM 3",
             provider="Meta",
-            description="Segment Anything 3: Fast and accurate mask generator with bounding boxes, points, and prompts.",
+            description=(
+                "Segment Anything 3: Grounded promptable segmenter driven by "
+                "text, box, or point prompts (including negative boxes / "
+                "negative points). Does not support automatic mask generation "
+                "or mask-based refinement prompts."
+            ),
             source="https://segment-anything.com",
             available_sizes=("default", "3.1"),
             default_size="default",

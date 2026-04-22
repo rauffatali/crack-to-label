@@ -50,8 +50,6 @@ def _repo_root() -> Path:
     return Path(__file__).resolve().parents[4]
 
 
-# --- Env var mapping per provider ------------------------------------------
-
 _ENV_VAR_BY_PROVIDER: dict[str, str] = {
     "google": "GOOGLE_MAPS_API_KEY",
     "mapillary": "MAPILLARY_ACCESS_TOKEN",

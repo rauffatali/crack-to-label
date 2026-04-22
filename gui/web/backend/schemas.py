@@ -21,7 +21,7 @@ class DatasetStats(BaseModel):
     total_images: int
     annotated_images: int
     formats: List[str]
-    # Optional richer stats (used for Setup preview parity with CTk)
+    # Optional richer stats for Setup preview (CTk parity)
     bbox_files: int = 0
     polygon_files: int = 0
     mask_files: int = 0
@@ -69,10 +69,7 @@ class AnnotationData(BaseModel):
 
 
 class SaveAnnotationRequest(AnnotationData):
-    """Annotation save payload with optional export-format selection."""
-
-    # Frontend polygon edits can contain fractional coordinates; backend
-    # already normalizes to int pixels before storing/writing.
+    """Annotation save payload (frontend may send fractional polygon coords)."""
     polygons: List[List[List[float]]] = Field(default_factory=list)
 
     export_formats: List[str] = Field(default_factory=list)
@@ -107,22 +104,23 @@ class AIConfigRequest(BaseModel):
 class SAMPromptData(BaseModel):
     boxes: List[List[int]] = Field(default_factory=list)
     box_labels: Optional[List[Optional[str]]] = None
-    # Optional per-box prompt signs for SAM 3: 1=positive, 0=negative.
+    # Optional per-box prompt signs for SAM 3: 1=positive, 0=negative
     box_prompt_labels: Optional[List[int]] = None
     positive_points: List[List[int]] = Field(default_factory=list)
     negative_points: List[List[int]] = Field(default_factory=list)
-    # Text prompt for models that support label/name prompting (CTk parity).
+    # Optional text prompt (CTk parity where supported)
     text_prompt: Optional[str] = None
-    # Polygon mask prompt (sent as polygon vertices; rasterized server-side).
-    # Used by SAM v1/v2 to refine masks; SAM 3 does not support mask prompts.
+    # Optional mask prompt polygon (SAM v1/v2 only; SAM 3 does not support masks)
     mask_polygon: Optional[List[List[int]]] = None
-    # Batch mask prompts (multiple polygons), each in image pixel coords.
+    # Optional batch mask prompts (multiple polygons, image-pixel coords)
     mask_polygons: Optional[List[List[List[int]]]] = None
 
 
 class PredictRequest(BaseModel):
     image_id: int
     prompt: Optional[SAMPromptData] = None
+    # Interactive refinement (magic-wand): feed previous mask back when supported
+    interactive: bool = False
 
 
 class PredictResponse(BaseModel):
@@ -150,8 +148,7 @@ class AISettings(BaseModel):
     min_area: int = 500
     confidence: float = 0.25
     iou_threshold: float = 0.45
-    # Per-model extra parameters derived from core/models/hypes.yaml.
-    # Stored as raw JSON so different models can expose different fields.
+    # Per-model extra params (stored as JSON for heterogeneous models)
     model_params: Dict[str, Any] = Field(default_factory=dict)
 
 
@@ -245,8 +242,7 @@ class CollectorFocusResponse(BaseModel):
     lon: float
 
 
-# --- Provider-specific capture settings -----------------------------------
-
+# Provider-specific capture settings
 
 class GoogleCaptureSettings(BaseModel):
     pitch_min: float = -50.0
@@ -276,13 +272,10 @@ class KartaViewCaptureSettings(BaseModel):
     max_images: int = Field(default=0, ge=0)
 
 
-# --- Test / start payloads -------------------------------------------------
-
+# Test/start payloads
 
 class CollectorTestRequest(BaseModel):
-    """Single-image preview. For Google the lat/lon + camera angles apply.
-    For Mapillary / KartaView only lat/lon + per-provider settings apply.
-    """
+    """Single-image preview (provider-specific fields apply)."""
 
     provider: CollectorProvider = "google"
     lat: float

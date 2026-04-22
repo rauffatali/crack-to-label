@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 
 @dataclass
 class SessionState:
-    """Holds all mutable server-side state for the current annotation session."""
+    """Mutable server-side state for the current annotation session."""
 
     # Dataset
     dataset_path: Optional[Path] = None
@@ -61,24 +61,17 @@ class SessionState:
     class_counts_cache: Optional[Dict[str, Any]] = None
     class_counts_cache_dirty: bool = True
 
-    # Cached dataset-analytics payloads keyed by (grid_size, max_points, class_filter).
-    # The cache is invalidated by bumping `annotation_mutation_ts` on every
-    # annotation save/delete. Each entry stores
-    #   {"ts": int, "payload": Dict}
-    # and is considered fresh when entry["ts"] == annotation_mutation_ts.
+    # Cached dataset-analytics payloads (invalidated by annotation_mutation_ts).
     analytics_cache: Dict[Any, Dict[str, Any]] = field(default_factory=dict)
-    # Monotonic counter bumped every time an annotation file is written or
-    # deleted on disk. Used as a cache key component.
+    # Monotonic counter bumped when annotations change on disk.
     annotation_mutation_ts: int = 0
 
-    # Thread-safety lock (excluded from repr/eq to avoid issues)
+    # Thread-safety lock (excluded from repr/eq).
     _lock: threading.Lock = field(
         default_factory=threading.Lock,
         repr=False,
         compare=False,
     )
-
-    # ------------------------------------------------------------------ helpers
 
     def is_loaded(self) -> bool:
         """Return True when a dataset has been successfully loaded."""

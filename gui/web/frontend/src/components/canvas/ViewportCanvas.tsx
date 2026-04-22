@@ -129,8 +129,7 @@ function DrawPolyPreview({ d, zoom }: { d: DrawingPolygon; zoom: number }) {
     !!first &&
     Math.hypot(cursorX - first[0], cursorY - first[1]) <= CLOSE_PX / zoom
 
-  // Smoothly pulse the first-vertex indicator while the cursor hovers near it
-  // so the user gets a clear "click here to close" affordance (Label Studio style).
+  // Pulse first-vertex indicator when hover-close is available.
   const [pulse, setPulse] = useState(0)
   useEffect(() => {
     if (!nearFirst) {
@@ -164,7 +163,6 @@ function DrawPolyPreview({ d, zoom }: { d: DrawingPolygon; zoom: number }) {
 
   return (
     <>
-      {/* Solid edges between committed vertices */}
       {points.length > 1 && (
         <Line
           points={flat}
@@ -174,7 +172,6 @@ function DrawPolyPreview({ d, zoom }: { d: DrawingPolygon; zoom: number }) {
         />
       )}
 
-      {/* Dashed guide from last vertex to cursor (hidden when snapping to close) */}
       {!nearFirst && (
         <Line
           points={[last[0], last[1], cursorX, cursorY]}
@@ -184,7 +181,6 @@ function DrawPolyPreview({ d, zoom }: { d: DrawingPolygon; zoom: number }) {
         />
       )}
 
-      {/* Dashed guide from last vertex back to first when snapping to close */}
       {nearFirst && points.length > 1 && (
         <Line
           points={[last[0], last[1], first[0], first[1]]}
@@ -194,7 +190,6 @@ function DrawPolyPreview({ d, zoom }: { d: DrawingPolygon; zoom: number }) {
         />
       )}
 
-      {/* Vertex dots (skip first; rendered separately below with hover state) */}
       {points.map(([x, y], i) =>
         i === 0 ? null : (
           <Circle
@@ -205,7 +200,6 @@ function DrawPolyPreview({ d, zoom }: { d: DrawingPolygon; zoom: number }) {
         ),
       )}
 
-      {/* Green halo on first vertex when closeable; grows/pulses when hovered */}
       {canClose && (
         <Circle
           x={first[0]} y={first[1]} radius={haloRadius}
@@ -216,7 +210,6 @@ function DrawPolyPreview({ d, zoom }: { d: DrawingPolygon; zoom: number }) {
         />
       )}
 
-      {/* First vertex dot (enlarges while cursor is near it) */}
       <Circle
         x={points[0][0]} y={points[0][1]} radius={firstVertexRadius}
         fill={nearFirst ? '#10b981' : '#3b82f6'}
@@ -259,7 +252,7 @@ export default function ViewportCanvas({
   const [boxLabelEditor, setBoxLabelEditor] = useState<{ id: string; value: string } | null>(null)
   const boxLabelInputRef = useRef<HTMLInputElement>(null)
 
-  // ── Drawing state: paired (React state for renders, ref for synchronous handler access) ──
+  // Drawing state (React state + ref for sync handler access).
   const [drawingBox,     setDrawingBoxState]  = useState<DrawingBox | null>(null)
   const [drawingPolygon, setDrawingPolyState] = useState<DrawingPolygon | null>(null)
   const dbRef = useRef<DrawingBox | null>(null)
@@ -289,18 +282,42 @@ export default function ViewportCanvas({
     setDP(next)
   }, [setDP])
 
-  // ── Pan refs ──────────────────────────────────────────────────────────────────
   const midPan  = useRef<{ mx: number; my: number; px: number; py: number } | null>(null)
   const selPan  = useRef<{ mx: number; my: number; px: number; py: number } | null>(null)
   const selDrag = useRef(false)
 
-  // ── Store ─────────────────────────────────────────────────────────────────────
+  // Smart tool: debounce timer for preview calls.
+  const samPreviewTimer = useRef<number | null>(null)
+
+  const scheduleSamPreview = useCallback(
+    (delayMs = 60) => {
+      if (samPreviewTimer.current !== null) {
+        window.clearTimeout(samPreviewTimer.current)
+      }
+      samPreviewTimer.current = window.setTimeout(() => {
+        samPreviewTimer.current = null
+        void useStore.getState().runSamPreview()
+      }, delayMs)
+    },
+    [],
+  )
+
+  useEffect(() => {
+    return () => {
+      if (samPreviewTimer.current !== null) {
+        window.clearTimeout(samPreviewTimer.current)
+        samPreviewTimer.current = null
+      }
+    }
+  }, [])
+
   const currentImageId     = useStore(s => s.currentImageId)
   const currentImageDetail = useStore(s => s.currentImageDetail)
   const datasetVersion     = useStore(s => s.datasetVersion)
   const boxes              = useStore(s => s.boxes)
   const polygons           = useStore(s => s.polygons)
   const activeTool         = useStore(s => s.activeTool)
+  const persistentTool     = useStore(s => s.persistentTool)
   const showMaskOverlay    = useStore(s => s.showMaskOverlay)
   const hasMask            = useStore(s => s.currentImageDetail?.has_mask ?? false)
   const zoom               = useStore(s => s.zoom)
@@ -324,6 +341,8 @@ export default function ViewportCanvas({
   const addToast = useStore(s => s.addToast)
   const samPromptStack      = useStore(s => s.samPromptStack)
   const addSamPromptPoint   = useStore(s => s.addSamPromptPoint)
+  const samPreview          = useStore(s => s.samPreview)
+  const samPreviewPending   = useStore(s => s.samPreviewPending)
 
   const imgW = currentImageDetail?.width  ?? 0
   const imgH = currentImageDetail?.height ?? 0
@@ -358,39 +377,6 @@ export default function ViewportCanvas({
     [bgImageKey],
   )
 
-  const syncBoxHoverCursor = useCallback((modifiersActive: boolean) => {
-    if (activeTool !== 'box') return
-    const stage = stageRef.current
-    if (!stage) return
-    const pointer = stage.getPointerPosition()
-    if (!pointer) return
-    const node = stage.getIntersection(pointer)
-    if (!node) return
-
-    const nodeName = node.getAttr('name') as string | undefined
-    const hitBox = nodeName === 'box-body' || nodeName === 'box-handle' || node.className === 'Rect' || node.className === 'Circle' || node.className === 'Text'
-    if (!hitBox) return
-
-    stage.container().style.cursor = modifiersActive ? 'move' : ''
-  }, [activeTool])
-
-  const syncPolygonHoverCursor = useCallback((modifiersActive: boolean) => {
-    if (activeTool !== 'polygon') return
-    const stage = stageRef.current
-    if (!stage) return
-    const pointer = stage.getPointerPosition()
-    if (!pointer) return
-    const node = stage.getIntersection(pointer)
-    if (!node) return
-
-    const nodeName = node.getAttr('name') as string | undefined
-    const hitPolygon = nodeName === 'polygon-body' || nodeName === 'polygon-vertex' || nodeName === 'polygon-midpoint' || node.className === 'Line'
-    if (!hitPolygon) return
-
-    stage.container().style.cursor = modifiersActive ? 'pointer' : ''
-  }, [activeTool])
-
-  // ── Resize observer ───────────────────────────────────────────────────────────
   useEffect(() => {
     const el = containerRef.current
     if (!el) return
@@ -415,13 +401,14 @@ export default function ViewportCanvas({
     onImageSettledChange?.(imageSettled)
   }, [imageSettled, onImageSettledChange])
 
-  // ── Reset drawing on tool / image change ──────────────────────────────────────
+  // Reset drafts on user-selected tool / image change (stable across temp-select).
+  const userSelectedTool = persistentTool ?? activeTool
   useEffect(() => {
     setDB(null)
     setDP(null)
     clearDraftPolygonHistory()
     setBoxLabelEditor(null)
-  }, [activeTool, currentImageId, setDB, setDP, clearDraftPolygonHistory])
+  }, [userSelectedTool, currentImageId, setDB, setDP, clearDraftPolygonHistory])
 
   useEffect(() => {
     if (!boxLabelEditor) return
@@ -431,21 +418,6 @@ export default function ViewportCanvas({
     }, 0)
     return () => window.clearTimeout(t)
   }, [boxLabelEditor])
-
-  useEffect(() => {
-    const onKeyStateChange = (e: KeyboardEvent) => {
-      const modifiersActive = e.ctrlKey || e.metaKey || e.shiftKey
-      syncBoxHoverCursor(modifiersActive)
-      syncPolygonHoverCursor(modifiersActive)
-    }
-
-    window.addEventListener('keydown', onKeyStateChange)
-    window.addEventListener('keyup', onKeyStateChange)
-    return () => {
-      window.removeEventListener('keydown', onKeyStateChange)
-      window.removeEventListener('keyup', onKeyStateChange)
-    }
-  }, [syncBoxHoverCursor, syncPolygonHoverCursor])
 
   useEffect(() => {
     const onDraftUndo = (ev: Event) => {
@@ -501,9 +473,7 @@ export default function ViewportCanvas({
     }
   }, [activeTool, pushHistory, addPolygon, setDP, clearDraftPolygonHistory])
 
-  // ── Helpers ───────────────────────────────────────────────────────────────────
-
-  /** Convert stage (screen) coords → image coords */
+  // Convert stage (screen) coords → image coords.
   const toImg = useCallback(
     (sx: number, sy: number) => ({
       x: (sx - panX) / zoom,
@@ -512,19 +482,19 @@ export default function ViewportCanvas({
     [panX, panY, zoom],
   )
 
-  /** Get current pointer position from stage */
+  // Get current pointer position from stage.
   const ptr = useCallback(
     () => stageRef.current?.getPointerPosition() ?? null,
     [],
   )
 
-  /** Set CSS cursor on the Konva canvas container */
+  // Set CSS cursor on the Konva canvas container.
   const setCursor = useCallback((c: string) => {
     const s = stageRef.current
     if (s) s.container().style.cursor = c
   }, [])
 
-  // ── Wheel (CTk parity): Ctrl/Meta+wheel = zoom; Shift+wheel = pan X; else pan Y ─
+  // Wheel: Ctrl/Meta zoom; Shift pan X; otherwise pan Y.
   const onWheel = useCallback(
     (e: KonvaEventObject<WheelEvent>) => {
       if (!imageInteractionReady) return
@@ -551,14 +521,12 @@ export default function ViewportCanvas({
     [imageInteractionReady, zoom, setZoomStore, setPan, panX, panY, ptr],
   )
 
-  // ── Mouse down ────────────────────────────────────────────────────────────────
   const onMouseDown = useCallback(
     (e: KonvaEventObject<MouseEvent>) => {
       if (!imageInteractionReady) return
       const p = ptr()
       if (!p) return
 
-      // Middle mouse → pan
       if (e.evt.button === 1) {
         e.evt.preventDefault()
         midPan.current = { mx: p.x, my: p.y, px: panX, py: panY }
@@ -566,20 +534,21 @@ export default function ViewportCanvas({
         return
       }
 
-      // SAM points: left = positive, right = negative (image space).
-      // Accept clicks over existing annotations too, so points can refine boxed regions.
-      if (activeTool === 'points') {
+      // SAM points: left=positive, right=negative (image space).
+      if (activeTool === 'points' || activeTool === 'smart') {
         if (e.evt.button === 2) {
           e.evt.preventDefault()
           const ip = toImg(p.x, p.y)
           const [cx, cy] = clampPoint(ip.x, ip.y, imgW, imgH)
           addSamPromptPoint(0, cx, cy)
+          if (activeTool === 'smart') scheduleSamPreview()
           return
         }
         if (e.evt.button === 0) {
           const ip = toImg(p.x, p.y)
           const [cx, cy] = clampPoint(ip.x, ip.y, imgW, imgH)
           addSamPromptPoint(1, cx, cy)
+          if (activeTool === 'smart') scheduleSamPreview()
           return
         }
         return
@@ -589,15 +558,13 @@ export default function ViewportCanvas({
       const ip = toImg(p.x, p.y)
 
       if (activeTool === 'box') {
-        // CTk parity: in Box tool, plain click starts a new draw even over existing annotations.
-        // Ctrl/Meta/Shift clicks are reserved for edit/select behavior handled by layers.
+        // Box tool: plain click starts draw; modifiers are reserved for edit/select.
         if (e.evt.ctrlKey || e.evt.metaKey || e.evt.shiftKey) return
         const [cx, cy] = clampPoint(ip.x, ip.y, imgW, imgH)
         setDB({ startX: cx, startY: cy, endX: cx, endY: cy })
         return
       }
 
-      // For non-box tools, only act on clicks that hit stage background.
       if (e.target !== stageRef.current) return
 
       if (activeTool === 'select') {
@@ -605,10 +572,9 @@ export default function ViewportCanvas({
         selDrag.current = false
       }
     },
-    [imageInteractionReady, activeTool, panX, panY, toImg, ptr, setDB, setCursor, addSamPromptPoint],
+    [imageInteractionReady, activeTool, panX, panY, toImg, ptr, setDB, setCursor, addSamPromptPoint, scheduleSamPreview],
   )
 
-  // ── Mouse move ────────────────────────────────────────────────────────────────
   const onMouseMove = useCallback(
     (_e: KonvaEventObject<MouseEvent>) => {
       const p = ptr()
@@ -622,14 +588,12 @@ export default function ViewportCanvas({
       const ip = toImg(p.x, p.y)
       onCursorMove(ip.x, ip.y)
 
-      // Middle-mouse pan
       if (midPan.current) {
         const { mx, my, px, py } = midPan.current
         setPan(px + (p.x - mx), py + (p.y - my))
         return
       }
 
-      // Select drag-to-pan
       if (selPan.current) {
         const { mx, my, px, py } = selPan.current
         const dx = p.x - mx
@@ -642,7 +606,6 @@ export default function ViewportCanvas({
         return
       }
 
-      // Box drawing preview
       const db = dbRef.current
       if (db) {
         const [cx, cy] = clampPoint(ip.x, ip.y, imgW, imgH)
@@ -650,39 +613,29 @@ export default function ViewportCanvas({
         return
       }
 
-      // Polygon cursor update
       const dp = dpRef.current
       if (dp) {
         const [cx, cy] = clampPoint(ip.x, ip.y, imgW, imgH)
         setDP({ ...dp, cursorX: cx, cursorY: cy })
-        // Show a pointer when hovering over the first vertex so the user
-        // knows a click there will close the polygon.
+        // Show pointer when hover-close is available.
         if (dp.points.length >= 3) {
           const [fx, fy] = dp.points[0]
           const near = Math.hypot(cx - fx, cy - fy) <= CLOSE_PX / zoom
           setCursor(near ? 'pointer' : '')
         }
       }
-
-      // Refresh box hover cursor when modifier keys change without moving the mouse.
-      const modifiersActive = _e.evt.ctrlKey || _e.evt.metaKey || _e.evt.shiftKey
-      syncBoxHoverCursor(modifiersActive)
-      syncPolygonHoverCursor(modifiersActive)
     },
-    [imageInteractionReady, toImg, onCursorMove, setPan, ptr, setDB, setDP, setCursor, syncBoxHoverCursor, syncPolygonHoverCursor],
+    [imageInteractionReady, toImg, onCursorMove, setPan, ptr, setDB, setDP, setCursor],
   )
 
-  // ── Mouse up ──────────────────────────────────────────────────────────────────
   const onMouseUp = useCallback(
     (e: KonvaEventObject<MouseEvent>) => {
-      // End middle-mouse pan
       if (midPan.current) {
         midPan.current = null
         setCursor('')
         return
       }
 
-      // End select drag / click-to-deselect
       if (selPan.current) {
         const wasDrag = selDrag.current
         selPan.current  = null
@@ -694,7 +647,6 @@ export default function ViewportCanvas({
 
       if (e.evt.button !== 0) return
 
-      // Commit box draw
       const db = dbRef.current
       if (db) {
         const [sx, sy] = clampPoint(db.startX, db.startY, imgW, imgH)
@@ -717,16 +669,13 @@ export default function ViewportCanvas({
     [addBox, clearSelection, imgH, imgW, pushHistory, setDB, setCursor],
   )
 
-  // ── Click: add polygon vertex ─────────────────────────────────────────────────
   const onClick = useCallback(
     (e: KonvaEventObject<MouseEvent>) => {
       if (!imageInteractionReady) return
       if (e.evt.button !== 0 || activeTool !== 'polygon') return
-      // CTk parity in polygon tool: plain clicks add vertices even over existing polygons.
-      // Modifier clicks are reserved for selecting/editing existing polygons.
+      // Polygon tool: plain clicks add vertices; modifiers are reserved for edit/select.
       if (e.evt.ctrlKey || e.evt.metaKey || e.evt.shiftKey) return
 
-      // Clicks on edit handles of a selected polygon drive editing, not drawing.
       const targetName = e.target.getAttr('name') as string | undefined
       if (targetName === 'polygon-vertex' || targetName === 'polygon-midpoint') return
 
@@ -738,11 +687,10 @@ export default function ViewportCanvas({
 
       const poly = dpRef.current
 
-      // Ignore the 2nd click of a double-click to avoid accidental duplicate
-      // vertices from noisy mouse switches.
+      // Ignore 2nd click of a double-click to avoid duplicate vertices.
       if (e.evt.detail >= 2) return
 
-      // Near the first vertex: a single click closes the polygon (Label Studio style).
+      // Near the first vertex: single click closes the polygon.
       if (poly && poly.points.length >= 3) {
         const [fx, fy] = poly.points[0]
         if (Math.hypot(ip.x - fx, ip.y - fy) <= CLOSE_PX / zoom) {
@@ -781,7 +729,6 @@ export default function ViewportCanvas({
     ],
   )
 
-  // ── Double-click: close polygon intentionally near first vertex ───────────────
   const onDblClick = useCallback(
     (e: KonvaEventObject<MouseEvent>) => {
       if (!imageInteractionReady) return
@@ -796,7 +743,7 @@ export default function ViewportCanvas({
       const [cx, cy] = clampPoint(ip.x, ip.y, imgW, imgH)
       const [fx, fy] = poly.points[0]
 
-      // Hard gate: only close when the user double-clicks near the first vertex.
+      // Only close when the user double-clicks near the first vertex.
       if (Math.hypot(cx - fx, cy - fy) > CLOSE_DBLCLICK_PX / zoom) return
 
       addPolygon({ points: poly.points, label: '' })
@@ -807,7 +754,6 @@ export default function ViewportCanvas({
     [imageInteractionReady, activeTool, zoom, ptr, toImg, addPolygon, pushHistory, setDP, clearDraftPolygonHistory],
   )
 
-  // ── Context menu: cancel polygon / suppress browser menu ─────────────────────
   const onContextMenu = useCallback(
     (e: KonvaEventObject<PointerEvent>) => {
       e.evt.preventDefault()
@@ -819,7 +765,6 @@ export default function ViewportCanvas({
     [activeTool, setDP, clearDraftPolygonHistory],
   )
 
-  // ── Mouse leave ───────────────────────────────────────────────────────────────
   const onMouseLeave = useCallback(() => {
     onCursorMove(null, null)
     midPan.current  = null
@@ -828,7 +773,6 @@ export default function ViewportCanvas({
     setCursor('')
   }, [onCursorMove, setCursor])
 
-  // ── Annotation update callbacks ───────────────────────────────────────────────
   const onBoxUpdate = useCallback(
     (id: string, x1: number, y1: number, x2: number, y2: number) =>
       updateBox(id, { x1, y1, x2, y2 }),
@@ -912,7 +856,7 @@ export default function ViewportCanvas({
 
   const onPolyDblClickImage = useCallback(
     (id: string, ix: number, iy: number) => {
-      if ((activeTool !== 'select' && activeTool !== 'polygon') || imgW <= 0 || imgH <= 0) return
+      if (activeTool !== 'select' || imgW <= 0 || imgH <= 0) return
       const poly = useStore.getState().polygons.find((p) => p.id === id)
       if (!poly) return
       const [cx, cy] = clampPoint(ix, iy, imgW, imgH)
@@ -940,7 +884,7 @@ export default function ViewportCanvas({
 
   const onInsertEdgeMidpoint = useCallback(
     (id: string, edgeIdx: number) => {
-      if ((activeTool !== 'select' && activeTool !== 'polygon') || imgW <= 0 || imgH <= 0) return
+      if (activeTool !== 'select' || imgW <= 0 || imgH <= 0) return
       const poly = useStore.getState().polygons.find((p) => p.id === id)
       if (!poly) return
       const a = poly.points[edgeIdx]
@@ -953,7 +897,6 @@ export default function ViewportCanvas({
     [activeTool, imgW, imgH, pushHistory, updatePolygon],
   )
 
-  // ── Render ────────────────────────────────────────────────────────────────────
   return (
     <>
       <Stage
@@ -972,7 +915,6 @@ export default function ViewportCanvas({
       >
         <Layer>
           <Group x={panX} y={panY} scaleX={zoom} scaleY={zoom}>
-          {/* ── Background image ── */}
           {currentImageId !== null && currentImageDetail && currentImageDetail.id === currentImageId && (
             <BgImage
               key={bgImageKey ?? 'bg-none'}
@@ -984,7 +926,6 @@ export default function ViewportCanvas({
             />
           )}
 
-          {/* ── Faint image border ── */}
           {imageReady && imgW > 0 && imgH > 0 && (
             <Rect
               x={0} y={0} width={imgW} height={imgH}
@@ -996,12 +937,43 @@ export default function ViewportCanvas({
             />
           )}
 
-          {/* ── Mask overlay ── */}
           {imageReady && currentImageId !== null && hasMask && showMaskOverlay && (
             <MaskImg key={`mask-${datasetVersion}-${currentImageId}`} id={currentImageId} cacheKey={datasetVersion} />
           )}
 
-          {/* ── SAM prompt points (green +, red −) ── */}
+          {/* Smart tool preview polygon (gated on user-selected tool). */}
+          {imageReady
+            && userSelectedTool === 'smart'
+            && samPreview
+            && samPreview.imageId === currentImageId
+            && samPreview.points.length >= 3 && (
+              <>
+                {(samPreview.extras ?? []).map((pts, i) => (
+                  <Line
+                    key={`sam-preview-extra-${i}-${pts.length}`}
+                    points={pts.flatMap(([x, y]) => [x, y])}
+                    closed
+                    stroke="rgba(16,185,129,0.35)"
+                    strokeWidth={1 / zoom}
+                    fill="rgba(16,185,129,0.04)"
+                    dash={[4 / zoom, 3 / zoom]}
+                    listening={false}
+                    perfectDrawEnabled={false}
+                  />
+                ))}
+                <Line
+                  points={samPreview.points.flatMap(([x, y]) => [x, y])}
+                  closed
+                  stroke="#10b981"
+                  strokeWidth={(samPreviewPending ? 2.5 : 2) / zoom}
+                  dash={samPreviewPending ? [6 / zoom, 4 / zoom] : undefined}
+                  fill="rgba(16,185,129,0.18)"
+                  listening={false}
+                  perfectDrawEnabled={false}
+                />
+              </>
+            )}
+
           {imageReady && samPromptStack.length > 0 &&
             samPromptStack.map((pt, i) => {
               const vr = Math.max(3, 6 / zoom)
@@ -1020,7 +992,6 @@ export default function ViewportCanvas({
               )
             })}
 
-          {/* ── Existing annotations ── */}
           {imageReady && (
             <>
               <BoxLayer
@@ -1057,7 +1028,6 @@ export default function ViewportCanvas({
             </>
           )}
 
-            {/* ── In-progress drawing overlays ── */}
             {imageReady && drawingBox     && <DrawBoxPreview  d={drawingBox}     zoom={zoom} />}
             {imageReady && drawingPolygon && <DrawPolyPreview d={drawingPolygon} zoom={zoom} />}
           </Group>

@@ -2,15 +2,15 @@
 AI model configuration, status, prediction and WebSocket endpoints.
 
 HTTP routes (prefix /api/ai):
-    GET  /api/ai/categories    – list available model categories
-    GET  /api/ai/models        – list models for a category (?category=...)
-    GET  /api/ai/config        – current loaded model config or null
-    POST /api/ai/config        – start background model load, returns job_id
-    GET  /api/ai/status        – loading / loaded state + progress
-    POST /api/ai/predict       – run inference on an image
+    GET  /api/ai/categories    - list available model categories
+    GET  /api/ai/models        - list models for a category (?category=...)
+    GET  /api/ai/config        - current loaded model config or null
+    POST /api/ai/config        - start background model load, returns job_id
+    GET  /api/ai/status        - loading / loaded state + progress
+    POST /api/ai/predict       - run inference on an image
 
 WebSocket routes (no prefix):
-    WS   /ws/ai/progress       – stream loading-progress events
+    WS   /ws/ai/progress       - stream loading-progress events
 """
 
 from __future__ import annotations
@@ -57,7 +57,7 @@ ws_router = APIRouter(tags=["ai-ws"])
 
 
 def _repo_root():
-    # gui/web/backend/api/ai.py → repo root
+    # Resolve repo root from this file's location
     from pathlib import Path
 
     return Path(__file__).resolve().parents[4]
@@ -65,12 +65,7 @@ def _repo_root():
 
 @router.post("/weights/upload")
 async def upload_custom_weights(file: UploadFile = File(...)) -> dict:
-    """
-    Browser-safe alternative to "type a local path" when selecting custom weights.
-
-    Saves the uploaded weights file to a local managed folder and returns an
-    absolute path that can be passed as `custom_path` in `/api/ai/config`.
-    """
+    """Upload weights to a managed local folder and return the saved absolute path."""
     from pathlib import Path
     import uuid
 
@@ -84,7 +79,7 @@ async def upload_custom_weights(file: UploadFile = File(...)) -> dict:
     out_path = out_dir / f"{uuid.uuid4().hex}_{Path(fn).name}"
 
     try:
-        # Stream to disk
+        # Stream to disk (avoid buffering large files)
         with out_path.open("wb") as f:
             while True:
                 chunk = await file.read(1024 * 1024)
@@ -100,6 +95,7 @@ async def upload_custom_weights(file: UploadFile = File(...)) -> dict:
             pass
 
     return {"ok": True, "path": str(out_path)}
+
 # ---------------------------------------------------------------------------
 # Core imports (wrapped so missing optional deps don't crash the server)
 # ---------------------------------------------------------------------------
@@ -187,10 +183,7 @@ def _require_session():
 def _serialize_polygons(
     polygons: List[List[Any]],
 ) -> List[List[List[int]]]:
-    """
-    Convert raw polygon output (list of (x,y) tuples or [x,y] lists) to the
-    serialised ``List[List[List[int]]]`` format used by the API.
-    """
+    """Convert raw polygons to API `List[List[List[int]]]` int format."""
     result: List[List[List[int]]] = []
     for poly in polygons:
         pts: List[List[int]] = []
@@ -208,16 +201,7 @@ def _process_prediction_mask(
     min_area: int,
     simplify_factor: float,
 ) -> tuple[List[List[List[int]]], List[str]]:
-    """
-    Convert a raw model mask (binary or instance) to serialised polygons.
-
-    Supports:
-      • ``(H, W)`` single-channel mask – values are 0 / non-zero class IDs.
-      • ``(N, H, W)`` stacked per-instance binary masks.
-      • ``(H, W)`` binary mask (values 0 / 255 or 0 / 1).
-
-    Returns ``(serialised_polygons, polygon_labels)``.
-    """
+    """Convert a model mask (binary/instance) into API polygons + labels."""
     if mask_array is None or not _MASK_OK:
         return [], []
 
@@ -227,7 +211,7 @@ def _process_prediction_mask(
         except Exception:
             return [], []
 
-    # ---- Collapse (N, H, W) stacked masks → instance mask -----------------
+    # Collapse (N,H,W) masks into a single instance mask
     if mask_array.ndim == 3:
         n_channels = mask_array.shape[0]
         if n_channels == 1:
@@ -237,11 +221,11 @@ def _process_prediction_mask(
             instance_mask = np.zeros(mask_array.shape[1:], dtype=np.uint16)
             for i, channel in enumerate(mask_array, start=1):
                 fg = channel > 0
-                # Later instances win (preserves highest-scoring mask)
+                # Later instances win (preserve last-written instance)
                 instance_mask[fg] = i
             mask_array = instance_mask
 
-    # ---- Determine mask type -----------------------------------------------
+    # Determine mask type
     unique_vals = np.unique(mask_array)
     non_zero_vals = [int(v) for v in unique_vals if v != 0]
 
@@ -252,7 +236,7 @@ def _process_prediction_mask(
     polygon_labels: List[str] = []
 
     if len(non_zero_vals) > 1:
-        # Instance mask: multiple unique non-zero class / instance IDs
+        # Instance mask: multiple non-zero IDs
         try:
             polys, labels_out, _ = polygons_from_instance_mask(
                 mask_array=mask_array,
@@ -279,7 +263,7 @@ def _process_prediction_mask(
         except Exception as exc:
             logger.warning("polygons_from_mask failed: %s", exc)
 
-    # ---- Optional area filter (redundant if min_area passed above, but safe)
+    # Optional area filter
     if _POLY_OK and polygons_raw and min_area > 0:
         try:
             polygons_raw, polygon_labels, _ = filter_polygons_by_area(
@@ -292,11 +276,7 @@ def _process_prediction_mask(
 
 
 def _build_sam_prompt(prompt_data) -> Optional[Any]:
-    """
-    Convert a ``SAMPromptData`` schema object to a ``SAMPrompt`` dataclass.
-
-    Returns ``None`` when SAMPrompt is unavailable or the prompt has no inputs.
-    """
+    """Convert API `SAMPromptData` to `SAMPrompt` (or None when empty/unavailable)."""
     if not _SAM_OK or SAMPrompt is None:
         return None
 
@@ -319,7 +299,7 @@ def _build_sam_prompt(prompt_data) -> Optional[Any]:
         box_labels.append(None)
     box_labels = box_labels[: len(boxes)]
 
-    # Normalize to 0/1 values and pad to match boxes length.
+    # Normalize prompt labels to 0/1 and pad to match boxes length
     box_prompt_labels: List[int] = []
     for idx in range(len(boxes)):
         raw_val = raw_box_prompt_labels[idx] if idx < len(raw_box_prompt_labels) else 1
@@ -344,10 +324,7 @@ def _build_sam_prompt(prompt_data) -> Optional[Any]:
 
 
 def _rasterize_polygon_mask(points: Any, size_wh: tuple[int, int]) -> Optional[np.ndarray]:
-    """
-    Rasterize a polygon (list of [x,y]) into a binary mask (H,W) uint8.
-    Returns None for invalid polygons.
-    """
+    """Rasterize a polygon into a binary (H,W) uint8 mask (or None if invalid)."""
     try:
         pts = [(int(p[0]), int(p[1])) for p in (points or []) if isinstance(p, (list, tuple)) and len(p) >= 2]
     except Exception:
@@ -373,10 +350,7 @@ def _rasterize_polygon_mask(points: Any, size_wh: tuple[int, int]) -> Optional[n
 
 
 def _polygon_anchor_point(points: Any, size_wh: tuple[int, int]) -> Optional[tuple[int, int]]:
-    """
-    Compute a robust anchor point for a polygon in image coordinates.
-    Used to stabilize SAM1/2 mask-only prompts by adding a foreground point.
-    """
+    """Compute an anchor point to stabilize SAM1/2 mask-only prompts."""
     try:
         pts = [
             (float(p[0]), float(p[1]))
@@ -429,10 +403,7 @@ def _load_model_thread(
     config: Dict,
     model_params: Dict,
 ) -> None:
-    """
-    Worker that creates and loads an AI model runner in the background.
-    Progress is reported via ``session.set_ai_loading()``.
-    """
+    """Load a model runner in a background thread and report progress to session."""
     try:
         session.set_ai_loading(True, 0.05, "Initialising model runner…")
 
@@ -446,7 +417,7 @@ def _load_model_thread(
         session.set_ai_loading(True, 0.20, "Loading model weights…")
         runner.load_weights(weights_source, custom_path)
 
-        # Ensure model parameters and runtime tensors are on the same device.
+        # Keep model params/tensors on the same device
         runner.ensure_model_device()
 
         session.set_ai_loading(True, 0.95, "Finalising…")
@@ -474,12 +445,7 @@ def _load_model_thread(
 
 @router.get("/categories", response_model=List[AICategory])
 def ai_categories() -> List[AICategory]:
-    """
-    Return all AI model categories defined in ``AI_MODEL_LIBRARY``.
-
-    ``available`` is ``True`` when the category has at least one configured
-    model (i.e. the import succeeded and models are defined).
-    """
+    """List AI model categories (available=True when models are configured)."""
     _require_config()
 
     categories: List[AICategory] = []
@@ -498,9 +464,7 @@ def ai_categories() -> List[AICategory]:
 def ai_models(
     category: str = Query(..., description="Model category name"),
 ) -> List[AIModelInfo]:
-    """
-    Return all model descriptors for the given category.
-    """
+    """List model descriptors for a category."""
     _require_config()
 
     descriptors = get_models_for_category(category)
@@ -545,13 +509,7 @@ def ai_config() -> dict:
 
 @router.post("/config", response_model=SuccessResponse)
 def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
-    """
-    Validate the requested AI model configuration and start loading the model
-    in a background thread.
-
-    The client should poll ``GET /api/ai/status`` (or connect to the
-    ``/ws/ai/progress`` WebSocket) to track loading progress.
-    """
+    """Validate config and start background model loading."""
     _require_config()
     if not _REGISTRY_OK:
         raise HTTPException(
@@ -559,7 +517,7 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
             detail="core.models.registry is not importable – cannot create runners.",
         )
 
-    # ---- Validate config ---------------------------------------------------
+    # Validate config
     descriptor = find_model_descriptor(body.category, body.model)
     if descriptor is None:
         raise HTTPException(
@@ -616,7 +574,7 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
     except Exception:
         pass
 
-    # ---- Determine weights_source / custom_path for load_weights -----------
+    # Determine weights_source/custom_path for load_weights
     if body.weights == "custom" and body.custom_path:
         weights_source = "custom"
         custom_path = body.custom_path
@@ -632,7 +590,7 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
         "custom_path": body.custom_path,
     }
 
-    # ---- Abort any in-progress load and start fresh ------------------------
+    # Abort any in-progress load and start fresh
     with session._lock:
         if session.ai_loading:
             logger.info(
@@ -713,10 +671,10 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
     Otherwise, ``predict()`` is called for fully-automatic detection.
 
     The response includes:
-    • ``boxes``   – detected bounding boxes ``[[x1,y1,x2,y2], ...]``
-    • ``labels``  – class label per box
-    • ``scores``  – confidence score per box (empty list if unavailable)
-    • ``polygons`` – instance polygons extracted from any mask output
+    • ``boxes``   - detected bounding boxes ``[[x1,y1,x2,y2], ...]``
+    • ``labels``  - class label per box
+    • ``scores``  - confidence score per box (empty list if unavailable)
+    • ``polygons`` - instance polygons extracted from any mask output
     """
     if not _LOADER_OK:
         raise HTTPException(
@@ -726,7 +684,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
 
     session = _require_session()
 
-    # ---- Check runner is ready ---------------------------------------------
+    # Check runner is ready
     with session._lock:
         runner = session.ai_runner
         loading = session.ai_loading
@@ -753,7 +711,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
 
     rel_path = session.images[image_id]
 
-    # ---- Load image --------------------------------------------------------
+    # Load image
     try:
         payload = load_image_payload(str(session.dataset_path), rel_path)
     except FileNotFoundError as exc:
@@ -768,7 +726,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
     if pil_image is None:
         raise HTTPException(status_code=500, detail="Image could not be decoded.")
 
-    # ---- Read inference settings from session ------------------------------
+    # Read inference settings from session
     ai_settings = session.get_ai_settings()
     mask_settings = session.get_mask_settings()
 
@@ -776,7 +734,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
     polygon_detail: float = float(mask_settings.get("polygon_detail", 3.0))
     simplify_factor: float = max(0.0, polygon_detail / 1000.0)
 
-    # Read model id early so prompt restrictions can use it reliably.
+    # Read model id early so prompt restrictions can use it reliably
     model_lc = ""
     with session._lock:
         cfg = dict(session.ai_config or {})
@@ -784,9 +742,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
     is_sam_family = "sam" in model_lc
     is_sam3 = ("sam 3" in model_lc) or ("sam3" in model_lc)
 
-    # ---- Apply runtime thresholds (web Settings should take effect immediately)
-    # Many runners read thresholds from `runner.model_params` at predict-time.
-    # Previously these were injected only when loading the model; update them here.
+    # Apply runtime thresholds so Settings take effect immediately
     try:
         confidence = float(ai_settings.get("confidence", 0.25))
         iou_thr = float(ai_settings.get("iou_threshold", 0.45))
@@ -800,12 +756,12 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
             # DETR-family (Roboflow RF-DETR / DETR-style)
             if "detr" in model_lc:
                 mp["threshold"] = confidence
-                # Some versions use `confidence` kwarg instead
+                # Some versions use `confidence` instead
                 mp["confidence"] = confidence
     except Exception:
         pass
 
-    # ---- Build prompt (optional) ------------------------------------------
+    # Build prompt (optional)
     sam_prompt = None
     sam_prompts: List[Any] = []
     if body.prompt is not None:
@@ -847,7 +803,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
                         and not positive_points
                         and not negative_points
                     ):
-                        # SAM1/2 mask_input-only can drift; add a foreground anchor.
+                        # SAM1/2 mask-only prompts can drift; add a foreground anchor
                         anchor = _polygon_anchor_point(poly, pil_image.size)
                         if anchor is not None:
                             positive_points.append(anchor)
@@ -864,7 +820,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
                         )
                     )
 
-                # If all mask polygons were invalid, keep non-mask prompt inputs if present.
+                # If all mask polygons were invalid, keep non-mask prompt inputs if present
                 if not sam_prompts and sam_prompt.has_inputs():
                     sam_prompts.append(sam_prompt)
                 elif not sam_prompts:
@@ -873,7 +829,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
                         detail="Mask prompt polygon is invalid or empty. Select a valid polygon and try again.",
                     )
         elif sam_prompt is not None:
-            # SAM1/2 do not support text-only prompts.
+            # SAM1/2 do not support text-only prompts
             if is_sam_family and not is_sam3 and sam_prompt.text_prompt:
                 has_geometric_prompt = bool(
                     sam_prompt.boxes
@@ -886,15 +842,30 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
                         status_code=400,
                         detail="SAM v1/v2 do not support text-only prompts. Use boxes, points, or mask prompts.",
                     )
-                # Keep CTk parity: ignore text for SAM v1/v2 even when other prompts exist.
+                # CTk parity: ignore text for SAM v1/v2 even when other prompts exist
                 sam_prompt.text_prompt = None
             sam_prompts.append(sam_prompt)
 
-    # ---- Run inference -----------------------------------------------------
+    # Run inference
     predictions: List[Any] = []
+    # Cache key for SAM prompt inference (includes mtime to invalidate on change)
+    try:
+        _img_mtime = int((session.dataset_path / rel_path).stat().st_mtime)
+    except Exception:
+        _img_mtime = 0
+    prompt_image_key = f"{session.dataset_path}|{rel_path}|{pil_image.size}|{_img_mtime}"
+    interactive = bool(getattr(body, "interactive", False))
     try:
         if sam_prompts:
+            mark = getattr(runner, "mark_prompt_image", None)
             for prompt_item in sam_prompts:
+                if callable(mark):
+                    try:
+                        # Only allow interactive refinement when there's no user-provided mask
+                        has_user_mask = getattr(prompt_item, "mask", None) is not None
+                        mark(prompt_image_key, interactive=interactive and not has_user_mask)
+                    except Exception:
+                        pass
                 predictions.append(runner.prompt_predict(pil_image, prompt_item))
         else:
             predictions.append(runner.predict(pil_image))
@@ -915,7 +886,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         logger.exception("Inference raised an exception")
         raise HTTPException(status_code=500, detail=f"Inference failed: {exc}") from exc
 
-    # ---- Process results ---------------------------------------------------
+    # Process results
     boxes: List[List[float]] = []
     box_labels: List[str] = []
     scores: List[float] = []
@@ -974,7 +945,7 @@ async def ws_ai_progress(websocket: WebSocket) -> None:
         {
             "loaded":   bool,
             "loading":  bool,
-            "progress": float,   // 0.0 – 1.0
+            "progress": float,   // 0.0 - 1.0
             "message":  str,
             "model":    str | null
         }
@@ -1016,8 +987,7 @@ async def ws_ai_progress(websocket: WebSocket) -> None:
             )
 
             if not loading:
-                # Loading finished (success or error) – send one final frame
-                # then close.
+                # Loading finished (success or error): send one final frame then close
                 break
 
             await asyncio.sleep(0.25)

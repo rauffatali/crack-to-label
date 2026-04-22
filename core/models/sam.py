@@ -159,6 +159,39 @@ def normalize_box_prompt_labels(prompt: SAMPrompt) -> List[int]:
     return labels[: len(prompt.boxes)]
 
 
+def normalize_point_xy(point, width: float, height: float):
+    """Convert a pixel-space (x, y) into SAM 3's expected [0, 1] range.
+
+    SAM 3's geometric prompt encoder consumes normalized coordinates. Returns
+    ``None`` when the point can't be normalized (invalid image size or input).
+    """
+    if width <= 0 or height <= 0:
+        return None
+    try:
+        x = float(point[0]) / float(width)
+        y = float(point[1]) / float(height)
+    except (TypeError, ValueError, IndexError):
+        return None
+    # Clamp to the valid range so slightly out-of-image clicks still encode.
+    x = min(max(x, 0.0), 1.0)
+    y = min(max(y, 0.0), 1.0)
+    return (x, y)
+
+
+def prepare_sam3_points(prompt: SAMPrompt, width: int, height: int) -> List[Tuple[Tuple[float, float], bool]]:
+    """Flatten a ``SAMPrompt`` into a list of (normalized_xy, is_positive)."""
+    out: List[Tuple[Tuple[float, float], bool]] = []
+    for pt in prompt.positive_points or []:
+        normalized = normalize_point_xy(pt, width, height)
+        if normalized is not None:
+            out.append((normalized, True))
+    for pt in prompt.negative_points or []:
+        normalized = normalize_point_xy(pt, width, height)
+        if normalized is not None:
+            out.append((normalized, False))
+    return out
+
+
 def checkpoint_info(category: str, size_code: str) -> dict:
     category_map = CHECKPOINTS.get(category, {})
     if size_code not in category_map:

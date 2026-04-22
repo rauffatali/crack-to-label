@@ -5,6 +5,7 @@ import type { BoxAnnotation, Tool } from '../../types'
 import { labelToStroke } from '../../lib/labelColors'
 
 // ─── Colour helpers ───────────────────────────────────────────────────────────
+
 function labelColor(label: string, labels: string[]): string {
   return labelToStroke(label, labels)
 }
@@ -162,7 +163,6 @@ function SingleBox({
   const w = x2 - x1
   const h = y2 - y1
 
-  // ── Label text ──
   const labelText = score !== undefined
     ? `${label} ${Math.round(score * 100)}%`
     : label
@@ -172,7 +172,7 @@ function SingleBox({
   const padV = 2 / zoom
   const textY = y1 - fontSize - padV * 2 - strokeWidth
 
-  // ── Handle drag state (tracked via refs, no re-render) ──
+  // Handle drag state (refs; no re-render).
   const dragStartRef = React.useRef<{
     handle: HandleId
     mouseX: number
@@ -183,7 +183,7 @@ function SingleBox({
     origY2: number
   } | null>(null)
 
-  // ── Box drag (move) ──
+  // Box drag (move).
   const boxDragStartRef = React.useRef<{
     mouseX: number
     mouseY: number
@@ -193,12 +193,10 @@ function SingleBox({
     origY2: number
   } | null>(null)
 
-  // ── Handle: start drag ──
+  // Editing (move/resize) only runs in Select (temp-select via Ctrl/Meta).
   const onHandleMouseDown = useCallback(
     (handleId: HandleId, e: KonvaEventObject<MouseEvent>) => {
-      const additive = e.evt.ctrlKey || e.evt.metaKey || e.evt.shiftKey
-      const canEdit = activeTool === 'select' || (activeTool === 'box' && additive)
-      if (!canEdit) return
+      if (activeTool !== 'select') return
 
       e.cancelBubble = true
       const stage = e.target.getStage()
@@ -218,7 +216,7 @@ function SingleBox({
         origY2: y2,
       }
 
-      // Use stage-level mousemove/mouseup to avoid losing events
+      // Use stage-level mousemove/mouseup to avoid losing events.
       const onMove = () => {
         if (!dragStartRef.current) return
         const p = stage.getPointerPosition()
@@ -260,19 +258,16 @@ function SingleBox({
     [activeTool, id, x1, y1, x2, y2, zoom, onUpdate, pushHistory, imageWidth, imageHeight],
   )
 
-  // ── Box: start drag (move whole box) ──
   const onBoxMouseDown = useCallback(
     (e: KonvaEventObject<MouseEvent>) => {
       if (e.evt.button !== 0) return
       const additive = e.evt.ctrlKey || e.evt.metaKey || e.evt.shiftKey
-      const canEdit = activeTool === 'select' || (activeTool === 'box' && additive)
 
-      // CTk parity in Box tool: plain click-drag draws new boxes, including inside existing boxes.
-      if (!canEdit) return
+      // Non-select tools reserve click-drag for drawing; edit via Select/temp-select.
+      if (activeTool !== 'select') return
 
       e.cancelBubble = true
 
-      // Select on click
       onSelect(id, additive)
 
       const stage = e.target.getStage()
@@ -327,7 +322,6 @@ function SingleBox({
 
   return (
     <Group>
-      {/* Main box rect */}
       <Rect
         name="box-body"
         x={x1}
@@ -347,9 +341,7 @@ function SingleBox({
         onMouseEnter={(e) => {
           const stage = e.target.getStage()
           if (!stage) return
-          const additive = e.evt.ctrlKey || e.evt.metaKey || e.evt.shiftKey
-          const canEdit = activeTool === 'select' || (activeTool === 'box' && additive)
-          stage.container().style.cursor = canEdit ? 'move' : ''
+          stage.container().style.cursor = activeTool === 'select' ? 'move' : ''
         }}
         onMouseLeave={(e) => {
           const stage = e.target.getStage()
@@ -359,11 +351,10 @@ function SingleBox({
         shadowForStrokeEnabled={false}
       />
 
-      {/* Label background + text */}
       {labelText.length > 0 && (
         <Group>
           {(() => {
-            // Compact label badge (match polygon label style: size derives from text only).
+            // Compact label badge sized to text.
             const textW =
               typeof document !== 'undefined'
                 ? measureTextWidthStage(labelText, fontSize, zoom)
@@ -397,7 +388,6 @@ function SingleBox({
         </Group>
       )}
 
-      {/* Dashed selection outline when selected */}
       {selected && (
         <Rect
           x={x1 - strokeWidth}
@@ -413,7 +403,6 @@ function SingleBox({
         />
       )}
 
-      {/* Resize handles */}
       {handles.map((handle) => (
         <Circle
           key={handle.id}
@@ -428,9 +417,8 @@ function SingleBox({
           onMouseEnter={(e) => {
             const stage = e.target.getStage()
             if (!stage) return
-            const additive = e.evt.ctrlKey || e.evt.metaKey || e.evt.shiftKey
-            const canEdit = activeTool === 'select' || (activeTool === 'box' && additive)
-            stage.container().style.cursor = canEdit ? cursorForHandle(handle.id) : ''
+            stage.container().style.cursor =
+              activeTool === 'select' ? cursorForHandle(handle.id) : ''
           }}
           onMouseLeave={(e) => {
             const stage = e.target.getStage()
@@ -442,7 +430,6 @@ function SingleBox({
         />
       ))}
 
-      {/* Corner cross-lines for extra clarity at low zoom */}
       {selected && zoom < 0.5 && (
         <>
           <Line points={[x1, y1, x1 + 6 / zoom, y1]} stroke="#3b82f6" strokeWidth={1 / zoom} listening={false} />
@@ -471,8 +458,7 @@ function BoxLayer({
   onEditLabel,
   pushHistory,
 }: BoxLayerProps) {
-  // Draw larger boxes first (background), then smaller boxes on top.
-  // This improves hit-testing for nested boxes.
+  // Draw larger boxes first to improve hit-testing for nested boxes.
   const orderedBoxes = [...boxes].sort((a, b) => {
     const aArea = Math.abs((a.x2 - a.x1) * (a.y2 - a.y1))
     const bArea = Math.abs((b.x2 - b.x1) * (b.y2 - b.y1))

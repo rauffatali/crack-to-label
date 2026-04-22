@@ -491,7 +491,7 @@ export interface CollectorJobStatus {
 
 // ─── UI / Client-side types ───────────────────────────────────────────────────
 
-export type Tool = 'select' | 'box' | 'polygon' | 'points';
+export type Tool = 'select' | 'box' | 'polygon' | 'points' | 'smart';
 export type DrawingState = 'idle' | 'drawing' | 'editing';
 
 export interface PolygonMergeCandidate {

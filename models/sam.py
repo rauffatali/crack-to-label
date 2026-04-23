@@ -320,7 +320,7 @@ class SegmentAnythingModelRunner(BaseModelRunner):
             raise RuntimeError("SAM 3 runner was not loaded.")
         raise NotImplementedError(
             "SAM 3 does not support automatic mask generation. Provide a text, "
-            "box, or point prompt before calling predict()."
+            "box, or point prompt instead."
         )
 
     def _ensure_prompt_image_set(self, predictor, image: Image.Image) -> tuple[tuple[int, int], bool]:

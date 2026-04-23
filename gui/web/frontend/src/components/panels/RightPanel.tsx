@@ -114,13 +114,15 @@ export default function RightPanel() {
         pushHistory()
       }
 
+      const label = useStore.getState().defaultDrawLabel ?? ''
+
       result.boxes.forEach((box, i) => {
         addBox({
           x1: box[0],
           y1: box[1],
           x2: box[2],
           y2: box[3],
-          label: '',
+          label,
           score: result.scores[i],
         })
       })
@@ -128,7 +130,7 @@ export default function RightPanel() {
       result.polygons.forEach((pts) => {
         addPolygon({
           points: pts as [number, number][],
-          label: '',
+          label,
         })
       })
     },
@@ -396,7 +398,7 @@ export default function RightPanel() {
           <select
             id="default-label"
             className="input mt-1 text-xs"
-            value={defaultDrawLabel || labels[0] || ''}
+            value={defaultDrawLabel}
             onChange={(e) => {
               const v = e.target.value
               if (selectedCount) {
@@ -409,13 +411,24 @@ export default function RightPanel() {
                 setDefaultDrawLabel(v)
               }
             }}
+            title={
+              selectedCount
+                ? 'Apply this label to the selected shapes. Pick "(No label)" to clear their labels.'
+                : 'Label stamped on new shapes — drawn boxes/polygons, Smart / magic-wand previews committed with Enter, and AI predictions from the Detect button. Pick "(No label)" to keep them raw and assign classes later.'
+            }
           >
+            <option value="">(No label)</option>
             {labels.map((l) => (
               <option key={l} value={l}>
                 {l}
               </option>
             ))}
           </select>
+          <p className="mt-1 text-[10px] text-gray-500">
+            {selectedCount
+              ? 'Select "(No label)" to strip labels from the selected shapes — you can reassign them later.'
+              : 'Pick a class to auto-label new shapes and AI predictions, or "(No label)" to keep them raw and label them afterwards.'}
+          </p>
         </div>
 
       </div>

@@ -424,7 +424,7 @@ export const useStore = create<AppStore>()(
         labels,
         stats,
         datasetVersion: nextVersion,
-        defaultDrawLabel: labels[0] ?? '',
+        defaultDrawLabel: '',
         currentImageId: null,
         currentImageDetail: null,
         boxes: [],
@@ -464,16 +464,18 @@ export const useStore = create<AppStore>()(
         }
         // Keep current image id if it still exists, else clamp to first.
         const prevId = get().currentImageId
-        set((s) => ({
-          images: res.images,
-          stats: res.stats ?? null,
-          datasetVersion: s.datasetVersion + 1,
-          labels: res.labels ?? s.labels,
-          defaultDrawLabel:
-            (res.labels ?? s.labels)?.includes(s.defaultDrawLabel) && s.defaultDrawLabel
-              ? s.defaultDrawLabel
-              : (res.labels ?? s.labels)?.[0] ?? '',
-        }))
+        set((s) => {
+          const nextLabels = res.labels ?? s.labels
+          const stillValid =
+            !!s.defaultDrawLabel && (nextLabels ?? []).includes(s.defaultDrawLabel)
+          return {
+            images: res.images,
+            stats: res.stats ?? null,
+            datasetVersion: s.datasetVersion + 1,
+            labels: nextLabels,
+            defaultDrawLabel: stillValid ? s.defaultDrawLabel : '',
+          }
+        })
 
         const nextImages = res.images || []
         const stillValid =
@@ -501,11 +503,9 @@ export const useStore = create<AppStore>()(
 
     setLabels: (labels) =>
       set((s) => {
-        const next =
-          labels.includes(s.defaultDrawLabel) && s.defaultDrawLabel
-            ? s.defaultDrawLabel
-            : labels[0] ?? ''
-        return { labels, defaultDrawLabel: next }
+        const stillValid =
+          !!s.defaultDrawLabel && labels.includes(s.defaultDrawLabel)
+        return { labels, defaultDrawLabel: stillValid ? s.defaultDrawLabel : '' }
       }),
 
     propagateLabelRenames: (log) => {

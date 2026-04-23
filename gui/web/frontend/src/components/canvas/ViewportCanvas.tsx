@@ -460,7 +460,8 @@ export default function ViewportCanvas({
       const poly = dpRef.current
       if (!poly || poly.points.length < 3) return
 
-      addPolygon({ points: poly.points, label: '' })
+      const label = useStore.getState().defaultDrawLabel ?? ''
+      addPolygon({ points: poly.points, label })
       pushHistory()
       setDP(null)
       clearDraftPolygonHistory()
@@ -659,7 +660,9 @@ export default function ViewportCanvas({
             y1: Math.min(sy, ey),
             x2: Math.max(sx, ex),
             y2: Math.max(sy, ey),
-            label: '',
+            // Pick up the current default from the dropdown. Empty string
+            // means "(No label)" and the shape stays raw.
+            label: useStore.getState().defaultDrawLabel ?? '',
           })
           pushHistory()
         }
@@ -694,7 +697,10 @@ export default function ViewportCanvas({
       if (poly && poly.points.length >= 3) {
         const [fx, fy] = poly.points[0]
         if (Math.hypot(ip.x - fx, ip.y - fy) <= CLOSE_PX / zoom) {
-          addPolygon({ points: poly.points, label: '' })
+          addPolygon({
+            points: poly.points,
+            label: useStore.getState().defaultDrawLabel ?? '',
+          })
           pushHistory()
           setDP(null)
           clearDraftPolygonHistory()
@@ -746,7 +752,10 @@ export default function ViewportCanvas({
       // Only close when the user double-clicks near the first vertex.
       if (Math.hypot(cx - fx, cy - fy) > CLOSE_DBLCLICK_PX / zoom) return
 
-      addPolygon({ points: poly.points, label: '' })
+      addPolygon({
+        points: poly.points,
+        label: useStore.getState().defaultDrawLabel ?? '',
+      })
       pushHistory()
       setDP(null)
       clearDraftPolygonHistory()

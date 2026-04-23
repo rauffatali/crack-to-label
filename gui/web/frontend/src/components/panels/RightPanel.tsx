@@ -5,6 +5,8 @@ import type { PredictResponse, SAMPromptData } from '../../types'
 import { formatExportLabel } from '../../lib/exportFormatLabels'
 import { IcoInfo } from '../icons/Icons'
 
+const MIXED_SELECTION_LABEL = '__mixed-selection-label__'
+
 export default function RightPanel() {
   const labels = useStore((s) => s.labels)
   const defaultDrawLabel = useStore((s) => s.defaultDrawLabel)
@@ -28,6 +30,16 @@ export default function RightPanel() {
   const selectedBoxes = useMemo(() => boxes.filter((b) => b.selected), [boxes])
   const selectedPolygons = useMemo(() => polygons.filter((p) => p.selected), [polygons])
   const selectedCount = selectedBoxes.length > 0 || selectedPolygons.length > 0
+  const selectionLabelValue = useMemo(() => {
+    if (!selectedCount) return ''
+    const selectedLabels = new Set([
+      ...selectedBoxes.map((b) => b.label ?? ''),
+      ...selectedPolygons.map((p) => p.label ?? ''),
+    ])
+    if (selectedLabels.size === 1) return selectedLabels.values().next().value ?? ''
+    return MIXED_SELECTION_LABEL
+  }, [selectedBoxes, selectedPolygons, selectedCount])
+  const labelSelectValue = selectedCount ? selectionLabelValue : defaultDrawLabel
 
   const [promptText, setPromptText] = useState('')
   const [useMaskPrompt, setUseMaskPrompt] = useState(false)
@@ -398,10 +410,11 @@ export default function RightPanel() {
           <select
             id="default-label"
             className="input mt-1 text-xs"
-            value={defaultDrawLabel}
+            value={labelSelectValue}
             onChange={(e) => {
               const v = e.target.value
               if (selectedCount) {
+                if (v === MIXED_SELECTION_LABEL) return
                 pushHistory()
                 assignLabelToSelected(v)
                 markDirty()
@@ -417,6 +430,11 @@ export default function RightPanel() {
                 : 'Label stamped on new shapes — drawn boxes/polygons, Smart / magic-wand previews committed with Enter, and AI predictions from the Detect button. Pick "(No label)" to keep them raw and assign classes later.'
             }
           >
+            {selectedCount && selectionLabelValue === MIXED_SELECTION_LABEL && (
+              <option value={MIXED_SELECTION_LABEL} disabled>
+                (Mixed labels)
+              </option>
+            )}
             <option value="">(No label)</option>
             {labels.map((l) => (
               <option key={l} value={l}>
@@ -424,11 +442,6 @@ export default function RightPanel() {
               </option>
             ))}
           </select>
-          <p className="mt-1 text-[10px] text-gray-500">
-            {selectedCount
-              ? 'Select "(No label)" to strip labels from the selected shapes — you can reassign them later.'
-              : 'Pick a class to auto-label new shapes and AI predictions, or "(No label)" to keep them raw and label them afterwards.'}
-          </p>
         </div>
 
       </div>

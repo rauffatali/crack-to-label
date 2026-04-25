@@ -8,7 +8,7 @@ import json
 
 from core.io.utils import image_mask_patterns
 
-INDEX_VERSION = 2
+INDEX_VERSION = 6
 CACHE_FILENAME = ".crack_to_label_index.json"
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".pgm"}
@@ -147,29 +147,66 @@ def _dir_mtimes(dataset_path: str) -> Dict[str, int]:
     return mtimes
 
 
+def _is_probable_packed_yolo_bbox(values: List[float]) -> bool:
+    """Heuristic for custom YOLO rows packed as class + (x,y,w,h)*N."""
+    if len(values) < 8 or len(values) % 4 != 0:
+        return False
+
+    for i in range(0, len(values), 4):
+        x, y, w, h = values[i : i + 4]
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 and 0.0 < w <= 1.0 and 0.0 < h <= 1.0):
+            return False
+    return True
+
+
+def _parse_yolo_line_counts(line: str) -> tuple[int, int]:
+    """Return (bbox_count, polygon_count) for one YOLO txt row."""
+    payload = line.split("#", 1)[0].strip()
+    if not payload:
+        return 0, 0
+
+    parts = payload.split()
+    if len(parts) < 5:
+        return 0, 0
+
+    try:
+        int(parts[0])  # class id
+        values = [float(v) for v in parts[1:]]
+    except Exception:
+        return 0, 0
+
+    if len(parts) == 5:
+        return 1, 0
+
+    coord_count = len(values)
+    if coord_count >= 8 and coord_count % 4 == 0 and _is_probable_packed_yolo_bbox(values):
+        return coord_count // 4, 0
+    if coord_count >= 6 and coord_count % 2 == 0:
+        return 0, 1
+    return 0, 0
+
+
 def _count_yolo_boxes(txt_path: str) -> int:
-    """Count bounding boxes in a YOLO .txt file (5 values per line)."""
+    """Count YOLO bbox rows in a txt file."""
     count = 0
     try:
-        with open(txt_path, 'r') as f:
+        with open(txt_path, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
-                parts = line.strip().split()
-                if len(parts) == 5:
-                    count += 1
+                b, _p = _parse_yolo_line_counts(line)
+                count += b
     except Exception:
         pass
     return count
 
 
 def _count_yolo_polygons(txt_path: str) -> int:
-    """Count polygons in a YOLO segmentation .txt file (>5 values per line)."""
+    """Count YOLO segmentation rows in a txt file."""
     count = 0
     try:
-        with open(txt_path, 'r') as f:
+        with open(txt_path, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
-                parts = line.strip().split()
-                if len(parts) > 5:
-                    count += 1
+                _b, p = _parse_yolo_line_counts(line)
+                count += p
     except Exception:
         pass
     return count

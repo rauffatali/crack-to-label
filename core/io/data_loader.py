@@ -14,7 +14,7 @@ This module provides:
 """
 from __future__ import annotations
 
-from typing import Tuple, Optional, List, Dict, Callable
+from typing import Tuple, Optional, List, Dict, Callable, Set
 
 import os
 import cv2
@@ -267,6 +267,51 @@ def get_dataset_info(
     return info
 
 
+def _is_probable_packed_yolo_bbox(values: List[float]) -> bool:
+    """Heuristic for custom YOLO rows packed as class + (x,y,w,h)*N."""
+    if len(values) < 8 or len(values) % 4 != 0:
+        return False
+
+    for i in range(0, len(values), 4):
+        x, y, w, h = values[i : i + 4]
+        if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0 and 0.0 < w <= 1.0 and 0.0 < h <= 1.0):
+            return False
+    return True
+
+
+def _parse_yolo_line(line: str) -> tuple[str, Optional[int], List[float]]:
+    """
+    Parse one YOLO line and classify it.
+
+    Returns:
+        (kind, class_id, values)
+        kind in {"bbox", "bbox_packed", "seg", ""}
+    """
+    payload = line.split("#", 1)[0].strip()
+    if not payload:
+        return "", None, []
+
+    parts = payload.split()
+    if len(parts) < 5:
+        return "", None, []
+
+    try:
+        class_id = int(parts[0])
+        values = [float(v) for v in parts[1:]]
+    except Exception:
+        return "", None, []
+
+    if len(parts) == 5:
+        return "bbox", class_id, values
+
+    coord_count = len(values)
+    if coord_count >= 8 and coord_count % 4 == 0 and _is_probable_packed_yolo_bbox(values):
+        return "bbox_packed", class_id, values
+    if coord_count >= 6 and coord_count % 2 == 0:
+        return "seg", class_id, values
+    return "", None, []
+
+
 def extract_dataset_labels(dataset_path: str) -> List[str]:
     """
     Extract unique class labels from the dataset.
@@ -282,30 +327,54 @@ def extract_dataset_labels(dataset_path: str) -> List[str]:
     # 0. Check data.yaml (YOLO standard)
     yaml_path = os.path.join(dataset_path, "data.yaml")
     if os.path.exists(yaml_path):
+        # Prefer real YAML parsing when available.
         try:
-            with open(yaml_path, 'r') as f:
+            import yaml  # type: ignore
+
+            with open(yaml_path, "r", encoding="utf-8", errors="ignore") as f:
+                y = yaml.safe_load(f) or {}
+            names = y.get("names")
+            parsed: List[str] = []
+            if isinstance(names, list):
+                parsed = [str(v).strip() for v in names if str(v).strip()]
+            elif isinstance(names, dict):
+                def _key_rank(k):
+                    s = str(k).strip()
+                    return (0, int(s)) if s.isdigit() else (1, s)
+                parsed = [str(v).strip() for _, v in sorted(names.items(), key=lambda kv: _key_rank(kv[0])) if str(v).strip()]
+            if parsed:
+                return parsed
+        except Exception:
+            pass
+
+        # Fallback lightweight parser.
+        try:
+            with open(yaml_path, "r", encoding="utf-8", errors="ignore") as f:
                 lines = f.readlines()
                 in_names = False
-                
+
                 for line in lines:
                     stripped = line.strip()
                     if stripped.startswith("names:"):
                         if "[" in stripped and "]" in stripped:
-                            content = stripped.split("[")[1].split("]")[0]
+                            content = stripped.split("[", 1)[1].split("]", 1)[0]
                             for item in content.split(","):
-                                labels.add(item.strip().strip("'").strip('"'))
+                                lbl = item.strip().strip("'").strip('"')
+                                if lbl:
+                                    labels.add(lbl)
                         else:
                             in_names = True
                     elif in_names:
-                        if not line.startswith(" ") and not line.startswith("\t") and ":" in line:
-                            in_names = False # New section
+                        if not line.startswith((" ", "\t")) and ":" in line:
+                            in_names = False  # New section
                         elif stripped.startswith("- "):
-                            # List item: - classname
-                            labels.add(stripped[2:].strip())
+                            lbl = stripped[2:].strip()
+                            if lbl:
+                                labels.add(lbl)
                         elif ":" in stripped:
-                            # Dict item: 0: classname
-                            val = stripped.split(":", 1)[1].strip()
-                            labels.add(val)
+                            val = stripped.split(":", 1)[1].strip().strip("'").strip('"')
+                            if val:
+                                labels.add(val)
             if labels:
                 return sorted(list(labels))
         except Exception as e:
@@ -362,7 +431,39 @@ def extract_dataset_labels(dataset_path: str) -> List[str]:
                 except Exception:
                     pass
 
-    return sorted(list(labels))
+    if labels:
+        return sorted(list(labels))
+
+    # 4. Fallback for YOLO datasets without classes.txt/data.yaml names:
+    # infer observed class ids from label files.
+    class_ids: Set[int] = set()
+    label_roots = [
+        os.path.join(dataset_path, "labels"),
+        os.path.join(dataset_path, "train", "labels"),
+        os.path.join(dataset_path, "val", "labels"),
+        os.path.join(dataset_path, "valid", "labels"),
+        os.path.join(dataset_path, "test", "labels"),
+    ]
+    for root in label_roots:
+        if not os.path.isdir(root):
+            continue
+        for name in os.listdir(root):
+            if not name.lower().endswith(".txt"):
+                continue
+            txt_path = os.path.join(root, name)
+            try:
+                with open(txt_path, "r", encoding="utf-8", errors="ignore") as f:
+                    for line in f:
+                        _, class_id, _ = _parse_yolo_line(line)
+                        if class_id is not None:
+                            class_ids.add(class_id)
+            except Exception:
+                continue
+
+    if class_ids:
+        return [str(i) for i in sorted(class_ids)]
+
+    return []
 
 
 def _detect_yolo_format(txt_path: str) -> tuple[bool, bool]:
@@ -376,16 +477,14 @@ def _detect_yolo_format(txt_path: str) -> tuple[bool, bool]:
     has_polygons = False
     
     try:
-        with open(txt_path, 'r') as f:
+        with open(txt_path, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
-                parts = line.strip().split()
-                if len(parts) >= 5:
-                    if len(parts) == 5:
-                        has_bboxes = True
-                    elif len(parts) > 5 and (len(parts) - 1) % 2 == 0:
-                        # More than 5 values with even coordinate count = polygon
-                        has_polygons = True
-                
+                kind, _class_id, _values = _parse_yolo_line(line)
+                if kind in {"bbox", "bbox_packed"}:
+                    has_bboxes = True
+                elif kind == "seg":
+                    has_polygons = True
+
                 if has_bboxes and has_polygons:
                     break
     except Exception:
@@ -730,56 +829,64 @@ def load_yolo_annotations(
         return boxes, box_labels, polygons, polygon_labels
 
     try:
-        with open(txt_path, 'r') as f:
+        with open(txt_path, "r", encoding="utf-8", errors="ignore") as f:
             for line in f:
-                line = line.strip()
-                if not line:
+                kind, class_id, values = _parse_yolo_line(line)
+                if not kind or class_id is None:
                     continue
-                
-                parts = line.split()
-                if len(parts) < 5:  # Minimum: class_id + 4 coordinates
-                    continue
-                
+
                 try:
-                    class_id = int(parts[0])
-                    
                     if labels_from_dataset and 0 <= class_id < len(class_labels):
                         label_name = class_labels[class_id]
                     else:
-                        label_name = "" 
-                    
-                    # Detect format: 5 values = bbox, more = segmentation
-                    if len(parts) == 5:
-                        x_center = float(parts[1])
-                        y_center = float(parts[2])
-                        w = float(parts[3])
-                        h = float(parts[4])
-                        
+                        label_name = ""
+
+                    if kind == "bbox":
+                        x_center, y_center, w, h = values[:4]
                         x_c = x_center * image_width
                         y_c = y_center * image_height
                         w_abs = w * image_width
                         h_abs = h * image_height
-                        
+
                         x1 = int(x_c - w_abs / 2)
                         y1 = int(y_c - h_abs / 2)
                         x2 = int(x_c + w_abs / 2)
                         y2 = int(y_c + h_abs / 2)
-                        
+
                         x1 = max(0, x1)
                         y1 = max(0, y1)
                         x2 = min(image_width, x2)
                         y2 = min(image_height, y2)
-                        
+
                         boxes.append([x1, y1, x2, y2])
                         box_labels.append(label_name)
-                        
-                    elif len(parts) > 5 and (len(parts) - 1) % 2 == 0:
-                        coords = [float(p) for p in parts[1:]]
-                        
+
+                    elif kind == "bbox_packed":
+                        for i in range(0, len(values), 4):
+                            x_center, y_center, w, h = values[i : i + 4]
+                            x_c = x_center * image_width
+                            y_c = y_center * image_height
+                            w_abs = w * image_width
+                            h_abs = h * image_height
+
+                            x1 = int(x_c - w_abs / 2)
+                            y1 = int(y_c - h_abs / 2)
+                            x2 = int(x_c + w_abs / 2)
+                            y2 = int(y_c + h_abs / 2)
+
+                            x1 = max(0, x1)
+                            y1 = max(0, y1)
+                            x2 = min(image_width, x2)
+                            y2 = min(image_height, y2)
+
+                            boxes.append([x1, y1, x2, y2])
+                            box_labels.append(label_name)
+
+                    elif kind == "seg":
                         polygon = []
-                        for i in range(0, len(coords), 2):
-                            x_norm = coords[i]
-                            y_norm = coords[i + 1]
+                        for i in range(0, len(values), 2):
+                            x_norm = values[i]
+                            y_norm = values[i + 1]
                             x = int(x_norm * image_width)
                             y = int(y_norm * image_height)
                             x = max(0, min(image_width, x))

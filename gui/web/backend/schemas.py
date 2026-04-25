@@ -15,6 +15,8 @@ from pydantic import BaseModel, Field
 
 class DatasetLoadRequest(BaseModel):
     path: str
+    # When true, skip expensive structure validation in /dataset/load.
+    skip_validation: bool = False
 
 
 class DatasetStats(BaseModel):
@@ -145,7 +147,7 @@ class MaskSettings(BaseModel):
 
 
 class AISettings(BaseModel):
-    min_area: int = 500
+    min_area: int = 0
     confidence: float = 0.25
     iou_threshold: float = 0.45
     # Per-model extra params (stored as JSON for heterogeneous models)
@@ -353,10 +355,19 @@ class AIStatusResponse(BaseModel):
     model: Optional[str] = None
     progress: float
     message: str
+    prompt_family: str = Field(
+        default="none",
+        description="Prompt model family: one of 'none', 'sam', or 'yoloe'.",
+    )
     supports_prompt: bool = Field(
         default=False,
-        description="True when the loaded model accepts box/point prompts (SAM family).",
+        description="True when the loaded model accepts prompt-guided inference.",
     )
+    supports_box_prompt: bool = False
+    supports_text_prompt: bool = False
+    supports_point_prompt: bool = False
+    supports_mask_prompt: bool = False
+    supports_interactive_prompt: bool = False
 
 
 # ---------------------------------------------------------------------------

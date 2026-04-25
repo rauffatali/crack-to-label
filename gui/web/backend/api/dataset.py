@@ -221,6 +221,30 @@ def _build_image_list(images: List[str]) -> List[ImageInfo]:
     ]
 
 
+def _latest_cached_validation_stats(dataset_path: Path) -> Optional[DatasetStats]:
+    """Return the latest successful async-validate stats for this path, if any."""
+    session = get_session()
+    target = str(dataset_path)
+    with session._lock:
+        jobs = list((session.dataset_jobs or {}).values())
+
+    for job in reversed(jobs):
+        if str(job.get("dataset_path") or "") != target:
+            continue
+        if not bool(job.get("done", False)):
+            continue
+        if job.get("error"):
+            continue
+        raw = job.get("stats")
+        if not isinstance(raw, dict):
+            continue
+        try:
+            return DatasetStats.model_validate(raw)
+        except Exception:
+            continue
+    return None
+
+
 def _fmt_metric(formats_raw: Dict[str, Any], fmt_name: str, metric: str) -> int:
     node = formats_raw.get(fmt_name, {}) if isinstance(formats_raw, dict) else {}
     if not isinstance(node, dict):
@@ -836,21 +860,28 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
 
     dataset_path = Path(raw_path)
 
-    # ---- validate -----------------------------------------------------------
-    try:
-        is_valid, message, index = validate_dataset_structure(str(dataset_path))
-    except Exception as exc:
-        logger.exception("validate_dataset_structure raised")
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
+    index = None
+    if not body.skip_validation:
+        # ---- validate -------------------------------------------------------
+        try:
+            is_valid, message, index = validate_dataset_structure(str(dataset_path))
+        except Exception as exc:
+            logger.exception("validate_dataset_structure raised")
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    if not is_valid:
-        return DatasetLoadResponse(
-            success=False,
-            message=message,
-            images=[],
-            labels=[],
-            stats=None,
-        )
+        if not is_valid:
+            return DatasetLoadResponse(
+                success=False,
+                message=message,
+                images=[],
+                labels=[],
+                stats=None,
+            )
+    else:
+        if not dataset_path.exists():
+            raise HTTPException(status_code=400, detail="Dataset path does not exist.")
+        if not dataset_path.is_dir():
+            raise HTTPException(status_code=400, detail="Dataset path is not a directory.")
 
     # ---- gather images ------------------------------------------------------
     try:
@@ -872,14 +903,18 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
         labels = list(DEFAULT_LABELS)
 
     # ---- dataset stats (best-effort) ----------------------------------------
-    # Prefer index-derived stats (single scan, includes masks reliably).
-    stats: Optional[DatasetStats] = _build_dataset_stats_from_index(index)
-    if stats is None:
-        try:
-            info = get_dataset_info(str(dataset_path))
-            stats = _build_dataset_stats(info)
-        except Exception as exc:
-            logger.warning("get_dataset_info raised: %s", exc)
+    stats: Optional[DatasetStats] = None
+    if body.skip_validation:
+        stats = _latest_cached_validation_stats(dataset_path)
+    else:
+        # Prefer index-derived stats (single scan, includes masks reliably).
+        stats = _build_dataset_stats_from_index(index)
+        if stats is None:
+            try:
+                info = get_dataset_info(str(dataset_path))
+                stats = _build_dataset_stats(info)
+            except Exception as exc:
+                logger.warning("get_dataset_info raised: %s", exc)
 
     # ---- initialise session state -------------------------------------------
     session = get_session()
@@ -998,7 +1033,15 @@ def validate_dataset_async(body: DatasetLoadRequest) -> JobResponse:
     dataset_path = str(Path(raw_path))
     job_id = uuid.uuid4().hex
     session = get_session()
-    session.update_dataset_job(job_id, progress=0.0, message="Queued…", done=False, error=None, stats=None)
+    session.update_dataset_job(
+        job_id,
+        progress=0.0,
+        message="Queued…",
+        done=False,
+        error=None,
+        stats=None,
+        dataset_path=dataset_path,
+    )
 
     thread = threading.Thread(
         target=_run_validate_job,

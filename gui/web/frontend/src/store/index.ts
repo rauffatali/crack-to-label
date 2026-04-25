@@ -636,7 +636,13 @@ export const useStore = create<AppStore>()(
     navigatePrev: async () => {
       const { images, currentImageId } = get();
       if (!images.length || currentImageId === null) return;
-      const idx = images.findIndex((img) => img.id === currentImageId);
+      const direct =
+        currentImageId >= 0 &&
+        currentImageId < images.length &&
+        images[currentImageId]?.id === currentImageId
+          ? currentImageId
+          : -1;
+      const idx = direct >= 0 ? direct : images.findIndex((img) => img.id === currentImageId);
       if (idx > 0) {
         await get().navigateTo(images[idx - 1].id);
       }
@@ -645,7 +651,13 @@ export const useStore = create<AppStore>()(
     navigateNext: async () => {
       const { images, currentImageId } = get();
       if (!images.length || currentImageId === null) return;
-      const idx = images.findIndex((img) => img.id === currentImageId);
+      const direct =
+        currentImageId >= 0 &&
+        currentImageId < images.length &&
+        images[currentImageId]?.id === currentImageId
+          ? currentImageId
+          : -1;
+      const idx = direct >= 0 ? direct : images.findIndex((img) => img.id === currentImageId);
       if (idx < images.length - 1) {
         await get().navigateTo(images[idx + 1].id);
       }
@@ -1176,7 +1188,9 @@ export const useStore = create<AppStore>()(
       const { currentImageId, samPromptStack, aiStatus, activeTool } = get();
       if (activeTool !== 'smart') return;
       if (currentImageId === null) return;
-      if (!aiStatus?.loaded || !aiStatus?.supports_prompt) return;
+      const supportsInteractive =
+        aiStatus?.supports_interactive_prompt ?? aiStatus?.supports_prompt ?? false;
+      if (!aiStatus?.loaded || !supportsInteractive) return;
       if (samPromptStack.length === 0) {
         set({ samPreview: null, samPreviewPending: false });
         return;
@@ -1309,7 +1323,15 @@ export const useStore = create<AppStore>()(
 // ─── Convenience selectors ─────────────────────────────────────────────────────
 
 export const selectCurrentIndex = (s: AppStore): number =>
-  s.images.findIndex((img) => img.id === s.currentImageId);
+  s.currentImageId === null
+    ? -1
+    : (
+      s.currentImageId >= 0 &&
+      s.currentImageId < s.images.length &&
+      s.images[s.currentImageId]?.id === s.currentImageId
+        ? s.currentImageId
+        : s.images.findIndex((img) => img.id === s.currentImageId)
+    );
 
 export const selectCanUndo = (s: AppStore): boolean => s.historyIndex > 0;
 export const selectCanRedo = (s: AppStore): boolean => s.historyIndex < s.history.length - 1;

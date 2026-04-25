@@ -361,13 +361,19 @@ export default function SetupPage() {
     setBusyOp('load')
     setStatus('idle', '')
     try {
-      const result = await api.loadDataset(datasetPath.trim())
+      const result = await api.loadDataset(datasetPath.trim(), {
+        // Path has already been validated on this screen; avoid rescanning.
+        skipValidation: validationPassed,
+        // Large datasets can exceed the default client timeout.
+        timeoutMs: 10 * 60 * 1000,
+      })
       if (result.success) {
         // Merge labels from input if user typed any
         const inputLabels = parseLabels(labelsInput)
         const finalLabels =
           inputLabels.length > 0 ? inputLabels : result.labels
-        setDataset(datasetPath.trim(), result.images, finalLabels, result.stats)
+        const stats = result.stats ?? (validationPassed ? validatedStats : null)
+        setDataset(datasetPath.trim(), result.images, finalLabels, stats)
         setStatus('success', result.message || 'Dataset loaded successfully.')
         setTimeout(() => navigate('/annotate'), 400)
       } else {
@@ -381,7 +387,7 @@ export default function SetupPage() {
     } finally {
       setBusyOp(null)
     }
-  }, [datasetPath, labelsInput, navigate, setDataset])
+  }, [datasetPath, labelsInput, navigate, setDataset, validationPassed, validatedStats])
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter') {

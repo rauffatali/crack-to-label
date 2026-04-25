@@ -73,8 +73,16 @@ http.interceptors.response.use(
 
 // ─── Dataset ─────────────────────────────────────────────────────────────────
 
-async function loadDataset(path: string): Promise<DatasetLoadResponse> {
-  const { data } = await http.post<DatasetLoadResponse>('/dataset/load', { path });
+async function loadDataset(
+  path: string,
+  options?: { skipValidation?: boolean; timeoutMs?: number },
+): Promise<DatasetLoadResponse> {
+  const payload: { path: string; skip_validation?: boolean } = { path };
+  if (options?.skipValidation) payload.skip_validation = true;
+
+  const { data } = await http.post<DatasetLoadResponse>('/dataset/load', payload, {
+    timeout: options?.timeoutMs ?? 30_000,
+  });
   return data;
 }
 
@@ -312,7 +320,7 @@ async function getExportStatus(jobId: string): Promise<ExportStatus> {
 // ─── Health ──────────────────────────────────────────────────────────────────
 
 async function health(): Promise<HealthResponse> {
-  const { data } = await http.get<HealthResponse>('/health');
+  const { data } = await http.get<HealthResponse>('/health', { timeout: 3_000 });
   return data;
 }
 

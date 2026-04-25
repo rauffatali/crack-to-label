@@ -12,7 +12,10 @@ export async function tryRestoreWebSession(): Promise<void> {
   if (useStore.getState().images.length > 0) return
 
   try {
-    const r = await api.loadDataset(snap.datasetPath)
+    const r = await api.loadDataset(snap.datasetPath, {
+      skipValidation: true,
+      timeoutMs: 10 * 60 * 1000,
+    })
     if (!r.success) return
 
     useStore.getState().setDataset(snap.datasetPath, r.images, r.labels, r.stats ?? null)

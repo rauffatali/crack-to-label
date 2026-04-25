@@ -321,7 +321,13 @@ function NavigationSection({ currentIndex }: { currentIndex: number }) {
   const hasNext  = currentIndex < total - 1
   const isLoading = loadingImage
 
-  const currentImage = images.find((img) => img.id === currentImageId)
+  const currentImage =
+    currentImageId !== null &&
+    currentImageId >= 0 &&
+    currentImageId < images.length &&
+    images[currentImageId]?.id === currentImageId
+      ? images[currentImageId]
+      : images.find((img) => img.id === currentImageId)
 
   const handlePrev = useCallback(() => {
     if (!isLoading && hasPrev) void navigatePrev()

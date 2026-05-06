@@ -1,21 +1,35 @@
 from __future__ import annotations
 
+from contextlib import contextmanager
+import os
+from pathlib import Path
 import shutil
 import tempfile
+import threading
+from typing import Any
+
+import numpy as np
 from PIL import Image
 import torch
 
 from models.base import BaseModelRunner, ModelPrediction
 from core.models.yolo import default_weights_path, label_from_index, build_mask_canvas
+from core.models.weights import ensure_weights_dir
 
 try:
     from ultralytics import YOLO
 except ImportError:
     YOLO = None
 
+try:
+    from ultralytics.models.yolo.yoloe import YOLOEVPSegPredictor
+except Exception:
+    YOLOEVPSegPredictor = None
+
 
 class YOLOModelRunner(BaseModelRunner):
     """Ultralytics YOLO detection/segmentation runner."""
+    _cwd_lock = threading.Lock()
 
     def __init__(
         self,
@@ -28,6 +42,37 @@ class YOLOModelRunner(BaseModelRunner):
         self.model_params = model_params or {}
         self._model = None
         self._names = None
+        model_name = str(getattr(descriptor, "name", "") or "").lower()
+        self._is_yoloe_prompt_model = ("yolo26-e" in model_name) or ("yoloe" in model_name)
+
+    @contextmanager
+    def _weights_cwd(self):
+        """Run Ultralytics calls from `weights/` so runtime assets land there."""
+        weights_dir = ensure_weights_dir()
+        with self._cwd_lock:
+            prev_cwd = os.getcwd()
+            try:
+                os.chdir(weights_dir)
+                yield
+            finally:
+                os.chdir(prev_cwd)
+
+    def _relocate_mobileclip_artifacts(self):
+        """Move already-downloaded mobileclip TorchScript blobs from repo root to weights/."""
+        weights_dir = ensure_weights_dir()
+        repo_root = weights_dir.parent
+        for src in repo_root.glob("mobileclip*.ts"):
+            dst = weights_dir / src.name
+            if src.resolve() == dst.resolve():
+                continue
+            try:
+                if dst.exists():
+                    src.unlink(missing_ok=True)
+                else:
+                    shutil.move(str(src), str(dst))
+            except Exception:
+                # Best-effort cleanup only.
+                pass
 
     def load_weights(self, weights_source: str, custom_path: str):
         if YOLO is None:
@@ -37,19 +82,28 @@ class YOLOModelRunner(BaseModelRunner):
                 raise ValueError("Provide a path to the custom YOLO weights file.")
             weight_path = custom_path
         else:
-            size_override = None
             candidate_size = (weights_source or "").strip().lower()
-            if candidate_size in {"n", "s", "m", "l", "x"}:
-                size_override = candidate_size
+            valid_sizes = {
+                "n",
+                "s",
+                "m",
+                "l",
+                "x",
+                "n-pf",
+                "s-pf",
+                "m-pf",
+                "l-pf",
+                "x-pf",
+            }
+            size_override = candidate_size if candidate_size in valid_sizes else None
             weight_path = default_weights_path(self.descriptor, size_override=size_override)
 
-        self._model = YOLO(weight_path)
+        self._relocate_mobileclip_artifacts()
+        with self._weights_cwd():
+            self._model = YOLO(weight_path)
         self._names = getattr(self._model, "names", None)
 
-    def predict(self, image: Image.Image) -> ModelPrediction:
-        if self._model is None:
-            raise RuntimeError("YOLO runner was not loaded.")
-
+    def _predict_kwargs(self) -> dict:
         model_kwargs = dict(self.model_params or {})
         if "threshold" in model_kwargs and "conf" not in model_kwargs:
             try:
@@ -63,20 +117,31 @@ class YOLOModelRunner(BaseModelRunner):
             except Exception:
                 pass
         model_kwargs.pop("confidence_threshold", None)
+        return model_kwargs
+
+    def _run_predict(self, image: Image.Image, extra_kwargs: dict | None = None):
+        if self._model is None:
+            raise RuntimeError("YOLO runner was not loaded.")
+
+        model_kwargs = self._predict_kwargs()
+        if extra_kwargs:
+            model_kwargs.update(extra_kwargs)
 
         tmp_project = tempfile.mkdtemp(prefix="ultralytics-")
-        try: 
-            results = self._model.predict(
-                source=image,
-                device=str(self.device),
-                **model_kwargs,
-                project=tmp_project,
-                verbose=False,
-                save=False,
-            )
+        try:
+            with self._weights_cwd():
+                return self._model.predict(
+                    source=image,
+                    device=str(self.device),
+                    **model_kwargs,
+                    project=tmp_project,
+                    verbose=False,
+                    save=False,
+                )
         finally:
-           shutil.rmtree(tmp_project, ignore_errors=True) 
+            shutil.rmtree(tmp_project, ignore_errors=True)
 
+    def _prediction_from_results(self, results) -> ModelPrediction:
         if not results:
             return ModelPrediction(boxes=[], labels=[])
 
@@ -101,3 +166,112 @@ class YOLOModelRunner(BaseModelRunner):
             scores=[float(score.item()) for score in scores],
             mask=mask_canvas,
         )
+
+    @staticmethod
+    def _split_text_classes(text_prompt: str | None) -> list[str]:
+        if not text_prompt:
+            return []
+        chunks = [chunk.strip() for chunk in str(text_prompt).replace(";", ",").split(",")]
+        return [chunk for chunk in chunks if chunk]
+
+    @staticmethod
+    def _box_from_any(box: Any) -> list[float] | None:
+        if not isinstance(box, (list, tuple)) or len(box) < 4:
+            return None
+        try:
+            x1 = float(box[0])
+            y1 = float(box[1])
+            x2 = float(box[2])
+            y2 = float(box[3])
+        except (TypeError, ValueError):
+            return None
+        if x2 <= x1 or y2 <= y1:
+            return None
+        return [x1, y1, x2, y2]
+
+    def _build_yoloe_visual_prompts(self, prompt: Any, class_to_idx: dict[str, int]) -> dict | None:
+        boxes_raw = list(getattr(prompt, "boxes", None) or [])
+        labels_raw = list(getattr(prompt, "box_labels", None) or [])
+        if not boxes_raw:
+            return None
+
+        bboxes: list[list[float]] = []
+        cls_ids: list[int] = []
+        fallback_idx = len(class_to_idx)
+
+        for idx, box in enumerate(boxes_raw):
+            parsed = self._box_from_any(box)
+            if parsed is None:
+                continue
+
+            label = ""
+            if idx < len(labels_raw):
+                label = str(labels_raw[idx] or "").strip()
+
+            if label:
+                class_id = class_to_idx.get(label)
+                if class_id is None:
+                    class_id = fallback_idx
+                    class_to_idx[label] = class_id
+                    fallback_idx += 1
+            else:
+                class_id = fallback_idx
+                fallback_idx += 1
+
+            bboxes.append(parsed)
+            cls_ids.append(class_id)
+
+        if not bboxes:
+            return None
+
+        return {
+            "bboxes": np.asarray(bboxes, dtype=np.float32),
+            "cls": np.asarray(cls_ids, dtype=np.int32),
+        }
+
+    def predict(self, image: Image.Image) -> ModelPrediction:
+        results = self._run_predict(image)
+        return self._prediction_from_results(results)
+
+    def prompt_predict(self, image: Image.Image, prompt: Any) -> ModelPrediction:
+        if self._model is None:
+            raise RuntimeError("YOLO runner was not loaded.")
+        if not self._is_yoloe_prompt_model:
+            raise NotImplementedError("Prompt-based inference is not available for this YOLO model.")
+
+        extra_kwargs: dict[str, Any] = {}
+        class_names = self._split_text_classes(getattr(prompt, "text_prompt", None))
+
+        if not class_names:
+            class_names = [
+                str(lbl).strip()
+                for lbl in (getattr(prompt, "box_labels", None) or [])
+                if str(lbl or "").strip()
+            ]
+            seen: set[str] = set()
+            class_names = [name for name in class_names if not (name in seen or seen.add(name))]
+
+        class_to_idx: dict[str, int] = {name: idx for idx, name in enumerate(class_names)}
+        visual_prompts = self._build_yoloe_visual_prompts(prompt, class_to_idx)
+
+        if visual_prompts is not None and not class_names:
+            try:
+                n_classes = int(np.max(visual_prompts["cls"])) + 1
+            except Exception:
+                n_classes = 0
+            if n_classes > 0:
+                class_names = [f"prompt_{idx}" for idx in range(n_classes)]
+
+        if class_names:
+            set_classes = getattr(self._model, "set_classes", None)
+            if callable(set_classes):
+                with self._weights_cwd():
+                    set_classes(class_names)
+
+        if visual_prompts is not None:
+            extra_kwargs["visual_prompts"] = visual_prompts
+            if YOLOEVPSegPredictor is not None:
+                extra_kwargs["predictor"] = YOLOEVPSegPredictor
+
+        results = self._run_predict(image, extra_kwargs=extra_kwargs)
+        return self._prediction_from_results(results)

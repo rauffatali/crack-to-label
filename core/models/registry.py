@@ -20,6 +20,7 @@ _RUNNER_MAP: dict[str, Type[BaseModelRunner]] = {
     "YOLO11": YOLOModelRunner,
     "YOLOv8": YOLOModelRunner,
     "YOLO26 Segmentation": YOLOModelRunner,
+    "YOLO26-E Segmentation": YOLOModelRunner,
     "YOLO11 Segmentation": YOLOModelRunner,
     "YOLOv8 Segmentation": YOLOModelRunner,
     "Faster R-CNN (Torchvision)": TorchvisionRCNNRunner,

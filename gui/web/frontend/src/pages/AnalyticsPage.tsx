@@ -1755,15 +1755,20 @@ export default function AnalyticsPage() {
         maxPoints: 5000,
         className: heatmapClass === '__all__' ? undefined : heatmapClass,
         force: options?.force,
+        includeBoxes: showHeatmapBoxes,
+        timeoutMs: 10 * 60 * 1000,
       })
       setAnalytics(payload)
     } catch (err: unknown) {
-      const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to load analytics'
+      const raw = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to load analytics'
+      const msg = /timeout/i.test(raw)
+        ? 'Analytics generation is taking longer than expected. For very large datasets, keep heatmap box overlay off and try Regenerate again.'
+        : raw
       setError(msg)
     } finally {
       setLoading(false)
     }
-  }, [datasetPath, heatmapClass, heatmapGridSize])
+  }, [datasetPath, heatmapClass, heatmapGridSize, showHeatmapBoxes])
 
   useEffect(() => {
     void fetchAnalytics()

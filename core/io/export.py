@@ -57,6 +57,24 @@ def extract_annotation_data(entry) -> Tuple[List[List[int]], List[str], List[Lis
     return [], [], [], []
 
 
+def extract_annotation_instance_ids(entry) -> Tuple[List[int], List[int]]:
+    """
+    Extract (box_instance_ids, polygon_instance_ids) from an annotation entry.
+    Returns empty lists when instance ids are not present.
+    """
+    if ImageAnnotation and isinstance(entry, ImageAnnotation):
+        return (
+            list(getattr(entry, "box_instance_ids", []) or []),
+            list(getattr(entry, "polygon_instance_ids", []) or []),
+        )
+    if isinstance(entry, dict):
+        return (
+            list(entry.get("box_instance_ids", []) or []),
+            list(entry.get("polygon_instance_ids", []) or []),
+        )
+    return [], []
+
+
 def has_boxes(entry) -> bool:
     """Check if entry has any box annotations."""
     boxes, _, _, _ = extract_annotation_data(entry)
@@ -266,6 +284,51 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
             if union <= 0:
                 return 0.0
             return inter_area / union
+
+        def _bbox_contains_xywh(container, inner, tol: float = 1.0) -> bool:
+            cx, cy, cw, ch = container
+            ix, iy, iw, ih = inner
+            c_right = cx + cw
+            c_bottom = cy + ch
+            i_right = ix + iw
+            i_bottom = iy + ih
+            return (
+                (ix >= cx - tol)
+                and (iy >= cy - tol)
+                and (i_right <= c_right + tol)
+                and (i_bottom <= c_bottom + tol)
+            )
+
+        def _bbox_center_inside_xywh(container, inner) -> bool:
+            cx, cy, cw, ch = container
+            ix, iy, iw, ih = inner
+            center_x = ix + (iw / 2.0)
+            center_y = iy + (ih / 2.0)
+            return (cx <= center_x <= cx + cw) and (cy <= center_y <= cy + ch)
+
+        def _polygon_area(polygon: List[Tuple[int, int]]) -> float:
+            if not polygon or len(polygon) < 3:
+                return 0.0
+            area2 = 0.0
+            n = len(polygon)
+            for i in range(n):
+                x1, y1 = polygon[i]
+                x2, y2 = polygon[(i + 1) % n]
+                area2 += (float(x1) * float(y2)) - (float(x2) * float(y1))
+            return abs(area2) * 0.5
+
+        def _merge_bboxes_xywh(boxes_xywh: List[List[float]]) -> Optional[List[float]]:
+            if not boxes_xywh:
+                return None
+            x1 = min(float(b[0]) for b in boxes_xywh)
+            y1 = min(float(b[1]) for b in boxes_xywh)
+            x2 = max(float(b[0]) + float(b[2]) for b in boxes_xywh)
+            y2 = max(float(b[1]) + float(b[3]) for b in boxes_xywh)
+            w = x2 - x1
+            h = y2 - y1
+            if w <= 0 or h <= 0:
+                return None
+            return [x1, y1, w, h]
         
         # Initialize COCO format structure
         coco_data = {
@@ -326,17 +389,64 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
             )
             if data is not None:
                 boxes, labels, polygons, polygon_labels = extract_annotation_data(data)
+                box_instance_ids, polygon_instance_ids = extract_annotation_instance_ids(data)
+                boxes = list(boxes or [])
+                labels = list(labels or [])
+                polygons = list(polygons or [])
+                polygon_labels = list(polygon_labels or [])
+                box_instance_ids = list(box_instance_ids or [])
+                polygon_instance_ids = list(polygon_instance_ids or [])
+
+                if len(labels) < len(boxes):
+                    labels.extend(["" for _ in range(len(boxes) - len(labels))])
+                elif len(labels) > len(boxes):
+                    labels = labels[: len(boxes)]
+                if len(box_instance_ids) < len(boxes):
+                    box_instance_ids.extend([0 for _ in range(len(boxes) - len(box_instance_ids))])
+                elif len(box_instance_ids) > len(boxes):
+                    box_instance_ids = box_instance_ids[: len(boxes)]
+
                 valid_box_labels = [
                     str(lbl).strip()
                     for lbl in (labels or [])
                     if str(lbl).strip() in label_to_category_id
                 ]
                 fallback_polygon_label = valid_box_labels[0] if valid_box_labels else ""
+                if len(polygon_labels) < len(polygons):
+                    polygon_labels.extend([fallback_polygon_label for _ in range(len(polygons) - len(polygon_labels))])
+                elif len(polygon_labels) > len(polygons):
+                    polygon_labels = polygon_labels[: len(polygons)]
+                if len(polygon_instance_ids) < len(polygons):
+                    polygon_instance_ids.extend([0 for _ in range(len(polygons) - len(polygon_instance_ids))])
+                elif len(polygon_instance_ids) > len(polygons):
+                    polygon_instance_ids = polygon_instance_ids[: len(polygons)]
+
                 seg_bboxes_by_category: Dict[int, List[List[float]]] = {}
-                
+                valid_boxes: List[Dict[str, Any]] = []
+                for box, label, instance_id in zip(boxes, labels, box_instance_ids):
+                    label_key = str(label).strip() if label is not None else ""
+                    category_id = label_to_category_id.get(label_key)
+                    if not category_id:
+                        continue
+                    if not isinstance(box, (list, tuple)) or len(box) < 4:
+                        continue
+                    x1, y1, x2, y2 = [float(v) for v in box[:4]]
+                    bbox_width = x2 - x1
+                    bbox_height = y2 - y1
+                    if bbox_width <= 0 or bbox_height <= 0:
+                        continue
+                    valid_boxes.append(
+                        {
+                            "category_id": category_id,
+                            "bbox": [x1, y1, bbox_width, bbox_height],
+                            "instance_id": int(instance_id) if isinstance(instance_id, (int, float)) and int(instance_id) > 0 else None,
+                        }
+                    )
+
                 # Process polygon annotations if available and segmentation is enabled
                 has_polygon_annotations = bool(include_segmentation and polygons)
                 if has_polygon_annotations:
+                    valid_polygons: List[Dict[str, Any]] = []
                     for poly_idx, polygon in enumerate(polygons):
                         label = polygon_labels[poly_idx] if poly_idx < len(polygon_labels) else ""
                         label_key = str(label).strip() if label is not None else ""
@@ -345,21 +455,160 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                         category_id = label_to_category_id.get(label_key)
                         if not category_id:
                             continue
+                        if not polygon or len(polygon) < 3:
+                            continue
                         
                         # Get bounding box from polygon
                         bbox = polygon_to_bbox(polygon)
                         x1, y1, x2, y2 = bbox
                         bbox_width = x2 - x1
                         bbox_height = y2 - y1
-                        area = bbox_width * bbox_height
+                        if bbox_width <= 0 or bbox_height <= 0:
+                            continue
                         bbox_xywh = [x1, y1, bbox_width, bbox_height]
-                        seg_bboxes_by_category.setdefault(category_id, []).append(bbox_xywh)
                         
                         # Flatten polygon to COCO segmentation format [[x1, y1, x2, y2, ...]]
                         flat_polygon = []
                         for x, y in polygon:
                             flat_polygon.extend([float(x), float(y)])
-                        
+
+                        valid_polygons.append(
+                            {
+                                "poly_idx": poly_idx,
+                                "category_id": category_id,
+                                "bbox": bbox_xywh,
+                                "segmentation": flat_polygon,
+                                "area": _polygon_area(polygon),
+                                "instance_id": None,
+                            }
+                        )
+                        if poly_idx < len(polygon_instance_ids):
+                            try:
+                                parsed_instance_id = int(polygon_instance_ids[poly_idx])
+                                if parsed_instance_id > 0:
+                                    valid_polygons[-1]["instance_id"] = parsed_instance_id
+                            except Exception:
+                                pass
+
+                    assigned_poly_idxs = set()
+                    used_box_idxs = set()
+
+                    # Explicit instance-id grouping has priority over geometry matching.
+                    explicit_groups: Dict[Tuple[int, int], List[Dict[str, Any]]] = {}
+                    for poly_item in valid_polygons:
+                        inst = poly_item.get("instance_id")
+                        if inst is None:
+                            continue
+                        group_key = (int(inst), int(poly_item["category_id"]))
+                        explicit_groups.setdefault(group_key, []).append(poly_item)
+
+                    for (instance_id, category_id), poly_items in explicit_groups.items():
+                        if not poly_items:
+                            continue
+                        for p in poly_items:
+                            assigned_poly_idxs.add(p["poly_idx"])
+
+                        candidate_box_idxs = [
+                            bi
+                            for bi, box_item in enumerate(valid_boxes)
+                            if box_item["category_id"] == category_id and box_item.get("instance_id") == instance_id
+                        ]
+                        box_bbox = None
+                        if candidate_box_idxs:
+                            picked_idx = candidate_box_idxs[0]
+                            used_box_idxs.add(picked_idx)
+                            box_bbox = list(valid_boxes[picked_idx]["bbox"])
+                        else:
+                            box_bbox = _merge_bboxes_xywh([list(p["bbox"]) for p in poly_items])
+                        if box_bbox is None:
+                            continue
+
+                        segmentation = [p["segmentation"] for p in poly_items if p["segmentation"]]
+                        if not segmentation:
+                            continue
+                        area = sum(float(p["area"]) for p in poly_items)
+                        if area <= 0:
+                            area = float(box_bbox[2] * box_bbox[3])
+                        seg_bboxes_by_category.setdefault(category_id, []).append(list(box_bbox))
+                        coco_data["annotations"].append({
+                            "id": annotation_id,
+                            "image_id": image_id,
+                            "category_id": category_id,
+                            "bbox": list(box_bbox),
+                            "area": area,
+                            "iscrowd": 0,
+                            "segmentation": segmentation,
+                        })
+                        annotation_id += 1
+
+                    # Link polygons to user boxes by class and geometry.
+                    # Multiple polygons can map to the same box (disconnected instance parts).
+                    polys_by_box: Dict[int, List[Dict[str, Any]]] = {}
+                    for poly_item in valid_polygons:
+                        if poly_item["poly_idx"] in assigned_poly_idxs:
+                            continue
+                        best_box_idx = None
+                        best_score = 0.0
+                        for box_idx, box_item in enumerate(valid_boxes):
+                            if box_idx in used_box_idxs:
+                                continue
+                            if box_item["category_id"] != poly_item["category_id"]:
+                                continue
+                            box_bbox = box_item["bbox"]
+                            poly_bbox = poly_item["bbox"]
+                            iou = _bbox_iou_xywh(box_bbox, poly_bbox)
+                            contains = _bbox_contains_xywh(box_bbox, poly_bbox)
+                            center_inside = _bbox_center_inside_xywh(box_bbox, poly_bbox)
+                            score = 0.0
+                            if contains:
+                                score = 2.0 + iou
+                            elif center_inside and iou > 0.0:
+                                score = 1.0 + iou
+                            elif iou > 0.15:
+                                score = iou
+                            if score > best_score:
+                                best_score = score
+                                best_box_idx = box_idx
+
+                        if best_box_idx is not None:
+                            polys_by_box.setdefault(best_box_idx, []).append(poly_item)
+                            assigned_poly_idxs.add(poly_item["poly_idx"])
+                            used_box_idxs.add(best_box_idx)
+
+                    # Emit one COCO annotation per matched box (segmentation list-of-lists).
+                    for box_idx, poly_items in polys_by_box.items():
+                        if not poly_items:
+                            continue
+                        box_item = valid_boxes[box_idx]
+                        category_id = int(box_item["category_id"])
+                        segmentation = [p["segmentation"] for p in poly_items if p["segmentation"]]
+                        if not segmentation:
+                            continue
+                        area = sum(float(p["area"]) for p in poly_items)
+                        if area <= 0:
+                            area = float(box_item["bbox"][2] * box_item["bbox"][3])
+                        seg_bboxes_by_category.setdefault(category_id, []).append(list(box_item["bbox"]))
+                        coco_data["annotations"].append({
+                            "id": annotation_id,
+                            "image_id": image_id,
+                            "category_id": category_id,
+                            "bbox": list(box_item["bbox"]),
+                            "area": area,
+                            "iscrowd": 0,
+                            "segmentation": segmentation,
+                        })
+                        annotation_id += 1
+
+                    # Unmatched polygons: emit as independent instances with auto bbox.
+                    for poly_item in valid_polygons:
+                        if poly_item["poly_idx"] in assigned_poly_idxs:
+                            continue
+                        category_id = int(poly_item["category_id"])
+                        bbox_xywh = list(poly_item["bbox"])
+                        area = float(poly_item["area"])
+                        if area <= 0:
+                            area = float(bbox_xywh[2] * bbox_xywh[3])
+                        seg_bboxes_by_category.setdefault(category_id, []).append(bbox_xywh)
                         coco_data["annotations"].append({
                             "id": annotation_id,
                             "image_id": image_id,
@@ -367,9 +616,8 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                             "bbox": bbox_xywh,
                             "area": area,
                             "iscrowd": 0,
-                            "segmentation": [flat_polygon]
+                            "segmentation": [poly_item["segmentation"]],
                         })
-                        
                         annotation_id += 1
                 
                 # Process box annotations only when there are no polygon annotations
@@ -377,23 +625,16 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                 # duplicated box-only rows sourced from bbox annotation files.
                 if boxes and not has_polygon_annotations:
                     seg_category_ids = set(seg_bboxes_by_category.keys())
-                    for box, label in zip(boxes, labels):
-                        label_key = str(label).strip() if label is not None else ""
-                        category_id = label_to_category_id.get(label_key)
-                        if not category_id:
-                            continue
+                    for box_item in valid_boxes:
+                        category_id = int(box_item["category_id"])
 
                         # If segmentation annotations already exist for this class in this image,
                         # do not add extra box-only rows for the same class.
                         if category_id in seg_category_ids:
                             continue
                         
-                        # Convert from [x1, y1, x2, y2] to COCO format [x, y, width, height]
-                        x1, y1, x2, y2 = box
-                        bbox_width = x2 - x1
-                        bbox_height = y2 - y1
-                        area = bbox_width * bbox_height
-                        bbox_xywh = [x1, y1, bbox_width, bbox_height]
+                        bbox_xywh = list(box_item["bbox"])
+                        area = float(bbox_xywh[2] * bbox_xywh[3])
 
                         # Avoid duplicate box-only entries when a segmentation annotation
                         # already represents the same object for this class.
@@ -728,8 +969,10 @@ def sync_dataset_exports(
         ann_files = find_annotation_files(fname, dataset_path)
         boxes: List[List[int]] = []
         labels: List[str] = []
+        box_instance_ids: List[int] = []
         polygons: List[List[Tuple[int, int]]] = []
         polygon_labels: List[str] = []
+        polygon_instance_ids: List[int] = []
 
         img_path = os.path.join(dataset_path, fname)
         iw = ih = None
@@ -796,17 +1039,34 @@ def sync_dataset_exports(
                 polygon_labels.extend(["" for _ in range(len(polygons) - len(polygon_labels))])
             elif len(polygon_labels) > len(polygons):
                 polygon_labels = polygon_labels[: len(polygons)]
+            if len(polygon_instance_ids) < len(polygons):
+                polygon_instance_ids.extend([0 for _ in range(len(polygons) - len(polygon_instance_ids))])
+            elif len(polygon_instance_ids) > len(polygons):
+                polygon_instance_ids = polygon_instance_ids[: len(polygons)]
 
-            boxes = [polygon_to_bbox(polygon) for polygon in polygons]
-            labels = list(polygon_labels)
+            if not boxes:
+                boxes = [polygon_to_bbox(polygon) for polygon in polygons]
+            if not labels:
+                labels = list(polygon_labels)
+
+        if len(labels) < len(boxes):
+            labels.extend(["" for _ in range(len(boxes) - len(labels))])
+        elif len(labels) > len(boxes):
+            labels = labels[: len(boxes)]
+        if len(box_instance_ids) < len(boxes):
+            box_instance_ids.extend([0 for _ in range(len(boxes) - len(box_instance_ids))])
+        elif len(box_instance_ids) > len(boxes):
+            box_instance_ids = box_instance_ids[: len(boxes)]
 
         if boxes or polygons:
             split = _split_key(fname)
             collected_by_split.setdefault(split, {})[os.path.normpath(img_path)] = {
                 "boxes": boxes,
                 "labels": labels,
+                "box_instance_ids": box_instance_ids,
                 "polygons": polygons,
                 "polygon_labels": polygon_labels,
+                "polygon_instance_ids": polygon_instance_ids,
             }
 
         if on_image_progress is not None:
@@ -823,24 +1083,44 @@ def sync_dataset_exports(
 
         split = _split_key(rel)
         entry_boxes, entry_labels, entry_polygons, entry_polygon_labels = extract_annotation_data(entry)
+        entry_box_instance_ids, entry_polygon_instance_ids = extract_annotation_instance_ids(entry)
         entry_boxes = list(entry_boxes or [])
         entry_labels = list(entry_labels or [])
+        entry_box_instance_ids = list(entry_box_instance_ids or [])
         entry_polygons = list(entry_polygons or [])
         entry_polygon_labels = list(entry_polygon_labels or [])
+        entry_polygon_instance_ids = list(entry_polygon_instance_ids or [])
 
         if entry_polygons:
             if len(entry_polygon_labels) < len(entry_polygons):
                 entry_polygon_labels.extend(["" for _ in range(len(entry_polygons) - len(entry_polygon_labels))])
             elif len(entry_polygon_labels) > len(entry_polygons):
                 entry_polygon_labels = entry_polygon_labels[: len(entry_polygons)]
-            entry_boxes = [polygon_to_bbox(polygon) for polygon in entry_polygons]
-            entry_labels = list(entry_polygon_labels)
+            if len(entry_polygon_instance_ids) < len(entry_polygons):
+                entry_polygon_instance_ids.extend([0 for _ in range(len(entry_polygons) - len(entry_polygon_instance_ids))])
+            elif len(entry_polygon_instance_ids) > len(entry_polygons):
+                entry_polygon_instance_ids = entry_polygon_instance_ids[: len(entry_polygons)]
+            if not entry_boxes:
+                entry_boxes = [polygon_to_bbox(polygon) for polygon in entry_polygons]
+            if not entry_labels:
+                entry_labels = list(entry_polygon_labels)
+
+        if len(entry_labels) < len(entry_boxes):
+            entry_labels.extend(["" for _ in range(len(entry_boxes) - len(entry_labels))])
+        elif len(entry_labels) > len(entry_boxes):
+            entry_labels = entry_labels[: len(entry_boxes)]
+        if len(entry_box_instance_ids) < len(entry_boxes):
+            entry_box_instance_ids.extend([0 for _ in range(len(entry_boxes) - len(entry_box_instance_ids))])
+        elif len(entry_box_instance_ids) > len(entry_boxes):
+            entry_box_instance_ids = entry_box_instance_ids[: len(entry_boxes)]
 
         collected_by_split.setdefault(split, {})[os.path.normpath(str(image_path))] = {
             "boxes": entry_boxes,
             "labels": entry_labels,
+            "box_instance_ids": entry_box_instance_ids,
             "polygons": entry_polygons,
             "polygon_labels": entry_polygon_labels,
+            "polygon_instance_ids": entry_polygon_instance_ids,
         }
 
     results: List[Tuple[str, bool, Optional[Exception]]] = []

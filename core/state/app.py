@@ -14,18 +14,28 @@ SerializedPolygon = List[List[int]]  # [[x, y], ...] stored in state
 class ImageAnnotation:
     boxes: List[Box] = field(default_factory=list)
     labels: List[str] = field(default_factory=list)
+    box_instance_ids: List[int] = field(default_factory=list)
     polygons: List[SerializedPolygon] = field(default_factory=list)
     polygon_labels: List[str] = field(default_factory=list)
+    polygon_instance_ids: List[int] = field(default_factory=list)
 
     def ensure_label_lengths(self):
         if len(self.labels) < len(self.boxes):
             self.labels.extend(["" for _ in range(len(self.boxes) - len(self.labels))])
         elif len(self.labels) > len(self.boxes):
             self.labels = self.labels[: len(self.boxes)]
+        if len(self.box_instance_ids) < len(self.boxes):
+            self.box_instance_ids.extend([0 for _ in range(len(self.boxes) - len(self.box_instance_ids))])
+        elif len(self.box_instance_ids) > len(self.boxes):
+            self.box_instance_ids = self.box_instance_ids[: len(self.boxes)]
         if len(self.polygon_labels) < len(self.polygons):
             self.polygon_labels.extend(["" for _ in range(len(self.polygons) - len(self.polygon_labels))])
         elif len(self.polygon_labels) > len(self.polygons):
             self.polygon_labels = self.polygon_labels[: len(self.polygons)]
+        if len(self.polygon_instance_ids) < len(self.polygons):
+            self.polygon_instance_ids.extend([0 for _ in range(len(self.polygons) - len(self.polygon_instance_ids))])
+        elif len(self.polygon_instance_ids) > len(self.polygons):
+            self.polygon_instance_ids = self.polygon_instance_ids[: len(self.polygons)]
 
 
 @dataclass

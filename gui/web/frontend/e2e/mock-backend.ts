@@ -89,7 +89,13 @@ export async function installMockBackend(page: Page): Promise<void> {
             model: null,
             progress: 0,
             message: '',
+            prompt_family: 'none',
             supports_prompt: false,
+            supports_box_prompt: false,
+            supports_text_prompt: false,
+            supports_point_prompt: false,
+            supports_mask_prompt: false,
+            supports_interactive_prompt: false,
           })
         }
 

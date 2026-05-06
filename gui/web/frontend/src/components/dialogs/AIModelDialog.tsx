@@ -212,7 +212,7 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
               </p>
               {aiStatus.supports_prompt !== undefined && (
                 <p className="text-[10px] text-gray-500 mt-1">
-                  Prompt points (SAM): {aiStatus.supports_prompt ? 'supported' : 'not supported'}
+                  Prompt guidance: {aiStatus.supports_prompt ? 'supported' : 'not supported'}
                 </p>
               )}
             </div>

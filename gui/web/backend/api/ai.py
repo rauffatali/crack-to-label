@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import threading
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -130,14 +131,23 @@ except ImportError as _e:
     _HYPES_OK = False
 
 try:
-    from core.models.sam import SAMPrompt, is_sam_model_selected
+    from core.models.sam import SAMPrompt
 
     _SAM_OK = True
 except ImportError as _e:
     logger.warning("core.models.sam import failed: %s", _e)
     _SAM_OK = False
     SAMPrompt = None  # type: ignore[assignment,misc]
-    is_sam_model_selected = None  # type: ignore[assignment,misc]
+
+try:
+    from core.models.prompt import prompt_capabilities, prompt_model_kind
+
+    _PROMPT_OK = True
+except ImportError as _e:
+    logger.warning("core.models.prompt import failed: %s", _e)
+    _PROMPT_OK = False
+    prompt_capabilities = None  # type: ignore[assignment,misc]
+    prompt_model_kind = None  # type: ignore[assignment,misc]
 
 try:
     from core.services.mask import polygons_from_instance_mask, polygons_from_mask
@@ -146,14 +156,6 @@ try:
 except ImportError as _e:
     logger.error("core.services.mask import failed: %s", _e)
     _MASK_OK = False
-
-try:
-    from core.services.polygon import filter_polygons_by_area
-
-    _POLY_OK = True
-except ImportError as _e:
-    logger.warning("core.services.polygon import failed: %s", _e)
-    _POLY_OK = False
 
 try:
     from core.io.data_loader import load_image_payload
@@ -195,21 +197,43 @@ def _serialize_polygons(
     return result
 
 
+@dataclass
+class _GenericPromptPayload:
+    boxes: List[List[int]] = field(default_factory=list)
+    box_labels: List[Optional[str]] = field(default_factory=list)
+    box_prompt_labels: List[int] = field(default_factory=list)
+    positive_points: List[tuple[int, int]] = field(default_factory=list)
+    negative_points: List[tuple[int, int]] = field(default_factory=list)
+    mask: Optional[np.ndarray] = None
+    text_prompt: Optional[str] = None
+
+    def has_inputs(self) -> bool:
+        if self.boxes:
+            return True
+        if self.positive_points or self.negative_points:
+            return True
+        if self.mask is not None and np.asarray(self.mask).any():
+            return True
+        if self.text_prompt:
+            return True
+        return False
+
+
 def _process_prediction_mask(
     mask_array: Optional[np.ndarray],
     prediction_labels: List[str],
     min_area: int,
     simplify_factor: float,
-) -> tuple[List[List[List[int]]], List[str]]:
+) -> tuple[List[List[List[int]]], List[str], Optional[List[int]]]:
     """Convert a model mask (binary/instance) into API polygons + labels."""
     if mask_array is None or not _MASK_OK:
-        return [], []
+        return [], [], None
 
     if not isinstance(mask_array, np.ndarray):
         try:
             mask_array = np.asarray(mask_array)
         except Exception:
-            return [], []
+            return [], [], None
 
     # Collapse (N,H,W) masks into a single instance mask
     if mask_array.ndim == 3:
@@ -230,15 +254,16 @@ def _process_prediction_mask(
     non_zero_vals = [int(v) for v in unique_vals if v != 0]
 
     if not non_zero_vals:
-        return [], []
+        return [], [], []
 
     polygons_raw: List[Any] = []
     polygon_labels: List[str] = []
+    polygon_instance_ids: List[int] = []
 
     if len(non_zero_vals) > 1:
         # Instance mask: multiple non-zero IDs
         try:
-            polys, labels_out, _ = polygons_from_instance_mask(
+            polys, labels_out, instance_ids = polygons_from_instance_mask(
                 mask_array=mask_array,
                 labels=prediction_labels,
                 fallback_label=prediction_labels[0] if prediction_labels else "",
@@ -247,6 +272,7 @@ def _process_prediction_mask(
             )
             polygons_raw = polys
             polygon_labels = labels_out
+            polygon_instance_ids = [int(v) for v in (instance_ids or [])]
         except Exception as exc:
             logger.warning("polygons_from_instance_mask failed: %s", exc)
     else:
@@ -260,28 +286,61 @@ def _process_prediction_mask(
             fallback = prediction_labels[0] if prediction_labels else ""
             polygons_raw = polys
             polygon_labels = [fallback] * len(polys)
+            polygon_instance_ids = [1] * len(polys)
         except Exception as exc:
             logger.warning("polygons_from_mask failed: %s", exc)
 
-    # Optional area filter
-    if _POLY_OK and polygons_raw and min_area > 0:
+    # Keep polygons/labels/instance-ids aligned when applying any additional
+    # area cutoff after simplification.
+    if polygons_raw and min_area > 0:
         try:
-            polygons_raw, polygon_labels, _ = filter_polygons_by_area(
-                polygons_raw, polygon_labels, min_area
-            )
-        except Exception as exc:
-            logger.warning("filter_polygons_by_area failed: %s", exc)
+            kept_polys: List[Any] = []
+            kept_labels: List[str] = []
+            kept_instance_ids: List[int] = []
+            for idx, poly in enumerate(polygons_raw):
+                if not isinstance(poly, list) or len(poly) < 3:
+                    continue
+                area = 0.0
+                for p_idx in range(len(poly)):
+                    p1 = poly[p_idx]
+                    p2 = poly[(p_idx + 1) % len(poly)]
+                    area += float(p1[0]) * float(p2[1]) - float(p2[0]) * float(p1[1])
+                area = abs(area) * 0.5
+                if area < float(min_area):
+                    continue
+                kept_polys.append(poly)
+                kept_labels.append(
+                    polygon_labels[idx] if idx < len(polygon_labels) else ""
+                )
+                kept_instance_ids.append(
+                    int(polygon_instance_ids[idx])
+                    if idx < len(polygon_instance_ids)
+                    else (idx + 1)
+                )
 
-    return _serialize_polygons(polygons_raw), polygon_labels
+            polygons_raw = kept_polys
+            polygon_labels = kept_labels
+            polygon_instance_ids = kept_instance_ids
+        except Exception as exc:
+            logger.warning("polygon area filtering failed: %s", exc)
+
+    keep_box_indices = sorted(
+        {
+            int(mask_id) - 1
+            for mask_id in polygon_instance_ids
+            if isinstance(mask_id, (int, np.integer)) and int(mask_id) > 0
+        }
+    )
+    return _serialize_polygons(polygons_raw), polygon_labels, keep_box_indices
 
 
 def _build_sam_prompt(prompt_data) -> Optional[Any]:
-    """Convert API `SAMPromptData` to `SAMPrompt` (or None when empty/unavailable)."""
-    if not _SAM_OK or SAMPrompt is None:
-        return None
+    """Convert API `SAMPromptData` to internal prompt payload (or None when empty)."""
 
     if prompt_data is None:
         return None
+
+    prompt_cls = SAMPrompt or _GenericPromptPayload
 
     boxes = [list(b) for b in (prompt_data.boxes or [])]
     raw_box_prompt_labels = list(getattr(prompt_data, "box_prompt_labels", None) or [])
@@ -308,7 +367,7 @@ def _build_sam_prompt(prompt_data) -> Optional[Any]:
         except Exception:
             box_prompt_labels.append(1)
 
-    prompt = SAMPrompt(
+    prompt = prompt_cls(
         boxes=boxes,
         box_labels=box_labels,
         box_prompt_labels=box_prompt_labels,
@@ -639,12 +698,23 @@ def ai_status() -> AIStatusResponse:
     if config:
         model_label = f"{config.get('model', '')} ({config.get('size', '')})"
 
-    supports_prompt = False
-    if config and loaded and is_sam_model_selected is not None:
+    caps = {
+        "prompt_family": "none",
+        "supports_prompt": False,
+        "supports_box_prompt": False,
+        "supports_text_prompt": False,
+        "supports_point_prompt": False,
+        "supports_mask_prompt": False,
+        "supports_interactive_prompt": False,
+    }
+    if config and _PROMPT_OK and prompt_capabilities is not None:
         try:
-            supports_prompt = bool(is_sam_model_selected(config))
+            caps = {
+                **caps,
+                **dict(prompt_capabilities(config) or {}),
+            }
         except Exception:
-            supports_prompt = False
+            pass
 
     return AIStatusResponse(
         loaded=loaded,
@@ -652,7 +722,13 @@ def ai_status() -> AIStatusResponse:
         model=model_label if (loaded or loading) else None,
         progress=progress,
         message=message,
-        supports_prompt=supports_prompt,
+        prompt_family=str(caps.get("prompt_family", "none")),
+        supports_prompt=bool(caps.get("supports_prompt", False)),
+        supports_box_prompt=bool(caps.get("supports_box_prompt", False)),
+        supports_text_prompt=bool(caps.get("supports_text_prompt", False)),
+        supports_point_prompt=bool(caps.get("supports_point_prompt", False)),
+        supports_mask_prompt=bool(caps.get("supports_mask_prompt", False)),
+        supports_interactive_prompt=bool(caps.get("supports_interactive_prompt", False)),
     )
 
 
@@ -666,8 +742,9 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
     """
     Run AI inference on the specified image.
 
-    If a ``prompt`` is supplied (boxes / points), the runner's
-    ``prompt_predict()`` is called (supported by SAM-family models).
+    If a ``prompt`` is supplied, the runner's ``prompt_predict()`` is called
+    when the loaded model supports prompt-guided inference (for example SAM or
+    YOLO26-E).
     Otherwise, ``predict()`` is called for fully-automatic detection.
 
     The response includes:
@@ -734,13 +811,22 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
     polygon_detail: float = float(mask_settings.get("polygon_detail", 3.0))
     simplify_factor: float = max(0.0, polygon_detail / 1000.0)
 
-    # Read model id early so prompt restrictions can use it reliably
+    # Read model id early so prompt restrictions can use it reliably.
     model_lc = ""
     with session._lock:
         cfg = dict(session.ai_config or {})
     model_lc = str(cfg.get("model", "") or "").lower()
-    is_sam_family = "sam" in model_lc
-    is_sam3 = ("sam 3" in model_lc) or ("sam3" in model_lc)
+    if _PROMPT_OK and prompt_model_kind is not None:
+        try:
+            prompt_kind = str(prompt_model_kind(cfg))
+        except Exception:
+            prompt_kind = "none"
+    else:
+        prompt_kind = "sam" if "sam" in model_lc else "none"
+    is_sam_family = prompt_kind == "sam"
+    is_yoloe_family = prompt_kind == "yoloe"
+    is_promptable_family = prompt_kind in {"sam", "yoloe"}
+    is_sam3 = is_sam_family and (("sam 3" in model_lc) or ("sam3" in model_lc))
 
     # Apply runtime thresholds so Settings take effect immediately
     try:
@@ -761,11 +847,11 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
     except Exception:
         pass
 
-    # Build prompt (optional)
-    sam_prompt = None
-    sam_prompts: List[Any] = []
-    if body.prompt is not None:
-        sam_prompt = _build_sam_prompt(body.prompt)
+    # Build prompt(s) for prompt-capable models (SAM / YOLO26-E).
+    prompt_payload = None
+    prompt_payloads: List[Any] = []
+    if body.prompt is not None and is_promptable_family:
+        prompt_payload = _build_sam_prompt(body.prompt)
         mask_polygons: List[Any] = []
         try:
             many = getattr(body.prompt, "mask_polygons", None)
@@ -780,26 +866,47 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         except Exception:
             pass
 
-        if mask_polygons:
+        if is_yoloe_family:
+            if mask_polygons:
+                raise HTTPException(
+                    status_code=400,
+                    detail="YOLO26-E does not support mask prompts. Use text and/or box prompts.",
+                )
+            if prompt_payload is not None:
+                if prompt_payload.positive_points or prompt_payload.negative_points:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="YOLO26-E does not support point prompts. Use text and/or box prompts.",
+                    )
+                prompt_payload.positive_points = []
+                prompt_payload.negative_points = []
+                prompt_payload.mask = None
+                prompt_payload.box_prompt_labels = []
+                if prompt_payload.has_inputs():
+                    has_supported_inputs = bool(prompt_payload.text_prompt or prompt_payload.boxes)
+                    if has_supported_inputs:
+                        prompt_payloads.append(prompt_payload)
+
+        elif mask_polygons:
             if is_sam3:
                 raise HTTPException(
                     status_code=400,
                     detail="SAM 3 does not support mask prompts. Use boxes, points, or text.",
                 )
 
-            if sam_prompt is None and _SAM_OK and SAMPrompt is not None:
-                sam_prompt = SAMPrompt()
+            if prompt_payload is None and _SAM_OK and SAMPrompt is not None:
+                prompt_payload = SAMPrompt()
 
-            if sam_prompt is not None and _SAM_OK and SAMPrompt is not None:
+            if prompt_payload is not None and _SAM_OK and SAMPrompt is not None:
                 for poly in mask_polygons:
                     mask_arr = _rasterize_polygon_mask(poly, pil_image.size)
                     if mask_arr is None:
                         continue
 
-                    positive_points = list(sam_prompt.positive_points or [])
-                    negative_points = list(sam_prompt.negative_points or [])
+                    positive_points = list(prompt_payload.positive_points or [])
+                    negative_points = list(prompt_payload.negative_points or [])
                     if (
-                        not (sam_prompt.boxes or [])
+                        not (prompt_payload.boxes or [])
                         and not positive_points
                         and not negative_points
                     ):
@@ -808,34 +915,34 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
                         if anchor is not None:
                             positive_points.append(anchor)
 
-                    sam_prompts.append(
+                    prompt_payloads.append(
                         SAMPrompt(
-                            boxes=list(sam_prompt.boxes or []),
-                            box_labels=list(sam_prompt.box_labels or []),
-                            box_prompt_labels=list(sam_prompt.box_prompt_labels or []),
+                            boxes=list(prompt_payload.boxes or []),
+                            box_labels=list(prompt_payload.box_labels or []),
+                            box_prompt_labels=list(prompt_payload.box_prompt_labels or []),
                             positive_points=positive_points,
                             negative_points=negative_points,
-                            text_prompt=sam_prompt.text_prompt,
+                            text_prompt=prompt_payload.text_prompt,
                             mask=mask_arr,
                         )
                     )
 
                 # If all mask polygons were invalid, keep non-mask prompt inputs if present
-                if not sam_prompts and sam_prompt.has_inputs():
-                    sam_prompts.append(sam_prompt)
-                elif not sam_prompts:
+                if not prompt_payloads and prompt_payload.has_inputs():
+                    prompt_payloads.append(prompt_payload)
+                elif not prompt_payloads:
                     raise HTTPException(
                         status_code=400,
                         detail="Mask prompt polygon is invalid or empty. Select a valid polygon and try again.",
                     )
-        elif sam_prompt is not None:
+        elif prompt_payload is not None:
             # SAM1/2 do not support text-only prompts
-            if is_sam_family and not is_sam3 and sam_prompt.text_prompt:
+            if is_sam_family and not is_sam3 and prompt_payload.text_prompt:
                 has_geometric_prompt = bool(
-                    sam_prompt.boxes
-                    or sam_prompt.positive_points
-                    or sam_prompt.negative_points
-                    or sam_prompt.mask is not None
+                    prompt_payload.boxes
+                    or prompt_payload.positive_points
+                    or prompt_payload.negative_points
+                    or prompt_payload.mask is not None
                 )
                 if not has_geometric_prompt:
                     raise HTTPException(
@@ -843,12 +950,12 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
                         detail="SAM v1/v2 do not support text-only prompts. Use boxes, points, or mask prompts.",
                     )
                 # CTk parity: ignore text for SAM v1/v2 even when other prompts exist
-                sam_prompt.text_prompt = None
-            sam_prompts.append(sam_prompt)
+                prompt_payload.text_prompt = None
+            prompt_payloads.append(prompt_payload)
 
     # Run inference
     predictions: List[Any] = []
-    # Cache key for SAM prompt inference (includes mtime to invalidate on change)
+    # Cache key for prompt inference (includes mtime to invalidate on change).
     try:
         _img_mtime = int((session.dataset_path / rel_path).stat().st_mtime)
     except Exception:
@@ -856,24 +963,27 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
     prompt_image_key = f"{session.dataset_path}|{rel_path}|{pil_image.size}|{_img_mtime}"
     interactive = bool(getattr(body, "interactive", False))
     try:
-        if sam_prompts:
+        if prompt_payloads:
             mark = getattr(runner, "mark_prompt_image", None)
-            for prompt_item in sam_prompts:
+            for prompt_item in prompt_payloads:
                 if callable(mark):
                     try:
                         # Only allow interactive refinement when there's no user-provided mask
                         has_user_mask = getattr(prompt_item, "mask", None) is not None
-                        mark(prompt_image_key, interactive=interactive and not has_user_mask)
+                        mark(
+                            prompt_image_key,
+                            interactive=is_sam_family and interactive and not has_user_mask,
+                        )
                     except Exception:
                         pass
                 predictions.append(runner.prompt_predict(pil_image, prompt_item))
         else:
             predictions.append(runner.predict(pil_image))
     except NotImplementedError:
-        if sam_prompts and is_sam_family:
+        if prompt_payloads and is_promptable_family:
             raise HTTPException(
                 status_code=500,
-                detail="Prompt prediction failed for the selected SAM model.",
+                detail="Prompt prediction failed for the selected model.",
             )
         try:
             predictions = [runner.predict(pil_image)]
@@ -906,19 +1016,42 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
             pred_scores.append(1.0)
         pred_scores = pred_scores[: len(pred_boxes)]
 
-        boxes.extend(pred_boxes)
-        box_labels.extend(pred_labels)
-        scores.extend(pred_scores)
-
         if prediction.mask is not None:
-            pred_polygons, pred_polygon_labels = _process_prediction_mask(
+            (
+                pred_polygons,
+                pred_polygon_labels,
+                keep_box_indices,
+            ) = _process_prediction_mask(
                 mask_array=prediction.mask,
                 prediction_labels=pred_labels,
                 min_area=min_area,
                 simplify_factor=simplify_factor,
             )
+            if keep_box_indices is not None and pred_boxes:
+                keep_set = {int(i) for i in keep_box_indices if int(i) >= 0}
+                if keep_set:
+                    kept_boxes: List[List[float]] = []
+                    kept_labels: List[str] = []
+                    kept_scores: List[float] = []
+                    for i, box in enumerate(pred_boxes):
+                        if i not in keep_set:
+                            continue
+                        kept_boxes.append(box)
+                        kept_labels.append(pred_labels[i] if i < len(pred_labels) else "")
+                        kept_scores.append(pred_scores[i] if i < len(pred_scores) else 1.0)
+                    pred_boxes = kept_boxes
+                    pred_labels = kept_labels
+                    pred_scores = kept_scores
+                else:
+                    pred_boxes = []
+                    pred_labels = []
+                    pred_scores = []
             polygons.extend(pred_polygons)
             polygon_labels.extend(pred_polygon_labels)
+
+        boxes.extend(pred_boxes)
+        box_labels.extend(pred_labels)
+        scores.extend(pred_scores)
 
     labels = box_labels + polygon_labels
 
@@ -968,12 +1101,23 @@ async def ws_ai_progress(websocket: WebSocket) -> None:
             if config:
                 model_label = f"{config.get('model', '')} ({config.get('size', '')})"
 
-            supports_prompt_ws = False
-            if config and loaded and is_sam_model_selected is not None:
+            caps_ws = {
+                "prompt_family": "none",
+                "supports_prompt": False,
+                "supports_box_prompt": False,
+                "supports_text_prompt": False,
+                "supports_point_prompt": False,
+                "supports_mask_prompt": False,
+                "supports_interactive_prompt": False,
+            }
+            if config and _PROMPT_OK and prompt_capabilities is not None:
                 try:
-                    supports_prompt_ws = bool(is_sam_model_selected(config))
+                    caps_ws = {
+                        **caps_ws,
+                        **dict(prompt_capabilities(config) or {}),
+                    }
                 except Exception:
-                    supports_prompt_ws = False
+                    pass
 
             await websocket.send_json(
                 {
@@ -982,7 +1126,13 @@ async def ws_ai_progress(websocket: WebSocket) -> None:
                     "progress": progress,
                     "message": message,
                     "model": model_label,
-                    "supports_prompt": supports_prompt_ws,
+                    "prompt_family": str(caps_ws.get("prompt_family", "none")),
+                    "supports_prompt": bool(caps_ws.get("supports_prompt", False)),
+                    "supports_box_prompt": bool(caps_ws.get("supports_box_prompt", False)),
+                    "supports_text_prompt": bool(caps_ws.get("supports_text_prompt", False)),
+                    "supports_point_prompt": bool(caps_ws.get("supports_point_prompt", False)),
+                    "supports_mask_prompt": bool(caps_ws.get("supports_mask_prompt", False)),
+                    "supports_interactive_prompt": bool(caps_ws.get("supports_interactive_prompt", False)),
                 }
             )
 

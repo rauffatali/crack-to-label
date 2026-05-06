@@ -14,7 +14,7 @@ export async function tryRestoreWebSession(): Promise<void> {
   try {
     const r = await api.loadDataset(snap.datasetPath, {
       skipValidation: true,
-      timeoutMs: 10 * 60 * 1000,
+      timeoutMs: 30 * 60 * 1000,
     })
     if (!r.success) return
 

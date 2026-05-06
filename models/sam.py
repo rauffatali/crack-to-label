@@ -755,19 +755,19 @@ class SegmentAnythingModelRunner(BaseModelRunner):
             self._last_interactive_logit = None
         return self._prediction_from_masks(filtered_masks, image_shape, filtered_scores)
 
-    def _prediction_from_masks(self, mask_arrays, image_shape, scores=None):
+    def _prediction_from_masks(
+        self,
+        mask_arrays,
+        image_shape,
+        scores=None,
+        *,
+        score_threshold: float | None = None,
+    ):
         mask_canvas = np.zeros(image_shape, dtype=np.uint16)
         boxes = []
         labels = []
         kept_scores = []
         mask_id = 1
-
-        threshold = None
-        raw = self.model_params.get("pred_iou_thresh")
-        try:
-            threshold = float(raw)
-        except (TypeError, ValueError):
-            threshold = None
 
         scores = scores or []
         for idx, mask in enumerate(mask_arrays):
@@ -776,7 +776,7 @@ class SegmentAnythingModelRunner(BaseModelRunner):
                 continue
 
             score = float(scores[idx]) if idx < len(scores) else None
-            if threshold is not None and score is not None and score < threshold:
+            if score_threshold is not None and score is not None and score < score_threshold:
                 continue
 
             mask_canvas[mask_bool] = mask_id

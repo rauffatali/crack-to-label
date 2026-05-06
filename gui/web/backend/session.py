@@ -44,7 +44,7 @@ class SessionState:
                 "gap_closing": 2,
             },
             "ai": {
-                "min_area": 500,
+                "min_area": 0,
                 "confidence": 0.25,
                 "iou_threshold": 0.45,
                 "model_params": {},

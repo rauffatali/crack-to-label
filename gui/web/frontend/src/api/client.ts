@@ -92,12 +92,16 @@ async function validateDataset(path: string): Promise<DatasetValidateResponse> {
 }
 
 async function startValidateDataset(path: string): Promise<JobResponse> {
-  const { data } = await http.post<JobResponse>('/dataset/validate-async', { path });
+  const { data } = await http.post<JobResponse>('/dataset/validate-async', { path }, {
+    timeout: 120_000,
+  });
   return data;
 }
 
 async function getValidateDatasetStatus(jobId: string): Promise<DatasetValidateJobStatus> {
-  const { data } = await http.get<DatasetValidateJobStatus>(`/dataset/validate-status/${jobId}`);
+  const { data } = await http.get<DatasetValidateJobStatus>(`/dataset/validate-status/${jobId}`, {
+    timeout: 120_000,
+  });
   return data;
 }
 
@@ -149,7 +153,14 @@ async function getClassCounts(): Promise<ClassCountsResponse> {
 }
 
 async function getDatasetAnalytics(
-  params?: { gridSize?: number; maxPoints?: number; className?: string; force?: boolean },
+  params?: {
+    gridSize?: number;
+    maxPoints?: number;
+    className?: string;
+    force?: boolean;
+    includeBoxes?: boolean;
+    timeoutMs?: number;
+  },
 ): Promise<DatasetAnalyticsResponse> {
   const { data } = await http.get<DatasetAnalyticsResponse>('/dataset/analytics', {
     params: {
@@ -157,8 +168,9 @@ async function getDatasetAnalytics(
       max_points: params?.maxPoints,
       class_name: params?.className,
       force: params?.force ? true : undefined,
+      include_boxes: params?.includeBoxes ? true : undefined,
     },
-    timeout: 120_000,
+    timeout: params?.timeoutMs ?? 10 * 60_000,
   });
   return data;
 }

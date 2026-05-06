@@ -63,11 +63,13 @@ class AnnotationData(BaseModel):
         description="Bounding boxes in [[x1, y1, x2, y2], ...] image-pixel coords",
     )
     box_labels: List[str] = Field(default_factory=list)
+    box_instance_ids: List[int] = Field(default_factory=list)
     polygons: List[List[List[int]]] = Field(
         default_factory=list,
         description="Polygons as [[[x, y], ...], ...] image-pixel coords",
     )
     polygon_labels: List[str] = Field(default_factory=list)
+    polygon_instance_ids: List[int] = Field(default_factory=list)
 
 
 class SaveAnnotationRequest(AnnotationData):

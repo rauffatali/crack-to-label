@@ -38,6 +38,10 @@ from core.io.image import get_exif_metadata
 from core.io.utils import polygons_to_binary_mask
 from core.models.config import find_model_descriptor, format_ai_info, get_size_display
 from core.models.hypes import default_model_params
+from core.models.prompt import (
+    is_promptable_model_selected,
+    prompt_model_kind,
+)
 from core.models.registry import create_model_runner
 from core.models.sam import SAMPrompt, is_sam_model_selected
 from core.models.utils import (
@@ -3562,7 +3566,11 @@ class SegmentationAnnotator:
         mask_prompt = None
         has_point_prompt = False
         has_mask_prompt = False
-        if is_sam_model_selected(self.ai_config):
+        prompt_kind = prompt_model_kind(self.ai_config)
+        is_sam_family = prompt_kind == "sam"
+        is_yoloe_family = prompt_kind == "yoloe"
+
+        if is_sam_family:
             mask_prompt = self._mask_prompt_selection()
             has_mask_prompt = mask_prompt is not None
             if getattr(self, "manual_tool", None):
@@ -3611,12 +3619,13 @@ class SegmentationAnnotator:
             )
             return
 
-        if not is_sam_model_selected(self.ai_config) and not label:
+        if not is_promptable_model_selected(self.ai_config) and not label:
             messagebox.showwarning("Label Required", "Select a label for this model.")
             return
 
         prompt = None
-        if is_sam_model_selected(self.ai_config):
+        sam_version = None
+        if is_sam_family:
             sam_version = runner.sam_version
             if sam_version == 3 and has_mask_prompt:
                 messagebox.showinfo(
@@ -3658,6 +3667,24 @@ class SegmentationAnnotator:
                 prompt.negative_points = list(neg_points)
             if sam_version == 3 and effective_label and not prompt.text_prompt:
                 prompt.text_prompt = effective_label
+        elif is_yoloe_family:
+            if has_box_selection:
+                prompt = self._box_prompt_from_selection(effective_label)
+
+            if prompt is None and effective_label:
+                prompt = SAMPrompt(text_prompt=effective_label)
+
+            if prompt is None:
+                messagebox.showwarning(
+                    "Prompt Required",
+                    "Select one or more boxes or enter a text prompt for YOLO26-E.",
+                )
+                return
+
+            prompt.positive_points = []
+            prompt.negative_points = []
+            prompt.mask = None
+            prompt.box_prompt_labels = []
 
         def _infer():
             runner = self._ensure_ai_runner()
@@ -3682,7 +3709,7 @@ class SegmentationAnnotator:
                 return
 
             label_hint = effective_label or label or None
-            if is_sam_model_selected(self.ai_config):
+            if is_sam_family:
                 if prediction.mask is not None:
                     if not filter_prediction_by_polygon_area(
                         self.ai_config, prediction
@@ -3718,6 +3745,31 @@ class SegmentationAnnotator:
                     return
                 if effective_label:
                     prediction.labels = [effective_label for _ in prediction.boxes]
+            elif is_yoloe_family:
+                if prediction.mask is not None:
+                    if not filter_prediction_by_polygon_area(
+                        self.ai_config, prediction
+                    ):
+                        self._warn_no_detection(label=label_hint, reason="min_area")
+                        return
+                else:
+                    min_area = min_area_px2(self.ai_config)
+                    if min_area > 0 and not has_box_meeting_min_area(
+                        prediction.boxes, min_area
+                    ):
+                        self._warn_no_detection(label=label_hint, reason="min_area")
+                        return
+
+                if not prediction.boxes:
+                    model_params = self.ai_config.get("model_params", {})
+                    thresholds = ai_score_threshold(self.ai_config, model_params)
+                    reason = (
+                        "threshold"
+                        if any(value >= 0.6 for _, value in thresholds)
+                        else None
+                    )
+                    self._warn_no_detection(label=label_hint, reason=reason)
+                    return
             else:
                 filtered = filter_prediction_by_label(prediction, label)
                 if not filtered or not filtered.boxes:
@@ -3744,7 +3796,9 @@ class SegmentationAnnotator:
                 self._remove_selected_prompt_boxes()
 
             slot_key = effective_label or "__sam__"
-            if not is_sam_model_selected(self.ai_config):
+            if is_yoloe_family:
+                slot_key = effective_label or "__yoloe__"
+            elif not is_sam_family:
                 slot_key = label
 
             if not self._display_prediction_boxes(
@@ -4163,10 +4217,11 @@ class SegmentationAnnotator:
         if bbox == (0, 0, 0, 0):
             return None
 
+        use_prompt_labels = False
+        box_prompt_labels = []
         if is_sam_model_selected(self.ai_config):
             model_name = str(self.ai_config.get("model", "")).lower()
             use_prompt_labels = ("sam3" in model_name) or ("sam 3" in model_name)
-            box_prompt_labels = []
 
         scale = self.scale_factor or 1.0
         image_boxes = []

@@ -859,6 +859,19 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
         raise HTTPException(status_code=400, detail="path must not be empty.")
 
     dataset_path = Path(raw_path)
+    session = get_session()
+
+    # Fast path: if this dataset is already loaded in the current backend
+    # session, return the existing state without rescanning disk.
+    if session.is_loaded() and session.dataset_path == dataset_path:
+        stats_cached = _latest_cached_validation_stats(dataset_path)
+        return DatasetLoadResponse(
+            success=True,
+            message=f"Loaded {len(session.images)} image(s) from '{dataset_path.name}'.",
+            images=_build_image_list(session.images),
+            labels=list(session.labels or DEFAULT_LABELS),
+            stats=stats_cached,
+        )
 
     index = None
     if not body.skip_validation:
@@ -917,7 +930,6 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
                 logger.warning("get_dataset_info raised: %s", exc)
 
     # ---- initialise session state -------------------------------------------
-    session = get_session()
     session.reset()  # clear any previous dataset
 
     try:
@@ -1143,6 +1155,7 @@ def dataset_analytics(
     grid_size: int = 50,
     max_points: int = 1500,
     class_name: Optional[str] = None,
+    include_boxes: bool = False,
     force: bool = False,
 ) -> Dict[str, Any]:
     """
@@ -1155,6 +1168,8 @@ def dataset_analytics(
       batch-rewritten (see ``SessionState.invalidate_class_counts``).
     - Pass ``force=true`` to bypass the cache (wired to the Regenerate button).
     - class_name filters the heat map to one class label (all other analytics stay dataset-level).
+    - include_boxes adds sampled bbox overlays for the heat map (off by default
+      for faster generation on large datasets).
     """
     _require_core()
 
@@ -1168,7 +1183,7 @@ def dataset_analytics(
     if not heatmap_class or heatmap_class == "__all__":
         heatmap_class = ""
 
-    cache_key = (grid_size, max_points, heatmap_class)
+    cache_key = (grid_size, max_points, heatmap_class, bool(include_boxes))
     if not force:
         cached = session.get_analytics_cache(cache_key)
         if cached is not None:
@@ -1213,12 +1228,13 @@ def dataset_analytics(
     else:
         heat_grid = [[0 for _ in range(grid_size)] for _ in range(grid_size)]
     heat_boxes: List[Dict[str, Any]] = []
+    heat_boxes_total = 0
     size_bin_counter: Counter[str] = Counter()
     aspect_bin_counter: Counter[str] = Counter()
 
     # Per-class enrichment accumulators (Section 2 feed).
-    #  class_area_pct_instances: raw area%% per annotation instance (for min/avg/max
-    #    and ellipse fitting).
+    #  class_area_pct_positive_images: per-image class footprint (% of image),
+    #    sampled only on images where the class is present.
     #  class_height_px_instances / class_height_pct_instances: same for height.
     #  class_image_counts: number of images containing at least one instance of the
     #    class (== classes[].total counted once per image).
@@ -1226,12 +1242,13 @@ def dataset_analytics(
     #    CDF and object-distribution ridgeline).
     #  cooccurrence_counts[a][b]: number of images containing both classes a and b
     #    (with a==b giving the raw image count for that class; symmetric).
-    class_area_pct_instances: Dict[str, List[float]] = {}
+    class_area_pct_positive_images: Dict[str, List[float]] = {}
     class_height_px_instances: Dict[str, List[int]] = {}
     class_height_pct_instances: Dict[str, List[float]] = {}
     class_image_counts: Dict[str, int] = {}
     class_instances_per_image: Dict[str, List[int]] = {}
     cooccurrence_counts: Dict[str, Dict[str, int]] = {}
+    # Per-positive-image class samples used by the size-ellipse overlay.
     size_instance_samples: List[Dict[str, Any]] = []  # (class, area_pct, height_pct)
 
     for image_id, rel_path in enumerate(session.images or []):
@@ -1327,6 +1344,9 @@ def dataset_analytics(
             image_area = max(1.0, float(width * height))
             width_f = float(width)
             height_f = float(height)
+            # Per-image accumulators so class-area stats use "positive-image area".
+            per_image_class_area_pct: Dict[str, float] = {}
+            per_image_class_height_pct: Dict[str, List[float]] = {}
 
             for idx, box in enumerate(boxes):
                 if len(box) < 4:
@@ -1343,21 +1363,18 @@ def dataset_analytics(
                 if box_label_full:
                     area_pct_val = (bw_raw * bh_raw) / image_area * 100.0
                     height_pct_val = (bh_raw / height_f) * 100.0
-                    class_area_pct_instances.setdefault(box_label_full, []).append(
-                        float(area_pct_val)
+                    per_image_class_area_pct[box_label_full] = (
+                        per_image_class_area_pct.get(box_label_full, 0.0)
+                        + float(area_pct_val)
+                    )
+                    per_image_class_height_pct.setdefault(box_label_full, []).append(
+                        float(height_pct_val)
                     )
                     class_height_pct_instances.setdefault(box_label_full, []).append(
                         float(height_pct_val)
                     )
                     class_height_px_instances.setdefault(box_label_full, []).append(
                         int(round(bh_raw))
-                    )
-                    size_instance_samples.append(
-                        {
-                            "label": box_label_full,
-                            "area_pct": float(area_pct_val),
-                            "height_pct": float(height_pct_val),
-                        }
                     )
 
                 if heatmap_class:
@@ -1386,17 +1403,19 @@ def dataset_analytics(
                     by2 / height_f,
                 )
 
-                heat_boxes.append(
-                    {
-                        "image_id": image_id,
-                        "split": split,
-                        "label": box_label_full,
-                        "x": bx1 / width_f,
-                        "y": by1 / height_f,
-                        "w": bw / width_f,
-                        "h": bh / height_f,
-                    }
-                )
+                heat_boxes_total += 1
+                if include_boxes:
+                    heat_boxes.append(
+                        {
+                            "image_id": image_id,
+                            "split": split,
+                            "label": box_label_full,
+                            "x": bx1 / width_f,
+                            "y": by1 / height_f,
+                            "w": bw / width_f,
+                            "h": bh / height_f,
+                        }
+                    )
 
             for idx, poly in enumerate(polygons):
                 if len(poly) < 3:
@@ -1429,8 +1448,12 @@ def dataset_analytics(
                 if poly_label:
                     area_pct_val = float(span_x * span_y * 100.0)
                     height_pct_val = float(span_y * 100.0)
-                    class_area_pct_instances.setdefault(poly_label, []).append(
-                        area_pct_val
+                    per_image_class_area_pct[poly_label] = (
+                        per_image_class_area_pct.get(poly_label, 0.0)
+                        + area_pct_val
+                    )
+                    per_image_class_height_pct.setdefault(poly_label, []).append(
+                        height_pct_val
                     )
                     class_height_pct_instances.setdefault(poly_label, []).append(
                         height_pct_val
@@ -1438,19 +1461,28 @@ def dataset_analytics(
                     class_height_px_instances.setdefault(poly_label, []).append(
                         int(round(span_y * height_f))
                     )
-                    size_instance_samples.append(
-                        {
-                            "label": poly_label,
-                            "area_pct": area_pct_val,
-                            "height_pct": height_pct_val,
-                        }
-                    )
 
                 if heatmap_class and poly_label != heatmap_class:
                     continue
 
                 # Coverage counting: every cell the polygon covers gets +1.
                 _increment_heatmap_polygon(heat_grid, norm_poly)
+
+            for cls, area_pct_sum in per_image_class_area_pct.items():
+                if area_pct_sum <= 0.0:
+                    continue
+                class_area_pct_positive_images.setdefault(cls, []).append(
+                    float(area_pct_sum)
+                )
+                height_vals = per_image_class_height_pct.get(cls, [])
+                if height_vals:
+                    size_instance_samples.append(
+                        {
+                            "label": cls,
+                            "area_pct": float(area_pct_sum),
+                            "height_pct": float(sum(height_vals) / len(height_vals)),
+                        }
+                    )
 
         scatter_points.append(
             {
@@ -1478,7 +1510,7 @@ def dataset_analytics(
     for lbl in observed_labels:
         objects = int(class_totals.get(lbl, 0))
         images_with = int(class_image_counts.get(lbl, 0))
-        area_vals = class_area_pct_instances.get(lbl) or []
+        area_vals = class_area_pct_positive_images.get(lbl) or []
         area_pct_avg = float(sum(area_vals) / len(area_vals)) if area_vals else 0.0
         count_per_image_avg = (
             float(objects) / float(images_with) if images_with > 0 else 0.0
@@ -1612,7 +1644,7 @@ def dataset_analytics(
 
     class_size_items: List[Dict[str, Any]] = []
     for lbl in observed_labels:
-        area_vals = list(class_area_pct_instances.get(lbl, []) or [])
+        area_vals = list(class_area_pct_positive_images.get(lbl, []) or [])
         height_pct_vals = list(class_height_pct_instances.get(lbl, []) or [])
         height_px_vals = [float(v) for v in class_height_px_instances.get(lbl, []) or []]
         class_size_items.append(
@@ -1634,7 +1666,8 @@ def dataset_analytics(
         key=lambda it: (-float(it["area_pct"]["avg"]), str(it["label"]).lower())
     )
 
-    # Stratified per-class sample of instance points for the ellipse scatter
+    # Stratified per-class sample of positive-image class points for the
+    # ellipse scatter
     # (cap per class so a single dominant class can't swamp the view).
     per_class_instances: Dict[str, List[Dict[str, Any]]] = {}
     for rec in size_instance_samples:
@@ -1675,17 +1708,19 @@ def dataset_analytics(
         if len(sampled_points) > max_points:
             sampled_points = sampled_points[:max_points]
 
-    sampled_heat_boxes = heat_boxes
-    max_heatmap_boxes = max(500, min(max_points * 3, 6000))
-    if len(heat_boxes) > max_heatmap_boxes:
-        stride = len(heat_boxes) / float(max_heatmap_boxes)
-        sampled_heat_boxes = []
-        pos = 0.0
-        while int(pos) < len(heat_boxes):
-            sampled_heat_boxes.append(heat_boxes[int(pos)])
-            pos += stride
-        if len(sampled_heat_boxes) > max_heatmap_boxes:
-            sampled_heat_boxes = sampled_heat_boxes[:max_heatmap_boxes]
+    sampled_heat_boxes: List[Dict[str, Any]] = []
+    if include_boxes:
+        sampled_heat_boxes = heat_boxes
+        max_heatmap_boxes = max(500, min(max_points * 3, 6000))
+        if len(heat_boxes) > max_heatmap_boxes:
+            stride = len(heat_boxes) / float(max_heatmap_boxes)
+            sampled_heat_boxes = []
+            pos = 0.0
+            while int(pos) < len(heat_boxes):
+                sampled_heat_boxes.append(heat_boxes[int(pos)])
+                pos += stride
+            if len(sampled_heat_boxes) > max_heatmap_boxes:
+                sampled_heat_boxes = sampled_heat_boxes[:max_heatmap_boxes]
 
     # Materialise heatmap into JSON-serialisable lists (numpy array → lists).
     if _NUMPY_OK and isinstance(heat_grid, np.ndarray):
@@ -1822,7 +1857,7 @@ def dataset_analytics(
             "grid_size": grid_size,
             "cells": heat_grid_list,
             "boxes": sampled_heat_boxes,
-            "total_boxes": len(heat_boxes),
+            "total_boxes": int(heat_boxes_total),
             "stats": heat_stats,
         },
         "class_balance": {

@@ -10,6 +10,8 @@ from core.models.weights import ensure_weights_dir
 
 
 def _resolve_yolo_family(name_lower: str) -> str:
+    if "yolo26-e" in name_lower or "yoloe" in name_lower:
+        return "yoloe-26"
     if "26" in name_lower:
         return "yolo26"
     if "11" in name_lower:
@@ -21,13 +23,22 @@ def default_weights_path(descriptor, size_override: str | None = None) -> str:
     name_lower = descriptor.name.lower()
     family = _resolve_yolo_family(name_lower)
     is_segmentation = "seg" in name_lower
-    size_code = (size_override or descriptor.default_size or "n").lower()
+    raw_size_code = (size_override or descriptor.default_size or "n").lower()
 
-    if size_code not in ("n", "s", "m", "l", "x"):
-        raise ValueError(f"Unsupported YOLO size '{size_code}'.")
-    
-    suffix = "-seg" if is_segmentation else ""
-    filename = f"{family}{size_code}{suffix}.pt"
+    if family == "yoloe-26":
+        is_prompt_free = raw_size_code.endswith("-pf")
+        size_code = raw_size_code[:-3] if is_prompt_free else raw_size_code
+        if size_code not in ("n", "s", "m", "l", "x"):
+            raise ValueError(f"Unsupported YOLO size '{raw_size_code}'.")
+        suffix = "-seg" if is_segmentation else ""
+        pf_suffix = "-pf" if is_prompt_free else ""
+        filename = f"{family}{size_code}{suffix}{pf_suffix}.pt"
+    else:
+        size_code = raw_size_code
+        if size_code not in ("n", "s", "m", "l", "x"):
+            raise ValueError(f"Unsupported YOLO size '{size_code}'.")
+        suffix = "-seg" if is_segmentation else ""
+        filename = f"{family}{size_code}{suffix}.pt"
 
     weights_dir = ensure_weights_dir()
     local_path = weights_dir / filename

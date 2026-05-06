@@ -110,6 +110,10 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
   const currentImageId     = useStore((s) => s.currentImageId)
   const dirtyAnnotations   = useStore((s) => s.dirtyAnnotations)
   const aiStatus           = useStore((s) => s.aiStatus)
+  const supportsPointPrompt =
+    aiStatus?.supports_point_prompt ?? aiStatus?.supports_prompt ?? false
+  const supportsInteractivePrompt =
+    aiStatus?.supports_interactive_prompt ?? aiStatus?.supports_prompt ?? false
 
   // Store actions
   const setActiveTool      = useStore((s) => s.setActiveTool)
@@ -225,10 +229,10 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
         </ToolBtn>
 
         <ToolBtn
-          label="Points tool — manual SAM prompts (left = positive, right = negative). Run AI Predict from the right panel to apply them."
+          label="Points tool — manual prompt points (left = positive, right = negative). Run AI Predict from the right panel to apply them."
           shortcut="I"
           active={activeTool === 'points'}
-          disabled={currentImageId === null || !aiStatus?.loaded || !aiStatus?.supports_prompt}
+          disabled={currentImageId === null || !aiStatus?.loaded || !supportsPointPrompt}
           onClick={() => setActiveTool('points')}
         >
           <IcoPoints />
@@ -242,7 +246,7 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
           disabled={
             currentImageId === null
             || !aiStatus?.loaded
-            || !aiStatus?.supports_prompt
+            || !supportsInteractivePrompt
           }
           onClick={() => setActiveTool('smart')}
         >

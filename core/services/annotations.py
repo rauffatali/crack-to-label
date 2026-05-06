@@ -22,6 +22,7 @@ def set_boxes(entry: ImageAnnotation, boxes: List[Box], labels: List[Label] | No
         elif len(labels) > len(entry.boxes):
             labels = labels[: len(entry.boxes)]
         entry.labels = labels
+    entry.box_instance_ids = [0 for _ in entry.boxes]
 
 
 def set_polygons(entry: ImageAnnotation, polygons: List[Polygon], labels: Sequence[PolygonLabel] | None = None) -> None:
@@ -36,6 +37,7 @@ def set_polygons(entry: ImageAnnotation, polygons: List[Polygon], labels: Sequen
         elif len(labels) > desired_len:
             labels = labels[:desired_len]
         entry.polygon_labels = labels
+    entry.polygon_instance_ids = [0 for _ in range(desired_len)]
 
 
 def sync_polygons_with_labels(entry: ImageAnnotation) -> Tuple[List[Polygon], List[PolygonLabel]]:
@@ -48,7 +50,13 @@ def sync_polygons_with_labels(entry: ImageAnnotation) -> Tuple[List[Polygon], Li
         labels.extend(["" for _ in range(len(polygons) - len(labels))])
     elif len(labels) > len(polygons):
         labels = labels[: len(polygons)]
+    instance_ids = list(entry.polygon_instance_ids or [])
+    if len(instance_ids) < len(polygons):
+        instance_ids.extend([0 for _ in range(len(polygons) - len(instance_ids))])
+    elif len(instance_ids) > len(polygons):
+        instance_ids = instance_ids[: len(polygons)]
     entry.polygon_labels = labels
+    entry.polygon_instance_ids = instance_ids
     entry.polygons = serialize_polygons(polygons)
     return polygons, labels
 

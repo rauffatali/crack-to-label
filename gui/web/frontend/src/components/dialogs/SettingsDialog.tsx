@@ -238,7 +238,7 @@ export default function SettingsDialog({
         <div className="space-y-3 text-sm">
           {!hasMask && (
             <p className="text-xs text-amber-400/90 bg-amber-950/40 border border-amber-800/50 rounded px-2 py-1.5">
-              No mask file for the current image — connected-component options are disabled (see CTk MaskSettingsPanel).
+              No mask file for the current image — connected-component options are disabled.
             </p>
           )}
           <Field

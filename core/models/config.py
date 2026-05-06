@@ -93,6 +93,29 @@ AI_MODEL_LIBRARY: Dict[str, List[AIModelDescriptor]] = {
         #     },
         # ),
         AIModelDescriptor(
+            name="YOLO26-E Segmentation",
+            provider="Ultralytics",
+            description=(
+                "YOLO26-E open-vocabulary instance segmentation with text and visual "
+                "prompts (box-guided), plus prompt-free checkpoint variants."
+            ),
+            source="https://docs.ultralytics.com/models/yolo26/",
+            available_sizes=("n", "s", "m", "l", "x", "n-pf", "s-pf", "m-pf", "l-pf", "x-pf"),
+            default_size="n",
+            size_labels={
+                "n": "nano",
+                "s": "small",
+                "m": "medium",
+                "l": "large",
+                "x": "extra large",
+                "n-pf": "nano (prompt-free)",
+                "s-pf": "small (prompt-free)",
+                "m-pf": "medium (prompt-free)",
+                "l-pf": "large (prompt-free)",
+                "x-pf": "extra large (prompt-free)",
+            },
+        ),
+        AIModelDescriptor(
             name="YOLO26 Segmentation",
             provider="Ultralytics",
             description="YOLO26 segment branch that predicts masks together with bounding boxes.",
@@ -295,4 +318,3 @@ def format_ai_info(config: Dict[str, str]) -> str:
         lines.append(f"Size: {size_display}")
 
     return "\n".join(lines)
-

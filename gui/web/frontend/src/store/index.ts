@@ -29,6 +29,118 @@ function uuid(): string {
   return crypto.randomUUID();
 }
 
+function normalizeInstanceId(value: unknown): number | undefined {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return undefined;
+  const i = Math.trunc(n);
+  return i > 0 ? i : undefined;
+}
+
+function maxInstanceId(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): number {
+  let maxId = 0;
+  for (const b of boxes) {
+    const id = normalizeInstanceId(b.instance_id);
+    if (id && id > maxId) maxId = id;
+  }
+  for (const p of polygons) {
+    const id = normalizeInstanceId(p.instance_id);
+    if (id && id > maxId) maxId = id;
+  }
+  return maxId;
+}
+
+function selectedInstanceId(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): number | undefined {
+  const ids = new Set<number>();
+  boxes.forEach((b) => {
+    if (!b.selected) return;
+    const id = normalizeInstanceId(b.instance_id);
+    if (id) ids.add(id);
+  });
+  polygons.forEach((p) => {
+    if (!p.selected) return;
+    const id = normalizeInstanceId(p.instance_id);
+    if (id) ids.add(id);
+  });
+  if (ids.size !== 1) return undefined;
+  return Array.from(ids)[0];
+}
+
+function mostFrequentNonEmptyLabel(labels: string[]): string {
+  const counts = new Map<string, number>();
+  for (const raw of labels) {
+    const label = (raw ?? '').toString().trim();
+    if (!label) continue;
+    counts.set(label, (counts.get(label) ?? 0) + 1);
+  }
+  let best = '';
+  let bestCount = 0;
+  for (const [label, count] of counts.entries()) {
+    if (count > bestCount) {
+      best = label;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
+function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): BoxAnnotation[] {
+  let nextId = maxInstanceId(boxes, polygons) + 1;
+  const normBoxes: BoxAnnotation[] = boxes.map((b) => {
+    const parsed = normalizeInstanceId(b.instance_id);
+    if (parsed) return { ...b, instance_id: parsed };
+    const assigned = nextId++;
+    return { ...b, instance_id: assigned };
+  });
+  const normPolys: PolygonAnnotation[] = polygons.map((p) => {
+    const parsed = normalizeInstanceId(p.instance_id);
+    if (parsed) return { ...p, instance_id: parsed };
+    const assigned = nextId++;
+    return { ...p, instance_id: assigned };
+  });
+
+  const existing = new Set<number>();
+  for (const b of normBoxes) {
+    const id = normalizeInstanceId(b.instance_id);
+    if (id) existing.add(id);
+  }
+
+  type Group = { minX: number; minY: number; maxX: number; maxY: number; labels: string[] };
+  const groups = new Map<number, Group>();
+  for (const p of normPolys) {
+    const iid = normalizeInstanceId(p.instance_id);
+    if (!iid || p.points.length < 3) continue;
+    for (const [x, y] of p.points) {
+      const g = groups.get(iid);
+      if (!g) {
+        groups.set(iid, { minX: x, minY: y, maxX: x, maxY: y, labels: [p.label ?? ''] });
+      } else {
+        if (x < g.minX) g.minX = x;
+        if (y < g.minY) g.minY = y;
+        if (x > g.maxX) g.maxX = x;
+        if (y > g.maxY) g.maxY = y;
+        g.labels.push(p.label ?? '');
+      }
+    }
+  }
+
+  const out = [...normBoxes];
+  for (const [iid, g] of groups.entries()) {
+    if (existing.has(iid)) continue;
+    if (!(g.maxX > g.minX && g.maxY > g.minY)) continue;
+    out.push({
+      id: uuid(),
+      x1: g.minX,
+      y1: g.minY,
+      x2: g.maxX,
+      y2: g.maxY,
+      label: mostFrequentNonEmptyLabel(g.labels),
+      instance_id: iid,
+      selected: false,
+    });
+  }
+  return out;
+}
+
 /** Convert backend AnnotationData → client BoxAnnotation[] + PolygonAnnotation[] */
 function fromBackend(data: AnnotationData, allowedLabels: string[] | null): ClientAnnotations {
   const allowed = allowedLabels && allowedLabels.length ? new Set(allowedLabels) : null;
@@ -46,6 +158,7 @@ function fromBackend(data: AnnotationData, allowedLabels: string[] | null): Clie
     x2: b[2],
     y2: b[3],
     label: norm(data.box_labels[i] ?? ''),
+    instance_id: normalizeInstanceId(data.box_instance_ids?.[i]),
     selected: false,
   }));
 
@@ -53,19 +166,45 @@ function fromBackend(data: AnnotationData, allowedLabels: string[] | null): Clie
     id: uuid(),
     points: pts as [number, number][],
     label: norm(data.polygon_labels[i] ?? ''),
+    instance_id: normalizeInstanceId(data.polygon_instance_ids?.[i]),
     selected: false,
   }));
+
+  // Backward compatibility for payloads without explicit instance ids.
+  let nextId = maxInstanceId(boxes, polygons) + 1;
+  for (const b of boxes) {
+    if (normalizeInstanceId(b.instance_id)) continue;
+    b.instance_id = nextId++;
+  }
+  for (const p of polygons) {
+    if (normalizeInstanceId(p.instance_id)) continue;
+    p.instance_id = nextId++;
+  }
 
   return { boxes, polygons };
 }
 
 /** Convert client annotations → backend AnnotationData */
 function toBackend(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): AnnotationData {
+  const effectiveBoxes = synthesizeInstanceBoxes(boxes, polygons);
+  let nextId = maxInstanceId(effectiveBoxes, polygons) + 1;
+  const boxInstanceIds = effectiveBoxes.map((b) => {
+    const id = normalizeInstanceId(b.instance_id);
+    if (id) return id;
+    return nextId++;
+  });
+  const polyInstanceIds = polygons.map((p) => {
+    const id = normalizeInstanceId(p.instance_id);
+    if (id) return id;
+    return nextId++;
+  });
   return {
-    boxes: boxes.map((b) => [b.x1, b.y1, b.x2, b.y2]),
-    box_labels: boxes.map((b) => b.label),
+    boxes: effectiveBoxes.map((b) => [b.x1, b.y1, b.x2, b.y2]),
+    box_labels: effectiveBoxes.map((b) => b.label),
+    box_instance_ids: boxInstanceIds,
     polygons: polygons.map((p) => p.points),
     polygon_labels: polygons.map((p) => p.label),
+    polygon_instance_ids: polyInstanceIds,
   };
 }
 
@@ -185,6 +324,8 @@ export interface SamPreviewState {
   score?: number;
 }
 
+export type InstanceDrawMode = 'auto' | 'selected' | 'new';
+
 export interface AppStore {
   // Dataset
   datasetPath: string | null;
@@ -206,6 +347,8 @@ export interface AppStore {
   polygonVertexFocus: { id: string; vi: number } | null;
   pendingPolygonMerge: PolygonMergeCandidate | null;
   dirtyAnnotations: boolean;
+  instanceDrawMode: InstanceDrawMode;
+  forcedInstanceId: number | null;
 
   // History
   history: HistorySnapshot[];
@@ -283,6 +426,7 @@ export interface AppStore {
   loadBoxesFromFiles: () => Promise<void>;
   loadPolygonsFromFiles: () => Promise<void>;
   generatePolygonsFromMask: () => Promise<void>;
+  generateBoxesFromInstances: () => number;
 
   addBox: (box: Omit<BoxAnnotation, 'id' | 'selected'>) => void;
   updateBox: (id: string, patch: Partial<Omit<BoxAnnotation, 'id'>>) => void;
@@ -298,6 +442,9 @@ export interface AppStore {
 
   deleteSelected: () => void;
   assignLabelToSelected: (label: string) => void;
+  setInstanceDrawAuto: () => void;
+  useSelectedInstanceForDraw: () => boolean;
+  startNewInstanceForDraw: () => number;
 
   // ── Actions: selection ──
   selectBox: (id: string, additive?: boolean) => void;
@@ -381,6 +528,8 @@ export const useStore = create<AppStore>()(
     polygonVertexFocus: null,
     pendingPolygonMerge: null,
     dirtyAnnotations: false,
+    instanceDrawMode: 'auto',
+    forcedInstanceId: null,
 
     history: [],
     historyIndex: -1,
@@ -435,6 +584,8 @@ export const useStore = create<AppStore>()(
         samPreviewPending: false,
         pendingPolygonMerge: null,
         dirtyAnnotations: false,
+        instanceDrawMode: 'auto',
+        forcedInstanceId: null,
         history: [],
         historyIndex: -1,
         loadingImage: false,
@@ -489,6 +640,8 @@ export const useStore = create<AppStore>()(
               currentImageDetail: null,
               boxes: [],
               polygons: [],
+              instanceDrawMode: 'auto',
+              forcedInstanceId: null,
               history: [],
               historyIndex: -1,
             })
@@ -587,6 +740,8 @@ export const useStore = create<AppStore>()(
         loadingAnnotations: true,
         currentImageId: id,
         currentImageDetail: null,
+        instanceDrawMode: 'auto',
+        forcedInstanceId: null,
         samPromptStack: [],
         samPreview: null,
         samPreviewPending: false,
@@ -613,6 +768,8 @@ export const useStore = create<AppStore>()(
           polygons,
           polygonVertexFocus: null,
           pendingPolygonMerge: null,
+          instanceDrawMode: 'auto',
+          forcedInstanceId: null,
           dirtyAnnotations: false,
           history: [initial],
           historyIndex: 0,
@@ -673,6 +830,8 @@ export const useStore = create<AppStore>()(
         polygons,
         polygonVertexFocus: null,
         pendingPolygonMerge: null,
+        instanceDrawMode: 'auto',
+        forcedInstanceId: null,
         dirtyAnnotations: false,
         history: [initial],
         historyIndex: 0,
@@ -683,6 +842,36 @@ export const useStore = create<AppStore>()(
     },
 
     markDirty: () => set({ dirtyAnnotations: true }),
+
+    setInstanceDrawAuto: () => set({ instanceDrawMode: 'auto', forcedInstanceId: null }),
+
+    useSelectedInstanceForDraw: () => {
+      const s = get();
+      const selected = selectedInstanceId(s.boxes, s.polygons);
+      if (!selected) return false;
+      set({ instanceDrawMode: 'selected', forcedInstanceId: selected });
+      return true;
+    },
+
+    startNewInstanceForDraw: () => {
+      const s = get();
+      const next = maxInstanceId(s.boxes, s.polygons) + 1;
+      set({ instanceDrawMode: 'new', forcedInstanceId: next });
+      return next;
+    },
+
+    generateBoxesFromInstances: () => {
+      const s = get();
+      const next = synthesizeInstanceBoxes(s.boxes, s.polygons);
+      const generated = Math.max(0, next.length - s.boxes.length);
+      const changed =
+        generated > 0
+        || next.some((b, i) => normalizeInstanceId(b.instance_id) !== normalizeInstanceId(s.boxes[i]?.instance_id));
+      if (!changed) return 0;
+      get().pushHistory();
+      set({ boxes: next, dirtyAnnotations: true });
+      return generated;
+    },
 
     saveCurrentAnnotations: async () => {
       const { currentImageId, boxes, polygons, selectedExportFormats } = get();
@@ -715,6 +904,8 @@ export const useStore = create<AppStore>()(
           polygons,
           polygonVertexFocus: null,
           pendingPolygonMerge: null,
+          instanceDrawMode: 'auto',
+          forcedInstanceId: null,
           dirtyAnnotations: true,
           history: [initial],
           historyIndex: 0,
@@ -744,6 +935,8 @@ export const useStore = create<AppStore>()(
           polygons,
           polygonVertexFocus: null,
           pendingPolygonMerge: null,
+          instanceDrawMode: 'auto',
+          forcedInstanceId: null,
           dirtyAnnotations: true,
           history: [initial],
           historyIndex: 0,
@@ -773,6 +966,8 @@ export const useStore = create<AppStore>()(
           polygons,
           polygonVertexFocus: null,
           pendingPolygonMerge: null,
+          instanceDrawMode: 'auto',
+          forcedInstanceId: null,
           dirtyAnnotations: true,
           history: [initial],
           historyIndex: 0,
@@ -790,8 +985,28 @@ export const useStore = create<AppStore>()(
     },
 
     addBox: (boxData) => {
-      const newBox: BoxAnnotation = { ...boxData, id: uuid(), selected: false };
-      set((s) => ({ boxes: [...s.boxes, newBox], dirtyAnnotations: true }));
+      set((s) => {
+        const inheritedId = selectedInstanceId(s.boxes, s.polygons);
+        const forcedId = normalizeInstanceId(s.forcedInstanceId);
+        const explicitId = normalizeInstanceId((boxData as { instance_id?: number }).instance_id);
+        const nextId = maxInstanceId(s.boxes, s.polygons) + 1;
+        let instance_id = explicitId;
+        if (!instance_id) {
+          if (s.instanceDrawMode === 'new') instance_id = forcedId;
+          else if (s.instanceDrawMode === 'selected') instance_id = inheritedId ?? forcedId;
+          else instance_id = forcedId ?? inheritedId;
+        }
+        if (!instance_id) instance_id = nextId;
+        const newBox: BoxAnnotation = { ...boxData, instance_id, id: uuid(), selected: false };
+        return {
+          boxes: [...s.boxes, newBox],
+          forcedInstanceId:
+            s.instanceDrawMode === 'new'
+              ? (forcedId ?? instance_id)
+              : s.forcedInstanceId,
+          dirtyAnnotations: true,
+        };
+      });
     },
 
     updateBox: (id, patch) => {
@@ -822,8 +1037,28 @@ export const useStore = create<AppStore>()(
     },
 
     addPolygon: (polyData) => {
-      const newPoly: PolygonAnnotation = { ...polyData, id: uuid(), selected: false };
-      set((s) => ({ polygons: [...s.polygons, newPoly], dirtyAnnotations: true }));
+      set((s) => {
+        const inheritedId = selectedInstanceId(s.boxes, s.polygons);
+        const forcedId = normalizeInstanceId(s.forcedInstanceId);
+        const explicitId = normalizeInstanceId((polyData as { instance_id?: number }).instance_id);
+        const nextId = maxInstanceId(s.boxes, s.polygons) + 1;
+        let instance_id = explicitId;
+        if (!instance_id) {
+          if (s.instanceDrawMode === 'new') instance_id = forcedId;
+          else if (s.instanceDrawMode === 'selected') instance_id = inheritedId ?? forcedId;
+          else instance_id = forcedId ?? inheritedId;
+        }
+        if (!instance_id) instance_id = nextId;
+        const newPoly: PolygonAnnotation = { ...polyData, instance_id, id: uuid(), selected: false };
+        return {
+          polygons: [...s.polygons, newPoly],
+          forcedInstanceId:
+            s.instanceDrawMode === 'new'
+              ? (forcedId ?? instance_id)
+              : s.forcedInstanceId,
+          dirtyAnnotations: true,
+        };
+      });
     },
 
     updatePolygon: (id, patch) => {
@@ -969,6 +1204,7 @@ export const useStore = create<AppStore>()(
           id: uuid(),
           points: split.second,
           label: poly.label,
+          instance_id: poly.instance_id,
           selected: false,
         });
 
@@ -1027,6 +1263,7 @@ export const useStore = create<AppStore>()(
           ...keepBase,
           points: mergedPoints,
           label: dstPoly.label || srcPoly.label,
+          instance_id: keepBase.instance_id ?? dstPoly.instance_id ?? srcPoly.instance_id,
           selected: true,
         };
         next.splice(drop, 1);

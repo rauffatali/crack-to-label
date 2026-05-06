@@ -236,6 +236,7 @@ export default function SetupPage() {
   const [statusMessage, setStatusMessage] = useState('')
   const [validationPassed, setValidationPassed] = useState(false)
   const [validateProgress, setValidateProgress] = useState<number | null>(null)
+  const [validateJobId, setValidateJobId] = useState<string | null>(null)
 
   const busy = busyOp !== null
 
@@ -273,13 +274,22 @@ export default function SetupPage() {
     setStatus('idle', '')
     try {
       // Async validate (shows progress for large datasets)
-      const { job_id } = await api.startValidateDataset(datasetPath.trim())
-      const deadline = Date.now() + 90_000
+      let jobId = validateJobId
+      if (!jobId) {
+        const { job_id } = await api.startValidateDataset(datasetPath.trim())
+        jobId = job_id
+        setValidateJobId(job_id)
+      }
+      const startedAt = Date.now()
+      const deadline = startedAt + 30 * 60 * 1000
+      let completed = false
       while (Date.now() < deadline) {
-        const st = await api.getValidateDatasetStatus(job_id)
+        const st = await api.getValidateDatasetStatus(jobId)
         setValidateProgress(Math.round((st.progress ?? 0) * 100))
         if (st.message) setStatus('idle', st.message)
         if (st.done) {
+          completed = true
+          setValidateJobId(null)
           if (st.error) {
             setStatus('error', st.message || String(st.error))
             setValidateProgress(null)
@@ -291,18 +301,26 @@ export default function SetupPage() {
           setValidateProgress(null)
           break
         }
-        await new Promise((r) => setTimeout(r, 250))
+        await new Promise((r) => setTimeout(r, 500))
+      }
+      if (!completed) {
+        setStatus(
+          'warning',
+          'Validation is taking too long (>30 min). The background job may still be running; press Validate Path again to resume polling.',
+        )
+        setValidateProgress(null)
       }
     } catch (err: unknown) {
       const msg =
         (err as { friendlyMessage?: string })?.friendlyMessage ??
         'Failed to validate dataset.'
+      if (/unknown job_id|404/i.test(msg)) setValidateJobId(null)
       setStatus('error', msg)
       setValidateProgress(null)
     } finally {
       setBusyOp(null)
     }
-  }, [datasetPath])
+  }, [datasetPath, validateJobId])
 
   const handleExtractLabels = useCallback(async () => {
     if (!datasetPath.trim()) {
@@ -365,7 +383,7 @@ export default function SetupPage() {
         // Path has already been validated on this screen; avoid rescanning.
         skipValidation: validationPassed,
         // Large datasets can exceed the default client timeout.
-        timeoutMs: 10 * 60 * 1000,
+        timeoutMs: 30 * 60 * 1000,
       })
       if (result.success) {
         // Merge labels from input if user typed any
@@ -403,6 +421,7 @@ export default function SetupPage() {
       setDatasetPath(picked)
       setValidationPassed(false)
       setValidatedStats(null)
+      setValidateJobId(null)
     } catch {
       // best-effort; errors surface in Electron logs
     }
@@ -451,6 +470,7 @@ export default function SetupPage() {
                     setDatasetPath(e.target.value)
                     setValidationPassed(false)
                     setValidatedStats(null)
+                    setValidateJobId(null)
                   }}
                   onKeyDown={handleKeyDown}
                   disabled={busy}

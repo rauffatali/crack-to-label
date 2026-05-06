@@ -131,15 +131,17 @@ export default function AnnotatorPage() {
   }, [loadAIStatus])
 
   const aiStatus = useStore((s) => s.aiStatus)
+  const supportsPointPrompt =
+    aiStatus?.supports_point_prompt ?? aiStatus?.supports_prompt ?? false
+  const supportsInteractivePrompt =
+    aiStatus?.supports_interactive_prompt ?? aiStatus?.supports_prompt ?? false
   useEffect(() => {
-    if (
-      (userSelectedTool === 'points' || userSelectedTool === 'smart')
-      && aiStatus
-      && !aiStatus.supports_prompt
-    ) {
+    const pointsUnavailable = userSelectedTool === 'points' && !!aiStatus && !supportsPointPrompt
+    const smartUnavailable = userSelectedTool === 'smart' && !!aiStatus && !supportsInteractivePrompt
+    if (pointsUnavailable || smartUnavailable) {
       setActiveTool('select')
     }
-  }, [userSelectedTool, aiStatus, setActiveTool])
+  }, [userSelectedTool, aiStatus, supportsPointPrompt, supportsInteractivePrompt, setActiveTool])
 
   // Manage SAM preview/prompt stack when the user-selected tool changes.
   useEffect(() => {
@@ -297,7 +299,7 @@ export default function AnnotatorPage() {
           if (canRedo) redo()
           break
 
-        // Delete selected (Backspace pops last SAM click in prompt tools).
+        // Delete selected (Backspace pops last prompt click in prompt tools).
         case e.key === 'Delete' || e.key === 'Backspace':
           e.preventDefault()
           if (
@@ -332,9 +334,15 @@ export default function AnnotatorPage() {
           e.preventDefault()
           {
             const st = useStore.getState()
-            if (!st.aiStatus?.loaded || !st.aiStatus?.supports_prompt) {
+            const pointsOk =
+              st.aiStatus?.supports_point_prompt ?? st.aiStatus?.supports_prompt ?? false
+            const smartOk =
+              st.aiStatus?.supports_interactive_prompt ?? st.aiStatus?.supports_prompt ?? false
+            const requiresSmart = shift
+            const toolOk = requiresSmart ? smartOk : pointsOk
+            if (!st.aiStatus?.loaded || !toolOk) {
               addToast(
-                `${shift ? 'Smart' : 'Points'} tool requires a loaded SAM model.`,
+                `${shift ? 'Smart' : 'Points'} tool is unavailable for the loaded model.`,
                 'warning',
                 2500,
               )

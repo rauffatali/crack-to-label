@@ -235,6 +235,8 @@ def _build_annotation_entry(
     box_labels: List[str],
     polygons_raw: List,
     polygon_labels: List[str],
+    box_instance_ids: Optional[List[int]] = None,
+    polygon_instance_ids: Optional[List[int]] = None,
 ) -> "ImageAnnotation":
     """
     Construct an ImageAnnotation from raw loader output.
@@ -262,11 +264,41 @@ def _build_annotation_entry(
         pl.append("")
     pl = pl[:n_polys]
 
+    def _coerce_instance_id(value) -> Optional[int]:
+        try:
+            iv = int(value)
+        except Exception:
+            return None
+        return iv if iv > 0 else None
+
+    def _normalize_instance_ids(
+        raw_ids: Optional[List[int]],
+        count: int,
+        next_id_start: int = 1,
+    ) -> Tuple[List[int], int]:
+        out: List[int] = []
+        raw = list(raw_ids or [])
+        next_id = max(1, int(next_id_start))
+        for i in range(count):
+            parsed = _coerce_instance_id(raw[i]) if i < len(raw) else None
+            if parsed is None:
+                parsed = next_id
+                next_id += 1
+            else:
+                next_id = max(next_id, parsed + 1)
+            out.append(int(parsed))
+        return out, next_id
+
+    box_ids, next_id = _normalize_instance_ids(box_instance_ids, n_boxes, 1)
+    poly_ids, _ = _normalize_instance_ids(polygon_instance_ids, n_polys, next_id)
+
     ann = ImageAnnotation(
         boxes=boxes_clean,
         labels=bl,
+        box_instance_ids=box_ids,
         polygons=polygons_serialised,
         polygon_labels=pl,
+        polygon_instance_ids=poly_ids,
     )
     return ann
 
@@ -275,6 +307,7 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
     """Build an ImageAnnotation from API payload shape."""
     boxes_clean = [[float(v) for v in b] for b in (body.boxes or [])]
     box_labels = list(body.box_labels or [])
+    box_instance_ids = list(getattr(body, "box_instance_ids", []) or [])
 
     polygons_clean = []
     for poly in body.polygons or []:
@@ -282,6 +315,7 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
         if len(pts) >= 3:
             polygons_clean.append(pts)
     polygon_labels = list(body.polygon_labels or [])
+    polygon_instance_ids = list(getattr(body, "polygon_instance_ids", []) or [])
 
     while len(box_labels) < len(boxes_clean):
         box_labels.append("")
@@ -291,11 +325,40 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
         polygon_labels.append("")
     polygon_labels = polygon_labels[: len(polygons_clean)]
 
+    def _coerce_instance_id(value) -> Optional[int]:
+        try:
+            iv = int(value)
+        except Exception:
+            return None
+        return iv if iv > 0 else None
+
+    def _normalize_instance_ids(
+        raw_ids: List[int],
+        count: int,
+        next_id_start: int = 1,
+    ) -> Tuple[List[int], int]:
+        out: List[int] = []
+        next_id = max(1, int(next_id_start))
+        for i in range(count):
+            parsed = _coerce_instance_id(raw_ids[i]) if i < len(raw_ids) else None
+            if parsed is None:
+                parsed = next_id
+                next_id += 1
+            else:
+                next_id = max(next_id, parsed + 1)
+            out.append(int(parsed))
+        return out, next_id
+
+    box_ids, next_id = _normalize_instance_ids(box_instance_ids, len(boxes_clean), 1)
+    poly_ids, _ = _normalize_instance_ids(polygon_instance_ids, len(polygons_clean), next_id)
+
     return ImageAnnotation(
         boxes=boxes_clean,
         labels=box_labels,
+        box_instance_ids=box_ids,
         polygons=polygons_clean,
         polygon_labels=polygon_labels,
+        polygon_instance_ids=poly_ids,
     )
 
 
@@ -478,21 +541,31 @@ def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
             polygons.append(pts)
 
     polygon_labels = list(ann.polygon_labels or [])
+    box_instance_ids = list(getattr(ann, "box_instance_ids", []) or [])
+    polygon_instance_ids = list(getattr(ann, "polygon_instance_ids", []) or [])
 
     # Trim label lists to match
     box_labels = box_labels[: len(boxes)]
     while len(box_labels) < len(boxes):
         box_labels.append("")
+    box_instance_ids = box_instance_ids[: len(boxes)]
+    while len(box_instance_ids) < len(boxes):
+        box_instance_ids.append(0)
 
     polygon_labels = polygon_labels[: len(polygons)]
     while len(polygon_labels) < len(polygons):
         polygon_labels.append("")
+    polygon_instance_ids = polygon_instance_ids[: len(polygons)]
+    while len(polygon_instance_ids) < len(polygons):
+        polygon_instance_ids.append(0)
 
     return AnnotationData(
         boxes=boxes,
         box_labels=box_labels,
+        box_instance_ids=box_instance_ids,
         polygons=polygons,
         polygon_labels=polygon_labels,
+        polygon_instance_ids=polygon_instance_ids,
     )
 
 
@@ -1003,11 +1076,13 @@ def load_boxes_from_file(image_id: int) -> AnnotationData:
     payload = AnnotationData(
         boxes=[[float(v) for v in b] for b in boxes],
         box_labels=list(box_labels or []),
+        box_instance_ids=[],
         polygons=[
             [[int(pt[0]), int(pt[1])] for pt in poly if len(pt) >= 2]
             for poly in (existing.polygons or [])
         ],
         polygon_labels=list(existing.polygon_labels or []),
+        polygon_instance_ids=list(getattr(existing, "polygon_instance_ids", []) or []),
     )
     ann = _annotation_from_payload(payload)
     session.app_state.annotations[abs_path] = ann
@@ -1056,8 +1131,10 @@ def load_polygons_from_file(image_id: int) -> AnnotationData:
     payload = AnnotationData(
         boxes=[[float(v) for v in b] for b in (existing.boxes or [])],
         box_labels=list(existing.labels or []),
+        box_instance_ids=list(getattr(existing, "box_instance_ids", []) or []),
         polygons=polygons,
         polygon_labels=list(polygon_labels or []),
+        polygon_instance_ids=[],
     )
     ann = _annotation_from_payload(payload)
     session.app_state.annotations[abs_path] = ann
@@ -1168,11 +1245,13 @@ def generate_polygons_from_mask(image_id: int) -> AnnotationData:
     payload = AnnotationData(
         boxes=boxes_clean,
         box_labels=box_labels,
+        box_instance_ids=[],
         polygons=[
             [[int(pt[0]), int(pt[1])] for pt in poly if len(pt) >= 2]
             for poly in (existing.polygons or [])
         ],
         polygon_labels=list(existing.polygon_labels or []),
+        polygon_instance_ids=list(getattr(existing, "polygon_instance_ids", []) or []),
     )
     ann = _annotation_from_payload(payload)
     session.app_state.annotations[abs_path] = ann

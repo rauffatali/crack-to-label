@@ -269,8 +269,10 @@ export interface DatasetAnalyticsResponse {
 export interface AnnotationData {
   boxes: [number, number, number, number][];   // [x1, y1, x2, y2] in image coords
   box_labels: string[];
+  box_instance_ids?: number[];
   polygons: [number, number][][];              // [[x, y], …] in image coords
   polygon_labels: string[];
+  polygon_instance_ids?: number[];
 }
 
 // ─── AI types ────────────────────────────────────────────────────────────────
@@ -302,8 +304,13 @@ export interface AIStatus {
   model: string | null;
   progress: number;
   message: string;
-  /** SAM-style models: point/box prompts supported */
+  prompt_family?: 'none' | 'sam' | 'yoloe';
   supports_prompt?: boolean;
+  supports_box_prompt?: boolean;
+  supports_text_prompt?: boolean;
+  supports_point_prompt?: boolean;
+  supports_mask_prompt?: boolean;
+  supports_interactive_prompt?: boolean;
 }
 
 export interface SAMPromptData {
@@ -510,6 +517,7 @@ export interface BoxAnnotation {
   x2: number;
   y2: number;
   label: string;
+  instance_id?: number;
   score?: number;
   selected: boolean;
 }
@@ -520,6 +528,7 @@ export interface PolygonAnnotation {
   id: string;
   points: [number, number][];
   label: string;
+  instance_id?: number;
   score?: number;
   selected: boolean;
 }

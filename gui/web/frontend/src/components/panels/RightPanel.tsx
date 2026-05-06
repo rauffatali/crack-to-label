@@ -12,6 +12,12 @@ export default function RightPanel() {
   const defaultDrawLabel = useStore((s) => s.defaultDrawLabel)
   const setDefaultDrawLabel = useStore((s) => s.setDefaultDrawLabel)
   const assignLabelToSelected = useStore((s) => s.assignLabelToSelected)
+  const instanceDrawMode = useStore((s) => s.instanceDrawMode)
+  const forcedInstanceId = useStore((s) => s.forcedInstanceId)
+  const setInstanceDrawAuto = useStore((s) => s.setInstanceDrawAuto)
+  const useSelectedInstanceForDraw = useStore((s) => s.useSelectedInstanceForDraw)
+  const startNewInstanceForDraw = useStore((s) => s.startNewInstanceForDraw)
+  const generateBoxesFromInstances = useStore((s) => s.generateBoxesFromInstances)
   const pushHistory = useStore((s) => s.pushHistory)
   const markDirty = useStore((s) => s.markDirty)
   const addToast = useStore((s) => s.addToast)
@@ -40,6 +46,25 @@ export default function RightPanel() {
     return MIXED_SELECTION_LABEL
   }, [selectedBoxes, selectedPolygons, selectedCount])
   const labelSelectValue = selectedCount ? selectionLabelValue : defaultDrawLabel
+  const selectedInstanceIds = useMemo(() => {
+    const ids = new Set<number>()
+    selectedBoxes.forEach((b) => {
+      const id = Number(b.instance_id ?? 0)
+      if (Number.isFinite(id) && id > 0) ids.add(Math.trunc(id))
+    })
+    selectedPolygons.forEach((p) => {
+      const id = Number(p.instance_id ?? 0)
+      if (Number.isFinite(id) && id > 0) ids.add(Math.trunc(id))
+    })
+    return ids
+  }, [selectedBoxes, selectedPolygons])
+  const selectedSingleInstanceId = selectedInstanceIds.size === 1 ? Array.from(selectedInstanceIds)[0] : null
+  const effectiveActiveInstanceId = useMemo(() => {
+    const forced = Number(forcedInstanceId ?? 0)
+    if ((instanceDrawMode === 'new' || instanceDrawMode === 'selected') && forced > 0) return Math.trunc(forced)
+    if (instanceDrawMode === 'auto') return selectedSingleInstanceId
+    return selectedSingleInstanceId ?? (forced > 0 ? Math.trunc(forced) : null)
+  }, [forcedInstanceId, instanceDrawMode, selectedSingleInstanceId])
 
   const [promptText, setPromptText] = useState('')
   const [useMaskPrompt, setUseMaskPrompt] = useState(false)
@@ -54,15 +79,27 @@ export default function RightPanel() {
   const modelName = aiStatus?.model ?? ''
   const modelNameLc = modelName.toLowerCase()
   const isLoaded = Boolean(aiStatus?.loaded)
-  const isSamSelected = Boolean(aiStatus?.supports_prompt)
+  const promptFamily = aiStatus?.prompt_family ?? (aiStatus?.supports_prompt ? 'sam' : 'none')
+  const isSamSelected = promptFamily === 'sam'
+  const isYoloESelected = promptFamily === 'yoloe'
   const isSam3 = isSamSelected && (modelNameLc.includes('sam 3') || modelNameLc.includes('sam3'))
-  const supportsTextPrompt = !isSamSelected || isSam3
-  const supportsMaskPrompt = isSamSelected && !isSam3
+  const isSam1Or2 = isSamSelected && !isSam3
+  const supportsBoxPrompt = aiStatus?.supports_box_prompt ?? Boolean(aiStatus?.supports_prompt)
+  const supportsPointPrompt = aiStatus?.supports_point_prompt ?? isSamSelected
+  const supportsTextPrompt = aiStatus?.supports_text_prompt ?? (!isSamSelected || isSam3)
+  const supportsMaskPrompt = aiStatus?.supports_mask_prompt ?? (isSamSelected && !isSam3)
 
   const infoModelText = isLoaded ? (aiStatus?.model ?? '-') : '-'
-  const infoSamPromptsText = !isLoaded ? '-' : isSamSelected ? 'supported' : 'not supported'
+  const infoBoxPromptText = !isLoaded ? '-' : supportsBoxPrompt ? 'supported' : 'not supported'
+  const infoPointPromptText = !isLoaded ? '-' : supportsPointPrompt ? 'supported' : 'not supported'
   const infoTextPromptText = !isLoaded ? '-' : supportsTextPrompt ? 'supported' : 'not supported'
   const infoMaskPromptText = !isLoaded ? '-' : supportsMaskPrompt ? 'supported' : 'not supported'
+
+  useEffect(() => {
+    if (isSam1Or2 && promptText) {
+      setPromptText('')
+    }
+  }, [isSam1Or2, promptText])
 
   useEffect(() => {
     setSamBoxPromptSigns((prev) => {
@@ -199,13 +236,16 @@ export default function RightPanel() {
             .filter((lbl) => lbl.length > 0)
             .at(-1) ?? ''
         : ''
-    const effectiveTextPrompt = txt || fallbackSam3Text
-    const hasBoxPrompt = selectedBoxes.length > 0
-    const hasPointPrompt = stack.length > 0
-    const canMaskPrompt = isSamSelected && !isSam3
+    const effectiveTextPrompt = supportsTextPrompt ? (txt || fallbackSam3Text) : ''
+    const hasBoxPrompt = supportsBoxPrompt && selectedBoxes.length > 0
+    const hasPointPrompt = supportsPointPrompt && stack.length > 0
+    const canMaskPrompt = supportsMaskPrompt
     const wantsMask = useMaskPrompt && canMaskPrompt
+    if (stack.length > 0 && !supportsPointPrompt) {
+      addToast('Point prompts are not supported by the selected model.', 'warning')
+    }
     if (useMaskPrompt && !canMaskPrompt) {
-      addToast('Mask prompt is supported only for SAM v1/v2 (not SAM 3).', 'warning')
+      addToast('Mask prompt is not supported by the selected model.', 'warning')
     }
     if (wantsMask && selectedPolygons.length === 0) {
       addToast('Select a polygon first to use it as a mask prompt.', 'warning')
@@ -234,49 +274,66 @@ export default function RightPanel() {
       ? selectedBoxes.map((b) => (samBoxPromptSigns[b.id] ?? 1) as 1 | 0)
       : undefined
 
-    const prompt: SAMPromptData | undefined =
-      hasBoxPrompt || hasPointPrompt || effectiveTextPrompt || wantsMask
-        ? {
-            boxes: roundedBoxes.length > 0 ? roundedBoxes : undefined,
-            box_labels:
-              roundedBoxes.length > 0
-                ? selectedBoxes.map((b) => (b.label ? b.label : null))
-                : undefined,
-            box_prompt_labels:
-              roundedBoxes.length > 0 && boxPromptLabels
-                ? boxPromptLabels
-                : undefined,
-            text_prompt: effectiveTextPrompt || undefined,
-            positive_points: stack
-              .filter((p) => p.sign === 1)
-              .map((p) => [Math.round(p.x), Math.round(p.y)] as [number, number]),
-            negative_points: stack
-              .filter((p) => p.sign === 0)
-              .map((p) => [Math.round(p.x), Math.round(p.y)] as [number, number]),
-            mask_polygon:
-              roundedMaskPolygons.length === 1
-                ? roundedMaskPolygons[0]
-                : undefined,
-            mask_polygons:
-              roundedMaskPolygons.length > 1
-                ? roundedMaskPolygons
+    let prompt: SAMPromptData | undefined
+    if ((isSamSelected || isYoloESelected) && (hasBoxPrompt || hasPointPrompt || effectiveTextPrompt || wantsMask)) {
+      if (isYoloESelected) {
+        prompt = {
+          boxes: roundedBoxes.length > 0 ? roundedBoxes : undefined,
+          box_labels:
+            roundedBoxes.length > 0
+              ? selectedBoxes.map((b) => (b.label ? b.label : null))
               : undefined,
-          }
-        : undefined
+          text_prompt: effectiveTextPrompt || undefined,
+        }
+      } else {
+        prompt = {
+          boxes: roundedBoxes.length > 0 ? roundedBoxes : undefined,
+          box_labels:
+            roundedBoxes.length > 0
+              ? selectedBoxes.map((b) => (b.label ? b.label : null))
+              : undefined,
+          box_prompt_labels:
+            roundedBoxes.length > 0 && boxPromptLabels
+              ? boxPromptLabels
+              : undefined,
+          text_prompt: effectiveTextPrompt || undefined,
+          positive_points: stack
+            .filter((p) => p.sign === 1)
+            .map((p) => [Math.round(p.x), Math.round(p.y)] as [number, number]),
+          negative_points: stack
+            .filter((p) => p.sign === 0)
+            .map((p) => [Math.round(p.x), Math.round(p.y)] as [number, number]),
+          mask_polygon:
+            roundedMaskPolygons.length === 1
+              ? roundedMaskPolygons[0]
+              : undefined,
+          mask_polygons:
+            roundedMaskPolygons.length > 1
+              ? roundedMaskPolygons
+            : undefined,
+        }
+      }
+    }
 
     useStore.setState({ runningPrediction: true })
     try {
       const raw = await api.predict(currentImageId, prompt)
-      const isNonSam = aiStatus?.supports_prompt === false
-      const filtered = isNonSam && txt ? filterPredictResultByPrompt(raw, txt) : raw
+      const isTraditionalModel = promptFamily === 'none'
+      const filtered = isTraditionalModel && txt ? filterPredictResultByPrompt(raw, txt) : raw
+      const rawCount = (raw.boxes?.length ?? 0) + (raw.polygons?.length ?? 0)
+      const filteredCount = (filtered.boxes?.length ?? 0) + (filtered.polygons?.length ?? 0)
+      const filteredOutAll = rawCount > 0 && filteredCount === 0
 
       // If selected boxes were used as prompts, keep only model outputs on canvas.
-      if (hasBoxPrompt && (filtered.boxes.length > 0 || filtered.polygons.length > 0)) {
+      if (hasBoxPrompt && filteredCount > 0) {
         removeBoxesByIds(selectedBoxes.map((b) => b.id))
       }
 
       applyPredictResult(filtered)
-      if (prompt?.text_prompt) addToast('Predict complete (text prompt).', 'success', 2500)
+      if (filteredCount === 0) {
+        if (filteredOutAll) addToast('Predict complete: no detections after filtering.', 'info', 3000)
+        else addToast('Predict complete: no detections.', 'info', 3000)
+      } else if (prompt?.text_prompt) addToast('Predict complete (text prompt).', 'success', 2500)
       else addToast('Predict complete.', 'success', 2500)
       if (stack.length > 0) clearSamPromptPoints()
     } catch (err: unknown) {
@@ -294,7 +351,13 @@ export default function RightPanel() {
     samBoxPromptSigns,
     useMaskPrompt,
     isSamSelected,
+    isYoloESelected,
     isSam3,
+    supportsBoxPrompt,
+    supportsPointPrompt,
+    supportsTextPrompt,
+    supportsMaskPrompt,
+    promptFamily,
     addToast,
     applyPredictResult,
     clearSamPromptPoints,
@@ -444,6 +507,60 @@ export default function RightPanel() {
           </select>
         </div>
 
+        <div className="rounded border border-gray-700/70 bg-gray-900/40 p-2 space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[10px] uppercase tracking-wide text-gray-500">Instance</p>
+            <span className="text-[10px] text-gray-400 tabular-nums">
+              {effectiveActiveInstanceId ? `#${effectiveActiveInstanceId}` : '—'}
+            </span>
+          </div>
+          <div className="grid grid-cols-3 gap-1">
+            <button
+              type="button"
+              className={`btn-secondary text-[10px] py-1 ${instanceDrawMode === 'auto' ? 'ring-1 ring-blue-500/60' : ''}`}
+              onClick={() => setInstanceDrawAuto()}
+              title="Auto instance mode"
+            >
+              Auto
+            </button>
+            <button
+              type="button"
+              className={`btn-secondary text-[10px] py-1 ${instanceDrawMode === 'selected' ? 'ring-1 ring-blue-500/60' : ''}`}
+              disabled={!selectedSingleInstanceId}
+              onClick={() => {
+                const ok = useSelectedInstanceForDraw()
+                if (!ok) addToast('Select one instance first.', 'warning', 1800)
+              }}
+              title="Use selected instance"
+            >
+              Use selected
+            </button>
+            <button
+              type="button"
+              className={`btn-secondary text-[10px] py-1 ${instanceDrawMode === 'new' ? 'ring-1 ring-blue-500/60' : ''}`}
+              onClick={() => {
+                const next = startNewInstanceForDraw()
+                addToast(`Started instance #${next}.`, 'info', 1500)
+              }}
+              title="Start new instance"
+            >
+              New
+            </button>
+          </div>
+          <button
+            type="button"
+            className="btn-secondary w-full text-[10px] py-1"
+            onClick={() => {
+              const generated = generateBoxesFromInstances()
+              if (generated > 0) addToast(`Generated ${generated} instance box(es).`, 'success', 1800)
+              else addToast('No missing instance boxes to generate.', 'info', 1600)
+            }}
+            title="Generate shared boxes for missing instances"
+          >
+            Generate boxes
+          </button>
+        </div>
+
       </div>
 
       <div className="border-t border-gray-700/60" />
@@ -479,16 +596,16 @@ export default function RightPanel() {
           Leave prompt empty to detect all objects.
         </p>
 
-        {isSamSelected && (
+        {(isSamSelected || supportsMaskPrompt) && (
           <label className="flex items-center gap-2 text-xs text-gray-300 select-none">
             <input
               type="checkbox"
               className="rounded border-gray-600"
               checked={useMaskPrompt}
               onChange={(e) => setUseMaskPrompt(e.target.checked)}
-              disabled={isSam3}
+              disabled={!supportsMaskPrompt}
             />
-            <span className={isSam3 ? 'text-gray-600' : ''}>Use selected polygon as mask prompt</span>
+            <span className={!supportsMaskPrompt ? 'text-gray-600' : ''}>Use selected polygon as mask prompt</span>
           </label>
         )}
 
@@ -518,9 +635,10 @@ export default function RightPanel() {
 
         <input
           className="input text-xs"
-          placeholder="Prompt (e.g. crack, pothole)"
+          placeholder={isSam1Or2 ? 'Text prompt is not supported for SAM1/SAM2' : 'Prompt (e.g. crack, pothole)'}
           value={promptText}
           onChange={(e) => setPromptText(e.target.value)}
+          disabled={isSam1Or2}
         />
         <button
           type="button"
@@ -588,8 +706,12 @@ export default function RightPanel() {
             <span className="font-mono text-gray-400 truncate">{infoModelText}</span>
           </div>
           <div className="flex items-center justify-between gap-2 mt-1">
-            <span className="text-gray-300">Points/Boxes prompts </span>
-            <span className="font-mono text-gray-400">{infoSamPromptsText}</span>
+            <span className="text-gray-300">Box prompt</span>
+            <span className="font-mono text-gray-400">{infoBoxPromptText}</span>
+          </div>
+          <div className="flex items-center justify-between gap-2 mt-1">
+            <span className="text-gray-300">Point prompt</span>
+            <span className="font-mono text-gray-400">{infoPointPromptText}</span>
           </div>
           <div className="flex items-center justify-between gap-2 mt-1">
             <span className="text-gray-300">Mask prompt (polygon)</span>
@@ -599,9 +721,14 @@ export default function RightPanel() {
             <span className="text-gray-300">Text prompt</span>
             <span className="font-mono text-gray-400">{infoTextPromptText}</span>
           </div>
-          {!isSamSelected && (
+          {promptFamily === 'none' && (
             <p className="mt-2 text-gray-500">
               Non-SAM models: the prompt is used to filter results — only predictions whose label contains the prompt text are kept.
+            </p>
+          )}
+          {isYoloESelected && (
+            <p className="mt-2 text-gray-500">
+              YOLO26-E: use text and/or selected boxes as prompts. Point and polygon mask prompts are not supported.
             </p>
           )}
           {isSamSelected && !isSam3 && (

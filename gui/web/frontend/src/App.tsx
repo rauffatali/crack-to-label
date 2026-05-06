@@ -216,6 +216,8 @@ export default function App() {
         setConnection('connected')
         if (firstCheck) {
           void loadSettings()
+          // Complete one restore attempt before exposing routes so startup
+          // doesn't race with manual loading from Setup.
           await tryRestoreWebSession()
         } else if (!prevConnected) {
           addToast('Backend reconnected', 'success', 2500)

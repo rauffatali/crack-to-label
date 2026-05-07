@@ -10,6 +10,14 @@ function labelColor(label: string, labels: string[]): string {
   return labelToStroke(label, labels)
 }
 
+function reviewBadgeColor(box: BoxAnnotation): string | null {
+  if (box.needs_review) return '#ef4444'
+  const confidence = String(box.confidence ?? 'unknown').trim().toLowerCase()
+  if (confidence === 'low') return '#ef4444'
+  if (confidence === 'medium') return '#eab308'
+  return null
+}
+
 // ─── Handle positions ─────────────────────────────────────────────────────────
 
 type HandleId =
@@ -319,6 +327,10 @@ function SingleBox({
   const handles = selected ? getHandles(x1, y1, x2, y2) : []
   const handleRadius = Math.max(3, 5 / zoom)
   const hitExpand = 6 / zoom
+  const badgeColor = reviewBadgeColor(box)
+  const badgeRadius = Math.max(6, 8 / zoom)
+  const badgeX = x2 - badgeRadius - 1 / zoom
+  const badgeY = y1 + badgeRadius + 1 / zoom
 
   return (
     <Group>
@@ -437,6 +449,31 @@ function SingleBox({
           <Line points={[x2, y2, x2 - 6 / zoom, y2]} stroke="#3b82f6" strokeWidth={1 / zoom} listening={false} />
           <Line points={[x2, y2, x2, y2 - 6 / zoom]} stroke="#3b82f6" strokeWidth={1 / zoom} listening={false} />
         </>
+      )}
+
+      {badgeColor && (
+        <Group listening={false}>
+          <Circle
+            x={badgeX}
+            y={badgeY}
+            radius={badgeRadius}
+            fill={badgeColor}
+            stroke="rgba(255,255,255,0.9)"
+            strokeWidth={1 / zoom}
+            perfectDrawEnabled={false}
+          />
+          <Text
+            x={badgeX - badgeRadius * 0.25}
+            y={badgeY - badgeRadius * 0.55}
+            text="!"
+            fill="#ffffff"
+            fontSize={Math.max(9, 11 / zoom)}
+            fontStyle="700"
+            fontFamily="ui-sans-serif, system-ui, sans-serif"
+            listening={false}
+            perfectDrawEnabled={false}
+          />
+        </Group>
       )}
     </Group>
   )

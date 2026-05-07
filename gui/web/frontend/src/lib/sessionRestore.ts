@@ -15,10 +15,38 @@ export async function tryRestoreWebSession(): Promise<void> {
     const r = await api.loadDataset(snap.datasetPath, {
       skipValidation: true,
       timeoutMs: 30 * 60 * 1000,
+      labels: snap.labels,
     })
     if (!r.success) return
+    let initialSourceLabels = r.source_labels ?? []
+    try {
+      const counts = await api.getClassCounts()
+      const observed = (counts.counts || [])
+        .filter((item) => Number(item.count ?? 0) > 0)
+        .map((item) => String(item.label ?? '').trim())
+        .filter(Boolean)
+      if (observed.length > 0) {
+        const seen = new Set<string>()
+        const merged: string[] = []
+        for (const lbl of [...initialSourceLabels, ...observed]) {
+          const clean = String(lbl ?? '').trim()
+          if (!clean || seen.has(clean)) continue
+          seen.add(clean)
+          merged.push(clean)
+        }
+        initialSourceLabels = merged
+      }
+    } catch {
+      // Best effort during restore.
+    }
 
-    useStore.getState().setDataset(snap.datasetPath, r.images, r.labels, r.stats ?? null)
+    useStore.getState().setDataset(
+      snap.datasetPath,
+      r.images,
+      r.labels,
+      initialSourceLabels,
+      r.stats ?? null,
+    )
 
     const id = snap.lastImageId
     const valid = id != null && r.images.some((i) => i.id === id)

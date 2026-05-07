@@ -88,6 +88,60 @@ def _abs_path(session, rel_path: str) -> str:
     return str(session.dataset_path / rel_path)
 
 
+def _source_label_map(session) -> List[str]:
+    """
+    Prefer dataset/source labels for loading existing annotations from disk.
+    Session labels are assignment labels and used as fallback only.
+    """
+    source: List[str] = []
+    seen = set()
+    for raw in (getattr(session, "source_labels", []) or []):
+        lbl = str(raw or "").strip()
+        if not lbl or lbl in seen:
+            continue
+        seen.add(lbl)
+        source.append(lbl)
+    if source:
+        return source
+    configured: List[str] = []
+    for raw in (session.labels or []):
+        lbl = str(raw or "").strip()
+        if not lbl or lbl in seen:
+            continue
+        seen.add(lbl)
+        configured.append(lbl)
+    return configured
+
+
+def _assignment_label_map(session) -> List[str]:
+    seen = set()
+    out: List[str] = []
+    for raw in (session.labels or []):
+        lbl = str(raw or "").strip()
+        if not lbl or lbl in seen:
+            continue
+        seen.add(lbl)
+        out.append(lbl)
+    return out
+
+
+def _is_output_source(source_name: str) -> bool:
+    src = str(source_name or "").replace("\\", "/").strip().lower()
+    return src.startswith("output/") or "/output/" in src
+
+
+def _labels_for_annotation_source(
+    source_name: str,
+    *,
+    source_labels: List[str],
+    assignment_labels: List[str],
+    fallback_labels: List[str],
+) -> List[str]:
+    if _is_output_source(source_name):
+        return assignment_labels or source_labels or fallback_labels
+    return source_labels or assignment_labels or fallback_labels
+
+
 def _output_base_dir(dataset_path: str, rel_path: str) -> Path:
     """Resolve split-aware base output directory (e.g. dataset/train/output)."""
     parts = rel_path.replace("\\", "/").split("/")
@@ -237,6 +291,18 @@ def _build_annotation_entry(
     polygon_labels: List[str],
     box_instance_ids: Optional[List[int]] = None,
     polygon_instance_ids: Optional[List[int]] = None,
+    box_severity: Optional[List[str]] = None,
+    box_visibility: Optional[List[str]] = None,
+    box_confidence: Optional[List[str]] = None,
+    box_needs_review: Optional[List[bool]] = None,
+    box_candidate_classes: Optional[List[List[str]]] = None,
+    box_review_status: Optional[List[str]] = None,
+    polygon_severity: Optional[List[str]] = None,
+    polygon_visibility: Optional[List[str]] = None,
+    polygon_confidence: Optional[List[str]] = None,
+    polygon_needs_review: Optional[List[bool]] = None,
+    polygon_candidate_classes: Optional[List[List[str]]] = None,
+    polygon_review_status: Optional[List[str]] = None,
 ) -> "ImageAnnotation":
     """
     Construct an ImageAnnotation from raw loader output.
@@ -289,16 +355,90 @@ def _build_annotation_entry(
             out.append(int(parsed))
         return out, next_id
 
+    def _normalize_attr_values(
+        raw_values: Optional[List[str]],
+        count: int,
+        default: str = "unknown",
+    ) -> List[str]:
+        values = [str(v).strip() if str(v).strip() else default for v in list(raw_values or [])]
+        if len(values) < count:
+            values.extend([default for _ in range(count - len(values))])
+        elif len(values) > count:
+            values = values[:count]
+        return values
+    def _normalize_review_values(
+        raw_values: Optional[List[bool]],
+        count: int,
+    ) -> List[bool]:
+        values = [bool(v) for v in list(raw_values or [])]
+        if len(values) < count:
+            values.extend([False for _ in range(count - len(values))])
+        elif len(values) > count:
+            values = values[:count]
+        return values
+    def _normalize_candidate_classes(
+        raw_values: Optional[List[List[str]]],
+        count: int,
+    ) -> List[List[str]]:
+        out: List[List[str]] = []
+        for raw in list(raw_values or []):
+            if isinstance(raw, (list, tuple)):
+                out.append([str(v).strip() for v in raw if str(v).strip()])
+            else:
+                out.append([])
+        if len(out) < count:
+            out.extend([[] for _ in range(count - len(out))])
+        elif len(out) > count:
+            out = out[:count]
+        return out
+    def _normalize_review_status(
+        raw_values: Optional[List[str]],
+        count: int,
+    ) -> List[str]:
+        out = []
+        for raw in list(raw_values or []):
+            status = str(raw or "").strip().lower()
+            out.append("reviewed" if status == "reviewed" else "not_reviewed")
+        if len(out) < count:
+            out.extend(["not_reviewed" for _ in range(count - len(out))])
+        elif len(out) > count:
+            out = out[:count]
+        return out
+
     box_ids, next_id = _normalize_instance_ids(box_instance_ids, n_boxes, 1)
     poly_ids, _ = _normalize_instance_ids(polygon_instance_ids, n_polys, next_id)
+    box_sev = _normalize_attr_values(box_severity, n_boxes)
+    box_vis = _normalize_attr_values(box_visibility, n_boxes)
+    box_conf = _normalize_attr_values(box_confidence, n_boxes)
+    box_review = _normalize_review_values(box_needs_review, n_boxes)
+    box_candidates = _normalize_candidate_classes(box_candidate_classes, n_boxes)
+    box_status = _normalize_review_status(box_review_status, n_boxes)
+    poly_sev = _normalize_attr_values(polygon_severity, n_polys)
+    poly_vis = _normalize_attr_values(polygon_visibility, n_polys)
+    poly_conf = _normalize_attr_values(polygon_confidence, n_polys)
+    poly_review = _normalize_review_values(polygon_needs_review, n_polys)
+    poly_candidates = _normalize_candidate_classes(polygon_candidate_classes, n_polys)
+    poly_status = _normalize_review_status(polygon_review_status, n_polys)
 
     ann = ImageAnnotation(
         boxes=boxes_clean,
         labels=bl,
         box_instance_ids=box_ids,
+        box_severity=box_sev,
+        box_visibility=box_vis,
+        box_confidence=box_conf,
+        box_needs_review=box_review,
+        box_candidate_classes=box_candidates,
+        box_review_status=box_status,
         polygons=polygons_serialised,
         polygon_labels=pl,
         polygon_instance_ids=poly_ids,
+        polygon_severity=poly_sev,
+        polygon_visibility=poly_vis,
+        polygon_confidence=poly_conf,
+        polygon_needs_review=poly_review,
+        polygon_candidate_classes=poly_candidates,
+        polygon_review_status=poly_status,
     )
     return ann
 
@@ -308,6 +448,12 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
     boxes_clean = [[float(v) for v in b] for b in (body.boxes or [])]
     box_labels = list(body.box_labels or [])
     box_instance_ids = list(getattr(body, "box_instance_ids", []) or [])
+    box_severity = list(getattr(body, "box_severity", []) or [])
+    box_visibility = list(getattr(body, "box_visibility", []) or [])
+    box_confidence = list(getattr(body, "box_confidence", []) or [])
+    box_needs_review = list(getattr(body, "box_needs_review", []) or [])
+    box_candidate_classes = list(getattr(body, "box_candidate_classes", []) or [])
+    box_review_status = list(getattr(body, "box_review_status", []) or [])
 
     polygons_clean = []
     for poly in body.polygons or []:
@@ -316,6 +462,12 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
             polygons_clean.append(pts)
     polygon_labels = list(body.polygon_labels or [])
     polygon_instance_ids = list(getattr(body, "polygon_instance_ids", []) or [])
+    polygon_severity = list(getattr(body, "polygon_severity", []) or [])
+    polygon_visibility = list(getattr(body, "polygon_visibility", []) or [])
+    polygon_confidence = list(getattr(body, "polygon_confidence", []) or [])
+    polygon_needs_review = list(getattr(body, "polygon_needs_review", []) or [])
+    polygon_candidate_classes = list(getattr(body, "polygon_candidate_classes", []) or [])
+    polygon_review_status = list(getattr(body, "polygon_review_status", []) or [])
 
     while len(box_labels) < len(boxes_clean):
         box_labels.append("")
@@ -349,16 +501,81 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
             out.append(int(parsed))
         return out, next_id
 
+    def _normalize_attr_values(
+        raw_values: List[str],
+        count: int,
+        default: str = "unknown",
+    ) -> List[str]:
+        out = [str(v).strip() if str(v).strip() else default for v in list(raw_values or [])]
+        if len(out) < count:
+            out.extend([default for _ in range(count - len(out))])
+        elif len(out) > count:
+            out = out[:count]
+        return out
+    def _normalize_review_values(raw_values: List[bool], count: int) -> List[bool]:
+        out = [bool(v) for v in list(raw_values or [])]
+        if len(out) < count:
+            out.extend([False for _ in range(count - len(out))])
+        elif len(out) > count:
+            out = out[:count]
+        return out
+    def _normalize_candidate_classes(raw_values: List[List[str]], count: int) -> List[List[str]]:
+        out: List[List[str]] = []
+        for raw in list(raw_values or []):
+            if isinstance(raw, (list, tuple)):
+                out.append([str(v).strip() for v in raw if str(v).strip()])
+            else:
+                out.append([])
+        if len(out) < count:
+            out.extend([[] for _ in range(count - len(out))])
+        elif len(out) > count:
+            out = out[:count]
+        return out
+    def _normalize_review_status(raw_values: List[str], count: int) -> List[str]:
+        out = []
+        for raw in list(raw_values or []):
+            status = str(raw or "").strip().lower()
+            out.append("reviewed" if status == "reviewed" else "not_reviewed")
+        if len(out) < count:
+            out.extend(["not_reviewed" for _ in range(count - len(out))])
+        elif len(out) > count:
+            out = out[:count]
+        return out
+
     box_ids, next_id = _normalize_instance_ids(box_instance_ids, len(boxes_clean), 1)
     poly_ids, _ = _normalize_instance_ids(polygon_instance_ids, len(polygons_clean), next_id)
+    box_severity = _normalize_attr_values(box_severity, len(boxes_clean))
+    box_visibility = _normalize_attr_values(box_visibility, len(boxes_clean))
+    box_confidence = _normalize_attr_values(box_confidence, len(boxes_clean))
+    box_needs_review = _normalize_review_values(box_needs_review, len(boxes_clean))
+    box_candidate_classes = _normalize_candidate_classes(box_candidate_classes, len(boxes_clean))
+    box_review_status = _normalize_review_status(box_review_status, len(boxes_clean))
+    polygon_severity = _normalize_attr_values(polygon_severity, len(polygons_clean))
+    polygon_visibility = _normalize_attr_values(polygon_visibility, len(polygons_clean))
+    polygon_confidence = _normalize_attr_values(polygon_confidence, len(polygons_clean))
+    polygon_needs_review = _normalize_review_values(polygon_needs_review, len(polygons_clean))
+    polygon_candidate_classes = _normalize_candidate_classes(polygon_candidate_classes, len(polygons_clean))
+    polygon_review_status = _normalize_review_status(polygon_review_status, len(polygons_clean))
 
     return ImageAnnotation(
         boxes=boxes_clean,
         labels=box_labels,
         box_instance_ids=box_ids,
+        box_severity=box_severity,
+        box_visibility=box_visibility,
+        box_confidence=box_confidence,
+        box_needs_review=box_needs_review,
+        box_candidate_classes=box_candidate_classes,
+        box_review_status=box_review_status,
         polygons=polygons_clean,
         polygon_labels=polygon_labels,
         polygon_instance_ids=poly_ids,
+        polygon_severity=polygon_severity,
+        polygon_visibility=polygon_visibility,
+        polygon_confidence=polygon_confidence,
+        polygon_needs_review=polygon_needs_review,
+        polygon_candidate_classes=polygon_candidate_classes,
+        polygon_review_status=polygon_review_status,
     )
 
 
@@ -366,6 +583,9 @@ def _load_boxes_from_annotation_files(
     ann_files: dict,
     rel_path: str,
     class_labels: List[str],
+    *,
+    source_labels: Optional[List[str]] = None,
+    assignment_labels: Optional[List[str]] = None,
     image_width: int,
     image_height: int,
 ) -> Tuple[List, List[str]]:
@@ -375,13 +595,19 @@ def _load_boxes_from_annotation_files(
 
     if "YOLO_BBOX" in ann_files and image_width > 0 and image_height > 0:
         try:
-            yolo_path = ann_files["YOLO_BBOX"][0]
+            yolo_path, yolo_source = ann_files["YOLO_BBOX"]
+            yolo_labels = _labels_for_annotation_source(
+                yolo_source,
+                source_labels=list(source_labels or []),
+                assignment_labels=list(assignment_labels or []),
+                fallback_labels=list(class_labels or []),
+            )
             b, bl, _, _ = load_yolo_annotations(
                 yolo_path,
                 image_width,
                 image_height,
-                class_labels,
-                labels_from_dataset=bool(class_labels),
+                yolo_labels,
+                labels_from_dataset=bool(yolo_labels),
             )
             boxes, box_labels = b, bl
         except Exception as exc:
@@ -414,9 +640,11 @@ def _load_polygons_from_annotation_files(
     ann_files: dict,
     rel_path: str,
     class_labels: List[str],
+    *,
+    source_labels: Optional[List[str]] = None,
+    assignment_labels: Optional[List[str]] = None,
     image_width: int,
     image_height: int,
-    *,
     mask_only: bool = False,
     min_area: int = 0,
     simplify_factor: float = 0.0007,
@@ -427,13 +655,19 @@ def _load_polygons_from_annotation_files(
 
     if not mask_only and "YOLO_SEG" in ann_files and image_width > 0 and image_height > 0:
         try:
-            yolo_path = ann_files["YOLO_SEG"][0]
+            yolo_path, yolo_source = ann_files["YOLO_SEG"]
+            yolo_labels = _labels_for_annotation_source(
+                yolo_source,
+                source_labels=list(source_labels or []),
+                assignment_labels=list(assignment_labels or []),
+                fallback_labels=list(class_labels or []),
+            )
             _, _, p, pl = load_yolo_annotations(
                 yolo_path,
                 image_width,
                 image_height,
-                class_labels,
-                labels_from_dataset=bool(class_labels),
+                yolo_labels,
+                labels_from_dataset=bool(yolo_labels),
             )
             polygons_raw, polygon_labels = p, pl
         except Exception as exc:
@@ -488,6 +722,9 @@ def _load_from_disk(
     dataset_path: str,
     rel_path: str,
     class_labels: List[str],
+    *,
+    source_labels: Optional[List[str]] = None,
+    assignment_labels: Optional[List[str]] = None,
     image_width: int,
     image_height: int,
     ann_finder: Callable[[str, str], dict] = find_annotation_files,
@@ -511,18 +748,244 @@ def _load_from_disk(
         ann_files,
         rel_path,
         class_labels,
-        image_width,
-        image_height,
+        source_labels=source_labels,
+        assignment_labels=assignment_labels,
+        image_width=image_width,
+        image_height=image_height,
     )
     polygons_raw, polygon_labels = _load_polygons_from_annotation_files(
         ann_files,
         rel_path,
         class_labels,
-        image_width,
-        image_height,
+        source_labels=source_labels,
+        assignment_labels=assignment_labels,
+        image_width=image_width,
+        image_height=image_height,
     )
 
     return _build_annotation_entry(boxes, box_labels, polygons_raw, polygon_labels)
+
+
+def _normalize_review_status_value(raw: str) -> str:
+    return "reviewed" if str(raw or "").strip().lower() == "reviewed" else "not_reviewed"
+
+
+def _normalize_quality_attr_value(raw: object) -> str:
+    text = str(raw or "").strip().lower()
+    return text if text else "unknown"
+
+
+def _normalize_candidate_class_list(raw: object) -> List[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: List[str] = []
+    seen = set()
+    for item in raw:
+        text = str(item or "").strip()
+        if not text or text in seen:
+            continue
+        seen.add(text)
+        out.append(text)
+    return out
+
+
+def _candidate_metadata_paths_for_image(dataset_path: str, rel_path: str) -> List[str]:
+    """Return metadata paths to try for one image (split-first, then legacy root)."""
+    rel_norm = str(rel_path or "").replace("\\", "/").strip()
+    paths: List[str] = []
+    if rel_norm:
+        parts = rel_norm.split("/")
+        if len(parts) > 1 and parts[-2].lower() == "images":
+            split_dir = os.path.dirname(os.path.dirname(rel_norm)).replace("\\", "/")
+            if split_dir:
+                paths.append(os.path.join(dataset_path, split_dir, "output", "METADATA.json"))
+    paths.append(os.path.join(dataset_path, "output", "METADATA.json"))
+    dedup: List[str] = []
+    seen = set()
+    for p in paths:
+        norm = os.path.normpath(str(p))
+        if norm in seen:
+            continue
+        seen.add(norm)
+        dedup.append(norm)
+    return dedup
+
+
+def _all_metadata_paths(dataset_path: str) -> List[str]:
+    """Return all known metadata files (split outputs + legacy root)."""
+    candidates: List[str] = [os.path.join(dataset_path, "output", "METADATA.json")]
+    dataset_root = os.path.normpath(str(dataset_path))
+    try:
+        for name in os.listdir(dataset_root):
+            split_root = os.path.join(dataset_root, name)
+            if not os.path.isdir(split_root):
+                continue
+            candidates.append(os.path.join(split_root, "output", "METADATA.json"))
+    except Exception:
+        pass
+    out: List[str] = []
+    seen = set()
+    for p in candidates:
+        norm = os.path.normpath(str(p))
+        if norm in seen or not os.path.exists(norm):
+            continue
+        seen.add(norm)
+        out.append(norm)
+    return out
+
+
+def _apply_review_metadata_overlay(
+    ann: "ImageAnnotation",
+    dataset_path: str,
+    rel_path: str,
+) -> None:
+    """
+    Overlay review fields from split-aware METADATA sidecars onto an annotation entry.
+
+    This allows review metadata to survive restarts even when base formats
+    (YOLO/COCO/VOC/masks) do not carry review attributes.
+    """
+    annotations: List[dict] = []
+    for metadata_path in _candidate_metadata_paths_for_image(dataset_path, rel_path):
+        if not os.path.exists(metadata_path):
+            continue
+        try:
+            with open(metadata_path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+        except Exception as exc:
+            logger.warning("Failed to read metadata overlay '%s': %s", metadata_path, exc)
+            continue
+        annotations.extend(list(payload.get("annotations", []) or []))
+    if not annotations:
+        return
+    image_key = rel_path.replace("\\", "/")
+    box_records: List[dict] = []
+    polygon_records: List[dict] = []
+    for record in annotations:
+        if str(record.get("image_id", "")).replace("\\", "/") != image_key:
+            continue
+        fmt = str(record.get("annotation_format", "")).strip().lower()
+        if fmt == "bbox":
+            box_records.append(record)
+        elif fmt in {"instance_mask", "polygon"}:
+            polygon_records.append(record)
+
+    def _needs_review(record: dict) -> bool:
+        return bool(record.get("needs_review", False))
+
+    ann.ensure_label_lengths()
+
+    for i in range(min(len(ann.boxes), len(box_records))):
+        record = box_records[i]
+        ann.box_severity[i] = _normalize_quality_attr_value(record.get("severity", ann.box_severity[i]))
+        ann.box_visibility[i] = _normalize_quality_attr_value(record.get("visibility", ann.box_visibility[i]))
+        ann.box_confidence[i] = _normalize_quality_attr_value(record.get("confidence", ann.box_confidence[i]))
+        ann.box_needs_review[i] = _needs_review(record)
+        ann.box_review_status[i] = _normalize_review_status_value(record.get("review_status", "not_reviewed"))
+        ann.box_candidate_classes[i] = _normalize_candidate_class_list(record.get("candidate_classes", []))
+
+    for i in range(min(len(ann.polygons), len(polygon_records))):
+        record = polygon_records[i]
+        ann.polygon_severity[i] = _normalize_quality_attr_value(record.get("severity", ann.polygon_severity[i]))
+        ann.polygon_visibility[i] = _normalize_quality_attr_value(record.get("visibility", ann.polygon_visibility[i]))
+        ann.polygon_confidence[i] = _normalize_quality_attr_value(record.get("confidence", ann.polygon_confidence[i]))
+        ann.polygon_needs_review[i] = _needs_review(record)
+        ann.polygon_review_status[i] = _normalize_review_status_value(record.get("review_status", "not_reviewed"))
+        ann.polygon_candidate_classes[i] = _normalize_candidate_class_list(record.get("candidate_classes", []))
+
+    ann.ensure_label_lengths()
+
+
+def _summarize_review_for_entry(ann: "ImageAnnotation") -> dict:
+    ann.ensure_label_lengths()
+    labels = set()
+    severities = set()
+    confidences = set()
+    has_needs_review = False
+    has_unresolved = False
+    has_reviewed = False
+
+    for i, label in enumerate(list(ann.labels or [])):
+        lbl = str(label or "").strip()
+        if lbl:
+            labels.add(lbl)
+        severities.add(str((ann.box_severity[i] if i < len(ann.box_severity) else "unknown") or "unknown").strip() or "unknown")
+        confidences.add(str((ann.box_confidence[i] if i < len(ann.box_confidence) else "unknown") or "unknown").strip() or "unknown")
+        needs_review = bool(ann.box_needs_review[i] if i < len(ann.box_needs_review) else False)
+        status = _normalize_review_status_value(ann.box_review_status[i] if i < len(ann.box_review_status) else "not_reviewed")
+        has_needs_review = has_needs_review or needs_review
+        has_unresolved = has_unresolved or (needs_review and status != "reviewed")
+        has_reviewed = has_reviewed or (status == "reviewed")
+
+    for i, label in enumerate(list(ann.polygon_labels or [])):
+        lbl = str(label or "").strip()
+        if lbl:
+            labels.add(lbl)
+        severities.add(str((ann.polygon_severity[i] if i < len(ann.polygon_severity) else "unknown") or "unknown").strip() or "unknown")
+        confidences.add(str((ann.polygon_confidence[i] if i < len(ann.polygon_confidence) else "unknown") or "unknown").strip() or "unknown")
+        needs_review = bool(ann.polygon_needs_review[i] if i < len(ann.polygon_needs_review) else False)
+        status = _normalize_review_status_value(ann.polygon_review_status[i] if i < len(ann.polygon_review_status) else "not_reviewed")
+        has_needs_review = has_needs_review or needs_review
+        has_unresolved = has_unresolved or (needs_review and status != "reviewed")
+        has_reviewed = has_reviewed or (status == "reviewed")
+
+    return {
+        "labels": sorted(labels),
+        "severities": sorted(severities),
+        "confidences": sorted(confidences),
+        "has_needs_review": has_needs_review,
+        "has_unresolved_review": has_unresolved,
+        "has_reviewed": has_reviewed,
+    }
+
+
+def _load_metadata_review_index(dataset_path: str) -> Dict[str, dict]:
+    summaries: Dict[str, dict] = {}
+    for metadata_path in _all_metadata_paths(dataset_path):
+        try:
+            with open(metadata_path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+        except Exception as exc:
+            logger.warning("Failed to read metadata review index '%s': %s", metadata_path, exc)
+            continue
+
+        for record in list(payload.get("annotations", []) or []):
+            image_id = str(record.get("image_id", "")).replace("\\", "/").strip()
+            if not image_id:
+                continue
+            item = summaries.setdefault(
+                image_id,
+                {
+                    "labels": set(),
+                    "severities": set(),
+                    "confidences": set(),
+                    "has_needs_review": False,
+                    "has_unresolved_review": False,
+                    "has_reviewed": False,
+                },
+            )
+            label = str(record.get("canonical_label", "")).strip()
+            if label:
+                item["labels"].add(label)
+            item["severities"].add(str(record.get("severity", "unknown") or "unknown").strip() or "unknown")
+            item["confidences"].add(str(record.get("confidence", "unknown") or "unknown").strip() or "unknown")
+            needs_review = bool(record.get("needs_review", False))
+            status = _normalize_review_status_value(record.get("review_status", "not_reviewed"))
+            item["has_needs_review"] = bool(item["has_needs_review"] or needs_review)
+            item["has_unresolved_review"] = bool(item["has_unresolved_review"] or (needs_review and status != "reviewed"))
+            item["has_reviewed"] = bool(item["has_reviewed"] or status == "reviewed")
+
+    out: Dict[str, dict] = {}
+    for key, item in summaries.items():
+        out[key] = {
+            "labels": sorted(item["labels"]),
+            "severities": sorted(item["severities"]),
+            "confidences": sorted(item["confidences"]),
+            "has_needs_review": bool(item["has_needs_review"]),
+            "has_unresolved_review": bool(item["has_unresolved_review"]),
+            "has_reviewed": bool(item["has_reviewed"]),
+        }
+    return out
 
 
 def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
@@ -543,6 +1006,18 @@ def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
     polygon_labels = list(ann.polygon_labels or [])
     box_instance_ids = list(getattr(ann, "box_instance_ids", []) or [])
     polygon_instance_ids = list(getattr(ann, "polygon_instance_ids", []) or [])
+    box_severity = list(getattr(ann, "box_severity", []) or [])
+    box_visibility = list(getattr(ann, "box_visibility", []) or [])
+    box_confidence = list(getattr(ann, "box_confidence", []) or [])
+    box_needs_review = [bool(v) for v in list(getattr(ann, "box_needs_review", []) or [])]
+    box_candidate_classes = list(getattr(ann, "box_candidate_classes", []) or [])
+    box_review_status = list(getattr(ann, "box_review_status", []) or [])
+    polygon_severity = list(getattr(ann, "polygon_severity", []) or [])
+    polygon_visibility = list(getattr(ann, "polygon_visibility", []) or [])
+    polygon_confidence = list(getattr(ann, "polygon_confidence", []) or [])
+    polygon_needs_review = [bool(v) for v in list(getattr(ann, "polygon_needs_review", []) or [])]
+    polygon_candidate_classes = list(getattr(ann, "polygon_candidate_classes", []) or [])
+    polygon_review_status = list(getattr(ann, "polygon_review_status", []) or [])
 
     # Trim label lists to match
     box_labels = box_labels[: len(boxes)]
@@ -551,6 +1026,34 @@ def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
     box_instance_ids = box_instance_ids[: len(boxes)]
     while len(box_instance_ids) < len(boxes):
         box_instance_ids.append(0)
+    box_severity = box_severity[: len(boxes)]
+    while len(box_severity) < len(boxes):
+        box_severity.append("unknown")
+    box_visibility = box_visibility[: len(boxes)]
+    while len(box_visibility) < len(boxes):
+        box_visibility.append("unknown")
+    box_confidence = box_confidence[: len(boxes)]
+    while len(box_confidence) < len(boxes):
+        box_confidence.append("unknown")
+    box_needs_review = box_needs_review[: len(boxes)]
+    while len(box_needs_review) < len(boxes):
+        box_needs_review.append(False)
+    normalized_box_candidates: List[List[str]] = []
+    for raw in box_candidate_classes[: len(boxes)]:
+        if isinstance(raw, (list, tuple)):
+            normalized_box_candidates.append([str(v).strip() for v in raw if str(v).strip()])
+        else:
+            normalized_box_candidates.append([])
+    while len(normalized_box_candidates) < len(boxes):
+        normalized_box_candidates.append([])
+    box_candidate_classes = normalized_box_candidates
+    box_review_status = box_review_status[: len(boxes)]
+    box_review_status = [
+        "reviewed" if str(v or "").strip().lower() == "reviewed" else "not_reviewed"
+        for v in box_review_status
+    ]
+    while len(box_review_status) < len(boxes):
+        box_review_status.append("not_reviewed")
 
     polygon_labels = polygon_labels[: len(polygons)]
     while len(polygon_labels) < len(polygons):
@@ -558,14 +1061,54 @@ def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
     polygon_instance_ids = polygon_instance_ids[: len(polygons)]
     while len(polygon_instance_ids) < len(polygons):
         polygon_instance_ids.append(0)
+    polygon_severity = polygon_severity[: len(polygons)]
+    while len(polygon_severity) < len(polygons):
+        polygon_severity.append("unknown")
+    polygon_visibility = polygon_visibility[: len(polygons)]
+    while len(polygon_visibility) < len(polygons):
+        polygon_visibility.append("unknown")
+    polygon_confidence = polygon_confidence[: len(polygons)]
+    while len(polygon_confidence) < len(polygons):
+        polygon_confidence.append("unknown")
+    polygon_needs_review = polygon_needs_review[: len(polygons)]
+    while len(polygon_needs_review) < len(polygons):
+        polygon_needs_review.append(False)
+    normalized_polygon_candidates: List[List[str]] = []
+    for raw in polygon_candidate_classes[: len(polygons)]:
+        if isinstance(raw, (list, tuple)):
+            normalized_polygon_candidates.append([str(v).strip() for v in raw if str(v).strip()])
+        else:
+            normalized_polygon_candidates.append([])
+    while len(normalized_polygon_candidates) < len(polygons):
+        normalized_polygon_candidates.append([])
+    polygon_candidate_classes = normalized_polygon_candidates
+    polygon_review_status = polygon_review_status[: len(polygons)]
+    polygon_review_status = [
+        "reviewed" if str(v or "").strip().lower() == "reviewed" else "not_reviewed"
+        for v in polygon_review_status
+    ]
+    while len(polygon_review_status) < len(polygons):
+        polygon_review_status.append("not_reviewed")
 
     return AnnotationData(
         boxes=boxes,
         box_labels=box_labels,
         box_instance_ids=box_instance_ids,
+        box_severity=box_severity,
+        box_visibility=box_visibility,
+        box_confidence=box_confidence,
+        box_needs_review=box_needs_review,
+        box_candidate_classes=box_candidate_classes,
+        box_review_status=box_review_status,
         polygons=polygons,
         polygon_labels=polygon_labels,
         polygon_instance_ids=polygon_instance_ids,
+        polygon_severity=polygon_severity,
+        polygon_visibility=polygon_visibility,
+        polygon_confidence=polygon_confidence,
+        polygon_needs_review=polygon_needs_review,
+        polygon_candidate_classes=polygon_candidate_classes,
+        polygon_review_status=polygon_review_status,
     )
 
 
@@ -581,9 +1124,10 @@ def _parse_save_formats(formats: Optional[List[str]]) -> dict:
         "export_mask_multiclass": False,
         "export_mask_instance": False,
         "export_mask_instance_rgb": False,
+        "export_metadata_json": True,
     }
 
-    requested = list(formats or ["yolo_bbox"])
+    requested = list(formats or [])
     for fmt in requested:
         key = str(fmt).strip().lower()
         if key == "yolo_bbox":
@@ -611,10 +1155,8 @@ def _parse_save_formats(formats: Optional[List[str]]) -> dict:
             flags["export_mask_instance"] = True
         elif key in ("mask_rgb", "mask_instance_rgb"):
             flags["export_mask_instance_rgb"] = True
-
-    if not any(flags.values()):
-        # Keep backward compatibility: legacy save path exported YOLO by default.
-        flags["export_yolo_bbox"] = True
+        elif key == "metadata_json":
+            flags["export_metadata_json"] = True
 
     return flags
 
@@ -792,7 +1334,8 @@ def _extract_coco_labels(
 def _extract_labels_from_disk_for_image(
     dataset_path: str,
     rel_path: str,
-    class_labels: List[str],
+    source_labels: List[str],
+    assignment_labels: List[str],
     coco_cache: Dict[str, dict],
 ) -> Tuple[List[str], List[str]]:
     """
@@ -802,11 +1345,22 @@ def _extract_labels_from_disk_for_image(
     boxes: List[str] = []
     polygons: List[str] = []
 
-    ann_files = find_annotation_files(rel_path, dataset_path)
+    # Merge sources with output precedence so refined/re-annotated files win.
+    root_files = find_annotation_files(rel_path, dataset_path)
+    output_files = find_output_annotation_files(rel_path, dataset_path)
+    ann_files: Dict[str, Tuple[str, str]] = dict(root_files)
+    ann_files.update(output_files)
 
     # Box precedence: YOLO_BBOX > VOC > COCO
     if "YOLO_BBOX" in ann_files:
-        boxes = _extract_yolo_labels(ann_files["YOLO_BBOX"][0], class_labels, for_polygons=False)
+        yolo_path, yolo_source = ann_files["YOLO_BBOX"]
+        labels = _labels_for_annotation_source(
+            yolo_source,
+            source_labels=source_labels,
+            assignment_labels=assignment_labels,
+            fallback_labels=source_labels or assignment_labels,
+        )
+        boxes = _extract_yolo_labels(yolo_path, labels, for_polygons=False)
     elif "VOC" in ann_files:
         boxes = _extract_voc_labels(ann_files["VOC"][0], for_polygons=False)
     elif "COCO" in ann_files:
@@ -819,7 +1373,14 @@ def _extract_labels_from_disk_for_image(
 
     # Polygon precedence: YOLO_SEG > VOC_SEG > COCO_SEG > IMAGE_MASK
     if "YOLO_SEG" in ann_files:
-        polygons = _extract_yolo_labels(ann_files["YOLO_SEG"][0], class_labels, for_polygons=True)
+        yolo_path, yolo_source = ann_files["YOLO_SEG"]
+        labels = _labels_for_annotation_source(
+            yolo_source,
+            source_labels=source_labels,
+            assignment_labels=assignment_labels,
+            fallback_labels=source_labels or assignment_labels,
+        )
+        polygons = _extract_yolo_labels(yolo_path, labels, for_polygons=True)
     elif "VOC_SEG" in ann_files and "VOC" in ann_files:
         polygons = _extract_voc_labels(ann_files["VOC"][0], for_polygons=True)
     elif "COCO_SEG" in ann_files:
@@ -844,7 +1405,10 @@ def get_class_counts() -> dict:
     Return per-class saved annotation counts across the loaded dataset.
 
     Notes:
-    - Counts include both box labels and polygon labels.
+    - Counts use one canonical geometry source per image:
+      prefer polygon labels when present, otherwise box labels.
+      This avoids double-counting the same object when both bbox and
+      segmentation exports exist for the same annotations.
     - Data comes from annotation files on disk (persisted state), not unsaved edits.
     - Labels configured in the current session are always included with zero values.
     """
@@ -871,17 +1435,31 @@ def get_class_counts() -> dict:
 
     counts: Dict[str, int] = {label: 0 for label in configured_labels}
     coco_cache: Dict[str, dict] = {}
+    source_map = _source_label_map(session)
+    assignment_map = _assignment_label_map(session)
     for rel_path in session.images or []:
         try:
             # Keep parity with Analytics page: count only persisted annotations on disk.
             box_labels, polygon_labels = _extract_labels_from_disk_for_image(
                 dataset_path=dataset_path,
                 rel_path=rel_path,
-                class_labels=session.labels or [],
+                source_labels=source_map,
+                assignment_labels=assignment_map,
                 coco_cache=coco_cache,
             )
-            _accumulate_label_values(box_labels, counts)
-            _accumulate_label_values(polygon_labels, counts)
+            # Canonical per-image count source with empty-label guard:
+            # prefer polygons only when they carry at least one non-empty label,
+            # otherwise fall back to boxes. This avoids hiding valid box labels
+            # when polygon labels exist but are blank.
+            has_poly_labels = any(str(v or "").strip() for v in (polygon_labels or []))
+            has_box_labels = any(str(v or "").strip() for v in (box_labels or []))
+            if has_poly_labels:
+                preferred_labels = polygon_labels
+            elif has_box_labels:
+                preferred_labels = box_labels
+            else:
+                preferred_labels = polygon_labels if len(polygon_labels) > 0 else box_labels
+            _accumulate_label_values(preferred_labels, counts)
         except Exception as exc:
             logger.warning("class-count scan failed for '%s': %s", rel_path, exc)
 
@@ -895,6 +1473,118 @@ def get_class_counts() -> dict:
         "total": int(sum(item["count"] for item in items)),
     }
     session.set_class_counts_cache(payload)
+    return payload
+
+
+@router.get("/api/annotations/review-index")
+def get_review_index() -> dict:
+    """
+    Return per-image review summary used by frontend image filters.
+
+    Source priority:
+    1) In-memory annotations (latest edits in current session)
+    2) On-disk annotations (output folder first, then root dataset)
+    3) split-aware output/METADATA.json sidecars (persisted review metadata)
+    """
+    if not _STATE_OK:
+        raise HTTPException(status_code=500, detail="core.state.app is not importable.")
+    session = _require_session()
+    cached_payload = session.get_review_index_cache()
+    if cached_payload is not None:
+        return cached_payload
+    dataset_path = str(session.dataset_path)
+    source_map = _source_label_map(session)
+    assignment_map = _assignment_label_map(session)
+    metadata_summary = _load_metadata_review_index(dataset_path)
+    coco_cache: Dict[str, dict] = {}
+    app_state = session.app_state
+    out_images: List[dict] = []
+    unresolved_images = 0
+
+    for image_id, rel_path in enumerate(session.images or []):
+        rel_norm = rel_path.replace("\\", "/")
+        abs_path = _abs_path(session, rel_path)
+        base_summary = metadata_summary.get(
+            rel_norm,
+            {
+                "labels": [],
+                "severities": [],
+                "confidences": [],
+                "has_needs_review": False,
+                "has_unresolved_review": False,
+                "has_reviewed": False,
+            },
+        )
+        # Copy so per-image mutations never leak into shared metadata map.
+        summary = {
+            "labels": list(base_summary.get("labels", []) or []),
+            "severities": list(base_summary.get("severities", []) or []),
+            "confidences": list(base_summary.get("confidences", []) or []),
+            "has_needs_review": bool(base_summary.get("has_needs_review", False)),
+            "has_unresolved_review": bool(base_summary.get("has_unresolved_review", False)),
+            "has_reviewed": bool(base_summary.get("has_reviewed", False)),
+        }
+        entry = app_state.annotations.get(abs_path) if app_state is not None else None
+        entry_has_shapes = bool(
+            entry is not None
+            and (list(getattr(entry, "boxes", []) or []) or list(getattr(entry, "polygons", []) or []))
+        )
+        if entry is not None and entry_has_shapes:
+            summary = _summarize_review_for_entry(entry)
+
+        summary_has_content = bool(
+            list(summary.get("labels", []) or [])
+            or list(summary.get("severities", []) or [])
+            or list(summary.get("confidences", []) or [])
+            or summary.get("has_needs_review", False)
+            or summary.get("has_unresolved_review", False)
+            or summary.get("has_reviewed", False)
+        )
+        if _LOADER_OK and not entry_has_shapes and not summary_has_content:
+            # Fast path for filtering: extract labels only (no image-open, no
+            # full geometry decode). Review attrs come from metadata sidecars.
+            box_labels, polygon_labels = _extract_labels_from_disk_for_image(
+                dataset_path=dataset_path,
+                rel_path=rel_path,
+                source_labels=source_map,
+                assignment_labels=assignment_map,
+                coco_cache=coco_cache,
+            )
+            has_poly_labels = any(str(v or "").strip() for v in (polygon_labels or []))
+            has_box_labels = any(str(v or "").strip() for v in (box_labels or []))
+            if has_poly_labels:
+                preferred_labels = list(polygon_labels or [])
+            elif has_box_labels:
+                preferred_labels = list(box_labels or [])
+            else:
+                preferred_labels = list(polygon_labels or []) if len(polygon_labels) > 0 else list(box_labels or [])
+            if preferred_labels:
+                summary["labels"] = sorted(
+                    set(list(summary.get("labels", []) or []))
+                    | set([str(v or "").strip() for v in preferred_labels if str(v or "").strip()])
+                )
+
+        if summary.get("has_unresolved_review"):
+            unresolved_images += 1
+        out_images.append(
+            {
+                "image_id": image_id,
+                "rel_path": rel_norm,
+                "labels": list(summary.get("labels", []) or []),
+                "severities": list(summary.get("severities", []) or []),
+                "confidences": list(summary.get("confidences", []) or []),
+                "has_needs_review": bool(summary.get("has_needs_review", False)),
+                "has_unresolved_review": bool(summary.get("has_unresolved_review", False)),
+                "has_reviewed": bool(summary.get("has_reviewed", False)),
+            }
+        )
+
+    payload = {
+        "images": out_images,
+        "total_images": len(out_images),
+        "unresolved_images": unresolved_images,
+    }
+    session.set_review_index_cache(payload)
     return payload
 
 
@@ -923,6 +1613,8 @@ def get_annotations(image_id: int) -> AnnotationData:
     rel_path = _get_rel_path(session, image_id)
     dataset_path = str(session.dataset_path)
     abs_path = _abs_path(session, rel_path)
+    source_map = _source_label_map(session)
+    assignment_map = _assignment_label_map(session)
 
     app_state = session.app_state
 
@@ -944,10 +1636,17 @@ def get_annotations(image_id: int) -> AnnotationData:
     ann = _load_from_disk(
         dataset_path=dataset_path,
         rel_path=rel_path,
-        class_labels=session.labels or [],
+        class_labels=assignment_map or source_map,
+        source_labels=source_map,
+        assignment_labels=assignment_map,
         image_width=iw,
         image_height=ih,
         ann_finder=find_output_annotation_files,
+    )
+    _apply_review_metadata_overlay(
+        ann=ann,
+        dataset_path=dataset_path,
+        rel_path=rel_path,
     )
 
     # ---- Merge into AppState cache ---------------------------------------
@@ -978,6 +1677,12 @@ def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessRespon
     rel_path = _get_rel_path(session, image_id)
     dataset_path = str(session.dataset_path)
     abs_path = _abs_path(session, rel_path)
+    requested_formats = [str(f or "").strip() for f in list(body.export_formats or []) if str(f or "").strip()]
+    if not requested_formats:
+        raise HTTPException(
+            status_code=422,
+            detail="Select at least one annotation export format before saving.",
+        )
 
     # ---- Build ImageAnnotation from the request body --------------------
     ann = _annotation_from_payload(body)
@@ -1023,6 +1728,9 @@ def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessRespon
                 export_mask_multiclass=flags["export_mask_multiclass"],
                 export_mask_instance=flags["export_mask_instance"],
                 export_mask_instance_rgb=flags["export_mask_instance_rgb"],
+                export_severity_annotations=bool(body.save_severity_annotations),
+                export_metadata_json=flags["export_metadata_json"],
+                export_block_on_unresolved_review=False,
                 min_area=min_area,
                 simplify_factor=simplify_factor,
             )
@@ -1065,9 +1773,9 @@ def load_boxes_from_file(image_id: int) -> AnnotationData:
     boxes, box_labels = _load_boxes_from_annotation_files(
         ann_files,
         rel_path,
-        session.labels or [],
-        iw,
-        ih,
+        _source_label_map(session),
+        image_width=iw,
+        image_height=ih,
     )
     if not boxes:
         raise HTTPException(status_code=404, detail="No boxes found in annotation files.")
@@ -1077,12 +1785,24 @@ def load_boxes_from_file(image_id: int) -> AnnotationData:
         boxes=[[float(v) for v in b] for b in boxes],
         box_labels=list(box_labels or []),
         box_instance_ids=[],
+        box_severity=["unknown" for _ in boxes],
+        box_visibility=["unknown" for _ in boxes],
+        box_confidence=["unknown" for _ in boxes],
+        box_needs_review=[False for _ in boxes],
+        box_candidate_classes=[[] for _ in boxes],
+        box_review_status=["not_reviewed" for _ in boxes],
         polygons=[
             [[int(pt[0]), int(pt[1])] for pt in poly if len(pt) >= 2]
             for poly in (existing.polygons or [])
         ],
         polygon_labels=list(existing.polygon_labels or []),
         polygon_instance_ids=list(getattr(existing, "polygon_instance_ids", []) or []),
+        polygon_severity=list(getattr(existing, "polygon_severity", []) or []),
+        polygon_visibility=list(getattr(existing, "polygon_visibility", []) or []),
+        polygon_confidence=list(getattr(existing, "polygon_confidence", []) or []),
+        polygon_needs_review=list(getattr(existing, "polygon_needs_review", []) or []),
+        polygon_candidate_classes=list(getattr(existing, "polygon_candidate_classes", []) or []),
+        polygon_review_status=list(getattr(existing, "polygon_review_status", []) or []),
     )
     ann = _annotation_from_payload(payload)
     session.app_state.annotations[abs_path] = ann
@@ -1117,9 +1837,9 @@ def load_polygons_from_file(image_id: int) -> AnnotationData:
     polygons_raw, polygon_labels = _load_polygons_from_annotation_files(
         ann_files,
         rel_path,
-        session.labels or [],
-        iw,
-        ih,
+        _source_label_map(session),
+        image_width=iw,
+        image_height=ih,
         min_area=min_area,
         simplify_factor=simplify_factor,
     )
@@ -1132,9 +1852,21 @@ def load_polygons_from_file(image_id: int) -> AnnotationData:
         boxes=[[float(v) for v in b] for b in (existing.boxes or [])],
         box_labels=list(existing.labels or []),
         box_instance_ids=list(getattr(existing, "box_instance_ids", []) or []),
+        box_severity=list(getattr(existing, "box_severity", []) or []),
+        box_visibility=list(getattr(existing, "box_visibility", []) or []),
+        box_confidence=list(getattr(existing, "box_confidence", []) or []),
+        box_needs_review=list(getattr(existing, "box_needs_review", []) or []),
+        box_candidate_classes=list(getattr(existing, "box_candidate_classes", []) or []),
+        box_review_status=list(getattr(existing, "box_review_status", []) or []),
         polygons=polygons,
         polygon_labels=list(polygon_labels or []),
         polygon_instance_ids=[],
+        polygon_severity=["unknown" for _ in polygons],
+        polygon_visibility=["unknown" for _ in polygons],
+        polygon_confidence=["unknown" for _ in polygons],
+        polygon_needs_review=[False for _ in polygons],
+        polygon_candidate_classes=[[] for _ in polygons],
+        polygon_review_status=["not_reviewed" for _ in polygons],
     )
     ann = _annotation_from_payload(payload)
     session.app_state.annotations[abs_path] = ann
@@ -1201,9 +1933,9 @@ def generate_polygons_from_mask(image_id: int) -> AnnotationData:
             polygons_raw, _ = _load_polygons_from_annotation_files(
                 ann_files,
                 rel_path,
-                session.labels or [],
-                iw,
-                ih,
+                _source_label_map(session),
+                image_width=iw,
+                image_height=ih,
                 min_area=min_area,
                 simplify_factor=simplify_factor,
             )
@@ -1246,12 +1978,24 @@ def generate_polygons_from_mask(image_id: int) -> AnnotationData:
         boxes=boxes_clean,
         box_labels=box_labels,
         box_instance_ids=[],
+        box_severity=["unknown" for _ in boxes_clean],
+        box_visibility=["unknown" for _ in boxes_clean],
+        box_confidence=["unknown" for _ in boxes_clean],
+        box_needs_review=[False for _ in boxes_clean],
+        box_candidate_classes=[[] for _ in boxes_clean],
+        box_review_status=["not_reviewed" for _ in boxes_clean],
         polygons=[
             [[int(pt[0]), int(pt[1])] for pt in poly if len(pt) >= 2]
             for poly in (existing.polygons or [])
         ],
         polygon_labels=list(existing.polygon_labels or []),
         polygon_instance_ids=list(getattr(existing, "polygon_instance_ids", []) or []),
+        polygon_severity=list(getattr(existing, "polygon_severity", []) or []),
+        polygon_visibility=list(getattr(existing, "polygon_visibility", []) or []),
+        polygon_confidence=list(getattr(existing, "polygon_confidence", []) or []),
+        polygon_needs_review=list(getattr(existing, "polygon_needs_review", []) or []),
+        polygon_candidate_classes=list(getattr(existing, "polygon_candidate_classes", []) or []),
+        polygon_review_status=list(getattr(existing, "polygon_review_status", []) or []),
     )
     ann = _annotation_from_payload(payload)
     session.app_state.annotations[abs_path] = ann

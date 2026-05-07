@@ -30,6 +30,7 @@ import type {
   CollectorStartRequest,
   CollectorTestRequest,
   CollectorJobStatus,
+  ReviewIndexResponse,
 } from '../types';
 
 function resolveApiBase(): string {
@@ -60,11 +61,31 @@ const http = axios.create({
 http.interceptors.response.use(
   (res) => res,
   (err) => {
-    const message: string =
-      err?.response?.data?.detail ??
-      err?.response?.data?.message ??
-      err?.message ??
-      'Unknown error';
+    const detail = err?.response?.data?.detail;
+    let message: string = '';
+    if (Array.isArray(detail)) {
+      message = detail
+        .map((item) => {
+          if (typeof item === 'string') return item;
+          if (item && typeof item === 'object' && 'msg' in item) return String((item as { msg?: unknown }).msg ?? '');
+          return JSON.stringify(item);
+        })
+        .filter(Boolean)
+        .join('; ');
+    } else if (typeof detail === 'string') {
+      message = detail;
+    } else if (detail && typeof detail === 'object') {
+      message = JSON.stringify(detail);
+    } else if (typeof err?.response?.data?.message === 'string') {
+      message = err.response.data.message;
+    } else if (typeof err?.message === 'string') {
+      message = err.message;
+    } else {
+      message = 'Unknown error';
+    }
+    if (!err?.response && String(err?.message || '').toLowerCase().includes('network error')) {
+      message = 'Cannot reach backend API (network error).';
+    }
     // Re-attach a friendly message so callers can display it
     err.friendlyMessage = message;
     return Promise.reject(err);
@@ -75,10 +96,17 @@ http.interceptors.response.use(
 
 async function loadDataset(
   path: string,
-  options?: { skipValidation?: boolean; timeoutMs?: number },
+  options?: { skipValidation?: boolean; timeoutMs?: number; labels?: string[]; resetAnnotations?: boolean },
 ): Promise<DatasetLoadResponse> {
-  const payload: { path: string; skip_validation?: boolean } = { path };
+  const payload: {
+    path: string;
+    skip_validation?: boolean;
+    labels?: string[];
+    reset_annotations?: boolean;
+  } = { path };
   if (options?.skipValidation) payload.skip_validation = true;
+  if (Array.isArray(options?.labels)) payload.labels = options.labels;
+  if (options?.resetAnnotations) payload.reset_annotations = true;
 
   const { data } = await http.post<DatasetLoadResponse>('/dataset/load', payload, {
     timeout: options?.timeoutMs ?? 30_000,
@@ -215,10 +243,13 @@ async function saveAnnotations(
   id: number,
   annotationData: AnnotationData,
   exportFormats?: string[],
+  saveSeverityAnnotations?: boolean,
 ): Promise<{ success: boolean }> {
-  const payload = exportFormats && exportFormats.length > 0
-    ? { ...annotationData, export_formats: exportFormats }
-    : annotationData;
+  const payload = {
+    ...annotationData,
+    export_formats: exportFormats && exportFormats.length > 0 ? exportFormats : [],
+    save_severity_annotations: Boolean(saveSeverityAnnotations),
+  };
   const { data } = await http.put<{ success: boolean }>(`/images/${id}/annotations`, payload);
   return data;
 }
@@ -239,6 +270,13 @@ async function loadPolygonsFromFiles(id: number): Promise<AnnotationData> {
 
 async function generatePolygonsFromMask(id: number): Promise<AnnotationData> {
   const { data } = await http.post<AnnotationData>(`/images/${id}/annotations/generate-from-mask`, {});
+  return data;
+}
+
+async function getReviewIndex(): Promise<ReviewIndexResponse> {
+  const { data } = await http.get<ReviewIndexResponse>('/annotations/review-index', {
+    timeout: 120_000,
+  });
   return data;
 }
 
@@ -314,8 +352,11 @@ async function getSettingsSchema(): Promise<SettingsSchemaResponse> {
 
 // ─── Export ──────────────────────────────────────────────────────────────────
 
-async function syncExport(formats: string[]): Promise<ExportSyncResponse> {
-  const { data } = await http.post<ExportSyncResponse>('/export/sync', { formats });
+async function syncExport(formats: string[], saveSeverityAnnotations = false): Promise<ExportSyncResponse> {
+  const { data } = await http.post<ExportSyncResponse>('/export/sync', {
+    formats,
+    save_severity_annotations: Boolean(saveSeverityAnnotations),
+  });
   return data;
 }
 
@@ -453,6 +494,7 @@ export const api = {
   loadBoxesFromFiles,
   loadPolygonsFromFiles,
   generatePolygonsFromMask,
+  getReviewIndex,
 
   // AI
   getAICategories,

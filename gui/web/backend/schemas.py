@@ -17,6 +17,10 @@ class DatasetLoadRequest(BaseModel):
     path: str
     # When true, skip expensive structure validation in /dataset/load.
     skip_validation: bool = False
+    # Optional class-label override selected by user during setup/restore.
+    labels: Optional[List[str]] = None
+    # When true, clear in-memory per-image annotation cache for same-path fast loads.
+    reset_annotations: bool = False
 
 
 class DatasetStats(BaseModel):
@@ -43,6 +47,7 @@ class DatasetLoadResponse(BaseModel):
     message: str
     images: List[ImageInfo]
     labels: List[str]
+    source_labels: List[str] = Field(default_factory=list)
     stats: Optional[DatasetStats] = None
 
 
@@ -64,12 +69,24 @@ class AnnotationData(BaseModel):
     )
     box_labels: List[str] = Field(default_factory=list)
     box_instance_ids: List[int] = Field(default_factory=list)
+    box_severity: List[str] = Field(default_factory=list)
+    box_visibility: List[str] = Field(default_factory=list)
+    box_confidence: List[str] = Field(default_factory=list)
+    box_needs_review: List[bool] = Field(default_factory=list)
+    box_candidate_classes: List[List[str]] = Field(default_factory=list)
+    box_review_status: List[str] = Field(default_factory=list)
     polygons: List[List[List[int]]] = Field(
         default_factory=list,
         description="Polygons as [[[x, y], ...], ...] image-pixel coords",
     )
     polygon_labels: List[str] = Field(default_factory=list)
     polygon_instance_ids: List[int] = Field(default_factory=list)
+    polygon_severity: List[str] = Field(default_factory=list)
+    polygon_visibility: List[str] = Field(default_factory=list)
+    polygon_confidence: List[str] = Field(default_factory=list)
+    polygon_needs_review: List[bool] = Field(default_factory=list)
+    polygon_candidate_classes: List[List[str]] = Field(default_factory=list)
+    polygon_review_status: List[str] = Field(default_factory=list)
 
 
 class SaveAnnotationRequest(AnnotationData):
@@ -77,6 +94,7 @@ class SaveAnnotationRequest(AnnotationData):
     polygons: List[List[List[float]]] = Field(default_factory=list)
 
     export_formats: List[str] = Field(default_factory=list)
+    save_severity_annotations: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -170,10 +188,16 @@ class ExportRequest(BaseModel):
     formats: List[str] = Field(
         description=(
             "Subset of: yolo_bbox, yolo_seg, coco, voc, "
-            "mask_binary, mask_multiclass, mask_instance, mask_rgb"
+            "mask_binary, mask_multiclass, mask_instance, mask_rgb, metadata_json"
             " (compatibility: voc_bbox and voc_seg are also accepted)"
         )
     )
+    save_severity_annotations: bool = False
+    source_dataset_id: Optional[str] = None
+    mapping_version: str = "1.0.0"
+    taxonomy_version: str = "1.0.0"
+    protocol_version: str = "1.0.0"
+    annotation_release_version: str = "1.0.0"
 
 
 class JobResponse(BaseModel):

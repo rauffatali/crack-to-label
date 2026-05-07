@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useStore, selectCurrentIndex, selectCanUndo, selectCanRedo } from '../store'
+import { useStore, selectCurrentIndex, selectCanUndo, selectCanRedo, selectHasUnsavedChanges } from '../store'
 import { api } from '../api/client'
 import TopToolbar from '../components/panels/TopToolbar'
 import LeftPanel from '../components/panels/LeftPanel'
@@ -17,7 +17,7 @@ interface StatusBarProps {
 function StatusBar({ cursorX, cursorY }: StatusBarProps) {
   const currentImageDetail = useStore((s) => s.currentImageDetail)
   const zoom = useStore((s) => s.zoom)
-  const dirtyAnnotations = useStore((s) => s.dirtyAnnotations)
+  const hasUnsavedChanges = useStore(selectHasUnsavedChanges)
   const savingAnnotations = useStore((s) => s.savingAnnotations)
 
   return (
@@ -49,7 +49,7 @@ function StatusBar({ cursorX, cursorY }: StatusBarProps) {
       <span className="flex-shrink-0 w-16 text-right">
         {savingAnnotations ? (
           <span className="text-blue-400 animate-pulse">saving…</span>
-        ) : dirtyAnnotations ? (
+        ) : hasUnsavedChanges ? (
           <span className="text-amber-400">● unsaved</span>
         ) : (
           <span className="text-gray-600">saved</span>
@@ -276,8 +276,12 @@ export default function AnnotatorPage() {
         case e.key.toLowerCase() === 's':
           e.preventDefault()
           if (e.repeat) break
-          void saveCurrentAnnotations()
-          addToast('Annotations saved', 'success', 1500)
+          void (async () => {
+            const saved = await saveCurrentAnnotations()
+            if (saved) {
+              addToast('Annotations saved', 'success', 1500)
+            }
+          })()
           break
 
         case ctrl && e.key === 'z' && !shift:

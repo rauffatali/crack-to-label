@@ -8,6 +8,7 @@ const STORAGE_KEY = 'crackToLabel.web.session.v1'
 export interface WebSessionSnapshot {
   datasetPath: string
   lastImageId: number | null
+  labels?: string[]
 }
 
 export function loadWebSession(): WebSessionSnapshot | null {
@@ -19,17 +20,27 @@ export function loadWebSession(): WebSessionSnapshot | null {
     if (!p || typeof p.datasetPath !== 'string' || !p.datasetPath.trim()) return null
     const lastImageId =
       typeof p.lastImageId === 'number' && Number.isFinite(p.lastImageId) ? p.lastImageId : null
-    return { datasetPath: p.datasetPath.trim(), lastImageId }
+    const labels = Array.isArray(p.labels)
+      ? p.labels.map((x) => String(x ?? '').trim()).filter(Boolean)
+      : undefined
+    return { datasetPath: p.datasetPath.trim(), lastImageId, labels }
   } catch {
     return null
   }
 }
 
 /** Call after a successful dataset load (resets remembered image index). */
-export function persistDatasetLoaded(path: string): void {
+export function persistDatasetLoaded(path: string, labels?: string[]): void {
   if (typeof localStorage === 'undefined' || !path.trim()) return
   try {
-    const next: WebSessionSnapshot = { datasetPath: path.trim(), lastImageId: null }
+    const cleanLabels = Array.isArray(labels)
+      ? labels.map((x) => String(x ?? '').trim()).filter(Boolean)
+      : undefined
+    const next: WebSessionSnapshot = {
+      datasetPath: path.trim(),
+      lastImageId: null,
+      labels: cleanLabels && cleanLabels.length > 0 ? cleanLabels : undefined,
+    }
     localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
   } catch {
     /* quota / private mode */
@@ -40,9 +51,11 @@ export function persistDatasetLoaded(path: string): void {
 export function persistCurrentImage(datasetPath: string | null, imageId: number): void {
   if (typeof localStorage === 'undefined' || !datasetPath?.trim()) return
   try {
+    const prev = loadWebSession()
     const next: WebSessionSnapshot = {
       datasetPath: datasetPath.trim(),
       lastImageId: imageId,
+      labels: prev?.datasetPath?.trim() === datasetPath.trim() ? prev?.labels : undefined,
     }
     localStorage.setItem(STORAGE_KEY, JSON.stringify(next))
   } catch {

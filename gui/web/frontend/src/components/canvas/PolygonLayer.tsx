@@ -23,6 +23,14 @@ function flattenPoints(points: [number, number][]): number[] {
   return points.flatMap(([x, y]) => [x, y])
 }
 
+function reviewBadgeColor(polygon: PolygonAnnotation): string | null {
+  if (polygon.needs_review) return '#ef4444'
+  const confidence = String(polygon.confidence ?? 'unknown').trim().toLowerCase()
+  if (confidence === 'low') return '#ef4444'
+  if (confidence === 'medium') return '#eab308'
+  return null
+}
+
 interface PolygonLayerProps {
   polygons: PolygonAnnotation[]
   zoom: number
@@ -109,6 +117,12 @@ const SinglePolygon = React.memo(function SinglePolygon({
   const strokeWidth = (selected ? 2 : 1.5) / zoom
   const flatPts = flattenPoints(points)
   const center = centroid(points)
+  const maxX = points.length ? Math.max(...points.map((p) => p[0])) : 0
+  const minY = points.length ? Math.min(...points.map((p) => p[1])) : 0
+  const badgeColor = reviewBadgeColor(polygon)
+  const badgeRadius = Math.max(6, 8 / zoom)
+  const badgeX = maxX - badgeRadius - 1 / zoom
+  const badgeY = minY + badgeRadius + 1 / zoom
 
   const labelText =
     score !== undefined ? `${label} ${Math.round(score * 100)}%` : label
@@ -444,6 +458,31 @@ const SinglePolygon = React.memo(function SinglePolygon({
             />
           )
         })}
+
+      {badgeColor && (
+        <Group listening={false}>
+          <Circle
+            x={badgeX}
+            y={badgeY}
+            radius={badgeRadius}
+            fill={badgeColor}
+            stroke="rgba(255,255,255,0.9)"
+            strokeWidth={1 / zoom}
+            perfectDrawEnabled={false}
+          />
+          <Text
+            x={badgeX - badgeRadius * 0.25}
+            y={badgeY - badgeRadius * 0.55}
+            text="!"
+            fill="#ffffff"
+            fontSize={Math.max(9, 11 / zoom)}
+            fontStyle="700"
+            fontFamily="ui-sans-serif, system-ui, sans-serif"
+            listening={false}
+            perfectDrawEnabled={false}
+          />
+        </Group>
+      )}
     </Group>
   )
 })

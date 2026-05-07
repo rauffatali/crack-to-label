@@ -20,6 +20,7 @@ class SessionState:
         default_factory=list
     )  # relative paths like "images/img001.jpg"
     labels: List[str] = field(default_factory=list)
+    source_labels: List[str] = field(default_factory=list)
 
     # Core state objects
     app_state: Optional[Any] = None  # AppState instance
@@ -60,6 +61,9 @@ class SessionState:
     # Cached class-count payload used by /api/annotations/class-counts
     class_counts_cache: Optional[Dict[str, Any]] = None
     class_counts_cache_dirty: bool = True
+    # Cached review-index payload used by /api/annotations/review-index
+    review_index_cache: Optional[Dict[str, Any]] = None
+    review_index_cache_dirty: bool = True
 
     # Cached dataset-analytics payloads (invalidated by annotation_mutation_ts).
     analytics_cache: Dict[Any, Dict[str, Any]] = field(default_factory=dict)
@@ -180,6 +184,7 @@ class SessionState:
         """
         with self._lock:
             self.class_counts_cache_dirty = True
+            self.review_index_cache_dirty = True
             self.annotation_mutation_ts += 1
             # Analytics cache is purged eagerly: size is small (a handful of
             # param combinations) and purging here keeps memory flat.
@@ -225,12 +230,26 @@ class SessionState:
             self.class_counts_cache = payload
             self.class_counts_cache_dirty = False
 
+    def get_review_index_cache(self) -> Optional[Dict[str, Any]]:
+        """Return cached review-index payload when still valid."""
+        with self._lock:
+            if self.review_index_cache_dirty:
+                return None
+            return self.review_index_cache
+
+    def set_review_index_cache(self, payload: Dict[str, Any]) -> None:
+        """Store review-index payload and mark cache clean."""
+        with self._lock:
+            self.review_index_cache = payload
+            self.review_index_cache_dirty = False
+
     def reset(self) -> None:
         """Clear all session state (called when a new dataset is loaded)."""
         with self._lock:
             self.dataset_path = None
             self.images = []
             self.labels = []
+            self.source_labels = []
             self.app_state = None
             self.controller = None
             self.ai_runner = None
@@ -243,6 +262,8 @@ class SessionState:
             self.collector_jobs = {}
             self.class_counts_cache = None
             self.class_counts_cache_dirty = True
+            self.review_index_cache = None
+            self.review_index_cache_dirty = True
             self.analytics_cache = {}
             self.annotation_mutation_ts = 0
             # settings intentionally preserved across dataset loads

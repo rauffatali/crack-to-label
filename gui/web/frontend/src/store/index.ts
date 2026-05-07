@@ -14,6 +14,8 @@ import type {
   AIConfig,
   Settings,
   DatasetStats,
+  AnnotationFilterState,
+  ReviewImageSummary,
   Toast,
   ToastSeverity,
   PolygonMergeCandidate,
@@ -34,6 +36,124 @@ function normalizeInstanceId(value: unknown): number | undefined {
   if (!Number.isFinite(n)) return undefined;
   const i = Math.trunc(n);
   return i > 0 ? i : undefined;
+}
+
+const DEFAULT_SEVERITY = 'unknown';
+const DEFAULT_VISIBILITY = 'unknown';
+const DEFAULT_CONFIDENCE = 'unknown';
+const DEFAULT_REVIEW_STATUS: 'reviewed' | 'not_reviewed' = 'not_reviewed';
+const DEFAULT_FILTERS: AnnotationFilterState = {
+  classLabel: '__all__',
+  reviewStatus: 'all',
+  severity: 'all',
+  confidence: 'all',
+};
+
+function normalizeAttrValue(value: unknown, fallback: string): string {
+  const text = (value ?? '').toString().trim();
+  return text || fallback;
+}
+
+function normalizeReviewStatus(value: unknown): 'reviewed' | 'not_reviewed' {
+  return String(value ?? '').trim().toLowerCase() === 'reviewed' ? 'reviewed' : 'not_reviewed';
+}
+
+function normalizeCandidateClasses(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of value) {
+    const text = String(raw ?? '').trim();
+    if (!text || seen.has(text)) continue;
+    seen.add(text);
+    out.push(text);
+  }
+  return out;
+}
+
+function isDefaultFilterState(filters: AnnotationFilterState): boolean {
+  return (
+    filters.classLabel === '__all__'
+    && filters.reviewStatus === 'all'
+    && filters.severity === 'all'
+    && filters.confidence === 'all'
+  );
+}
+
+function imageMatchesFilters(
+  _imageId: number,
+  summary: ReviewImageSummary | undefined,
+  filters: AnnotationFilterState,
+): boolean {
+  if (isDefaultFilterState(filters)) return true;
+  const labels = summary?.labels || [];
+  if (
+    filters.classLabel !== '__all__'
+    && !labels.some((v) => String(v || '').trim() === filters.classLabel)
+  ) return false;
+
+  if (filters.reviewStatus === 'needs_review' && !summary?.has_needs_review) return false;
+  if (filters.reviewStatus === 'unresolved' && !summary?.has_unresolved_review) return false;
+  if (filters.reviewStatus === 'reviewed' && !summary?.has_reviewed) return false;
+
+  if (
+    filters.severity !== 'all'
+    && !(summary?.severities || []).some((v) => String(v || '').trim() === filters.severity)
+  ) return false;
+  if (
+    filters.confidence !== 'all'
+    && !(summary?.confidences || []).some((v) => String(v || '').trim() === filters.confidence)
+  ) return false;
+
+  return true;
+}
+
+function summarizeImageFromShapes(
+  imageId: number,
+  relPath: string,
+  boxes: BoxAnnotation[],
+  polygons: PolygonAnnotation[],
+): ReviewImageSummary {
+  const labels = new Set<string>();
+  const severities = new Set<string>();
+  const confidences = new Set<string>();
+  let hasNeedsReview = false;
+  let hasUnresolved = false;
+  let hasReviewed = false;
+
+  for (const b of boxes) {
+    const label = String(b.label ?? '').trim();
+    if (label) labels.add(label);
+    severities.add(normalizeAttrValue(b.severity, DEFAULT_SEVERITY));
+    confidences.add(normalizeAttrValue(b.confidence, DEFAULT_CONFIDENCE));
+    const needs = Boolean(b.needs_review);
+    const status = normalizeReviewStatus(b.review_status);
+    hasNeedsReview = hasNeedsReview || needs;
+    hasUnresolved = hasUnresolved || (needs && status !== 'reviewed');
+    hasReviewed = hasReviewed || status === 'reviewed';
+  }
+  for (const p of polygons) {
+    const label = String(p.label ?? '').trim();
+    if (label) labels.add(label);
+    severities.add(normalizeAttrValue(p.severity, DEFAULT_SEVERITY));
+    confidences.add(normalizeAttrValue(p.confidence, DEFAULT_CONFIDENCE));
+    const needs = Boolean(p.needs_review);
+    const status = normalizeReviewStatus(p.review_status);
+    hasNeedsReview = hasNeedsReview || needs;
+    hasUnresolved = hasUnresolved || (needs && status !== 'reviewed');
+    hasReviewed = hasReviewed || status === 'reviewed';
+  }
+
+  return {
+    image_id: imageId,
+    rel_path: relPath,
+    labels: Array.from(labels).sort((a, b) => a.localeCompare(b)),
+    severities: Array.from(severities).sort((a, b) => a.localeCompare(b)),
+    confidences: Array.from(confidences).sort((a, b) => a.localeCompare(b)),
+    has_needs_review: hasNeedsReview,
+    has_unresolved_review: hasUnresolved,
+    has_reviewed: hasReviewed,
+  };
 }
 
 function maxInstanceId(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): number {
@@ -83,6 +203,23 @@ function mostFrequentNonEmptyLabel(labels: string[]): string {
   return best;
 }
 
+function mostFrequentValue(values: string[], fallback: string): string {
+  const counts = new Map<string, number>();
+  for (const raw of values) {
+    const value = normalizeAttrValue(raw, fallback);
+    counts.set(value, (counts.get(value) ?? 0) + 1);
+  }
+  let best = fallback;
+  let bestCount = -1;
+  for (const [value, count] of counts.entries()) {
+    if (count > bestCount) {
+      best = value;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
 function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): BoxAnnotation[] {
   let nextId = maxInstanceId(boxes, polygons) + 1;
   const normBoxes: BoxAnnotation[] = boxes.map((b) => {
@@ -104,7 +241,19 @@ function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnota
     if (id) existing.add(id);
   }
 
-  type Group = { minX: number; minY: number; maxX: number; maxY: number; labels: string[] };
+  type Group = {
+    minX: number;
+    minY: number;
+    maxX: number;
+    maxY: number;
+    labels: string[];
+    severity: string[];
+    visibility: string[];
+    confidence: string[];
+    needsReview: boolean[];
+    candidateClasses: string[][];
+    reviewStatus: string[];
+  };
   const groups = new Map<number, Group>();
   for (const p of normPolys) {
     const iid = normalizeInstanceId(p.instance_id);
@@ -112,13 +261,31 @@ function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnota
     for (const [x, y] of p.points) {
       const g = groups.get(iid);
       if (!g) {
-        groups.set(iid, { minX: x, minY: y, maxX: x, maxY: y, labels: [p.label ?? ''] });
+        groups.set(iid, {
+          minX: x,
+          minY: y,
+          maxX: x,
+          maxY: y,
+          labels: [p.label ?? ''],
+          severity: [normalizeAttrValue(p.severity, DEFAULT_SEVERITY)],
+          visibility: [normalizeAttrValue(p.visibility, DEFAULT_VISIBILITY)],
+          confidence: [normalizeAttrValue(p.confidence, DEFAULT_CONFIDENCE)],
+          needsReview: [Boolean(p.needs_review)],
+          candidateClasses: [normalizeCandidateClasses(p.candidate_classes)],
+          reviewStatus: [normalizeReviewStatus(p.review_status)],
+        });
       } else {
         if (x < g.minX) g.minX = x;
         if (y < g.minY) g.minY = y;
         if (x > g.maxX) g.maxX = x;
         if (y > g.maxY) g.maxY = y;
         g.labels.push(p.label ?? '');
+        g.severity.push(normalizeAttrValue(p.severity, DEFAULT_SEVERITY));
+        g.visibility.push(normalizeAttrValue(p.visibility, DEFAULT_VISIBILITY));
+        g.confidence.push(normalizeAttrValue(p.confidence, DEFAULT_CONFIDENCE));
+        g.needsReview.push(Boolean(p.needs_review));
+        g.candidateClasses.push(normalizeCandidateClasses(p.candidate_classes));
+        g.reviewStatus.push(normalizeReviewStatus(p.review_status));
       }
     }
   }
@@ -134,6 +301,12 @@ function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnota
       x2: g.maxX,
       y2: g.maxY,
       label: mostFrequentNonEmptyLabel(g.labels),
+      severity: mostFrequentValue(g.severity, DEFAULT_SEVERITY),
+      visibility: mostFrequentValue(g.visibility, DEFAULT_VISIBILITY),
+      confidence: mostFrequentValue(g.confidence, DEFAULT_CONFIDENCE),
+      needs_review: g.needsReview.some(Boolean),
+      candidate_classes: normalizeCandidateClasses(g.candidateClasses[0] ?? []),
+      review_status: g.reviewStatus.some((s) => normalizeReviewStatus(s) === 'reviewed') ? 'reviewed' : 'not_reviewed',
       instance_id: iid,
       selected: false,
     });
@@ -159,6 +332,12 @@ function fromBackend(data: AnnotationData, allowedLabels: string[] | null): Clie
     y2: b[3],
     label: norm(data.box_labels[i] ?? ''),
     instance_id: normalizeInstanceId(data.box_instance_ids?.[i]),
+    severity: normalizeAttrValue(data.box_severity?.[i], DEFAULT_SEVERITY),
+    visibility: normalizeAttrValue(data.box_visibility?.[i], DEFAULT_VISIBILITY),
+    confidence: normalizeAttrValue(data.box_confidence?.[i], DEFAULT_CONFIDENCE),
+    needs_review: Boolean(data.box_needs_review?.[i]),
+    candidate_classes: normalizeCandidateClasses(data.box_candidate_classes?.[i]),
+    review_status: normalizeReviewStatus(data.box_review_status?.[i]),
     selected: false,
   }));
 
@@ -167,6 +346,12 @@ function fromBackend(data: AnnotationData, allowedLabels: string[] | null): Clie
     points: pts as [number, number][],
     label: norm(data.polygon_labels[i] ?? ''),
     instance_id: normalizeInstanceId(data.polygon_instance_ids?.[i]),
+    severity: normalizeAttrValue(data.polygon_severity?.[i], DEFAULT_SEVERITY),
+    visibility: normalizeAttrValue(data.polygon_visibility?.[i], DEFAULT_VISIBILITY),
+    confidence: normalizeAttrValue(data.polygon_confidence?.[i], DEFAULT_CONFIDENCE),
+    needs_review: Boolean(data.polygon_needs_review?.[i]),
+    candidate_classes: normalizeCandidateClasses(data.polygon_candidate_classes?.[i]),
+    review_status: normalizeReviewStatus(data.polygon_review_status?.[i]),
     selected: false,
   }));
 
@@ -202,9 +387,21 @@ function toBackend(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): Annot
     boxes: effectiveBoxes.map((b) => [b.x1, b.y1, b.x2, b.y2]),
     box_labels: effectiveBoxes.map((b) => b.label),
     box_instance_ids: boxInstanceIds,
+    box_severity: effectiveBoxes.map((b) => normalizeAttrValue(b.severity, DEFAULT_SEVERITY)),
+    box_visibility: effectiveBoxes.map((b) => normalizeAttrValue(b.visibility, DEFAULT_VISIBILITY)),
+    box_confidence: effectiveBoxes.map((b) => normalizeAttrValue(b.confidence, DEFAULT_CONFIDENCE)),
+    box_needs_review: effectiveBoxes.map((b) => Boolean(b.needs_review)),
+    box_candidate_classes: effectiveBoxes.map((b) => normalizeCandidateClasses(b.candidate_classes)),
+    box_review_status: effectiveBoxes.map((b) => normalizeReviewStatus(b.review_status)),
     polygons: polygons.map((p) => p.points),
     polygon_labels: polygons.map((p) => p.label),
     polygon_instance_ids: polyInstanceIds,
+    polygon_severity: polygons.map((p) => normalizeAttrValue(p.severity, DEFAULT_SEVERITY)),
+    polygon_visibility: polygons.map((p) => normalizeAttrValue(p.visibility, DEFAULT_VISIBILITY)),
+    polygon_confidence: polygons.map((p) => normalizeAttrValue(p.confidence, DEFAULT_CONFIDENCE)),
+    polygon_needs_review: polygons.map((p) => Boolean(p.needs_review)),
+    polygon_candidate_classes: polygons.map((p) => normalizeCandidateClasses(p.candidate_classes)),
+    polygon_review_status: polygons.map((p) => normalizeReviewStatus(p.review_status)),
   };
 }
 
@@ -213,6 +410,44 @@ function snapshot(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): Histor
     boxes: boxes.map((b) => ({ ...b })),
     polygons: polygons.map((p) => ({ ...p, points: [...p.points] as [number, number][] })),
   };
+}
+
+function annotationFingerprint(
+  boxes: Array<Partial<BoxAnnotation>>,
+  polygons: Array<Partial<PolygonAnnotation>>,
+): string {
+  const normBoxes = boxes.map((b) => ({
+    x1: Number(b.x1 ?? 0),
+    y1: Number(b.y1 ?? 0),
+    x2: Number(b.x2 ?? 0),
+    y2: Number(b.y2 ?? 0),
+    label: String(b.label ?? ''),
+    instance_id: normalizeInstanceId(b.instance_id) ?? 0,
+    severity: normalizeAttrValue(b.severity, DEFAULT_SEVERITY),
+    visibility: normalizeAttrValue(b.visibility, DEFAULT_VISIBILITY),
+    confidence: normalizeAttrValue(b.confidence, DEFAULT_CONFIDENCE),
+    needs_review: Boolean(b.needs_review),
+    candidate_classes: normalizeCandidateClasses(b.candidate_classes),
+    review_status: normalizeReviewStatus(b.review_status),
+  }));
+  const normPolys = polygons.map((p) => ({
+    points: (p.points ?? []).map((pt) => [Number(pt?.[0] ?? 0), Number(pt?.[1] ?? 0)] as [number, number]),
+    label: String(p.label ?? ''),
+    instance_id: normalizeInstanceId(p.instance_id) ?? 0,
+    severity: normalizeAttrValue(p.severity, DEFAULT_SEVERITY),
+    visibility: normalizeAttrValue(p.visibility, DEFAULT_VISIBILITY),
+    confidence: normalizeAttrValue(p.confidence, DEFAULT_CONFIDENCE),
+    needs_review: Boolean(p.needs_review),
+    candidate_classes: normalizeCandidateClasses(p.candidate_classes),
+    review_status: normalizeReviewStatus(p.review_status),
+  }));
+  return JSON.stringify({ boxes: normBoxes, polygons: normPolys });
+}
+
+function hasUnsavedChangesFromState(s: Pick<AppStore, 'boxes' | 'polygons' | 'history'>): boolean {
+  if (!s.history.length) return false;
+  const base = s.history[0];
+  return annotationFingerprint(s.boxes, s.polygons) !== annotationFingerprint(base.boxes, base.polygons);
 }
 
 function splitClosedPolygon(
@@ -331,10 +566,19 @@ export interface AppStore {
   datasetPath: string | null;
   images: ImageInfo[];
   labels: string[];
+  sourceLabels: string[];
   // Label used for new boxes/polygons (toolbar / right panel).
   defaultDrawLabel: string;
+  defaultDrawSeverity: string;
+  defaultDrawVisibility: string;
+  defaultDrawConfidence: string;
+  defaultDrawNeedsReview: boolean;
+  defaultDrawReviewStatus: 'reviewed' | 'not_reviewed';
+  defaultDrawCandidateClasses: string[];
   stats: DatasetStats | null;
   datasetVersion: number;
+  reviewFilters: AnnotationFilterState;
+  reviewIndexByImageId: Record<number, ReviewImageSummary>;
 
   // Navigation
   currentImageId: number | null;
@@ -394,6 +638,7 @@ export interface AppStore {
   // ── Settings ──
   settings: Settings;
   selectedExportFormats: string[];
+  saveSeverityAnnotations: boolean;
 
   // ── Toast notifications ──
   toasts: Toast[];
@@ -403,6 +648,7 @@ export interface AppStore {
     path: string,
     images: ImageInfo[],
     labels: string[],
+    sourceLabels: string[],
     stats: DatasetStats | null,
   ) => void;
   /** Refresh image list/stats after external dataset changes (collector). */
@@ -413,6 +659,15 @@ export interface AppStore {
   /** Replace label in current image annotations (CTk remove/rename parity). */
   replaceLabelInAnnotations: (from: string, to: string) => void;
   setDefaultDrawLabel: (label: string) => void;
+  setDefaultDrawSeverity: (value: string) => void;
+  setDefaultDrawVisibility: (value: string) => void;
+  setDefaultDrawConfidence: (value: string) => void;
+  setDefaultDrawNeedsReview: (value: boolean) => void;
+  setDefaultDrawReviewStatus: (value: 'reviewed' | 'not_reviewed') => void;
+  setDefaultDrawCandidateClasses: (values: string[]) => void;
+  loadReviewIndex: () => Promise<void>;
+  setReviewFilters: (patch: Partial<AnnotationFilterState>) => void;
+  resetReviewFilters: () => void;
 
   // ── Actions: navigation ──
   navigateTo: (id: number) => Promise<void>;
@@ -422,7 +677,7 @@ export interface AppStore {
   // ── Actions: annotations ──
   setAnnotations: (data: AnnotationData) => void;
   markDirty: () => void;
-  saveCurrentAnnotations: () => Promise<void>;
+  saveCurrentAnnotations: () => Promise<boolean>;
   loadBoxesFromFiles: () => Promise<void>;
   loadPolygonsFromFiles: () => Promise<void>;
   generatePolygonsFromMask: () => Promise<void>;
@@ -442,6 +697,12 @@ export interface AppStore {
 
   deleteSelected: () => void;
   assignLabelToSelected: (label: string) => void;
+  assignSeverityToSelected: (value: string) => void;
+  assignVisibilityToSelected: (value: string) => void;
+  assignConfidenceToSelected: (value: string) => void;
+  assignNeedsReviewToSelected: (value: boolean) => void;
+  assignReviewStatusToSelected: (value: 'reviewed' | 'not_reviewed') => void;
+  assignCandidateClassesToSelected: (values: string[]) => void;
   setInstanceDrawAuto: () => void;
   useSelectedInstanceForDraw: () => boolean;
   startNewInstanceForDraw: () => number;
@@ -501,6 +762,7 @@ export interface AppStore {
   // ── Actions: settings ──
   setSettings: (s: Settings) => Promise<void>;
   setSelectedExportFormats: (formats: string[]) => void;
+  setSaveSeverityAnnotations: (value: boolean) => void;
 
   // ── Actions: toasts ──
   addToast: (message: string, severity?: ToastSeverity, duration?: number) => void;
@@ -516,9 +778,18 @@ export const useStore = create<AppStore>()(
     datasetPath: null,
     images: [],
     labels: [],
+    sourceLabels: [],
     defaultDrawLabel: '',
+    defaultDrawSeverity: DEFAULT_SEVERITY,
+    defaultDrawVisibility: DEFAULT_VISIBILITY,
+    defaultDrawConfidence: DEFAULT_CONFIDENCE,
+    defaultDrawNeedsReview: false,
+    defaultDrawReviewStatus: DEFAULT_REVIEW_STATUS,
+    defaultDrawCandidateClasses: [],
     stats: null,
     datasetVersion: 0,
+    reviewFilters: { ...DEFAULT_FILTERS },
+    reviewIndexByImageId: {},
 
     currentImageId: null,
     currentImageDetail: null,
@@ -558,22 +829,32 @@ export const useStore = create<AppStore>()(
 
     settings: DEFAULT_SETTINGS,
     selectedExportFormats: [],
+    saveSeverityAnnotations: false,
 
     toasts: [],
 
     // ── Dataset ────────────────────────────────────────────────────────────
 
-    setDataset: (path, images, labels, stats) => {
+    setDataset: (path, images, labels, sourceLabels, stats) => {
       const nextVersion = get().datasetVersion + 1;
       navigateRequestSeq += 1; // invalidate in-flight navigateTo responses from previous dataset
-      persistDatasetLoaded(path);
+      persistDatasetLoaded(path, labels);
       set({
         datasetPath: path,
         images,
         labels,
+        sourceLabels,
         stats,
         datasetVersion: nextVersion,
         defaultDrawLabel: '',
+        defaultDrawSeverity: DEFAULT_SEVERITY,
+        defaultDrawVisibility: DEFAULT_VISIBILITY,
+        defaultDrawConfidence: DEFAULT_CONFIDENCE,
+        defaultDrawNeedsReview: false,
+        defaultDrawReviewStatus: DEFAULT_REVIEW_STATUS,
+        defaultDrawCandidateClasses: [],
+        reviewFilters: { ...DEFAULT_FILTERS },
+        reviewIndexByImageId: {},
         currentImageId: null,
         currentImageDetail: null,
         boxes: [],
@@ -598,7 +879,10 @@ export const useStore = create<AppStore>()(
         zoom: 1,
         panX: 0,
         panY: 0,
+        saveSeverityAnnotations: false,
       });
+      // Warm review index early so filtering is responsive when dialog opens.
+      void get().loadReviewIndex();
     },
 
     rescanDataset: async () => {
@@ -619,12 +903,17 @@ export const useStore = create<AppStore>()(
           const nextLabels = res.labels ?? s.labels
           const stillValid =
             !!s.defaultDrawLabel && (nextLabels ?? []).includes(s.defaultDrawLabel)
+          if (s.datasetPath) {
+            persistDatasetLoaded(s.datasetPath, nextLabels)
+          }
           return {
             images: res.images,
             stats: res.stats ?? null,
             datasetVersion: s.datasetVersion + 1,
             labels: nextLabels,
+            sourceLabels: res.source_labels ?? s.sourceLabels,
             defaultDrawLabel: stillValid ? s.defaultDrawLabel : '',
+            reviewIndexByImageId: {},
           }
         })
 
@@ -658,6 +947,9 @@ export const useStore = create<AppStore>()(
       set((s) => {
         const stillValid =
           !!s.defaultDrawLabel && labels.includes(s.defaultDrawLabel)
+        if (s.datasetPath) {
+          persistDatasetLoaded(s.datasetPath, labels)
+        }
         return { labels, defaultDrawLabel: stillValid ? s.defaultDrawLabel : '' }
       }),
 
@@ -712,6 +1004,35 @@ export const useStore = create<AppStore>()(
     },
 
     setDefaultDrawLabel: (label) => set({ defaultDrawLabel: label }),
+    setDefaultDrawSeverity: (value) => set({ defaultDrawSeverity: normalizeAttrValue(value, DEFAULT_SEVERITY) }),
+    setDefaultDrawVisibility: (value) => set({ defaultDrawVisibility: normalizeAttrValue(value, DEFAULT_VISIBILITY) }),
+    setDefaultDrawConfidence: (value) => set({ defaultDrawConfidence: normalizeAttrValue(value, DEFAULT_CONFIDENCE) }),
+    setDefaultDrawNeedsReview: (value) => set({ defaultDrawNeedsReview: Boolean(value) }),
+    setDefaultDrawReviewStatus: (value) => set({ defaultDrawReviewStatus: normalizeReviewStatus(value) }),
+    setDefaultDrawCandidateClasses: (values) => set({ defaultDrawCandidateClasses: normalizeCandidateClasses(values) }),
+
+    loadReviewIndex: async () => {
+      try {
+        const data = await api.getReviewIndex();
+        const map: Record<number, ReviewImageSummary> = {};
+        for (const item of data.images || []) {
+          map[item.image_id] = item;
+        }
+        set({ reviewIndexByImageId: map });
+      } catch (err: unknown) {
+        const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to load review index';
+        get().addToast(msg, 'error');
+      }
+    },
+    setReviewFilters: (patch) => {
+      set((s) => ({
+        reviewFilters: {
+          ...s.reviewFilters,
+          ...patch,
+        },
+      }));
+    },
+    resetReviewFilters: () => set({ reviewFilters: { ...DEFAULT_FILTERS } }),
 
     // ── Navigation ────────────────────────────────────────────────────────
 
@@ -728,7 +1049,11 @@ export const useStore = create<AppStore>()(
       }
 
       // Auto-save if there are unsaved changes
-      if (get().dirtyAnnotations && get().currentImageId !== null) {
+      if (get().currentImageId !== null && hasUnsavedChangesFromState(get())) {
+        if ((get().selectedExportFormats || []).length === 0) {
+          get().addToast('Select at least one export format before saving annotations.', 'warning');
+          return;
+        }
         await get().saveCurrentAnnotations();
       }
 
@@ -791,32 +1116,38 @@ export const useStore = create<AppStore>()(
     },
 
     navigatePrev: async () => {
-      const { images, currentImageId } = get();
+      const { images, currentImageId, reviewIndexByImageId, reviewFilters } = get();
       if (!images.length || currentImageId === null) return;
+      const activeImages = images.filter((img) => imageMatchesFilters(img.id, reviewIndexByImageId[img.id], reviewFilters));
+      const sequence = activeImages;
+      if (sequence.length === 0) return;
       const direct =
         currentImageId >= 0 &&
-        currentImageId < images.length &&
-        images[currentImageId]?.id === currentImageId
+        currentImageId < sequence.length &&
+        sequence[currentImageId]?.id === currentImageId
           ? currentImageId
           : -1;
-      const idx = direct >= 0 ? direct : images.findIndex((img) => img.id === currentImageId);
+      const idx = direct >= 0 ? direct : sequence.findIndex((img) => img.id === currentImageId);
       if (idx > 0) {
-        await get().navigateTo(images[idx - 1].id);
+        await get().navigateTo(sequence[idx - 1].id);
       }
     },
 
     navigateNext: async () => {
-      const { images, currentImageId } = get();
+      const { images, currentImageId, reviewIndexByImageId, reviewFilters } = get();
       if (!images.length || currentImageId === null) return;
+      const activeImages = images.filter((img) => imageMatchesFilters(img.id, reviewIndexByImageId[img.id], reviewFilters));
+      const sequence = activeImages;
+      if (sequence.length === 0) return;
       const direct =
         currentImageId >= 0 &&
-        currentImageId < images.length &&
-        images[currentImageId]?.id === currentImageId
+        currentImageId < sequence.length &&
+        sequence[currentImageId]?.id === currentImageId
           ? currentImageId
           : -1;
-      const idx = direct >= 0 ? direct : images.findIndex((img) => img.id === currentImageId);
-      if (idx < images.length - 1) {
-        await get().navigateTo(images[idx + 1].id);
+      const idx = direct >= 0 ? direct : sequence.findIndex((img) => img.id === currentImageId);
+      if (idx < sequence.length - 1) {
+        await get().navigateTo(sequence[idx + 1].id);
       }
     },
 
@@ -874,20 +1205,36 @@ export const useStore = create<AppStore>()(
     },
 
     saveCurrentAnnotations: async () => {
-      const { currentImageId, boxes, polygons, selectedExportFormats } = get();
-      if (currentImageId === null) return;
+      const { currentImageId, boxes, polygons, selectedExportFormats, saveSeverityAnnotations, images } = get();
+      if (currentImageId === null) return false;
+      if ((selectedExportFormats || []).length === 0) {
+        get().addToast('Select at least one export format before saving annotations.', 'warning');
+        return false;
+      }
       set({ savingAnnotations: true });
       try {
         await api.saveAnnotations(
           currentImageId,
           toBackend(boxes, polygons),
           selectedExportFormats,
+          saveSeverityAnnotations,
         );
-        set({ dirtyAnnotations: false, savingAnnotations: false });
+        const relPath = images.find((img) => img.id === currentImageId)?.rel_path ?? '';
+        const summary = summarizeImageFromShapes(currentImageId, relPath, boxes, polygons);
+        set((s) => ({
+          dirtyAnnotations: false,
+          savingAnnotations: false,
+          reviewIndexByImageId: {
+            ...s.reviewIndexByImageId,
+            [currentImageId]: summary,
+          },
+        }));
+        return true;
       } catch (err: unknown) {
         const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to save annotations';
         get().addToast(msg, 'error');
         set({ savingAnnotations: false });
+        return false;
       }
     },
 
@@ -896,9 +1243,11 @@ export const useStore = create<AppStore>()(
       if (currentImageId === null) return;
       set({ loadingAnnotations: true });
       try {
+        const prev = get();
+        const base = prev.history[0] ?? snapshot(prev.boxes, prev.polygons);
         const data = await api.loadBoxesFromFiles(currentImageId);
         const { boxes, polygons } = fromBackend(data, get().labels);
-        const initial = snapshot(boxes, polygons);
+        const loaded = snapshot(boxes, polygons);
         set({
           boxes,
           polygons,
@@ -906,9 +1255,11 @@ export const useStore = create<AppStore>()(
           pendingPolygonMerge: null,
           instanceDrawMode: 'auto',
           forcedInstanceId: null,
-          dirtyAnnotations: true,
-          history: [initial],
-          historyIndex: 0,
+          dirtyAnnotations:
+            annotationFingerprint(loaded.boxes, loaded.polygons) !==
+            annotationFingerprint(base.boxes, base.polygons),
+          history: [base, loaded],
+          historyIndex: 1,
           loadingAnnotations: false,
           samPromptStack: [],
           samPreview: null,
@@ -927,9 +1278,11 @@ export const useStore = create<AppStore>()(
       if (currentImageId === null) return;
       set({ loadingAnnotations: true });
       try {
+        const prev = get();
+        const base = prev.history[0] ?? snapshot(prev.boxes, prev.polygons);
         const data = await api.loadPolygonsFromFiles(currentImageId);
         const { boxes, polygons } = fromBackend(data, get().labels);
-        const initial = snapshot(boxes, polygons);
+        const loaded = snapshot(boxes, polygons);
         set({
           boxes,
           polygons,
@@ -937,9 +1290,11 @@ export const useStore = create<AppStore>()(
           pendingPolygonMerge: null,
           instanceDrawMode: 'auto',
           forcedInstanceId: null,
-          dirtyAnnotations: true,
-          history: [initial],
-          historyIndex: 0,
+          dirtyAnnotations:
+            annotationFingerprint(loaded.boxes, loaded.polygons) !==
+            annotationFingerprint(base.boxes, base.polygons),
+          history: [base, loaded],
+          historyIndex: 1,
           loadingAnnotations: false,
           samPromptStack: [],
           samPreview: null,
@@ -958,9 +1313,11 @@ export const useStore = create<AppStore>()(
       if (currentImageId === null) return;
       set({ loadingAnnotations: true });
       try {
+        const prev = get();
+        const base = prev.history[0] ?? snapshot(prev.boxes, prev.polygons);
         const data = await api.generatePolygonsFromMask(currentImageId);
         const { boxes, polygons } = fromBackend(data, get().labels);
-        const initial = snapshot(boxes, polygons);
+        const generated = snapshot(boxes, polygons);
         set({
           boxes,
           polygons,
@@ -968,9 +1325,11 @@ export const useStore = create<AppStore>()(
           pendingPolygonMerge: null,
           instanceDrawMode: 'auto',
           forcedInstanceId: null,
-          dirtyAnnotations: true,
-          history: [initial],
-          historyIndex: 0,
+          dirtyAnnotations:
+            annotationFingerprint(generated.boxes, generated.polygons) !==
+            annotationFingerprint(base.boxes, base.polygons),
+          history: [base, generated],
+          historyIndex: 1,
           loadingAnnotations: false,
           samPromptStack: [],
           samPreview: null,
@@ -997,7 +1356,18 @@ export const useStore = create<AppStore>()(
           else instance_id = forcedId ?? inheritedId;
         }
         if (!instance_id) instance_id = nextId;
-        const newBox: BoxAnnotation = { ...boxData, instance_id, id: uuid(), selected: false };
+        const newBox: BoxAnnotation = {
+          ...boxData,
+          instance_id,
+          severity: normalizeAttrValue((boxData as { severity?: string }).severity, s.defaultDrawSeverity),
+          visibility: normalizeAttrValue((boxData as { visibility?: string }).visibility, s.defaultDrawVisibility),
+          confidence: normalizeAttrValue((boxData as { confidence?: string }).confidence, s.defaultDrawConfidence),
+          needs_review: Boolean((boxData as { needs_review?: boolean }).needs_review ?? s.defaultDrawNeedsReview),
+          candidate_classes: normalizeCandidateClasses((boxData as { candidate_classes?: string[] }).candidate_classes ?? s.defaultDrawCandidateClasses),
+          review_status: normalizeReviewStatus((boxData as { review_status?: string }).review_status ?? s.defaultDrawReviewStatus),
+          id: uuid(),
+          selected: false,
+        };
         return {
           boxes: [...s.boxes, newBox],
           forcedInstanceId:
@@ -1049,7 +1419,18 @@ export const useStore = create<AppStore>()(
           else instance_id = forcedId ?? inheritedId;
         }
         if (!instance_id) instance_id = nextId;
-        const newPoly: PolygonAnnotation = { ...polyData, instance_id, id: uuid(), selected: false };
+        const newPoly: PolygonAnnotation = {
+          ...polyData,
+          instance_id,
+          severity: normalizeAttrValue((polyData as { severity?: string }).severity, s.defaultDrawSeverity),
+          visibility: normalizeAttrValue((polyData as { visibility?: string }).visibility, s.defaultDrawVisibility),
+          confidence: normalizeAttrValue((polyData as { confidence?: string }).confidence, s.defaultDrawConfidence),
+          needs_review: Boolean((polyData as { needs_review?: boolean }).needs_review ?? s.defaultDrawNeedsReview),
+          candidate_classes: normalizeCandidateClasses((polyData as { candidate_classes?: string[] }).candidate_classes ?? s.defaultDrawCandidateClasses),
+          review_status: normalizeReviewStatus((polyData as { review_status?: string }).review_status ?? s.defaultDrawReviewStatus),
+          id: uuid(),
+          selected: false,
+        };
         return {
           polygons: [...s.polygons, newPoly],
           forcedInstanceId:
@@ -1135,6 +1516,115 @@ export const useStore = create<AppStore>()(
       }));
     },
 
+    assignSeverityToSelected: (value: string) => {
+      const next = normalizeAttrValue(value, DEFAULT_SEVERITY);
+      const { boxes, polygons } = get();
+      const touched =
+        boxes.some((b) => b.selected && normalizeAttrValue(b.severity, DEFAULT_SEVERITY) !== next) ||
+        polygons.some((p) => p.selected && normalizeAttrValue(p.severity, DEFAULT_SEVERITY) !== next);
+      if (!touched) return;
+      get().pushHistory();
+      set((s) => ({
+        boxes: s.boxes.map((b) => (b.selected ? { ...b, severity: next } : b)),
+        polygons: s.polygons.map((p) => (p.selected ? { ...p, severity: next } : p)),
+        dirtyAnnotations: true,
+      }));
+    },
+
+    assignVisibilityToSelected: (value: string) => {
+      const next = normalizeAttrValue(value, DEFAULT_VISIBILITY);
+      const { boxes, polygons } = get();
+      const touched =
+        boxes.some((b) => b.selected && normalizeAttrValue(b.visibility, DEFAULT_VISIBILITY) !== next) ||
+        polygons.some((p) => p.selected && normalizeAttrValue(p.visibility, DEFAULT_VISIBILITY) !== next);
+      if (!touched) return;
+      get().pushHistory();
+      set((s) => ({
+        boxes: s.boxes.map((b) => (b.selected ? { ...b, visibility: next } : b)),
+        polygons: s.polygons.map((p) => (p.selected ? { ...p, visibility: next } : p)),
+        dirtyAnnotations: true,
+      }));
+    },
+
+    assignConfidenceToSelected: (value: string) => {
+      const next = normalizeAttrValue(value, DEFAULT_CONFIDENCE);
+      const { boxes, polygons } = get();
+      const touched =
+        boxes.some((b) => b.selected && normalizeAttrValue(b.confidence, DEFAULT_CONFIDENCE) !== next) ||
+        polygons.some((p) => p.selected && normalizeAttrValue(p.confidence, DEFAULT_CONFIDENCE) !== next);
+      if (!touched) return;
+      get().pushHistory();
+      set((s) => ({
+        boxes: s.boxes.map((b) => (b.selected ? { ...b, confidence: next } : b)),
+        polygons: s.polygons.map((p) => (p.selected ? { ...p, confidence: next } : p)),
+        dirtyAnnotations: true,
+      }));
+    },
+
+    assignNeedsReviewToSelected: (value: boolean) => {
+      const next = Boolean(value);
+      const { boxes, polygons } = get();
+      const touched =
+        boxes.some((b) => b.selected && Boolean(b.needs_review) !== next) ||
+        polygons.some((p) => p.selected && Boolean(p.needs_review) !== next);
+      if (!touched) return;
+      get().pushHistory();
+      set((s) => ({
+        boxes: s.boxes.map((b) => (b.selected ? { ...b, needs_review: next } : b)),
+        polygons: s.polygons.map((p) => (p.selected ? { ...p, needs_review: next } : p)),
+        dirtyAnnotations: true,
+      }));
+    },
+
+    assignReviewStatusToSelected: (value: 'reviewed' | 'not_reviewed') => {
+      const next = normalizeReviewStatus(value);
+      const { boxes, polygons } = get();
+      const touched =
+        boxes.some((b) =>
+          b.selected && (
+            normalizeReviewStatus(b.review_status) !== next
+            || (next === 'reviewed' && Boolean(b.needs_review))
+          ),
+        ) ||
+        polygons.some((p) =>
+          p.selected && (
+            normalizeReviewStatus(p.review_status) !== next
+            || (next === 'reviewed' && Boolean(p.needs_review))
+          ),
+        );
+      if (!touched) return;
+      get().pushHistory();
+      set((s) => ({
+        boxes: s.boxes.map((b) =>
+          b.selected
+            ? { ...b, review_status: next, needs_review: next === 'reviewed' ? false : b.needs_review }
+            : b,
+        ),
+        polygons: s.polygons.map((p) =>
+          p.selected
+            ? { ...p, review_status: next, needs_review: next === 'reviewed' ? false : p.needs_review }
+            : p,
+        ),
+        dirtyAnnotations: true,
+      }));
+    },
+
+    assignCandidateClassesToSelected: (values: string[]) => {
+      const next = normalizeCandidateClasses(values);
+      const nextKey = next.join('|');
+      const { boxes, polygons } = get();
+      const touched =
+        boxes.some((b) => b.selected && normalizeCandidateClasses(b.candidate_classes).join('|') !== nextKey) ||
+        polygons.some((p) => p.selected && normalizeCandidateClasses(p.candidate_classes).join('|') !== nextKey);
+      if (!touched) return;
+      get().pushHistory();
+      set((s) => ({
+        boxes: s.boxes.map((b) => (b.selected ? { ...b, candidate_classes: next } : b)),
+        polygons: s.polygons.map((p) => (p.selected ? { ...p, candidate_classes: next } : p)),
+        dirtyAnnotations: true,
+      }));
+    },
+
     // ── Selection ─────────────────────────────────────────────────────────
 
     selectBox: (id, additive = false) => {
@@ -1205,6 +1695,12 @@ export const useStore = create<AppStore>()(
           points: split.second,
           label: poly.label,
           instance_id: poly.instance_id,
+          severity: poly.severity,
+          visibility: poly.visibility,
+          confidence: poly.confidence,
+          needs_review: poly.needs_review,
+          candidate_classes: normalizeCandidateClasses(poly.candidate_classes),
+          review_status: normalizeReviewStatus(poly.review_status),
           selected: false,
         });
 
@@ -1302,11 +1798,14 @@ export const useStore = create<AppStore>()(
       if (historyIndex <= 0) return;
       const newIndex = historyIndex - 1;
       const snap = history[newIndex];
+      const base = history[0];
       set({
         boxes: snap.boxes.map((b) => ({ ...b })),
         polygons: snap.polygons.map((p) => ({ ...p, points: [...p.points] as [number, number][] })),
         historyIndex: newIndex,
-        dirtyAnnotations: true,
+        dirtyAnnotations:
+          annotationFingerprint(snap.boxes, snap.polygons) !==
+          annotationFingerprint(base.boxes, base.polygons),
         polygonVertexFocus: null,
       });
     },
@@ -1316,11 +1815,14 @@ export const useStore = create<AppStore>()(
       if (historyIndex >= history.length - 1) return;
       const newIndex = historyIndex + 1;
       const snap = history[newIndex];
+      const base = history[0];
       set({
         boxes: snap.boxes.map((b) => ({ ...b })),
         polygons: snap.polygons.map((p) => ({ ...p, points: [...p.points] as [number, number][] })),
         historyIndex: newIndex,
-        dirtyAnnotations: true,
+        dirtyAnnotations:
+          annotationFingerprint(snap.boxes, snap.polygons) !==
+          annotationFingerprint(base.boxes, base.polygons),
         polygonVertexFocus: null,
       });
     },
@@ -1541,6 +2043,7 @@ export const useStore = create<AppStore>()(
       }
       set({ selectedExportFormats: cleaned })
     },
+    setSaveSeverityAnnotations: (value: boolean) => set({ saveSeverityAnnotations: Boolean(value) }),
 
     // ── Toasts ────────────────────────────────────────────────────────────
 
@@ -1562,16 +2065,37 @@ export const useStore = create<AppStore>()(
 export const selectCurrentIndex = (s: AppStore): number =>
   s.currentImageId === null
     ? -1
-    : (
-      s.currentImageId >= 0 &&
-      s.currentImageId < s.images.length &&
-      s.images[s.currentImageId]?.id === s.currentImageId
-        ? s.currentImageId
-        : s.images.findIndex((img) => img.id === s.currentImageId)
-    );
+    : selectFilteredImages(s).findIndex((img) => img.id === s.currentImageId);
+
+let _filteredImagesCacheImagesRef: ImageInfo[] | null = null;
+let _filteredImagesCacheIndexRef: Record<number, ReviewImageSummary> | null = null;
+let _filteredImagesCacheFilterKey = '';
+let _filteredImagesCacheResult: ImageInfo[] = [];
+
+function _filterKey(filters: AnnotationFilterState): string {
+  return `${filters.classLabel}|${filters.reviewStatus}|${filters.severity}|${filters.confidence}`;
+}
+
+export const selectFilteredImages = (s: AppStore): ImageInfo[] => {
+  const key = _filterKey(s.reviewFilters);
+  if (
+    _filteredImagesCacheImagesRef === s.images
+    && _filteredImagesCacheIndexRef === s.reviewIndexByImageId
+    && _filteredImagesCacheFilterKey === key
+  ) {
+    return _filteredImagesCacheResult;
+  }
+  const filtered = s.images.filter((img) => imageMatchesFilters(img.id, s.reviewIndexByImageId[img.id], s.reviewFilters));
+  _filteredImagesCacheImagesRef = s.images;
+  _filteredImagesCacheIndexRef = s.reviewIndexByImageId;
+  _filteredImagesCacheFilterKey = key;
+  _filteredImagesCacheResult = filtered;
+  return filtered;
+};
 
 export const selectCanUndo = (s: AppStore): boolean => s.historyIndex > 0;
 export const selectCanRedo = (s: AppStore): boolean => s.historyIndex < s.history.length - 1;
+export const selectHasUnsavedChanges = (s: AppStore): boolean => hasUnsavedChangesFromState(s);
 
 export const selectSelectedBoxes = (s: AppStore): BoxAnnotation[] =>
   s.boxes.filter((b) => b.selected);

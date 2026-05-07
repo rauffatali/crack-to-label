@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../../api/client'
-import { useStore } from '../../store'
+import { useStore, selectFilteredImages } from '../../store'
 import { labelToFill, labelToStroke } from '../../lib/labelColors'
 import { IcoChartBars } from '../icons/Icons'
 
@@ -32,6 +32,8 @@ function DatasetInfo() {
   const images      = useStore((s) => s.images)
   const stats       = useStore((s) => s.stats)
   const labels      = useStore((s) => s.labels)
+  const sourceLabels = useStore((s) => s.sourceLabels)
+  const reviewIndexByImageId = useStore((s) => s.reviewIndexByImageId)
 
   const name = folderName(datasetPath)
   const [showClassCounts, setShowClassCounts] = useState(false)
@@ -71,9 +73,16 @@ function DatasetInfo() {
   }, [])
 
   useEffect(() => {
-    if (labels.length > 0) return
+    if (sourceLabels.length > 0) return
     setShowClassCounts(false)
-  }, [labels.length])
+  }, [sourceLabels.length])
+
+  useEffect(() => {
+    // Startup hydration: pull persisted on-disk class labels (including relabeled
+    // output classes) so they appear in the Labels list without opening popovers.
+    if (!datasetPath || images.length === 0) return
+    void fetchClassCounts(true)
+  }, [datasetPath, images.length, fetchClassCounts])
 
   useEffect(() => {
     if (!showClassCounts) return
@@ -124,15 +133,37 @@ function DatasetInfo() {
     return { left, top, width: maxW }
   }, [countsAnchor])
 
+  const displayLabels = useMemo(() => {
+    const out: string[] = []
+    const seen = new Set<string>()
+    const push = (raw: unknown) => {
+      const label = String(raw ?? '').trim()
+      if (!label || seen.has(label)) return
+      seen.add(label)
+      out.push(label)
+    }
+    for (const label of sourceLabels) push(label)
+    for (const summary of Object.values(reviewIndexByImageId)) {
+      for (const label of summary?.labels || []) push(label)
+    }
+    for (const item of classCounts) {
+      if ((item.count ?? 0) > 0) push(item.label)
+    }
+    if (out.length === 0) {
+      for (const label of labels) push(label)
+    }
+    return out
+  }, [sourceLabels, reviewIndexByImageId, classCounts, labels])
+
   const orderedClassCounts = useMemo(() => {
     const countMap = new Map(classCounts.map((item) => [item.label, item.count] as const))
-    const result = labels.map((label) => ({ label, count: countMap.get(label) ?? 0 }))
-    const labelSet = new Set(labels)
+    const result = displayLabels.map((label) => ({ label, count: countMap.get(label) ?? 0 }))
+    const labelSet = new Set(displayLabels)
     for (const item of classCounts) {
-      if (!labelSet.has(item.label)) result.push(item)
+      if (!labelSet.has(item.label) && (item.count ?? 0) > 0) result.push(item)
     }
     return result
-  }, [classCounts, labels])
+  }, [classCounts, displayLabels])
 
   const countsListMaxHeight = orderedClassCounts.length > 10 ? 333 : undefined
 
@@ -203,21 +234,21 @@ function DatasetInfo() {
           </div>
         )}
 
-        {/* Labels */}
-        {labels.length > 0 && (
+        {/* Labels (persisted/existing dataset + output labels) */}
+        {displayLabels.length > 0 && (
           <div>
             <p className="text-[10px] text-gray-500 mb-1">Labels</p>
             <div className="flex items-start gap-2">
               <div className="flex flex-wrap gap-1 flex-1 min-w-0">
-                {labels.map((lbl) => {
+                {displayLabels.map((lbl) => {
                   return (
                     <span
                       key={lbl}
                       className="badge text-[10px]"
                       style={{
-                        backgroundColor: labelToFill(lbl, labels, 0.18),
-                        color: labelToStroke(lbl, labels),
-                        border: `1px solid ${labelToFill(lbl, labels, 0.35)}`,
+                        backgroundColor: labelToFill(lbl, displayLabels, 0.18),
+                        color: labelToStroke(lbl, displayLabels),
+                        border: `1px solid ${labelToFill(lbl, displayLabels, 0.35)}`,
                       }}
                     >
                       {lbl}
@@ -286,8 +317,8 @@ function DatasetInfo() {
                         <span
                           className="h-2.5 w-2.5 rounded-full flex-shrink-0"
                           style={{
-                            backgroundColor: labelToStroke(item.label, labels),
-                            boxShadow: `0 0 0 1px ${labelToFill(item.label, labels, 0.35)} inset`,
+                            backgroundColor: labelToStroke(item.label, displayLabels),
+                            boxShadow: `0 0 0 1px ${labelToFill(item.label, displayLabels, 0.35)} inset`,
                           }}
                         />
                         <span className="text-xs text-gray-200 truncate">{item.label}</span>
@@ -308,7 +339,7 @@ function DatasetInfo() {
 // ─── Navigation section ───────────────────────────────────────────────────────
 
 function NavigationSection({ currentIndex }: { currentIndex: number }) {
-  const images             = useStore((s) => s.images)
+  const images             = useStore(selectFilteredImages)
   const currentImageId     = useStore((s) => s.currentImageId)
   const currentImageDetail = useStore((s) => s.currentImageDetail)
   const loadingImage       = useStore((s) => s.loadingImage)
@@ -466,7 +497,7 @@ function ImageJumper({
 // ─── Image thumbnail strip ────────────────────────────────────────────────────
 
 function ThumbnailStrip({ currentIndex }: { currentIndex: number }) {
-  const images     = useStore((s) => s.images)
+  const images     = useStore(selectFilteredImages)
   const navigateTo = useStore((s) => s.navigateTo)
   const loading    = useStore((s) => s.loadingImage)
 

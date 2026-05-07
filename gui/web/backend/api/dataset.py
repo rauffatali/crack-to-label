@@ -221,6 +221,50 @@ def _build_image_list(images: List[str]) -> List[ImageInfo]:
     ]
 
 
+def _source_label_map(session) -> List[str]:
+    source = _normalize_labels(getattr(session, "source_labels", []) or [])
+    if source:
+        return source
+    configured = _normalize_labels(getattr(session, "labels", []) or [])
+    if configured:
+        return configured
+    return []
+
+
+def _assignment_label_map(session) -> List[str]:
+    configured = _normalize_labels(getattr(session, "labels", []) or [])
+    return configured
+
+
+def _is_output_source(source_name: str) -> bool:
+    src = str(source_name or "").replace("\\", "/").strip().lower()
+    return src.startswith("output/") or "/output/" in src
+
+
+def _labels_for_annotation_source(
+    source_name: str,
+    *,
+    source_labels: List[str],
+    assignment_labels: List[str],
+    fallback_labels: List[str],
+) -> List[str]:
+    if _is_output_source(source_name):
+        return assignment_labels or source_labels or fallback_labels
+    return source_labels or assignment_labels or fallback_labels
+
+
+def _normalize_labels(values: List[str]) -> List[str]:
+    out: List[str] = []
+    seen = set()
+    for raw in values or []:
+        label = str(raw or "").strip()
+        if not label or label in seen:
+            continue
+        seen.add(label)
+        out.append(label)
+    return out
+
+
 def _latest_cached_validation_stats(dataset_path: Path) -> Optional[DatasetStats]:
     """Return the latest successful async-validate stats for this path, if any."""
     session = get_session()
@@ -315,6 +359,51 @@ def _resolve_non_stacked_totals(
     return bbox_files, polygon_files, total_boxes, total_polygons
 
 
+def _count_annotated_images(dataset_path: str, images: List[str]) -> int:
+    """
+    Count images that have at least one discoverable annotation.
+
+    Source priority follows the app runtime:
+    - output folder annotations override root dataset annotations
+    """
+    if not images:
+        return 0
+
+    annotated = 0
+    for rel_path in images:
+        try:
+            root_files = find_annotation_files(rel_path, dataset_path)
+            output_files = find_output_annotation_files(rel_path, dataset_path)
+            ann_files: Dict[str, Tuple[str, str]] = dict(root_files)
+            ann_files.update(output_files)
+        except Exception:
+            ann_files = {}
+
+        if any(
+            key in ann_files
+            for key in ("YOLO_BBOX", "YOLO_SEG", "VOC", "VOC_SEG", "COCO", "COCO_SEG", "IMAGE_MASK")
+        ):
+            annotated += 1
+    return annotated
+
+
+def _apply_precise_annotated_count(
+    stats: Optional[DatasetStats],
+    dataset_path: Path,
+    images: List[str],
+) -> Optional[DatasetStats]:
+    if stats is None:
+        return None
+    try:
+        stats.annotated_images = min(
+            int(_count_annotated_images(str(dataset_path), images)),
+            int(stats.total_images or len(images)),
+        )
+    except Exception:
+        pass
+    return stats
+
+
 def _require_core():
     if not _DATA_LOADER_OK or not _APP_STATE_OK or not _CONTROLLER_OK:
         raise HTTPException(
@@ -371,6 +460,8 @@ def _load_annotation_for_analytics(
     dataset_path: Path,
     rel_path: str,
     class_labels: List[str],
+    source_labels: Optional[List[str]],
+    assignment_labels: Optional[List[str]],
     image_width: int,
     image_height: int,
     app_state: Optional[AppState],
@@ -413,13 +504,19 @@ def _load_annotation_for_analytics(
     ann_files.update(output_files)
 
     if "YOLO_BBOX" in ann_files and image_width > 0 and image_height > 0:
-        yolo_path = ann_files["YOLO_BBOX"][0]
+        yolo_path, yolo_source = ann_files["YOLO_BBOX"]
+        yolo_labels = _labels_for_annotation_source(
+            yolo_source,
+            source_labels=list(source_labels or []),
+            assignment_labels=list(assignment_labels or []),
+            fallback_labels=list(class_labels or []),
+        )
         b, bl, _, _ = load_yolo_annotations(
             yolo_path,
             image_width,
             image_height,
-            class_labels,
-            labels_from_dataset=bool(class_labels),
+            yolo_labels,
+            labels_from_dataset=bool(yolo_labels),
         )
         boxes = [[float(v) for v in box] for box in (b or [])]
         box_labels = [str(v or "") for v in (bl or [])]
@@ -437,13 +534,19 @@ def _load_annotation_for_analytics(
         box_labels = [str(v or "") for v in (bl or [])]
 
     if "YOLO_SEG" in ann_files and image_width > 0 and image_height > 0:
-        yolo_path = ann_files["YOLO_SEG"][0]
+        yolo_path, yolo_source = ann_files["YOLO_SEG"]
+        yolo_labels = _labels_for_annotation_source(
+            yolo_source,
+            source_labels=list(source_labels or []),
+            assignment_labels=list(assignment_labels or []),
+            fallback_labels=list(class_labels or []),
+        )
         _, _, p, pl = load_yolo_annotations(
             yolo_path,
             image_width,
             image_height,
-            class_labels,
-            labels_from_dataset=bool(class_labels),
+            yolo_labels,
+            labels_from_dataset=bool(yolo_labels),
         )
         polygons = _to_polygon_lists(p or [])
         polygon_labels = [str(v or "") for v in (pl or [])]
@@ -861,15 +964,48 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
     dataset_path = Path(raw_path)
     session = get_session()
 
+    labels_provided = body.labels is not None
+    requested_labels = _normalize_labels(list(body.labels or []))
+
     # Fast path: if this dataset is already loaded in the current backend
     # session, return the existing state without rescanning disk.
     if session.is_loaded() and session.dataset_path == dataset_path:
+        if bool(getattr(body, "reset_annotations", False)) and session.app_state is not None:
+            try:
+                session.app_state.annotations.clear()
+            except Exception:
+                session.app_state.annotations = {}
+            session.invalidate_class_counts()
+
+        next_labels = list(session.labels or [])
+        source_labels_fast = list(getattr(session, "source_labels", []) or [])
+
+        if labels_provided:
+            if requested_labels:
+                next_labels = list(requested_labels)
+            else:
+                # Explicit empty labels from Setup means: use dataset labels
+                # (fresh start), with defaults only when dataset has no labels.
+                try:
+                    source_labels_fast = list(extract_dataset_labels(str(dataset_path)) or [])
+                except Exception:
+                    source_labels_fast = list(getattr(session, "source_labels", []) or [])
+                normalized_source = _normalize_labels(source_labels_fast)
+                next_labels = normalized_source if normalized_source else list(DEFAULT_LABELS)
+
+            session.labels = list(next_labels)
+            session.source_labels = list(source_labels_fast or [])
+            if session.app_state is not None:
+                session.app_state.class_labels = list(next_labels)
+            session.invalidate_class_counts()
         stats_cached = _latest_cached_validation_stats(dataset_path)
+        stats_cached = _apply_precise_annotated_count(stats_cached, dataset_path, list(session.images or []))
         return DatasetLoadResponse(
             success=True,
             message=f"Loaded {len(session.images)} image(s) from '{dataset_path.name}'.",
             images=_build_image_list(session.images),
-            labels=list(session.labels or DEFAULT_LABELS),
+            labels=list(session.labels or next_labels or DEFAULT_LABELS),
+            source_labels=list(getattr(session, "source_labels", []) or source_labels_fast),
             stats=stats_cached,
         )
 
@@ -907,11 +1043,14 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
 
     # ---- gather labels ------------------------------------------------------
     try:
-        labels: List[str] = extract_dataset_labels(str(dataset_path))
+        source_labels: List[str] = extract_dataset_labels(str(dataset_path))
     except Exception as exc:
         logger.warning("extract_dataset_labels raised: %s – using defaults", exc)
-        labels = []
+        source_labels = []
 
+    labels: List[str] = list(requested_labels)
+    if not labels:
+        labels = _normalize_labels(list(source_labels or []))
     if not labels:
         labels = list(DEFAULT_LABELS)
 
@@ -928,6 +1067,7 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
                 stats = _build_dataset_stats(info)
             except Exception as exc:
                 logger.warning("get_dataset_info raised: %s", exc)
+    stats = _apply_precise_annotated_count(stats, dataset_path, images)
 
     # ---- initialise session state -------------------------------------------
     session.reset()  # clear any previous dataset
@@ -943,7 +1083,8 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
 
         session.dataset_path = dataset_path
         session.images = images
-        session.labels = labels
+        session.labels = list(labels)
+        session.source_labels = list(source_labels or [])
         session.app_state = app_state
         session.controller = controller
     except Exception as exc:
@@ -957,6 +1098,7 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
         message=f"Loaded {len(images)} image(s) from '{dataset_path.name}'.",
         images=_build_image_list(images),
         labels=labels,
+        source_labels=list(source_labels or []),
         stats=stats,
     )
 
@@ -995,6 +1137,7 @@ def validate_dataset(body: DatasetLoadRequest) -> DatasetValidateResponse:
                 stats = _build_dataset_stats(info)
             except Exception as exc:
                 logger.warning("get_dataset_info raised: %s", exc)
+        stats = _apply_precise_annotated_count(stats, dataset_path, list(getattr(index, "images", []) or []))
 
     return DatasetValidateResponse(valid=is_valid, message=message, stats=stats)
 
@@ -1024,6 +1167,11 @@ def _run_validate_job(job_id: str, dataset_path: str) -> None:
             return
 
         stats = _build_dataset_stats_from_index(index)
+        stats = _apply_precise_annotated_count(
+            stats,
+            Path(dataset_path),
+            list(getattr(index, "images", []) or []),
+        )
         _update(progress=1.0, message=msg, done=True, error=None, stats=stats.model_dump() if stats else None)
     except Exception as exc:
         _update(progress=1.0, message=str(exc), done=True, error=str(exc), stats=None)
@@ -1166,6 +1314,9 @@ def dataset_analytics(
     - Results are cached per (grid_size, max_points, class_name) and
       invalidated automatically whenever any annotation is saved, deleted or
       batch-rewritten (see ``SessionState.invalidate_class_counts``).
+    - Class-based aggregates use one canonical label stream per image
+      (polygons preferred, boxes fallback) to avoid double-counting when both
+      geometries are exported for the same object.
     - Pass ``force=true`` to bypass the cache (wired to the Regenerate button).
     - class_name filters the heat map to one class label (all other analytics stay dataset-level).
     - include_boxes adds sampled bbox overlays for the heat map (off by default
@@ -1198,6 +1349,8 @@ def dataset_analytics(
             continue
         configured_set.add(label)
         configured_labels.append(label)
+    source_label_map = _source_label_map(session)
+    assignment_label_map = _assignment_label_map(session)
 
     class_totals: Dict[str, int] = {label: 0 for label in configured_labels}
     class_splits: Dict[str, Dict[str, int]] = {
@@ -1286,7 +1439,9 @@ def dataset_analytics(
             boxes, box_labels, polygons, polygon_labels = _load_annotation_for_analytics(
                 dataset_path=dataset_path,
                 rel_path=rel_path,
-                class_labels=session.labels or [],
+                class_labels=source_label_map or assignment_label_map,
+                source_labels=source_label_map,
+                assignment_labels=assignment_label_map,
                 image_width=width,
                 image_height=height,
                 # Read strictly from disk: app output folder first (latest
@@ -1303,7 +1458,21 @@ def dataset_analytics(
             boxes, box_labels, polygons, polygon_labels = [], [], [], []
             annotation_load_failed = True
 
-        obj_count = len(boxes) + len(polygons)
+        has_poly_labels = any(str(v or "").strip() for v in (polygon_labels or []))
+        has_box_labels = any(str(v or "").strip() for v in (box_labels or []))
+        if has_poly_labels:
+            preferred_labels = list(polygon_labels or [])
+            obj_count = len(polygons)
+        elif has_box_labels:
+            preferred_labels = list(box_labels or [])
+            obj_count = len(boxes)
+        else:
+            preferred_labels = list(polygon_labels or []) if len(polygons) > 0 else list(box_labels or [])
+            obj_count = len(polygons) if len(polygons) > 0 else len(boxes)
+        # Canonical geometry stream per image (used by heatmap + size metrics):
+        # polygons when they carry labels (or as empty-label fallback), boxes otherwise.
+        use_polygon_geometry = has_poly_labels or (not has_box_labels and len(polygons) > 0)
+        use_box_geometry = not use_polygon_geometry
         total_annotations += obj_count
         total_boxes_seen += len(boxes)
         total_polygons_seen += len(polygons)
@@ -1313,8 +1482,11 @@ def dataset_analytics(
         elif obj_count == 0:
             null_examples += 1
 
+        # Keep class metrics aligned with class-counts endpoint and avoid
+        # double-counting when both bbox and polygon exports represent the same
+        # objects.
         label_counter: Counter[str] = Counter()
-        for raw_label in list(box_labels or []) + list(polygon_labels or []):
+        for raw_label in preferred_labels:
             label = str(raw_label or "").strip()
             if not label:
                 empty_label_annotations += 1
@@ -1348,125 +1520,145 @@ def dataset_analytics(
             per_image_class_area_pct: Dict[str, float] = {}
             per_image_class_height_pct: Dict[str, List[float]] = {}
 
-            for idx, box in enumerate(boxes):
-                if len(box) < 4:
-                    continue
-                x1_raw, y1_raw, x2_raw, y2_raw = [float(v) for v in box[:4]]
-                bw_raw = max(0.0, x2_raw - x1_raw)
-                bh_raw = max(0.0, y2_raw - y1_raw)
-                if (bw_raw * bh_raw) / image_area < 0.0008:
-                    tiny_boxes += 1
+            if use_box_geometry:
+                for idx, box in enumerate(boxes):
+                    if len(box) < 4:
+                        continue
+                    x1_raw, y1_raw, x2_raw, y2_raw = [float(v) for v in box[:4]]
+                    bw_raw = max(0.0, x2_raw - x1_raw)
+                    bh_raw = max(0.0, y2_raw - y1_raw)
+                    if (bw_raw * bh_raw) / image_area < 0.0008:
+                        tiny_boxes += 1
 
-                box_label_full = str(
-                    box_labels[idx] if idx < len(box_labels) else ""
-                ).strip()
-                if box_label_full:
-                    area_pct_val = (bw_raw * bh_raw) / image_area * 100.0
-                    height_pct_val = (bh_raw / height_f) * 100.0
-                    per_image_class_area_pct[box_label_full] = (
-                        per_image_class_area_pct.get(box_label_full, 0.0)
-                        + float(area_pct_val)
-                    )
-                    per_image_class_height_pct.setdefault(box_label_full, []).append(
-                        float(height_pct_val)
-                    )
-                    class_height_pct_instances.setdefault(box_label_full, []).append(
-                        float(height_pct_val)
-                    )
-                    class_height_px_instances.setdefault(box_label_full, []).append(
-                        int(round(bh_raw))
+                    box_label_full = str(
+                        box_labels[idx] if idx < len(box_labels) else ""
+                    ).strip()
+                    if box_label_full:
+                        area_pct_val = (bw_raw * bh_raw) / image_area * 100.0
+                        height_pct_val = (bh_raw / height_f) * 100.0
+                        per_image_class_area_pct[box_label_full] = (
+                            per_image_class_area_pct.get(box_label_full, 0.0)
+                            + float(area_pct_val)
+                        )
+                        per_image_class_height_pct.setdefault(box_label_full, []).append(
+                            float(height_pct_val)
+                        )
+                        class_height_pct_instances.setdefault(box_label_full, []).append(
+                            float(height_pct_val)
+                        )
+                        class_height_px_instances.setdefault(box_label_full, []).append(
+                            int(round(bh_raw))
+                        )
+
+                    if heatmap_class:
+                        if box_label_full != heatmap_class:
+                            continue
+
+                    x1 = max(0.0, min(width_f, x1_raw))
+                    y1 = max(0.0, min(height_f, y1_raw))
+                    x2 = max(0.0, min(width_f, x2_raw))
+                    y2 = max(0.0, min(height_f, y2_raw))
+
+                    bx1 = min(x1, x2)
+                    by1 = min(y1, y2)
+                    bx2 = max(x1, x2)
+                    by2 = max(y1, y2)
+
+                    bw = max(0.0, bx2 - bx1)
+                    bh = max(0.0, by2 - by1)
+
+                    # Coverage counting: every cell the bbox overlaps gets +1.
+                    _increment_heatmap_box(
+                        heat_grid,
+                        bx1 / width_f,
+                        by1 / height_f,
+                        bx2 / width_f,
+                        by2 / height_f,
                     )
 
-                if heatmap_class:
-                    if box_label_full != heatmap_class:
+                    heat_boxes_total += 1
+                    if include_boxes:
+                        heat_boxes.append(
+                            {
+                                "image_id": image_id,
+                                "split": split,
+                                "label": box_label_full,
+                                "x": bx1 / width_f,
+                                "y": by1 / height_f,
+                                "w": bw / width_f,
+                                "h": bh / height_f,
+                            }
+                        )
+
+            if use_polygon_geometry:
+                for idx, poly in enumerate(polygons):
+                    if len(poly) < 3:
                         continue
 
-                x1 = max(0.0, min(width_f, x1_raw))
-                y1 = max(0.0, min(height_f, y1_raw))
-                x2 = max(0.0, min(width_f, x2_raw))
-                y2 = max(0.0, min(height_f, y2_raw))
+                    poly_label = str(
+                        polygon_labels[idx] if idx < len(polygon_labels) else ""
+                    ).strip()
 
-                bx1 = min(x1, x2)
-                by1 = min(y1, y2)
-                bx2 = max(x1, x2)
-                by2 = max(y1, y2)
+                    norm_poly: List[Tuple[float, float]] = []
+                    for pt in poly:
+                        if len(pt) >= 2:
+                            px = float(pt[0])
+                            py = float(pt[1])
+                            nx = max(0.0, min(1.0, px / width_f))
+                            ny = max(0.0, min(1.0, py / height_f))
+                            norm_poly.append((nx, ny))
 
-                bw = max(0.0, bx2 - bx1)
-                bh = max(0.0, by2 - by1)
+                    if len(norm_poly) < 3:
+                        continue
 
-                # Coverage counting: every cell the bbox overlaps gets +1.
-                _increment_heatmap_box(
-                    heat_grid,
-                    bx1 / width_f,
-                    by1 / height_f,
-                    bx2 / width_f,
-                    by2 / height_f,
-                )
+                    xs = [p[0] for p in norm_poly]
+                    ys = [p[1] for p in norm_poly]
+                    min_x = min(xs)
+                    max_x = max(xs)
+                    min_y = min(ys)
+                    max_y = max(ys)
+                    span_x = max_x - min_x
+                    span_y = max_y - min_y
 
-                heat_boxes_total += 1
-                if include_boxes:
-                    heat_boxes.append(
-                        {
-                            "image_id": image_id,
-                            "split": split,
-                            "label": box_label_full,
-                            "x": bx1 / width_f,
-                            "y": by1 / height_f,
-                            "w": bw / width_f,
-                            "h": bh / height_f,
-                        }
-                    )
+                    # Per-class instance sizes are derived from the polygon's bbox
+                    # span (same convention used for boxes, so the two are
+                    # comparable in the size-signature plots).
+                    if poly_label:
+                        area_pct_val = float(span_x * span_y * 100.0)
+                        height_pct_val = float(span_y * 100.0)
+                        per_image_class_area_pct[poly_label] = (
+                            per_image_class_area_pct.get(poly_label, 0.0)
+                            + area_pct_val
+                        )
+                        per_image_class_height_pct.setdefault(poly_label, []).append(
+                            height_pct_val
+                        )
+                        class_height_pct_instances.setdefault(poly_label, []).append(
+                            height_pct_val
+                        )
+                        class_height_px_instances.setdefault(poly_label, []).append(
+                            int(round(span_y * height_f))
+                        )
 
-            for idx, poly in enumerate(polygons):
-                if len(poly) < 3:
-                    continue
+                    if heatmap_class and poly_label != heatmap_class:
+                        continue
 
-                poly_label = str(
-                    polygon_labels[idx] if idx < len(polygon_labels) else ""
-                ).strip()
+                    # Coverage counting: every cell the polygon covers gets +1.
+                    _increment_heatmap_polygon(heat_grid, norm_poly)
 
-                norm_poly: List[Tuple[float, float]] = []
-                for pt in poly:
-                    if len(pt) >= 2:
-                        px = float(pt[0])
-                        py = float(pt[1])
-                        nx = max(0.0, min(1.0, px / width_f))
-                        ny = max(0.0, min(1.0, py / height_f))
-                        norm_poly.append((nx, ny))
-
-                if len(norm_poly) < 3:
-                    continue
-
-                xs = [p[0] for p in norm_poly]
-                ys = [p[1] for p in norm_poly]
-                span_x = max(xs) - min(xs)
-                span_y = max(ys) - min(ys)
-
-                # Per-class instance sizes are derived from the polygon's bbox
-                # span (same convention used for boxes, so the two are
-                # comparable in the size-signature plots).
-                if poly_label:
-                    area_pct_val = float(span_x * span_y * 100.0)
-                    height_pct_val = float(span_y * 100.0)
-                    per_image_class_area_pct[poly_label] = (
-                        per_image_class_area_pct.get(poly_label, 0.0)
-                        + area_pct_val
-                    )
-                    per_image_class_height_pct.setdefault(poly_label, []).append(
-                        height_pct_val
-                    )
-                    class_height_pct_instances.setdefault(poly_label, []).append(
-                        height_pct_val
-                    )
-                    class_height_px_instances.setdefault(poly_label, []).append(
-                        int(round(span_y * height_f))
-                    )
-
-                if heatmap_class and poly_label != heatmap_class:
-                    continue
-
-                # Coverage counting: every cell the polygon covers gets +1.
-                _increment_heatmap_polygon(heat_grid, norm_poly)
+                    heat_boxes_total += 1
+                    if include_boxes:
+                        heat_boxes.append(
+                            {
+                                "image_id": image_id,
+                                "split": split,
+                                "label": poly_label,
+                                "x": min_x,
+                                "y": min_y,
+                                "w": max(0.0, span_x),
+                                "h": max(0.0, span_y),
+                            }
+                        )
 
             for cls, area_pct_sum in per_image_class_area_pct.items():
                 if area_pct_sum <= 0.0:
@@ -1693,6 +1885,7 @@ def dataset_analytics(
             "splits": class_splits.get(label, _empty_split_counts()),
         }
         for label in ordered_labels
+        if int(class_totals.get(label, 0)) > 0
     ]
     class_items.sort(key=lambda item: (-int(item["total"]), str(item["label"]).lower()))
 
@@ -1947,6 +2140,7 @@ def rescan_dataset() -> DatasetLoadResponse:
             message=message,
             images=[],
             labels=list(session.labels or []),
+            source_labels=list(getattr(session, "source_labels", []) or []),
             stats=None,
         )
 
@@ -1957,12 +2151,17 @@ def rescan_dataset() -> DatasetLoadResponse:
         raise HTTPException(status_code=500, detail=f"Failed to load images: {exc}") from exc
 
     stats = _build_dataset_stats_from_index(index)
+    stats = _apply_precise_annotated_count(stats, dataset_path, images)
 
     # Dataset composition changed; force class-count recompute.
     session.invalidate_class_counts()
 
     # Update session + app_state
     session.images = images
+    try:
+        session.source_labels = list(extract_dataset_labels(str(dataset_path)) or [])
+    except Exception:
+        session.source_labels = []
     if session.app_state is not None:
         session.app_state.images = images
         session.app_state.dataset_path = dataset_path
@@ -1982,6 +2181,7 @@ def rescan_dataset() -> DatasetLoadResponse:
         message=f"Rescanned dataset. Found {len(images)} image(s).",
         images=_build_image_list(images),
         labels=list(session.labels or []),
+        source_labels=list(getattr(session, "source_labels", []) or []),
         stats=stats,
     )
 
@@ -1998,7 +2198,10 @@ def dataset_labels() -> dict:
     if not session.is_loaded():
         raise HTTPException(status_code=400, detail="No dataset loaded.")
 
-    return {"labels": session.labels}
+    return {
+        "labels": session.labels,
+        "source_labels": list(getattr(session, "source_labels", []) or []),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -2021,7 +2224,7 @@ def update_labels(body: dict) -> SuccessResponse:
     if not isinstance(new_labels, list):
         raise HTTPException(status_code=422, detail='Body must be {"labels": [...]}')
 
-    new_labels = [str(lbl).strip() for lbl in new_labels if str(lbl).strip()]
+    new_labels = _normalize_labels([str(lbl) for lbl in new_labels])
     session.labels = new_labels
     if session.app_state is not None:
         session.app_state.class_labels = new_labels

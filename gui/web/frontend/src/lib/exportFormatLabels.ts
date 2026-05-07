@@ -11,6 +11,7 @@ const EXPORT_FORMAT_LABELS: Record<string, string> = {
   mask_instance: 'Mask Instance',
   mask_rgb: 'Mask RGB',
   mask_instance_rgb: 'Mask Instance RGB',
+  metadata_json: 'Metadata JSON',
 }
 
 const TOKEN_LABELS: Record<string, string> = {

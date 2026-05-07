@@ -23,6 +23,12 @@ def set_boxes(entry: ImageAnnotation, boxes: List[Box], labels: List[Label] | No
             labels = labels[: len(entry.boxes)]
         entry.labels = labels
     entry.box_instance_ids = [0 for _ in entry.boxes]
+    entry.box_severity = ["unknown" for _ in entry.boxes]
+    entry.box_visibility = ["unknown" for _ in entry.boxes]
+    entry.box_confidence = ["unknown" for _ in entry.boxes]
+    entry.box_needs_review = [False for _ in entry.boxes]
+    entry.box_candidate_classes = [[] for _ in entry.boxes]
+    entry.box_review_status = ["not_reviewed" for _ in entry.boxes]
 
 
 def set_polygons(entry: ImageAnnotation, polygons: List[Polygon], labels: Sequence[PolygonLabel] | None = None) -> None:
@@ -38,6 +44,12 @@ def set_polygons(entry: ImageAnnotation, polygons: List[Polygon], labels: Sequen
             labels = labels[:desired_len]
         entry.polygon_labels = labels
     entry.polygon_instance_ids = [0 for _ in range(desired_len)]
+    entry.polygon_severity = ["unknown" for _ in range(desired_len)]
+    entry.polygon_visibility = ["unknown" for _ in range(desired_len)]
+    entry.polygon_confidence = ["unknown" for _ in range(desired_len)]
+    entry.polygon_needs_review = [False for _ in range(desired_len)]
+    entry.polygon_candidate_classes = [[] for _ in range(desired_len)]
+    entry.polygon_review_status = ["not_reviewed" for _ in range(desired_len)]
 
 
 def sync_polygons_with_labels(entry: ImageAnnotation) -> Tuple[List[Polygon], List[PolygonLabel]]:
@@ -57,6 +69,49 @@ def sync_polygons_with_labels(entry: ImageAnnotation) -> Tuple[List[Polygon], Li
         instance_ids = instance_ids[: len(polygons)]
     entry.polygon_labels = labels
     entry.polygon_instance_ids = instance_ids
+    severity = list(getattr(entry, "polygon_severity", []) or [])
+    if len(severity) < len(polygons):
+        severity.extend(["unknown" for _ in range(len(polygons) - len(severity))])
+    elif len(severity) > len(polygons):
+        severity = severity[: len(polygons)]
+    visibility = list(getattr(entry, "polygon_visibility", []) or [])
+    if len(visibility) < len(polygons):
+        visibility.extend(["unknown" for _ in range(len(polygons) - len(visibility))])
+    elif len(visibility) > len(polygons):
+        visibility = visibility[: len(polygons)]
+    confidence = list(getattr(entry, "polygon_confidence", []) or [])
+    if len(confidence) < len(polygons):
+        confidence.extend(["unknown" for _ in range(len(polygons) - len(confidence))])
+    elif len(confidence) > len(polygons):
+        confidence = confidence[: len(polygons)]
+    entry.polygon_severity = severity
+    entry.polygon_visibility = visibility
+    entry.polygon_confidence = confidence
+    needs_review = [bool(v) for v in list(getattr(entry, "polygon_needs_review", []) or [])]
+    if len(needs_review) < len(polygons):
+        needs_review.extend([False for _ in range(len(polygons) - len(needs_review))])
+    elif len(needs_review) > len(polygons):
+        needs_review = needs_review[: len(polygons)]
+    candidate_classes = list(getattr(entry, "polygon_candidate_classes", []) or [])
+    normalized_candidates = []
+    for raw in candidate_classes:
+        if isinstance(raw, (list, tuple)):
+            normalized_candidates.append([str(v).strip() for v in raw if str(v).strip()])
+        else:
+            normalized_candidates.append([])
+    if len(normalized_candidates) < len(polygons):
+        normalized_candidates.extend([[] for _ in range(len(polygons) - len(normalized_candidates))])
+    elif len(normalized_candidates) > len(polygons):
+        normalized_candidates = normalized_candidates[: len(polygons)]
+    review_status = [str(v or "").strip().lower() for v in list(getattr(entry, "polygon_review_status", []) or [])]
+    review_status = ["reviewed" if v == "reviewed" else "not_reviewed" for v in review_status]
+    if len(review_status) < len(polygons):
+        review_status.extend(["not_reviewed" for _ in range(len(polygons) - len(review_status))])
+    elif len(review_status) > len(polygons):
+        review_status = review_status[: len(polygons)]
+    entry.polygon_needs_review = needs_review
+    entry.polygon_candidate_classes = normalized_candidates
+    entry.polygon_review_status = review_status
     entry.polygons = serialize_polygons(polygons)
     return polygons, labels
 

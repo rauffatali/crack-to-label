@@ -31,6 +31,7 @@ export interface DatasetLoadResponse {
   message: string;
   images: ImageInfo[];
   labels: string[];
+  source_labels?: string[];
   stats: DatasetStats | null;
 }
 
@@ -65,6 +66,7 @@ export interface DatasetRescanResponse {
   message: string;
   images: ImageInfo[];
   labels: string[];
+  source_labels?: string[];
   stats: DatasetStats | null;
 }
 
@@ -270,9 +272,21 @@ export interface AnnotationData {
   boxes: [number, number, number, number][];   // [x1, y1, x2, y2] in image coords
   box_labels: string[];
   box_instance_ids?: number[];
+  box_severity?: string[];
+  box_visibility?: string[];
+  box_confidence?: string[];
+  box_needs_review?: boolean[];
+  box_candidate_classes?: string[][];
+  box_review_status?: string[];
   polygons: [number, number][][];              // [[x, y], …] in image coords
   polygon_labels: string[];
   polygon_instance_ids?: number[];
+  polygon_severity?: string[];
+  polygon_visibility?: string[];
+  polygon_confidence?: string[];
+  polygon_needs_review?: boolean[];
+  polygon_candidate_classes?: string[][];
+  polygon_review_status?: string[];
 }
 
 // ─── AI types ────────────────────────────────────────────────────────────────
@@ -518,6 +532,12 @@ export interface BoxAnnotation {
   y2: number;
   label: string;
   instance_id?: number;
+  severity?: string;
+  visibility?: string;
+  confidence?: string;
+  needs_review?: boolean;
+  candidate_classes?: string[];
+  review_status?: 'reviewed' | 'not_reviewed';
   score?: number;
   selected: boolean;
 }
@@ -529,8 +549,38 @@ export interface PolygonAnnotation {
   points: [number, number][];
   label: string;
   instance_id?: number;
+  severity?: string;
+  visibility?: string;
+  confidence?: string;
+  needs_review?: boolean;
+  candidate_classes?: string[];
+  review_status?: 'reviewed' | 'not_reviewed';
   score?: number;
   selected: boolean;
+}
+
+export interface ReviewImageSummary {
+  image_id: number;
+  rel_path: string;
+  labels: string[];
+  severities: string[];
+  confidences: string[];
+  has_needs_review: boolean;
+  has_unresolved_review: boolean;
+  has_reviewed: boolean;
+}
+
+export interface ReviewIndexResponse {
+  images: ReviewImageSummary[];
+  total_images: number;
+  unresolved_images: number;
+}
+
+export interface AnnotationFilterState {
+  classLabel: string;
+  reviewStatus: 'all' | 'needs_review' | 'unresolved' | 'reviewed';
+  severity: 'all' | 'unknown' | 'low' | 'medium' | 'high';
+  confidence: 'all' | 'unknown' | 'low' | 'medium' | 'high';
 }
 
 /** Combined client-side representation of all annotations for one image. */
@@ -604,7 +654,8 @@ export type ExportFormat =
   | 'mask_binary'
   | 'mask_multi'
   | 'mask_instance'
-  | 'mask_rgb';
+  | 'mask_rgb'
+  | 'metadata_json';
 
 /** Label colour helper – a consistent hue derived from label index. */
 export interface LabelColor {

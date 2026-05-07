@@ -43,6 +43,7 @@ SUPPORTED_FORMATS: List[str] = [
     "mask_multiclass",
     "mask_instance",
     "mask_rgb",
+    "metadata_json",
 ]
 
 
@@ -58,6 +59,7 @@ def _parse_formats(formats: List[str]) -> Dict[str, bool]:
         "export_mask_multiclass": False,
         "export_mask_instance": False,
         "export_mask_instance_rgb": False,
+        "export_metadata_json": True,
     }
 
     for fmt in formats:
@@ -87,6 +89,8 @@ def _parse_formats(formats: List[str]) -> Dict[str, bool]:
             flags["export_mask_instance"] = True
         elif key in ("mask_rgb", "mask_instance_rgb"):
             flags["export_mask_instance_rgb"] = True
+        elif key == "metadata_json":
+            flags["export_metadata_json"] = True
         else:
             logger.warning("Unknown export format '%s' – skipping.", fmt)
 
@@ -115,8 +119,14 @@ def _run_export(
     job_id: str,
     session,
     flags: Dict[str, bool],
+    save_severity_annotations: bool,
     min_area: int,
     simplify_factor: float,
+    source_dataset_id: Optional[str],
+    mapping_version: str,
+    taxonomy_version: str,
+    protocol_version: str,
+    annotation_release_version: str,
 ) -> None:
     """Run `sync_dataset_exports` in a background thread and report progress."""
 
@@ -203,6 +213,15 @@ def _run_export(
             export_mask_multiclass=flags["export_mask_multiclass"],
             export_mask_instance=flags["export_mask_instance"],
             export_mask_instance_rgb=flags["export_mask_instance_rgb"],
+            export_severity_annotations=save_severity_annotations,
+            export_metadata_json=flags["export_metadata_json"],
+            export_block_on_unresolved_review=True,
+            generate_split_manifests=True,
+            source_dataset_id=source_dataset_id,
+            mapping_version=mapping_version,
+            taxonomy_version=taxonomy_version,
+            protocol_version=protocol_version,
+            annotation_release_version=annotation_release_version,
             min_area=min_area,
             simplify_factor=simplify_factor,
             on_image_progress=_on_image_progress,
@@ -312,7 +331,19 @@ def start_export(body: ExportRequest) -> JobResponse:
     # Spawn background thread
     thread = threading.Thread(
         target=_run_export,
-        args=(job_id, session, flags, min_area, simplify_factor),
+        args=(
+            job_id,
+            session,
+            flags,
+            body.save_severity_annotations,
+            min_area,
+            simplify_factor,
+            body.source_dataset_id,
+            body.mapping_version,
+            body.taxonomy_version,
+            body.protocol_version,
+            body.annotation_release_version,
+        ),
         daemon=True,
         name=f"export-{job_id[:8]}",
     )

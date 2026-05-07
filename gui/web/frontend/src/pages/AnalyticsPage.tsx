@@ -506,9 +506,14 @@ function ClassBubbleQuadrant({ items }: { items: AnalyticsClassBalanceItem[] }) 
   const lyMax = log10(yMax)
   const lxSpan = Math.max(1e-6, lxMax - lxMin)
   const lySpan = Math.max(1e-6, lyMax - lyMin)
-
-  const fx = (v: number) => M.left + ((log10(v) - lxMin) / lxSpan) * plotW
-  const fy = (v: number) => M.top + plotH - ((log10(v) - lyMin) / lySpan) * plotH
+  // Inner plot inset keeps bubbles/labels away from corner quadrant legends.
+  const plotInset = { left: 24, right: 24, top: 22, bottom: 18 }
+  const plotInnerW = Math.max(40, plotW - plotInset.left - plotInset.right)
+  const plotInnerH = Math.max(40, plotH - plotInset.top - plotInset.bottom)
+  const fx = (v: number) =>
+    M.left + plotInset.left + ((log10(v) - lxMin) / lxSpan) * plotInnerW
+  const fy = (v: number) =>
+    M.top + plotInset.top + plotInnerH - ((log10(v) - lyMin) / lySpan) * plotInnerH
 
   // Bubble radius from total object count (sqrt area scaling).
   const objMax = Math.max(1, ...data.map((d) => d.objects))
@@ -613,13 +618,14 @@ function ClassBubbleQuadrant({ items }: { items: AnalyticsClassBalanceItem[] }) 
           // right edge of the plot (no legend column to hide behind now).
           const flip = cx > M.left + plotW * 0.88
           const labelX = flip ? cx - r - 4 : cx + r + 4
+          const labelY = cy + 3.5
           const anchor = flip ? 'end' : 'start'
           return (
             <g key={`bubble-${d.label}`}>
               <circle cx={cx} cy={cy} r={r} fill={bubbleFill(d.count_per_image_avg)} fillOpacity={0.55} stroke={bubbleFill(d.count_per_image_avg)} strokeOpacity={0.95} strokeWidth={1.25}>
                 <title>{`${d.label}\nImages: ${d.images_with_class.toLocaleString()}\nObjects: ${d.objects.toLocaleString()}\nCount / image: ${d.count_per_image_avg.toFixed(2)}\nAvg area %: ${d.area_pct_avg.toFixed(2)}`}</title>
               </circle>
-              <text x={labelX} y={cy + 3.5} fontSize={10.5} fill="#e2e8f0" textAnchor={anchor} style={{ pointerEvents: 'none', paintOrder: 'stroke' }} stroke="rgba(15,23,42,0.85)" strokeWidth={2.5} strokeLinejoin="round">
+              <text x={labelX} y={labelY} fontSize={10.5} fill="#e2e8f0" textAnchor={anchor} style={{ pointerEvents: 'none', paintOrder: 'stroke' }} stroke="rgba(15,23,42,0.85)" strokeWidth={2.5} strokeLinejoin="round">
                 {shortLabel(d.label, 18)}
               </text>
             </g>
@@ -1729,7 +1735,6 @@ function HistogramImagePanel({
 
 export default function AnalyticsPage() {
   const datasetPath = useStore((s) => s.datasetPath)
-  const labels = useStore((s) => s.labels)
   const images = useStore((s) => s.images)
   const navigateToImage = useStore((s) => s.navigateTo)
   const navigate = useNavigate()
@@ -1867,27 +1872,36 @@ export default function AnalyticsPage() {
     return Math.max(1, ...classItems.map((item) => item.total))
   }, [classItems])
 
-  const heatmapClassOptions = useMemo(() => {
+  const classFilterOptions = useMemo(() => {
     const seen = new Set<string>()
-    const merged: string[] = []
-
-    for (const label of labels) {
-      const value = String(label || '').trim()
-      if (!value || seen.has(value)) continue
-      seen.add(value)
-      merged.push(value)
-    }
-
+    const out: string[] = ['__all__']
     for (const item of analytics?.classes.items ?? []) {
       const value = String(item.label || '').trim()
       if (!value || seen.has(value)) continue
       seen.add(value)
-      merged.push(value)
+      out.push(value)
     }
+    return out
+  }, [analytics?.classes.items])
 
-    merged.sort((a, b) => a.localeCompare(b))
-    return ['__all__', ...merged]
-  }, [analytics?.classes.items, labels])
+  useEffect(() => {
+    if (selectedClass !== '__all__' && !classFilterOptions.includes(selectedClass)) {
+      setSelectedClass('__all__')
+    }
+  }, [selectedClass, classFilterOptions])
+
+  const heatmapClassOptions = useMemo(() => {
+    const seen = new Set<string>()
+    const observed: string[] = []
+    for (const item of analytics?.classes.items ?? []) {
+      const value = String(item.label || '').trim()
+      if (!value || seen.has(value)) continue
+      seen.add(value)
+      observed.push(value)
+    }
+    observed.sort((a, b) => a.localeCompare(b))
+    return ['__all__', ...observed]
+  }, [analytics?.classes.items])
 
   useEffect(() => {
     if (heatmapClass !== '__all__' && !heatmapClassOptions.includes(heatmapClass)) {
@@ -2003,7 +2017,9 @@ export default function AnalyticsPage() {
                     onChange={(e) => setSelectedClass(e.target.value)}
                   >
                     <option value="__all__">All classes</option>
-                    {labels.map((label) => (
+                    {classFilterOptions
+                      .filter((label) => label !== '__all__')
+                      .map((label) => (
                       <option key={label} value={label}>{label}</option>
                     ))}
                   </select>
@@ -2069,8 +2085,8 @@ export default function AnalyticsPage() {
                     {heatmapClassOptions
                       .filter((label) => label !== '__all__')
                       .map((label) => (
-                        <option key={label} value={label}>{label}</option>
-                      ))}
+                      <option key={label} value={label}>{label}</option>
+                    ))}
                   </select>
                 </div>
 

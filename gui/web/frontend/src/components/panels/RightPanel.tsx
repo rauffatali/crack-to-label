@@ -6,12 +6,29 @@ import { formatExportLabel } from '../../lib/exportFormatLabels'
 import { IcoInfo } from '../icons/Icons'
 
 const MIXED_SELECTION_LABEL = '__mixed-selection-label__'
+const MIXED_SELECTION_VALUE = '__mixed-selection-value__'
+
+const SEVERITY_OPTIONS = ['unknown', 'low', 'medium', 'high']
+const VISIBILITY_OPTIONS = ['unknown', 'clear', 'partial', 'occluded']
+const CONFIDENCE_OPTIONS = ['unknown', 'low', 'medium', 'high']
 
 export default function RightPanel() {
   const labels = useStore((s) => s.labels)
   const defaultDrawLabel = useStore((s) => s.defaultDrawLabel)
+  const defaultDrawSeverity = useStore((s) => s.defaultDrawSeverity)
+  const defaultDrawVisibility = useStore((s) => s.defaultDrawVisibility)
+  const defaultDrawConfidence = useStore((s) => s.defaultDrawConfidence)
   const setDefaultDrawLabel = useStore((s) => s.setDefaultDrawLabel)
+  const setDefaultDrawSeverity = useStore((s) => s.setDefaultDrawSeverity)
+  const setDefaultDrawVisibility = useStore((s) => s.setDefaultDrawVisibility)
+  const setDefaultDrawConfidence = useStore((s) => s.setDefaultDrawConfidence)
   const assignLabelToSelected = useStore((s) => s.assignLabelToSelected)
+  const assignSeverityToSelected = useStore((s) => s.assignSeverityToSelected)
+  const assignVisibilityToSelected = useStore((s) => s.assignVisibilityToSelected)
+  const assignConfidenceToSelected = useStore((s) => s.assignConfidenceToSelected)
+  const assignNeedsReviewToSelected = useStore((s) => s.assignNeedsReviewToSelected)
+  const assignReviewStatusToSelected = useStore((s) => s.assignReviewStatusToSelected)
+  const assignCandidateClassesToSelected = useStore((s) => s.assignCandidateClassesToSelected)
   const instanceDrawMode = useStore((s) => s.instanceDrawMode)
   const forcedInstanceId = useStore((s) => s.forcedInstanceId)
   const setInstanceDrawAuto = useStore((s) => s.setInstanceDrawAuto)
@@ -23,6 +40,8 @@ export default function RightPanel() {
   const addToast = useStore((s) => s.addToast)
   const selectedExportFormats = useStore((s) => s.selectedExportFormats)
   const setSelectedExportFormats = useStore((s) => s.setSelectedExportFormats)
+  const saveSeverityAnnotations = useStore((s) => s.saveSeverityAnnotations)
+  const setSaveSeverityAnnotations = useStore((s) => s.setSaveSeverityAnnotations)
   const aiStatus = useStore((s) => s.aiStatus)
   const currentImageId = useStore((s) => s.currentImageId)
   const runningPrediction = useStore((s) => s.runningPrediction)
@@ -46,6 +65,75 @@ export default function RightPanel() {
     return MIXED_SELECTION_LABEL
   }, [selectedBoxes, selectedPolygons, selectedCount])
   const labelSelectValue = selectedCount ? selectionLabelValue : defaultDrawLabel
+  const resolveSelectionValue = useCallback(
+    (
+      getter: (boxOrPoly: { severity?: string; visibility?: string; confidence?: string }) => string,
+      fallback: string,
+    ) => {
+      if (!selectedCount) return fallback
+      const selectedValues = new Set<string>([
+        ...selectedBoxes.map((b) => getter(b)),
+        ...selectedPolygons.map((p) => getter(p)),
+      ])
+      return selectedValues.size === 1 ? (selectedValues.values().next().value ?? fallback) : MIXED_SELECTION_VALUE
+    },
+    [selectedBoxes, selectedPolygons, selectedCount],
+  )
+  const severitySelectValue = useMemo(
+    () =>
+      resolveSelectionValue(
+        (item) => String(item.severity ?? 'unknown'),
+        defaultDrawSeverity || 'unknown',
+      ),
+    [resolveSelectionValue, defaultDrawSeverity],
+  )
+  const visibilitySelectValue = useMemo(
+    () =>
+      resolveSelectionValue(
+        (item) => String(item.visibility ?? 'unknown'),
+        defaultDrawVisibility || 'unknown',
+      ),
+    [resolveSelectionValue, defaultDrawVisibility],
+  )
+  const confidenceSelectValue = useMemo(
+    () =>
+      resolveSelectionValue(
+        (item) => String(item.confidence ?? 'unknown'),
+        defaultDrawConfidence || 'unknown',
+      ),
+    [resolveSelectionValue, defaultDrawConfidence],
+  )
+  const selectedReviewStatusValue = useMemo(() => {
+    if (!selectedCount) return 'not_reviewed'
+    const statuses = new Set<string>([
+      ...selectedBoxes.map((b) => String(b.review_status ?? 'not_reviewed')),
+      ...selectedPolygons.map((p) => String(p.review_status ?? 'not_reviewed')),
+    ])
+    if (statuses.size === 1) return statuses.values().next().value ?? 'not_reviewed'
+    return MIXED_SELECTION_VALUE
+  }, [selectedCount, selectedBoxes, selectedPolygons])
+  const reviewNeedsValue = useMemo(() => {
+    if (!selectedCount) return false
+    const values = new Set<boolean>([
+      ...selectedBoxes.map((b) => Boolean(b.needs_review)),
+      ...selectedPolygons.map((p) => Boolean(p.needs_review)),
+    ])
+    if (values.size === 1) return values.values().next().value ?? false
+    return null
+  }, [selectedCount, selectedBoxes, selectedPolygons])
+  const candidateSelection = useMemo(() => {
+    if (!selectedCount) return { value: [] as string[], mixed: false }
+    const key = (v: string[]) => [...new Set(v)].sort((a, b) => a.localeCompare(b)).join('|')
+    const keys = new Set<string>([
+      ...selectedBoxes.map((b) => key(b.candidate_classes ?? [])),
+      ...selectedPolygons.map((p) => key(p.candidate_classes ?? [])),
+    ])
+    if (keys.size !== 1) return { value: [] as string[], mixed: true }
+    const source = selectedBoxes.find((b) => b.selected)?.candidate_classes
+      ?? selectedPolygons.find((p) => p.selected)?.candidate_classes
+      ?? []
+    return { value: [...new Set(source || [])], mixed: false }
+  }, [selectedCount, selectedBoxes, selectedPolygons])
   const selectedInstanceIds = useMemo(() => {
     const ids = new Set<number>()
     selectedBoxes.forEach((b) => {
@@ -370,15 +458,34 @@ export default function RightPanel() {
   const [jobId, setJobId] = useState<string | null>(null)
   const [jobMsg, setJobMsg] = useState('')
   const lastExportFormatsRef = useRef<string[]>([])
+  const metadataFormatKey = 'metadata_json'
   const selectedFormats = useMemo(() => new Set(selectedExportFormats), [selectedExportFormats])
+  const annotationFormats = useMemo(
+    () => selectedExportFormats.filter((format) => format !== metadataFormatKey),
+    [selectedExportFormats],
+  )
+  const selectableFormats = useMemo(
+    () => formats.filter((format) => format !== metadataFormatKey),
+    [formats],
+  )
   const selectedFormatLabels = useMemo(
-    () => [...selectedFormats].map((format) => formatExportLabel(format)).sort((a, b) => a.localeCompare(b)),
-    [selectedFormats],
+    () => [...annotationFormats].map((format) => formatExportLabel(format)).sort((a, b) => a.localeCompare(b)),
+    [annotationFormats],
   )
 
   useEffect(() => {
     void api.listExportFormats().then(setFormats).catch(() => {
-      setFormats(['yolo_bbox', 'yolo_seg', 'coco', 'voc', 'mask_binary', 'mask_multiclass', 'mask_instance', 'mask_rgb'])
+      setFormats([
+        'yolo_bbox',
+        'yolo_seg',
+        'coco',
+        'voc',
+        'mask_binary',
+        'mask_multiclass',
+        'mask_instance',
+        'mask_rgb',
+        'metadata_json',
+      ])
     })
   }, [])
 
@@ -399,12 +506,14 @@ export default function RightPanel() {
               const hasCoco = f.includes('coco')
               const hasYolo = f.includes('yolo_bbox') || f.includes('yolo_seg') || f.includes('yolo')
               const hasMasks = f.some((x) => x.startsWith('mask_'))
+              const hasMetadata = f.includes('metadata_json')
               const hasAnyPolygons = (polygons?.length || 0) > 0
 
               const locations: string[] = []
               if (hasYolo) locations.push('YOLO → output/bbox/yolo (+ output/mask/yolo if polygons)')
               if (hasCoco) locations.push(`COCO → output/${hasAnyPolygons ? 'instance' : 'bbox'}/coco`)
               if (hasMasks) locations.push('Masks → output/mask/<type>')
+              if (hasMetadata) locations.push('Metadata → output/METADATA.json')
 
               addToast(
                 (st.message || 'Export complete') + (locations.length ? ` (${locations.join(' · ')})` : ''),
@@ -439,15 +548,16 @@ export default function RightPanel() {
   }
 
   const runExport = async () => {
-    if (selectedExportFormats.length === 0) {
+    const formatsToExport = [...annotationFormats, metadataFormatKey]
+    if (formatsToExport.length === 0) {
       addToast('Select at least one export format.', 'warning')
       return
     }
     setExporting(true)
     setJobMsg('Starting…')
-    lastExportFormatsRef.current = [...selectedExportFormats]
+    lastExportFormatsRef.current = [...formatsToExport]
     try {
-      const { job_id } = await api.syncExport([...selectedExportFormats])
+      const { job_id } = await api.syncExport(formatsToExport, saveSeverityAnnotations)
       setJobId(job_id)
     } catch (err: unknown) {
       const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Export failed'
@@ -505,6 +615,183 @@ export default function RightPanel() {
               </option>
             ))}
           </select>
+        </div>
+
+        <div className="space-y-1">
+          <p className="text-[10px] text-gray-500">Quality attributes</p>
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2">
+              <p className="text-[10px] text-gray-500 w-16 shrink-0">Severity</p>
+              <select
+                className="input text-[11px] py-1 flex-1 min-w-0"
+                value={severitySelectValue}
+                onChange={(e) => {
+                  const v = e.target.value
+                  if (v === MIXED_SELECTION_VALUE) return
+                  if (selectedCount) assignSeverityToSelected(v)
+                  else setDefaultDrawSeverity(v)
+                }}
+                title={selectedCount ? 'Apply severity to selected shapes.' : 'Default severity for new shapes.'}
+              >
+                {selectedCount && severitySelectValue === MIXED_SELECTION_VALUE && (
+                  <option value={MIXED_SELECTION_VALUE} disabled>
+                    (Mixed)
+                  </option>
+                )}
+                {SEVERITY_OPTIONS.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {opt}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex items-center gap-2">
+              <p className="text-[10px] text-gray-500 w-16 shrink-0">Visibility</p>
+              <select
+                className="input text-[11px] py-1 flex-1 min-w-0"
+                value={visibilitySelectValue}
+                onChange={(e) => {
+                  const v = e.target.value
+                  if (v === MIXED_SELECTION_VALUE) return
+                  if (selectedCount) assignVisibilityToSelected(v)
+                  else setDefaultDrawVisibility(v)
+                }}
+                title={selectedCount ? 'Apply visibility to selected shapes.' : 'Default visibility for new shapes.'}
+              >
+                {selectedCount && visibilitySelectValue === MIXED_SELECTION_VALUE && (
+                  <option value={MIXED_SELECTION_VALUE} disabled>
+                    (Mixed)
+                  </option>
+                )}
+                {VISIBILITY_OPTIONS.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {opt}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex items-center gap-2">
+              <p className="text-[10px] text-gray-500 w-16 shrink-0">Confidence</p>
+              <select
+                className="input text-[11px] py-1 flex-1 min-w-0"
+                value={confidenceSelectValue}
+                onChange={(e) => {
+                  const v = e.target.value
+                  if (v === MIXED_SELECTION_VALUE) return
+                  if (selectedCount) assignConfidenceToSelected(v)
+                  else setDefaultDrawConfidence(v)
+                }}
+                title={selectedCount ? 'Apply confidence to selected shapes.' : 'Default confidence for new shapes.'}
+              >
+                {selectedCount && confidenceSelectValue === MIXED_SELECTION_VALUE && (
+                  <option value={MIXED_SELECTION_VALUE} disabled>
+                    (Mixed)
+                  </option>
+                )}
+                {CONFIDENCE_OPTIONS.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {opt}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <label className="flex items-center gap-2 text-[11px] text-gray-300">
+              <input
+                type="checkbox"
+                className="rounded border-gray-600"
+                checked={saveSeverityAnnotations}
+                onChange={(e) => setSaveSeverityAnnotations(e.target.checked)}
+              />
+              <span>Save severity annotations</span>
+            </label>
+          </div>
+        </div>
+
+        <div
+          className={`space-y-1.5 rounded border border-red-900/40 bg-red-950/20 px-2 py-2 ${
+            selectedCount ? '' : 'opacity-60'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-[10px] text-red-300">Review workflow</p>
+            {!selectedCount && <span className="text-[10px] text-gray-400">Select annotation to enable</span>}
+          </div>
+
+            <div className="flex items-center gap-2">
+              <label className="text-[10px] text-gray-400 w-24 shrink-0">Needs review</label>
+              <input
+                type="checkbox"
+                className="rounded border-gray-600"
+                checked={reviewNeedsValue === true}
+                disabled={!selectedCount}
+                ref={(el) => {
+                  if (el) el.indeterminate = reviewNeedsValue === null
+                }}
+                onChange={(e) => {
+                  assignNeedsReviewToSelected(e.target.checked)
+                }}
+                title="Apply review-needed flag to selected shapes."
+              />
+              {reviewNeedsValue === null && (
+                <span className="text-[10px] text-amber-400">(Mixed)</span>
+              )}
+            </div>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-[10px] text-gray-400">Candidate classes</label>
+                {candidateSelection.mixed && <span className="text-[10px] text-amber-400">(Mixed)</span>}
+              </div>
+              <div
+                className="max-h-28 overflow-y-auto rounded border border-gray-700/70 bg-gray-900/40 px-2 py-1.5 space-y-1"
+                title="Candidate classes for selected shapes."
+              >
+                {labels.map((l) => {
+                  const checked = candidateSelection.value.includes(l)
+                  return (
+                    <label key={l} className="flex items-center gap-2 text-[11px] text-gray-300">
+                      <input
+                        type="checkbox"
+                        className="rounded border-gray-600"
+                        checked={checked}
+                        disabled={!selectedCount}
+                        onChange={(e) => {
+                          const current = new Set(candidateSelection.value)
+                          if (e.target.checked) current.add(l)
+                          else current.delete(l)
+                          assignCandidateClassesToSelected([...current].sort((a, b) => a.localeCompare(b)))
+                        }}
+                      />
+                      <span>{l}</span>
+                    </label>
+                  )
+                })}
+                {labels.length === 0 && (
+                  <p className="text-[10px] text-gray-500">No labels configured.</p>
+                )}
+              </div>
+            </div>
+
+            {selectedCount && reviewNeedsValue === true && (
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] text-gray-400">
+                  {selectedReviewStatusValue === 'reviewed' ? 'Reviewed' : 'Pending review'}
+                </span>
+                <button
+                  type="button"
+                  className="btn-secondary text-[10px] py-1 px-2"
+                  onClick={() => assignReviewStatusToSelected('reviewed')}
+                  title="Mark selected shapes as reviewed."
+                >
+                  Mark reviewed
+                </button>
+              </div>
+            )}
+        </div>
+
+        <div className="border-t border-gray-700/60 pt-2">
+          <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-500">Instance IDs</p>
+          <p className="text-[10px] text-gray-500">Control instance draw mode.</p>
         </div>
 
         <div className="rounded border border-gray-700/70 bg-gray-900/40 p-2 space-y-1.5">
@@ -663,7 +950,7 @@ export default function RightPanel() {
           </span>
         </div>
         <div className="flex flex-col gap-1.5 max-h-72 overflow-visible">
-          {formats.map((f) => (
+          {selectableFormats.map((f) => (
             <label key={f} className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">
               <input
                 type="checkbox"

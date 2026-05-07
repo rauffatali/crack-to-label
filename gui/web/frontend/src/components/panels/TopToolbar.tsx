@@ -1,9 +1,10 @@
 import React, { useState, useCallback } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { useStore, selectCanUndo, selectCanRedo } from '../../store'
+import { useStore, selectCanUndo, selectCanRedo, selectHasUnsavedChanges } from '../../store'
 import SettingsDialog from '../dialogs/SettingsDialog'
 import AIModelDialog from '../dialogs/AIModelDialog'
 import LabelDialog from '../dialogs/LabelDialog'
+import FilterDialog from '../dialogs/FilterDialog'
 import {
   IcoBack,
   IcoBox,
@@ -23,6 +24,7 @@ import {
   IcoTrash,
   IcoUndo,
   IcoRobot,
+  IcoFilter,
   IcoSave,
   IcoWand,
 } from '../icons/Icons'
@@ -108,7 +110,7 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
   const canRedo            = useStore(selectCanRedo)
   const zoom               = useStore((s) => s.zoom)
   const currentImageId     = useStore((s) => s.currentImageId)
-  const dirtyAnnotations   = useStore((s) => s.dirtyAnnotations)
+  const hasUnsavedChanges  = useStore(selectHasUnsavedChanges)
   const aiStatus           = useStore((s) => s.aiStatus)
   const supportsPointPrompt =
     aiStatus?.supports_point_prompt ?? aiStatus?.supports_prompt ?? false
@@ -130,21 +132,24 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
   const [showSettings,  setShowSettings]  = useState(false)
   const [showAIModel,   setShowAIModel]   = useState(false)
   const [showLabelDlg,  setShowLabelDlg]  = useState(false)
+  const [showFilterDlg, setShowFilterDlg] = useState(false)
   const [dlgAnchor, setDlgAnchor] = useState<{ left: number; top: number; width: number; height: number } | null>(null)
 
   // ── Handlers ──
 
   const handleSave = useCallback(async () => {
-    await saveCurrentAnnotations()
-    addToast('Annotations saved', 'success', 1500)
+    const saved = await saveCurrentAnnotations()
+    if (saved) {
+      addToast('Annotations saved', 'success', 1500)
+    }
   }, [saveCurrentAnnotations, addToast])
 
   const handleBackToSetup = useCallback(async () => {
-    if (dirtyAnnotations) {
+    if (hasUnsavedChanges) {
       await saveCurrentAnnotations()
     }
     navigate('/setup')
-  }, [dirtyAnnotations, saveCurrentAnnotations, navigate])
+  }, [hasUnsavedChanges, saveCurrentAnnotations, navigate])
 
   const handleZoomIn  = useCallback(() => setZoom(zoom * 1.25), [zoom, setZoom])
   const handleZoomOut = useCallback(() => setZoom(zoom / 1.25), [zoom, setZoom])
@@ -334,6 +339,11 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
           <span className="hidden sm:inline">Labels</span>
         </ToolBtn>
 
+        <ToolBtn label="Filter images" onClick={() => setShowFilterDlg(true)} disabled={currentImageId === null}>
+          <IcoFilter />
+          <span className="hidden sm:inline">Filter</span>
+        </ToolBtn>
+
         <ToolBtn
           label="Settings"
           onClick={(e: React.MouseEvent<HTMLButtonElement>) => {
@@ -382,6 +392,10 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
 
       {showLabelDlg && (
         <LabelDialog onClose={() => setShowLabelDlg(false)} />
+      )}
+
+      {showFilterDlg && (
+        <FilterDialog onClose={() => setShowFilterDlg(false)} />
       )}
     </>
   )

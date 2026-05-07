@@ -379,19 +379,43 @@ export default function SetupPage() {
     setBusyOp('load')
     setStatus('idle', '')
     try {
+      const inputLabels = parseLabels(labelsInput)
       const result = await api.loadDataset(datasetPath.trim(), {
         // Path has already been validated on this screen; avoid rescanning.
         skipValidation: validationPassed,
         // Large datasets can exceed the default client timeout.
         timeoutMs: 30 * 60 * 1000,
+        // Explicitly pass [] when blank: tells backend to reset to dataset labels.
+        labels: inputLabels,
+        // Setup load should behave as a fresh start for the current dataset.
+        resetAnnotations: true,
       })
       if (result.success) {
-        // Merge labels from input if user typed any
-        const inputLabels = parseLabels(labelsInput)
         const finalLabels =
           inputLabels.length > 0 ? inputLabels : result.labels
+        let initialSourceLabels = result.source_labels ?? []
+        try {
+          const counts = await api.getClassCounts()
+          const observed = (counts.counts || [])
+            .filter((item) => Number(item.count ?? 0) > 0)
+            .map((item) => String(item.label ?? '').trim())
+            .filter(Boolean)
+          if (observed.length > 0) {
+            const seen = new Set<string>()
+            const merged: string[] = []
+            for (const lbl of [...initialSourceLabels, ...observed]) {
+              const clean = String(lbl ?? '').trim()
+              if (!clean || seen.has(clean)) continue
+              seen.add(clean)
+              merged.push(clean)
+            }
+            initialSourceLabels = merged
+          }
+        } catch {
+          // Best effort: keep loading flow fast even if class-count scan fails.
+        }
         const stats = result.stats ?? (validationPassed ? validatedStats : null)
-        setDataset(datasetPath.trim(), result.images, finalLabels, stats)
+        setDataset(datasetPath.trim(), result.images, finalLabels, initialSourceLabels, stats)
         setStatus('success', result.message || 'Dataset loaded successfully.')
         setTimeout(() => navigate('/annotate'), 400)
       } else {

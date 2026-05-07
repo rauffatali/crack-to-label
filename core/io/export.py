@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import os
 import json
 import numpy as np
+import hashlib
 from datetime import datetime
 
 from core.state.app import ImageAnnotation
@@ -28,6 +29,104 @@ from core.io.utils import (
     polygon_to_bbox,
     resolve_dataset_export_dir,
 )
+
+SEVERITY_EXPORT_LEVELS = ["low", "medium", "high"]
+SEVERITY_EXPORT_SET = set(SEVERITY_EXPORT_LEVELS)
+
+DEFAULT_MAPPING_VERSION = "1.0.0"
+DEFAULT_TAXONOMY_VERSION = "1.0.0"
+DEFAULT_PROTOCOL_VERSION = "1.0.0"
+DEFAULT_ANNOTATION_RELEASE_VERSION = "1.0.0"
+
+
+def _normalize_severity_value(value: str) -> str:
+    text = str(value or "").strip().lower()
+    return text if text in SEVERITY_EXPORT_SET else "unknown"
+
+
+def _normalize_rel_path(path: str) -> str:
+    return str(path or "").replace("\\", "/").strip()
+
+
+def _stable_hex(value: str) -> str:
+    return hashlib.sha1(str(value or "").encode("utf-8", errors="ignore")).hexdigest()
+
+
+def _stable_int_id(value: str, modulo: int = 2_147_483_647) -> int:
+    digest = _stable_hex(value)
+    numeric = int(digest[:15], 16) % modulo
+    return numeric if numeric > 0 else 1
+
+
+def _global_image_id(source_dataset_id: str, image_rel_path: str) -> str:
+    rel = _normalize_rel_path(image_rel_path)
+    return f"img_{_stable_hex(f'{source_dataset_id}::{rel}')[:16]}"
+
+
+def _default_source_dataset_id(dataset_path: str) -> str:
+    root = os.path.normpath(str(dataset_path or ""))
+    return os.path.basename(root.rstrip("\\/")) or "dataset"
+
+
+def _build_severity_annotations(
+    data: Dict[str, object],
+    include_bbox: bool,
+    include_segmentation: bool,
+) -> Dict[str, object]:
+    """
+    Build a severity-labeled view of one image annotation entry.
+
+    Only annotations with explicit severity levels (low/medium/high) are kept.
+    Semantic class labels are replaced by severity labels.
+    """
+    src_boxes = list(data.get("boxes", []) or [])
+    src_polygons = list(data.get("polygons", []) or [])
+    box_severity = list(data.get("box_severity", []) or [])
+    polygon_severity = list(data.get("polygon_severity", []) or [])
+    src_box_instance_ids = list(data.get("box_instance_ids", []) or [])
+    src_polygon_instance_ids = list(data.get("polygon_instance_ids", []) or [])
+
+    out_boxes: List[List[int]] = []
+    out_box_labels: List[str] = []
+    out_box_instance_ids: List[int] = []
+    out_polygons: List[List[Tuple[int, int]]] = []
+    out_polygon_labels: List[str] = []
+    out_polygon_instance_ids: List[int] = []
+
+    if include_bbox:
+        for idx, box in enumerate(src_boxes):
+            if not isinstance(box, (list, tuple)) or len(box) < 4:
+                continue
+            sev = _normalize_severity_value(box_severity[idx] if idx < len(box_severity) else "")
+            if sev not in SEVERITY_EXPORT_SET:
+                continue
+            out_boxes.append([int(round(float(v))) for v in box[:4]])
+            out_box_labels.append(sev)
+            out_box_instance_ids.append(
+                int(src_box_instance_ids[idx]) if idx < len(src_box_instance_ids) else 0
+            )
+
+    if include_segmentation:
+        for idx, polygon in enumerate(src_polygons):
+            if not isinstance(polygon, list) or len(polygon) < 3:
+                continue
+            sev = _normalize_severity_value(polygon_severity[idx] if idx < len(polygon_severity) else "")
+            if sev not in SEVERITY_EXPORT_SET:
+                continue
+            out_polygons.append(polygon)
+            out_polygon_labels.append(sev)
+            out_polygon_instance_ids.append(
+                int(src_polygon_instance_ids[idx]) if idx < len(src_polygon_instance_ids) else 0
+            )
+
+    return {
+        "boxes": out_boxes,
+        "labels": out_box_labels,
+        "box_instance_ids": out_box_instance_ids,
+        "polygons": out_polygons,
+        "polygon_labels": out_polygon_labels,
+        "polygon_instance_ids": out_polygon_instance_ids,
+    }
 
 
 def extract_annotation_data(entry) -> Tuple[List[List[int]], List[str], List[List[Tuple[int, int]]], List[str]]:
@@ -73,6 +172,64 @@ def extract_annotation_instance_ids(entry) -> Tuple[List[int], List[int]]:
             list(entry.get("polygon_instance_ids", []) or []),
         )
     return [], []
+
+
+def extract_annotation_quality(entry) -> Tuple[List[str], List[str], List[str], List[str], List[str], List[str]]:
+    """
+    Extract per-annotation quality fields for boxes and polygons.
+
+    Returns:
+        (box_severity, box_visibility, box_confidence,
+         polygon_severity, polygon_visibility, polygon_confidence)
+    """
+    if ImageAnnotation and isinstance(entry, ImageAnnotation):
+        return (
+            list(getattr(entry, "box_severity", []) or []),
+            list(getattr(entry, "box_visibility", []) or []),
+            list(getattr(entry, "box_confidence", []) or []),
+            list(getattr(entry, "polygon_severity", []) or []),
+            list(getattr(entry, "polygon_visibility", []) or []),
+            list(getattr(entry, "polygon_confidence", []) or []),
+        )
+    if isinstance(entry, dict):
+        return (
+            list(entry.get("box_severity", []) or []),
+            list(entry.get("box_visibility", []) or []),
+            list(entry.get("box_confidence", []) or []),
+            list(entry.get("polygon_severity", []) or []),
+            list(entry.get("polygon_visibility", []) or []),
+            list(entry.get("polygon_confidence", []) or []),
+        )
+    return [], [], [], [], [], []
+
+
+def extract_annotation_review(entry) -> Tuple[List[bool], List[List[str]], List[str], List[bool], List[List[str]], List[str]]:
+    """
+    Extract per-annotation review fields for boxes and polygons.
+
+    Returns:
+        (box_needs_review, box_candidate_classes, box_review_status,
+         polygon_needs_review, polygon_candidate_classes, polygon_review_status)
+    """
+    if ImageAnnotation and isinstance(entry, ImageAnnotation):
+        return (
+            [bool(v) for v in list(getattr(entry, "box_needs_review", []) or [])],
+            list(getattr(entry, "box_candidate_classes", []) or []),
+            list(getattr(entry, "box_review_status", []) or []),
+            [bool(v) for v in list(getattr(entry, "polygon_needs_review", []) or [])],
+            list(getattr(entry, "polygon_candidate_classes", []) or []),
+            list(getattr(entry, "polygon_review_status", []) or []),
+        )
+    if isinstance(entry, dict):
+        return (
+            [bool(v) for v in list(entry.get("box_needs_review", []) or [])],
+            list(entry.get("box_candidate_classes", []) or []),
+            list(entry.get("box_review_status", []) or []),
+            [bool(v) for v in list(entry.get("polygon_needs_review", []) or [])],
+            list(entry.get("polygon_candidate_classes", []) or []),
+            list(entry.get("polygon_review_status", []) or []),
+        )
+    return [], [], [], [], [], []
 
 
 def has_boxes(entry) -> bool:
@@ -210,8 +367,111 @@ def export_annotations_to_yolo(annotations: Dict, output_dir: str, image_width: 
         return False
 
 
+def export_annotations_to_yolo_severity(
+    annotations: Dict,
+    output_dir: str,
+    image_width: int,
+    image_height: int,
+    dataset_root: str = None,
+    include_bbox: bool = True,
+    include_segmentation: bool = True,
+) -> bool:
+    """
+    Export severity-only YOLO annotations.
+
+    Output layout:
+      - output/severity/yolo/bbox/*.txt
+      - output/severity/yolo/seg/*.txt
+
+    Only annotations with severity in {low, medium, high} are exported.
+    """
+    try:
+        output_root = output_dir
+        os.makedirs(output_root, exist_ok=True)
+        severity_to_idx = {name: i for i, name in enumerate(SEVERITY_EXPORT_LEVELS)}
+        written_dirs: List[str] = []
+
+        for image_path, data in annotations.items():
+            severity_data = _build_severity_annotations(
+                data,
+                include_bbox=include_bbox,
+                include_segmentation=include_segmentation,
+            )
+            boxes = list(severity_data.get("boxes", []) or [])
+            box_labels = list(severity_data.get("labels", []) or [])
+            polygons = list(severity_data.get("polygons", []) or [])
+            polygon_labels = list(severity_data.get("polygon_labels", []) or [])
+
+            base_output = output_root
+            dataset_root_str = str(dataset_root) if dataset_root else None
+            if dataset_root_str and image_path.startswith(dataset_root_str):
+                rel_path = os.path.relpath(image_path, dataset_root_str)
+                parts = rel_path.replace("\\", "/").split("/")
+                if len(parts) > 1 and parts[-2] == "images":
+                    split_dir = os.path.dirname(os.path.dirname(rel_path))
+                    base_output = os.path.join(dataset_root_str, split_dir, "output")
+                else:
+                    base_output = os.path.join(dataset_root_str, "output")
+
+            image_name = os.path.basename(image_path)
+            base_name = os.path.splitext(image_name)[0]
+            txt_filename = f"{base_name}.txt"
+
+            if include_bbox and boxes and len(boxes) == len(box_labels):
+                bbox_dir = os.path.join(base_output, "severity", "yolo", "bbox")
+                bbox_path = os.path.join(bbox_dir, txt_filename)
+                lines_to_write: List[str] = []
+                for box, sev_label in zip(boxes, box_labels):
+                    if sev_label not in severity_to_idx:
+                        continue
+                    x1, y1, x2, y2 = [float(v) for v in box[:4]]
+                    x_center = (x1 + x2) / 2.0
+                    y_center = (y1 + y2) / 2.0
+                    width = x2 - x1
+                    height = y2 - y1
+                    class_id = severity_to_idx[sev_label]
+                    lines_to_write.append(
+                        f"{class_id} {x_center / image_width:.6f} {y_center / image_height:.6f} "
+                        f"{width / image_width:.6f} {height / image_height:.6f}\n"
+                    )
+                if lines_to_write:
+                    os.makedirs(bbox_dir, exist_ok=True)
+                    with open(bbox_path, "w", encoding="utf-8") as f:
+                        f.writelines(lines_to_write)
+                    written_dirs.append(bbox_dir)
+
+            if include_segmentation and polygons and len(polygons) == len(polygon_labels):
+                seg_dir = os.path.join(base_output, "severity", "yolo", "seg")
+                seg_path = os.path.join(seg_dir, txt_filename)
+                lines_to_write = []
+                for polygon, sev_label in zip(polygons, polygon_labels):
+                    if sev_label not in severity_to_idx:
+                        continue
+                    class_id = severity_to_idx[sev_label]
+                    normalized_coords = normalize_polygon(polygon, image_width, image_height)
+                    coords_str = " ".join([f"{coord:.6f}" for coord in normalized_coords])
+                    lines_to_write.append(f"{class_id} {coords_str}\n")
+                if lines_to_write:
+                    os.makedirs(seg_dir, exist_ok=True)
+                    with open(seg_path, "w", encoding="utf-8") as f:
+                        f.writelines(lines_to_write)
+                    written_dirs.append(seg_dir)
+
+        for out_dir in set(written_dirs):
+            classes_path = os.path.join(out_dir, "classes.txt")
+            with open(classes_path, "w", encoding="utf-8") as f:
+                for level in SEVERITY_EXPORT_LEVELS:
+                    f.write(f"{level}\n")
+
+        return True
+    except Exception as e:
+        print(f"Error exporting YOLO severity format: {e}")
+        return False
+
+
 def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels: List[str], 
-                              image_files: List[str], dataset_path: str, include_segmentation: bool = True) -> bool:
+                              image_files: List[str], dataset_path: str, include_segmentation: bool = True,
+                              source_dataset_id: Optional[str] = None) -> bool:
     """
     Export annotations to COCO format.
     
@@ -358,8 +618,8 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                 "supercategory": "object"
             })
         
-        annotation_id = 1
-        for image_id, image_file in enumerate(image_files, 1):
+        dataset_id = str(source_dataset_id or _default_source_dataset_id(dataset_path))
+        for image_file in sorted(image_files):
             # image_file is relative path like "train/images/img.jpg" or "images/img.jpg"
             image_path = os.path.join(dataset_path, image_file)
             
@@ -369,9 +629,14 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
             with Image.open(image_path) as img:
                 width, height = img.size
             
+            image_rel_display = _normalize_rel_path(str(image_file))
+            image_gid = _global_image_id(dataset_id, image_rel_display)
+            image_id = _stable_int_id(f"{image_gid}::coco_image")
+
             coco_data["images"].append({
                 "id": image_id,
-                "file_name": os.path.basename(image_file),
+                "global_image_id": image_gid,
+                "file_name": image_rel_display,
                 "width": width,
                 "height": height,
                 "license": 1,
@@ -381,6 +646,14 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
             image_path_norm = os.path.normpath(image_path)
             image_rel_norm = os.path.normpath(str(image_file))
             image_base = os.path.basename(image_file)
+            local_annotation_index = 0
+
+            def _next_annotation_ids() -> Tuple[int, str]:
+                nonlocal local_annotation_index
+                local_annotation_index += 1
+                global_annotation_id = f"ann_{_stable_hex(f'{image_gid}::coco_ann::{local_annotation_index}')[:20]}"
+                coco_annotation_id = _stable_int_id(f"{global_annotation_id}::int")
+                return coco_annotation_id, global_annotation_id
 
             data = (
                 norm_annotations.get(image_path_norm)
@@ -530,8 +803,10 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                         if area <= 0:
                             area = float(box_bbox[2] * box_bbox[3])
                         seg_bboxes_by_category.setdefault(category_id, []).append(list(box_bbox))
+                        coco_ann_id, global_ann_id = _next_annotation_ids()
                         coco_data["annotations"].append({
-                            "id": annotation_id,
+                            "id": coco_ann_id,
+                            "global_annotation_id": global_ann_id,
                             "image_id": image_id,
                             "category_id": category_id,
                             "bbox": list(box_bbox),
@@ -539,7 +814,6 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                             "iscrowd": 0,
                             "segmentation": segmentation,
                         })
-                        annotation_id += 1
 
                     # Link polygons to user boxes by class and geometry.
                     # Multiple polygons can map to the same box (disconnected instance parts).
@@ -588,8 +862,10 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                         if area <= 0:
                             area = float(box_item["bbox"][2] * box_item["bbox"][3])
                         seg_bboxes_by_category.setdefault(category_id, []).append(list(box_item["bbox"]))
+                        coco_ann_id, global_ann_id = _next_annotation_ids()
                         coco_data["annotations"].append({
-                            "id": annotation_id,
+                            "id": coco_ann_id,
+                            "global_annotation_id": global_ann_id,
                             "image_id": image_id,
                             "category_id": category_id,
                             "bbox": list(box_item["bbox"]),
@@ -597,7 +873,6 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                             "iscrowd": 0,
                             "segmentation": segmentation,
                         })
-                        annotation_id += 1
 
                     # Unmatched polygons: emit as independent instances with auto bbox.
                     for poly_item in valid_polygons:
@@ -609,8 +884,10 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                         if area <= 0:
                             area = float(bbox_xywh[2] * bbox_xywh[3])
                         seg_bboxes_by_category.setdefault(category_id, []).append(bbox_xywh)
+                        coco_ann_id, global_ann_id = _next_annotation_ids()
                         coco_data["annotations"].append({
-                            "id": annotation_id,
+                            "id": coco_ann_id,
+                            "global_annotation_id": global_ann_id,
                             "image_id": image_id,
                             "category_id": category_id,
                             "bbox": bbox_xywh,
@@ -618,7 +895,6 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                             "iscrowd": 0,
                             "segmentation": [poly_item["segmentation"]],
                         })
-                        annotation_id += 1
                 
                 # Process box annotations only when there are no polygon annotations
                 # for this image. This keeps COCO export segmentation-first and avoids
@@ -645,9 +921,10 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                                 break
                         if duplicate_of_seg:
                             continue
-                        
+                        coco_ann_id, global_ann_id = _next_annotation_ids()
                         coco_data["annotations"].append({
-                            "id": annotation_id,
+                            "id": coco_ann_id,
+                            "global_annotation_id": global_ann_id,
                             "image_id": image_id,
                             "category_id": category_id,
                             "bbox": bbox_xywh,
@@ -655,8 +932,6 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                             "iscrowd": 0,
                             "segmentation": []
                         })
-                        
-                        annotation_id += 1
         
         coco_path = os.path.join(output_dir, "_annotations.coco.json")
         with open(coco_path, 'w') as f:
@@ -668,8 +943,14 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
         return False
 
 
-def export_annotations_to_voc(annotations: Dict, output_dir: str, class_labels: List[str],
-                              dataset_path: str, include_segmentation: bool = True) -> bool:
+def export_annotations_to_voc(
+    annotations: Dict,
+    output_dir: str,
+    class_labels: List[str],
+    dataset_path: str,
+    include_segmentation: bool = True,
+    variant_prefix: Optional[str] = None,
+) -> bool:
     """
     Export annotations to Pascal VOC format.
     
@@ -709,9 +990,14 @@ def export_annotations_to_voc(annotations: Dict, output_dir: str, class_labels: 
                 else:
                     base_output = os.path.join(dataset_path_str, "output")
 
-            xml_target_dir = os.path.join(base_output, "bbox", "voc")
-            seg_class_target_dir = os.path.join(base_output, "mask", "voc", "SegmentationClass")
-            seg_object_target_dir = os.path.join(base_output, "mask", "voc", "SegmentationObject")
+            if variant_prefix:
+                xml_target_dir = os.path.join(base_output, variant_prefix, "bbox", "voc")
+                seg_class_target_dir = os.path.join(base_output, variant_prefix, "mask", "voc", "SegmentationClass")
+                seg_object_target_dir = os.path.join(base_output, variant_prefix, "mask", "voc", "SegmentationObject")
+            else:
+                xml_target_dir = os.path.join(base_output, "bbox", "voc")
+                seg_class_target_dir = os.path.join(base_output, "mask", "voc", "SegmentationClass")
+                seg_object_target_dir = os.path.join(base_output, "mask", "voc", "SegmentationObject")
             
             os.makedirs(xml_target_dir, exist_ok=True)
 
@@ -920,6 +1206,394 @@ def export_mask_from_polygons(
         return False
 
 
+def export_annotations_to_metadata_json(
+    dataset_path: str,
+    images_by_split: Dict[str, List[str]],
+    collected_by_split: Dict[str, Dict[str, Dict[str, object]]],
+    output_path: str,
+    source_dataset_id: Optional[str] = None,
+    mapping_version: str = DEFAULT_MAPPING_VERSION,
+    taxonomy_version: str = DEFAULT_TAXONOMY_VERSION,
+    protocol_version: str = DEFAULT_PROTOCOL_VERSION,
+    annotation_release_version: str = DEFAULT_ANNOTATION_RELEASE_VERSION,
+) -> bool:
+    """
+    Export per-annotation metadata as a single JSON file.
+
+    The file contains one unified annotation record per box/polygon with
+    label, geometry, instance id, and quality attributes.
+    """
+    try:
+        dataset_root = os.path.normpath(str(dataset_path))
+        dataset_id = str(source_dataset_id or _default_source_dataset_id(dataset_root))
+        processed_image_ids: set[str] = set()
+        images_payload: List[Dict[str, object]] = []
+        annotations_payload: List[Dict[str, object]] = []
+
+        mapping_v = str(mapping_version or DEFAULT_MAPPING_VERSION).strip() or DEFAULT_MAPPING_VERSION
+        taxonomy_v = str(taxonomy_version or DEFAULT_TAXONOMY_VERSION).strip() or DEFAULT_TAXONOMY_VERSION
+        protocol_v = str(protocol_version or DEFAULT_PROTOCOL_VERSION).strip() or DEFAULT_PROTOCOL_VERSION
+        release_v = (
+            str(annotation_release_version or DEFAULT_ANNOTATION_RELEASE_VERSION).strip()
+            or DEFAULT_ANNOTATION_RELEASE_VERSION
+        )
+
+        def _norm_attr(values: List[str], idx: int) -> str:
+            if idx < len(values):
+                value = str(values[idx] or "").strip()
+                if value:
+                    return value
+            return "unknown"
+
+        for split, split_images in images_by_split.items():
+            split_name = split if split else "root"
+            split_annotations = collected_by_split.get(split, {})
+            for fname in split_images:
+                image_id = fname.replace("\\", "/")
+                if image_id in processed_image_ids:
+                    continue
+                processed_image_ids.add(image_id)
+
+                images_payload.append(
+                    {
+                        "dataset_id": dataset_id,
+                        "image_id": image_id,
+                        "global_image_id": _global_image_id(dataset_id, image_id),
+                        "file_name": os.path.basename(image_id),
+                        "split": split_name,
+                    }
+                )
+
+                image_path = os.path.normpath(os.path.join(dataset_root, fname))
+                data = split_annotations.get(image_path)
+                if not data:
+                    continue
+
+                boxes = list(data.get("boxes", []) or [])
+                labels = list(data.get("labels", []) or [])
+                box_ids = list(data.get("box_instance_ids", []) or [])
+                box_sev = list(data.get("box_severity", []) or [])
+                box_vis = list(data.get("box_visibility", []) or [])
+                box_conf = list(data.get("box_confidence", []) or [])
+                box_needs_review = [bool(v) for v in list(data.get("box_needs_review", []) or [])]
+                box_candidate_classes = list(data.get("box_candidate_classes", []) or [])
+                box_review_status = list(data.get("box_review_status", []) or [])
+                box_original_labels = list(data.get("box_original_labels", []) or [])
+                box_original_formats = list(data.get("box_original_formats", []) or [])
+
+                polygons = list(data.get("polygons", []) or [])
+                polygon_labels = list(data.get("polygon_labels", []) or [])
+                polygon_ids = list(data.get("polygon_instance_ids", []) or [])
+                polygon_sev = list(data.get("polygon_severity", []) or [])
+                polygon_vis = list(data.get("polygon_visibility", []) or [])
+                polygon_conf = list(data.get("polygon_confidence", []) or [])
+                polygon_needs_review = [bool(v) for v in list(data.get("polygon_needs_review", []) or [])]
+                polygon_candidate_classes = list(data.get("polygon_candidate_classes", []) or [])
+                polygon_review_status = list(data.get("polygon_review_status", []) or [])
+                polygon_original_labels = list(data.get("polygon_original_labels", []) or [])
+                polygon_original_formats = list(data.get("polygon_original_formats", []) or [])
+
+                def _norm_candidates(values: List[List[str]], idx: int) -> List[str]:
+                    if idx >= len(values):
+                        return []
+                    raw = values[idx]
+                    if not isinstance(raw, (list, tuple)):
+                        return []
+                    cleaned: List[str] = []
+                    seen = set()
+                    for item in raw:
+                        text = str(item or "").strip()
+                        if not text or text in seen:
+                            continue
+                        seen.add(text)
+                        cleaned.append(text)
+                    return cleaned
+
+                def _norm_review_status(values: List[str], idx: int) -> str:
+                    if idx < len(values):
+                        status = str(values[idx] or "").strip().lower()
+                        if status == "reviewed":
+                            return "reviewed"
+                    return "not_reviewed"
+
+                for idx, box in enumerate(boxes):
+                    if not isinstance(box, (list, tuple)) or len(box) < 4:
+                        continue
+                    x1, y1, x2, y2 = [float(v) for v in box[:4]]
+                    label = str(labels[idx]).strip() if idx < len(labels) else ""
+                    inst = int(box_ids[idx]) if idx < len(box_ids) and int(box_ids[idx]) > 0 else 0
+                    image_gid = _global_image_id(dataset_id, image_id)
+                    geometry_payload = {"bbox_xyxy": [x1, y1, x2, y2]}
+                    key = f"{image_gid}::bbox::{inst if inst > 0 else idx + 1}::{label}::{_stable_hex(json.dumps(geometry_payload, sort_keys=True))[:16]}"
+                    global_annotation_id = f"ann_{_stable_hex(key)[:20]}"
+                    original_label = str(box_original_labels[idx]).strip() if idx < len(box_original_labels) else label
+                    original_format = str(box_original_formats[idx]).strip() if idx < len(box_original_formats) else "unknown"
+                    annotations_payload.append(
+                        {
+                            "dataset_id": dataset_id,
+                            "image_id": image_id,
+                            "global_image_id": image_gid,
+                            "annotation_id": global_annotation_id,
+                            "annotation_format": "bbox",
+                            "canonical_label": label,
+                            "original_label": original_label,
+                            "original_format": original_format,
+                            "instance_id": inst,
+                            "geometry": geometry_payload,
+                            "severity": _norm_attr(box_sev, idx),
+                            "visibility": _norm_attr(box_vis, idx),
+                            "confidence": _norm_attr(box_conf, idx),
+                            "needs_review": bool(box_needs_review[idx]) if idx < len(box_needs_review) else False,
+                            "candidate_classes": _norm_candidates(box_candidate_classes, idx),
+                            "review_status": _norm_review_status(box_review_status, idx),
+                            "source_dataset_id": dataset_id,
+                            "mapping_version": mapping_v,
+                            "taxonomy_version": taxonomy_v,
+                            "protocol_version": protocol_v,
+                            "annotation_release_version": release_v,
+                        }
+                    )
+
+                for idx, polygon in enumerate(polygons):
+                    if not isinstance(polygon, list) or len(polygon) < 3:
+                        continue
+                    label = str(polygon_labels[idx]).strip() if idx < len(polygon_labels) else ""
+                    inst = int(polygon_ids[idx]) if idx < len(polygon_ids) and int(polygon_ids[idx]) > 0 else 0
+                    polygon_points = []
+                    for pt in polygon:
+                        if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                            polygon_points.append([int(pt[0]), int(pt[1])])
+                    if len(polygon_points) < 3:
+                        continue
+                    bbox = polygon_to_bbox([(int(pt[0]), int(pt[1])) for pt in polygon_points])
+                    image_gid = _global_image_id(dataset_id, image_id)
+                    geometry_payload = {
+                        "polygon": polygon_points,
+                        "bbox_xyxy": [int(v) for v in bbox],
+                    }
+                    key = f"{image_gid}::polygon::{inst if inst > 0 else idx + 1}::{label}::{_stable_hex(json.dumps(geometry_payload, sort_keys=True))[:16]}"
+                    global_annotation_id = f"ann_{_stable_hex(key)[:20]}"
+                    original_label = str(polygon_original_labels[idx]).strip() if idx < len(polygon_original_labels) else label
+                    original_format = str(polygon_original_formats[idx]).strip() if idx < len(polygon_original_formats) else "unknown"
+                    annotations_payload.append(
+                        {
+                            "dataset_id": dataset_id,
+                            "image_id": image_id,
+                            "global_image_id": image_gid,
+                            "annotation_id": global_annotation_id,
+                            "annotation_format": "instance_mask",
+                            "canonical_label": label,
+                            "original_label": original_label,
+                            "original_format": original_format,
+                            "instance_id": inst,
+                            "geometry": geometry_payload,
+                            "severity": _norm_attr(polygon_sev, idx),
+                            "visibility": _norm_attr(polygon_vis, idx),
+                            "confidence": _norm_attr(polygon_conf, idx),
+                            "needs_review": bool(polygon_needs_review[idx]) if idx < len(polygon_needs_review) else False,
+                            "candidate_classes": _norm_candidates(polygon_candidate_classes, idx),
+                            "review_status": _norm_review_status(polygon_review_status, idx),
+                            "source_dataset_id": dataset_id,
+                            "mapping_version": mapping_v,
+                            "taxonomy_version": taxonomy_v,
+                            "protocol_version": protocol_v,
+                            "annotation_release_version": release_v,
+                        }
+                    )
+
+        metadata_payload = {
+            "version": "1.0.0",
+            "generated_at": datetime.now().isoformat(),
+            "dataset_id": dataset_id,
+            "source_dataset_id": dataset_id,
+            "mapping_version": mapping_v,
+            "taxonomy_version": taxonomy_v,
+            "protocol_version": protocol_v,
+            "annotation_release_version": release_v,
+            "provenance": {
+                "source_dataset_id": dataset_id,
+                "mapping_version": mapping_v,
+                "taxonomy_version": taxonomy_v,
+                "protocol_version": protocol_v,
+                "annotation_release_version": release_v,
+            },
+            "image_count": len(images_payload),
+            "annotation_count": len(annotations_payload),
+            "images": images_payload,
+            "annotations": annotations_payload,
+        }
+
+        os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        with open(output_path, "w", encoding="utf-8") as f:
+            json.dump(metadata_payload, f, indent=2)
+        return True
+    except Exception as e:
+        print(f"Error exporting metadata JSON: {e}")
+        return False
+
+
+def export_split_manifests(
+    dataset_path: str,
+    images_by_split: Dict[str, List[str]],
+    collected_by_split: Dict[str, Dict[str, Dict[str, object]]],
+    output_dir: str,
+    source_dataset_id: Optional[str] = None,
+    mapping_version: str = DEFAULT_MAPPING_VERSION,
+    taxonomy_version: str = DEFAULT_TAXONOMY_VERSION,
+    protocol_version: str = DEFAULT_PROTOCOL_VERSION,
+    annotation_release_version: str = DEFAULT_ANNOTATION_RELEASE_VERSION,
+) -> bool:
+    """
+    Write split manifests and release-level leakage checks.
+
+    Output:
+      - output/manifests/<split>_manifest.json
+      - output/manifests/release_manifest.json
+    """
+    try:
+        dataset_root = os.path.normpath(str(dataset_path))
+        dataset_id = str(source_dataset_id or _default_source_dataset_id(dataset_root))
+        mapping_v = str(mapping_version or DEFAULT_MAPPING_VERSION).strip() or DEFAULT_MAPPING_VERSION
+        taxonomy_v = str(taxonomy_version or DEFAULT_TAXONOMY_VERSION).strip() or DEFAULT_TAXONOMY_VERSION
+        protocol_v = str(protocol_version or DEFAULT_PROTOCOL_VERSION).strip() or DEFAULT_PROTOCOL_VERSION
+        release_v = (
+            str(annotation_release_version or DEFAULT_ANNOTATION_RELEASE_VERSION).strip()
+            or DEFAULT_ANNOTATION_RELEASE_VERSION
+        )
+
+        manifest_dir = os.path.join(output_dir, "manifests")
+        os.makedirs(manifest_dir, exist_ok=True)
+
+        release_payload: Dict[str, object] = {
+            "version": "1.0.0",
+            "generated_at": datetime.now().isoformat(),
+            "source_dataset_id": dataset_id,
+            "mapping_version": mapping_v,
+            "taxonomy_version": taxonomy_v,
+            "protocol_version": protocol_v,
+            "annotation_release_version": release_v,
+            "splits": {},
+            "leakage_checks": {},
+        }
+
+        image_id_to_splits: Dict[str, set] = {}
+        content_hash_to_refs: Dict[str, List[Dict[str, str]]] = {}
+
+        for split in sorted(images_by_split.keys()):
+            split_images = sorted(images_by_split.get(split, []) or [])
+            split_name = split if split else "root"
+            split_annotations = collected_by_split.get(split, {})
+            split_records: List[Dict[str, object]] = []
+            total_boxes = 0
+            total_polygons = 0
+
+            for rel_path in split_images:
+                rel_norm = _normalize_rel_path(rel_path)
+                image_path = os.path.normpath(os.path.join(dataset_root, rel_path))
+                image_gid = _global_image_id(dataset_id, rel_norm)
+                image_id_to_splits.setdefault(image_gid, set()).add(split_name)
+
+                content_hash = ""
+                if os.path.exists(image_path):
+                    try:
+                        h = hashlib.sha1()
+                        with open(image_path, "rb") as f:
+                            while True:
+                                chunk = f.read(1024 * 1024)
+                                if not chunk:
+                                    break
+                                h.update(chunk)
+                        content_hash = h.hexdigest()
+                        content_hash_to_refs.setdefault(content_hash, []).append(
+                            {"split": split_name, "image_id": image_gid, "rel_path": rel_norm}
+                        )
+                    except Exception:
+                        content_hash = ""
+
+                data = split_annotations.get(os.path.normpath(image_path), {})
+                box_count = len(list(data.get("boxes", []) or []))
+                polygon_count = len(list(data.get("polygons", []) or []))
+                total_boxes += box_count
+                total_polygons += polygon_count
+                split_records.append(
+                    {
+                        "global_image_id": image_gid,
+                        "rel_path": rel_norm,
+                        "file_name": os.path.basename(rel_norm),
+                        "split": split_name,
+                        "annotation_counts": {
+                            "boxes": box_count,
+                            "polygons": polygon_count,
+                        },
+                        "content_sha1": content_hash,
+                    }
+                )
+
+            split_payload = {
+                "version": "1.0.0",
+                "generated_at": datetime.now().isoformat(),
+                "source_dataset_id": dataset_id,
+                "split": split_name,
+                "mapping_version": mapping_v,
+                "taxonomy_version": taxonomy_v,
+                "protocol_version": protocol_v,
+                "annotation_release_version": release_v,
+                "image_count": len(split_records),
+                "annotation_counts": {
+                    "boxes": total_boxes,
+                    "polygons": total_polygons,
+                },
+                "images": split_records,
+            }
+            split_manifest_path = os.path.join(manifest_dir, f"{split_name}_manifest.json")
+            with open(split_manifest_path, "w", encoding="utf-8") as f:
+                json.dump(split_payload, f, indent=2)
+
+            release_payload["splits"][split_name] = {
+                "manifest_path": os.path.relpath(split_manifest_path, output_dir).replace("\\", "/"),
+                "image_count": len(split_records),
+                "annotation_counts": {
+                    "boxes": total_boxes,
+                    "polygons": total_polygons,
+                },
+            }
+
+        split_leaks = [
+            {"global_image_id": gid, "splits": sorted(list(splits))}
+            for gid, splits in image_id_to_splits.items()
+            if len(splits) > 1
+        ]
+        content_leaks = []
+        for content_hash, refs in content_hash_to_refs.items():
+            splits = sorted({ref["split"] for ref in refs})
+            if len(splits) <= 1:
+                continue
+            content_leaks.append(
+                {
+                    "content_sha1": content_hash,
+                    "splits": splits,
+                    "examples": refs[:10],
+                }
+            )
+
+        leakage_checks = {
+            "split_id_overlap_count": len(split_leaks),
+            "content_overlap_count": len(content_leaks),
+            "split_id_overlaps": split_leaks,
+            "content_overlaps": content_leaks,
+            "passed": (len(split_leaks) == 0 and len(content_leaks) == 0),
+        }
+        release_payload["leakage_checks"] = leakage_checks
+
+        release_manifest_path = os.path.join(manifest_dir, "release_manifest.json")
+        with open(release_manifest_path, "w", encoding="utf-8") as f:
+            json.dump(release_payload, f, indent=2)
+        return True
+    except Exception as e:
+        print(f"Error exporting split manifests: {e}")
+        return False
+
+
 def sync_dataset_exports(
     dataset_path: str,
     image_files: List[str],
@@ -933,6 +1607,15 @@ def sync_dataset_exports(
     export_mask_multiclass: bool,
     export_mask_instance: bool,
     export_mask_instance_rgb: bool,
+    export_severity_annotations: bool = False,
+    export_metadata_json: bool = False,
+    export_block_on_unresolved_review: bool = False,
+    generate_split_manifests: bool = False,
+    source_dataset_id: Optional[str] = None,
+    mapping_version: str = DEFAULT_MAPPING_VERSION,
+    taxonomy_version: str = DEFAULT_TAXONOMY_VERSION,
+    protocol_version: str = DEFAULT_PROTOCOL_VERSION,
+    annotation_release_version: str = DEFAULT_ANNOTATION_RELEASE_VERSION,
     export_yolo_bbox: Optional[bool] = None,
     export_yolo_seg: Optional[bool] = None,
     export_voc_bbox: Optional[bool] = None,
@@ -955,6 +1638,49 @@ def sync_dataset_exports(
             return os.path.dirname(os.path.dirname(norm)).replace("\\", "/")
         return ""
 
+    def _normalize_review_status(values: List[str], count: int) -> List[str]:
+        out = []
+        for raw in list(values or []):
+            status = str(raw or "").strip().lower()
+            out.append("reviewed" if status == "reviewed" else "not_reviewed")
+        if len(out) < count:
+            out.extend(["not_reviewed" for _ in range(count - len(out))])
+        elif len(out) > count:
+            out = out[:count]
+        return out
+
+    def _normalize_candidate_classes(values: List[List[str]], count: int) -> List[List[str]]:
+        out: List[List[str]] = []
+        for raw in list(values or []):
+            if isinstance(raw, (list, tuple)):
+                cleaned: List[str] = []
+                seen = set()
+                for item in raw:
+                    text = str(item or "").strip()
+                    if not text or text in seen:
+                        continue
+                    seen.add(text)
+                    cleaned.append(text)
+                out.append(cleaned)
+            else:
+                out.append([])
+        if len(out) < count:
+            out.extend([[] for _ in range(count - len(out))])
+        elif len(out) > count:
+            out = out[:count]
+        return out
+
+    resolved_source_dataset_id = str(
+        source_dataset_id or _default_source_dataset_id(dataset_path)
+    )
+    resolved_mapping_version = str(mapping_version or DEFAULT_MAPPING_VERSION).strip() or DEFAULT_MAPPING_VERSION
+    resolved_taxonomy_version = str(taxonomy_version or DEFAULT_TAXONOMY_VERSION).strip() or DEFAULT_TAXONOMY_VERSION
+    resolved_protocol_version = str(protocol_version or DEFAULT_PROTOCOL_VERSION).strip() or DEFAULT_PROTOCOL_VERSION
+    resolved_annotation_release_version = (
+        str(annotation_release_version or DEFAULT_ANNOTATION_RELEASE_VERSION).strip()
+        or DEFAULT_ANNOTATION_RELEASE_VERSION
+    )
+
     target_images = list(image_files)
     total_images = len(target_images)
 
@@ -970,9 +1696,27 @@ def sync_dataset_exports(
         boxes: List[List[int]] = []
         labels: List[str] = []
         box_instance_ids: List[int] = []
+        box_severity: List[str] = []
+        box_visibility: List[str] = []
+        box_confidence: List[str] = []
+        box_needs_review: List[bool] = []
+        box_candidate_classes: List[List[str]] = []
+        box_review_status: List[str] = []
+        box_original_labels: List[str] = []
+        box_original_formats: List[str] = []
         polygons: List[List[Tuple[int, int]]] = []
         polygon_labels: List[str] = []
         polygon_instance_ids: List[int] = []
+        polygon_severity: List[str] = []
+        polygon_visibility: List[str] = []
+        polygon_confidence: List[str] = []
+        polygon_needs_review: List[bool] = []
+        polygon_candidate_classes: List[List[str]] = []
+        polygon_review_status: List[str] = []
+        polygon_original_labels: List[str] = []
+        polygon_original_formats: List[str] = []
+        box_source_format = "unknown"
+        polygon_source_format = "unknown"
 
         img_path = os.path.join(dataset_path, fname)
         iw = ih = None
@@ -994,6 +1738,8 @@ def sync_dataset_exports(
                     class_labels,
                     labels_from_dataset,
                 )
+                if polygons:
+                    polygon_source_format = "yolo_seg"
             except Exception:
                 polygons, polygon_labels = [], []
 
@@ -1002,6 +1748,8 @@ def sync_dataset_exports(
                 xml_path = ann_files.get("VOC", ("", ""))[0]
                 mask_path = ann_files["VOC_SEG"][0]
                 _, _, polygons, polygon_labels = load_voc_annotations(xml_path, mask_path)
+                if polygons:
+                    polygon_source_format = "voc_seg"
             except Exception:
                 polygons, polygon_labels = [], []
 
@@ -1009,6 +1757,8 @@ def sync_dataset_exports(
             try:
                 file_path = ann_files["COCO_SEG"][0]
                 _, _, polygons, polygon_labels = load_coco_annotations(file_path, fname)
+                if polygons:
+                    polygon_source_format = "coco_seg"
             except Exception:
                 polygons, polygon_labels = [], []
 
@@ -1031,6 +1781,7 @@ def sync_dataset_exports(
                     if polygons:
                         polygons = normalize_polygons(polygons)
                         polygon_labels = ["" for _ in polygons]
+                        polygon_source_format = "image_mask"
             except Exception:
                 polygons, polygon_labels = [], []
 
@@ -1043,9 +1794,28 @@ def sync_dataset_exports(
                 polygon_instance_ids.extend([0 for _ in range(len(polygons) - len(polygon_instance_ids))])
             elif len(polygon_instance_ids) > len(polygons):
                 polygon_instance_ids = polygon_instance_ids[: len(polygons)]
+            if len(polygon_severity) < len(polygons):
+                polygon_severity.extend(["unknown" for _ in range(len(polygons) - len(polygon_severity))])
+            elif len(polygon_severity) > len(polygons):
+                polygon_severity = polygon_severity[: len(polygons)]
+            if len(polygon_visibility) < len(polygons):
+                polygon_visibility.extend(["unknown" for _ in range(len(polygons) - len(polygon_visibility))])
+            elif len(polygon_visibility) > len(polygons):
+                polygon_visibility = polygon_visibility[: len(polygons)]
+            if len(polygon_confidence) < len(polygons):
+                polygon_confidence.extend(["unknown" for _ in range(len(polygons) - len(polygon_confidence))])
+            elif len(polygon_confidence) > len(polygons):
+                polygon_confidence = polygon_confidence[: len(polygons)]
+            if len(polygon_needs_review) < len(polygons):
+                polygon_needs_review.extend([False for _ in range(len(polygons) - len(polygon_needs_review))])
+            elif len(polygon_needs_review) > len(polygons):
+                polygon_needs_review = polygon_needs_review[: len(polygons)]
+            polygon_candidate_classes = _normalize_candidate_classes(polygon_candidate_classes, len(polygons))
+            polygon_review_status = _normalize_review_status(polygon_review_status, len(polygons))
 
             if not boxes:
                 boxes = [polygon_to_bbox(polygon) for polygon in polygons]
+                box_source_format = polygon_source_format
             if not labels:
                 labels = list(polygon_labels)
 
@@ -1057,6 +1827,32 @@ def sync_dataset_exports(
             box_instance_ids.extend([0 for _ in range(len(boxes) - len(box_instance_ids))])
         elif len(box_instance_ids) > len(boxes):
             box_instance_ids = box_instance_ids[: len(boxes)]
+        if len(box_severity) < len(boxes):
+            box_severity.extend(["unknown" for _ in range(len(boxes) - len(box_severity))])
+        elif len(box_severity) > len(boxes):
+            box_severity = box_severity[: len(boxes)]
+        if len(box_visibility) < len(boxes):
+            box_visibility.extend(["unknown" for _ in range(len(boxes) - len(box_visibility))])
+        elif len(box_visibility) > len(boxes):
+            box_visibility = box_visibility[: len(boxes)]
+        if len(box_confidence) < len(boxes):
+            box_confidence.extend(["unknown" for _ in range(len(boxes) - len(box_confidence))])
+        elif len(box_confidence) > len(boxes):
+            box_confidence = box_confidence[: len(boxes)]
+        if len(box_needs_review) < len(boxes):
+            box_needs_review.extend([False for _ in range(len(boxes) - len(box_needs_review))])
+        elif len(box_needs_review) > len(boxes):
+            box_needs_review = box_needs_review[: len(boxes)]
+        box_candidate_classes = _normalize_candidate_classes(box_candidate_classes, len(boxes))
+        box_review_status = _normalize_review_status(box_review_status, len(boxes))
+        box_original_labels = list(labels)
+        polygon_original_labels = list(polygon_labels)
+        if len(box_original_formats) < len(boxes):
+            box_original_formats.extend([box_source_format for _ in range(len(boxes) - len(box_original_formats))])
+        box_original_formats = box_original_formats[: len(boxes)]
+        if len(polygon_original_formats) < len(polygons):
+            polygon_original_formats.extend([polygon_source_format for _ in range(len(polygons) - len(polygon_original_formats))])
+        polygon_original_formats = polygon_original_formats[: len(polygons)]
 
         if boxes or polygons:
             split = _split_key(fname)
@@ -1064,9 +1860,25 @@ def sync_dataset_exports(
                 "boxes": boxes,
                 "labels": labels,
                 "box_instance_ids": box_instance_ids,
+                "box_severity": box_severity,
+                "box_visibility": box_visibility,
+                "box_confidence": box_confidence,
+                "box_needs_review": box_needs_review,
+                "box_candidate_classes": box_candidate_classes,
+                "box_review_status": box_review_status,
+                "box_original_labels": box_original_labels,
+                "box_original_formats": box_original_formats,
                 "polygons": polygons,
                 "polygon_labels": polygon_labels,
                 "polygon_instance_ids": polygon_instance_ids,
+                "polygon_severity": polygon_severity,
+                "polygon_visibility": polygon_visibility,
+                "polygon_confidence": polygon_confidence,
+                "polygon_needs_review": polygon_needs_review,
+                "polygon_candidate_classes": polygon_candidate_classes,
+                "polygon_review_status": polygon_review_status,
+                "polygon_original_labels": polygon_original_labels,
+                "polygon_original_formats": polygon_original_formats,
             }
 
         if on_image_progress is not None:
@@ -1084,12 +1896,40 @@ def sync_dataset_exports(
         split = _split_key(rel)
         entry_boxes, entry_labels, entry_polygons, entry_polygon_labels = extract_annotation_data(entry)
         entry_box_instance_ids, entry_polygon_instance_ids = extract_annotation_instance_ids(entry)
+        (
+            entry_box_severity,
+            entry_box_visibility,
+            entry_box_confidence,
+            entry_polygon_severity,
+            entry_polygon_visibility,
+            entry_polygon_confidence,
+        ) = extract_annotation_quality(entry)
+        (
+            entry_box_needs_review,
+            entry_box_candidate_classes,
+            entry_box_review_status,
+            entry_polygon_needs_review,
+            entry_polygon_candidate_classes,
+            entry_polygon_review_status,
+        ) = extract_annotation_review(entry)
         entry_boxes = list(entry_boxes or [])
         entry_labels = list(entry_labels or [])
         entry_box_instance_ids = list(entry_box_instance_ids or [])
+        entry_box_severity = list(entry_box_severity or [])
+        entry_box_visibility = list(entry_box_visibility or [])
+        entry_box_confidence = list(entry_box_confidence or [])
+        entry_box_needs_review = [bool(v) for v in list(entry_box_needs_review or [])]
+        entry_box_candidate_classes = list(entry_box_candidate_classes or [])
+        entry_box_review_status = list(entry_box_review_status or [])
         entry_polygons = list(entry_polygons or [])
         entry_polygon_labels = list(entry_polygon_labels or [])
         entry_polygon_instance_ids = list(entry_polygon_instance_ids or [])
+        entry_polygon_severity = list(entry_polygon_severity or [])
+        entry_polygon_visibility = list(entry_polygon_visibility or [])
+        entry_polygon_confidence = list(entry_polygon_confidence or [])
+        entry_polygon_needs_review = [bool(v) for v in list(entry_polygon_needs_review or [])]
+        entry_polygon_candidate_classes = list(entry_polygon_candidate_classes or [])
+        entry_polygon_review_status = list(entry_polygon_review_status or [])
 
         if entry_polygons:
             if len(entry_polygon_labels) < len(entry_polygons):
@@ -1100,6 +1940,24 @@ def sync_dataset_exports(
                 entry_polygon_instance_ids.extend([0 for _ in range(len(entry_polygons) - len(entry_polygon_instance_ids))])
             elif len(entry_polygon_instance_ids) > len(entry_polygons):
                 entry_polygon_instance_ids = entry_polygon_instance_ids[: len(entry_polygons)]
+            if len(entry_polygon_severity) < len(entry_polygons):
+                entry_polygon_severity.extend(["unknown" for _ in range(len(entry_polygons) - len(entry_polygon_severity))])
+            elif len(entry_polygon_severity) > len(entry_polygons):
+                entry_polygon_severity = entry_polygon_severity[: len(entry_polygons)]
+            if len(entry_polygon_visibility) < len(entry_polygons):
+                entry_polygon_visibility.extend(["unknown" for _ in range(len(entry_polygons) - len(entry_polygon_visibility))])
+            elif len(entry_polygon_visibility) > len(entry_polygons):
+                entry_polygon_visibility = entry_polygon_visibility[: len(entry_polygons)]
+            if len(entry_polygon_confidence) < len(entry_polygons):
+                entry_polygon_confidence.extend(["unknown" for _ in range(len(entry_polygons) - len(entry_polygon_confidence))])
+            elif len(entry_polygon_confidence) > len(entry_polygons):
+                entry_polygon_confidence = entry_polygon_confidence[: len(entry_polygons)]
+            if len(entry_polygon_needs_review) < len(entry_polygons):
+                entry_polygon_needs_review.extend([False for _ in range(len(entry_polygons) - len(entry_polygon_needs_review))])
+            elif len(entry_polygon_needs_review) > len(entry_polygons):
+                entry_polygon_needs_review = entry_polygon_needs_review[: len(entry_polygons)]
+            entry_polygon_candidate_classes = _normalize_candidate_classes(entry_polygon_candidate_classes, len(entry_polygons))
+            entry_polygon_review_status = _normalize_review_status(entry_polygon_review_status, len(entry_polygons))
             if not entry_boxes:
                 entry_boxes = [polygon_to_bbox(polygon) for polygon in entry_polygons]
             if not entry_labels:
@@ -1113,14 +1971,52 @@ def sync_dataset_exports(
             entry_box_instance_ids.extend([0 for _ in range(len(entry_boxes) - len(entry_box_instance_ids))])
         elif len(entry_box_instance_ids) > len(entry_boxes):
             entry_box_instance_ids = entry_box_instance_ids[: len(entry_boxes)]
+        if len(entry_box_severity) < len(entry_boxes):
+            entry_box_severity.extend(["unknown" for _ in range(len(entry_boxes) - len(entry_box_severity))])
+        elif len(entry_box_severity) > len(entry_boxes):
+            entry_box_severity = entry_box_severity[: len(entry_boxes)]
+        if len(entry_box_visibility) < len(entry_boxes):
+            entry_box_visibility.extend(["unknown" for _ in range(len(entry_boxes) - len(entry_box_visibility))])
+        elif len(entry_box_visibility) > len(entry_boxes):
+            entry_box_visibility = entry_box_visibility[: len(entry_boxes)]
+        if len(entry_box_confidence) < len(entry_boxes):
+            entry_box_confidence.extend(["unknown" for _ in range(len(entry_boxes) - len(entry_box_confidence))])
+        elif len(entry_box_confidence) > len(entry_boxes):
+            entry_box_confidence = entry_box_confidence[: len(entry_boxes)]
+        if len(entry_box_needs_review) < len(entry_boxes):
+            entry_box_needs_review.extend([False for _ in range(len(entry_boxes) - len(entry_box_needs_review))])
+        elif len(entry_box_needs_review) > len(entry_boxes):
+            entry_box_needs_review = entry_box_needs_review[: len(entry_boxes)]
+        entry_box_candidate_classes = _normalize_candidate_classes(entry_box_candidate_classes, len(entry_boxes))
+        entry_box_review_status = _normalize_review_status(entry_box_review_status, len(entry_boxes))
+        entry_box_original_labels = list(entry_labels)
+        entry_box_original_formats = ["in_memory" for _ in entry_boxes]
+        entry_polygon_original_labels = list(entry_polygon_labels)
+        entry_polygon_original_formats = ["in_memory" for _ in entry_polygons]
 
         collected_by_split.setdefault(split, {})[os.path.normpath(str(image_path))] = {
             "boxes": entry_boxes,
             "labels": entry_labels,
             "box_instance_ids": entry_box_instance_ids,
+            "box_severity": entry_box_severity,
+            "box_visibility": entry_box_visibility,
+            "box_confidence": entry_box_confidence,
+            "box_needs_review": entry_box_needs_review,
+            "box_candidate_classes": entry_box_candidate_classes,
+            "box_review_status": entry_box_review_status,
+            "box_original_labels": entry_box_original_labels,
+            "box_original_formats": entry_box_original_formats,
             "polygons": entry_polygons,
             "polygon_labels": entry_polygon_labels,
             "polygon_instance_ids": entry_polygon_instance_ids,
+            "polygon_severity": entry_polygon_severity,
+            "polygon_visibility": entry_polygon_visibility,
+            "polygon_confidence": entry_polygon_confidence,
+            "polygon_needs_review": entry_polygon_needs_review,
+            "polygon_candidate_classes": entry_polygon_candidate_classes,
+            "polygon_review_status": entry_polygon_review_status,
+            "polygon_original_labels": entry_polygon_original_labels,
+            "polygon_original_formats": entry_polygon_original_formats,
         }
 
     results: List[Tuple[str, bool, Optional[Exception]]] = []
@@ -1130,7 +2026,51 @@ def sync_dataset_exports(
     voc_bbox_enabled = export_voc if export_voc_bbox is None else bool(export_voc_bbox)
     voc_seg_enabled = export_voc if export_voc_seg is None else bool(export_voc_seg)
     export_voc_any = voc_bbox_enabled or voc_seg_enabled
-    export_mask = any([export_mask_binary, export_mask_multiclass, export_mask_instance, export_mask_instance_rgb])
+    export_mask = any([
+        export_mask_binary,
+        export_mask_multiclass,
+        export_mask_instance,
+        export_mask_instance_rgb,
+    ])
+
+    if export_block_on_unresolved_review:
+        unresolved_total = 0
+        unresolved_images: List[str] = []
+        for split_images in collected_by_split.values():
+            for image_path, data in split_images.items():
+                box_needs = [bool(v) for v in list(data.get("box_needs_review", []) or [])]
+                box_status = _normalize_review_status(list(data.get("box_review_status", []) or []), len(box_needs))
+                poly_needs = [bool(v) for v in list(data.get("polygon_needs_review", []) or [])]
+                poly_status = _normalize_review_status(list(data.get("polygon_review_status", []) or []), len(poly_needs))
+
+                image_unresolved = 0
+                for i, needs in enumerate(box_needs):
+                    status = box_status[i] if i < len(box_status) else "not_reviewed"
+                    if needs and status != "reviewed":
+                        unresolved_total += 1
+                        image_unresolved += 1
+                for i, needs in enumerate(poly_needs):
+                    status = poly_status[i] if i < len(poly_status) else "not_reviewed"
+                    if needs and status != "reviewed":
+                        unresolved_total += 1
+                        image_unresolved += 1
+
+                if image_unresolved > 0:
+                    try:
+                        rel = os.path.relpath(str(image_path), str(dataset_path)).replace("\\", "/")
+                    except Exception:
+                        rel = str(image_path)
+                    unresolved_images.append(rel)
+
+        if unresolved_total > 0:
+            sample = ", ".join(unresolved_images[:5])
+            if len(unresolved_images) > 5:
+                sample += ", ..."
+            raise ValueError(
+                f"Export blocked: {unresolved_total} unresolved review annotation(s) across "
+                f"{len(unresolved_images)} image(s). Resolve review_status first. "
+                f"Example images: {sample}"
+            )
 
     for split, split_images in images_by_split.items():
         if not split_images:
@@ -1150,6 +2090,7 @@ def sync_dataset_exports(
             if on_split_stage is not None:
                 on_split_stage("YOLO", split_name)
             yolo_ok = True
+            yolo_severity_ok = True
             for fname in split_images:
                 image_path = os.path.normpath(os.path.join(dataset_path, fname))
                 data = split_annotations.get(image_path)
@@ -1180,7 +2121,33 @@ def sync_dataset_exports(
                     include_segmentation=yolo_seg_enabled,
                 )
                 yolo_ok = yolo_ok and ok_one
+                if export_severity_annotations:
+                    severity_source_data = {
+                        "boxes": list(data.get("boxes", [])) if yolo_bbox_enabled else [],
+                        "polygons": list(data.get("polygons", [])) if yolo_seg_enabled else [],
+                        "box_instance_ids": list(data.get("box_instance_ids", [])),
+                        "polygon_instance_ids": list(data.get("polygon_instance_ids", [])),
+                        "box_severity": list(data.get("box_severity", [])),
+                        "polygon_severity": list(data.get("polygon_severity", [])),
+                    }
+                    yolo_severity_ok = yolo_severity_ok and export_annotations_to_yolo_severity(
+                        {image_path: severity_source_data},
+                        output_root,
+                        iw,
+                        ih,
+                        dataset_root=dataset_path,
+                        include_bbox=yolo_bbox_enabled,
+                        include_segmentation=yolo_seg_enabled,
+                    )
             results.append((f"YOLO ({split_name})", yolo_ok, None if yolo_ok else Exception("YOLO export failed")))
+            if export_severity_annotations:
+                results.append(
+                    (
+                        f"YOLO Severity ({split_name})",
+                        yolo_severity_ok,
+                        None if yolo_severity_ok else Exception("YOLO severity export failed"),
+                    )
+                )
 
         if export_coco:
             if on_split_stage is not None:
@@ -1194,8 +2161,40 @@ def sync_dataset_exports(
                 class_labels,
                 split_images,
                 dataset_path,
+                source_dataset_id=resolved_source_dataset_id,
             )
             results.append((f"COCO ({split_name})", coco_ok, None if coco_ok else Exception("COCO export failed")))
+            if export_severity_annotations:
+                severity_split_annotations: Dict[str, Dict[str, object]] = {}
+                for image_path, data in split_annotations.items():
+                    severity_data = _build_severity_annotations(
+                        data,
+                        include_bbox=True,
+                        include_segmentation=True,
+                    )
+                    if severity_data.get("boxes") or severity_data.get("polygons"):
+                        severity_split_annotations[image_path] = severity_data
+
+                severity_has_polygons = any(
+                    bool(entry.get("polygons")) for entry in severity_split_annotations.values()
+                )
+                severity_kind_dir = "instance" if severity_has_polygons else "bbox"
+                severity_coco_output_dir = os.path.join(output_root, "severity", "coco", severity_kind_dir)
+                coco_severity_ok = export_annotations_to_coco(
+                    severity_split_annotations,
+                    severity_coco_output_dir,
+                    SEVERITY_EXPORT_LEVELS,
+                    split_images,
+                    dataset_path,
+                    source_dataset_id=resolved_source_dataset_id,
+                )
+                results.append(
+                    (
+                        f"COCO Severity ({split_name})",
+                        coco_severity_ok,
+                        None if coco_severity_ok else Exception("COCO severity export failed"),
+                    )
+                )
 
         if export_voc_any:
             if on_split_stage is not None:
@@ -1237,6 +2236,37 @@ def sync_dataset_exports(
             else:
                 voc_part_name = "VOC Seg"
             results.append((f"{voc_part_name} ({split_name})", voc_ok, None if voc_ok else Exception("VOC export failed")))
+            if export_severity_annotations:
+                voc_severity_annotations: Dict[str, Dict[str, object]] = {}
+                for fname in split_images:
+                    image_path = os.path.normpath(os.path.join(dataset_path, fname))
+                    data = split_annotations.get(image_path)
+                    if not data:
+                        continue
+                    severity_data = _build_severity_annotations(
+                        data,
+                        include_bbox=voc_bbox_enabled,
+                        include_segmentation=voc_seg_enabled,
+                    )
+                    if severity_data.get("boxes") or severity_data.get("polygons"):
+                        voc_severity_annotations[image_path] = severity_data
+
+                voc_severity_output_dir = os.path.join(output_root, "severity", "voc", "bbox", "voc")
+                voc_severity_ok = export_annotations_to_voc(
+                    voc_severity_annotations,
+                    voc_severity_output_dir,
+                    SEVERITY_EXPORT_LEVELS,
+                    dataset_path,
+                    include_segmentation=voc_seg_enabled,
+                    variant_prefix=os.path.join("severity", "voc"),
+                )
+                results.append(
+                    (
+                        f"{voc_part_name} Severity ({split_name})",
+                        voc_severity_ok,
+                        None if voc_severity_ok else Exception("VOC severity export failed"),
+                    )
+                )
 
         if export_mask:
             if on_split_stage is not None:
@@ -1253,6 +2283,7 @@ def sync_dataset_exports(
                 polygon_labels = list(data.get("polygon_labels", []))
                 if len(polygon_labels) < len(polygons):
                     polygon_labels.extend(["" for _ in range(len(polygons) - len(polygon_labels))])
+                polygon_severity = list(data.get("polygon_severity", []))
 
                 try:
                     from PIL import Image
@@ -1306,7 +2337,84 @@ def sync_dataset_exports(
                         out_path,
                         mask_type="instance_rgb",
                     )
+                if export_severity_annotations and export_mask_multiclass:
+                    severity_polygons: List[List[Tuple[int, int]]] = []
+                    severity_labels: List[str] = []
+                    for idx, polygon in enumerate(polygons):
+                        sev = _normalize_severity_value(polygon_severity[idx] if idx < len(polygon_severity) else "")
+                        if sev not in SEVERITY_EXPORT_SET:
+                            continue
+                        severity_polygons.append(polygon)
+                        severity_labels.append(sev)
+                    out_path = os.path.join(output_root, "severity", "mask", "multiclass_mask", f"{base_name}.png")
+                    mask_ok = mask_ok and export_mask_from_polygons(
+                        severity_polygons,
+                        severity_labels,
+                        SEVERITY_EXPORT_LEVELS,
+                        image_width,
+                        image_height,
+                        out_path,
+                        mask_type="multiclass",
+                    )
 
             results.append((f"Masks ({split_name})", mask_ok, None if mask_ok else Exception("Mask export failed")))
+
+    if export_metadata_json:
+        metadata_all_ok = True
+        manifests_root = os.path.join(dataset_path, "output")
+        for split, split_images in images_by_split.items():
+            if not split_images:
+                continue
+            split_name = split if split else "root"
+            if on_split_stage is not None:
+                on_split_stage("Metadata", split_name)
+            relative_sample = split_images[0]
+            split_output_root = resolve_dataset_export_dir(
+                dataset_path,
+                relative_sample,
+                "output",
+                use_split_dirs=True,
+            )
+            metadata_output_path = os.path.join(split_output_root, "METADATA.json")
+            metadata_ok = export_annotations_to_metadata_json(
+                dataset_path=dataset_path,
+                images_by_split={split: split_images},
+                collected_by_split={split: collected_by_split.get(split, {})},
+                output_path=metadata_output_path,
+                source_dataset_id=resolved_source_dataset_id,
+                mapping_version=resolved_mapping_version,
+                taxonomy_version=resolved_taxonomy_version,
+                protocol_version=resolved_protocol_version,
+                annotation_release_version=resolved_annotation_release_version,
+            )
+            metadata_all_ok = metadata_all_ok and metadata_ok
+            results.append(
+                (
+                    f"Metadata JSON ({split_name})",
+                    metadata_ok,
+                    None if metadata_ok else Exception("Metadata JSON export failed"),
+                )
+            )
+        if generate_split_manifests:
+            manifest_ok = export_split_manifests(
+                dataset_path=dataset_path,
+                images_by_split=images_by_split,
+                collected_by_split=collected_by_split,
+                output_dir=manifests_root,
+                source_dataset_id=resolved_source_dataset_id,
+                mapping_version=resolved_mapping_version,
+                taxonomy_version=resolved_taxonomy_version,
+                protocol_version=resolved_protocol_version,
+                annotation_release_version=resolved_annotation_release_version,
+            )
+            results.append(
+                (
+                    "Split Manifests",
+                    manifest_ok,
+                    None if manifest_ok else Exception("Split manifest export failed"),
+                )
+            )
+        if not images_by_split:
+            results.append(("Metadata JSON", True, None))
 
     return results

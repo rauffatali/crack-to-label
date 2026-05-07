@@ -8,7 +8,7 @@ import json
 
 from core.io.utils import image_mask_patterns
 
-INDEX_VERSION = 6
+INDEX_VERSION = 7
 CACHE_FILENAME = ".crack_to_label_index.json"
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".pgm"}
@@ -179,10 +179,10 @@ def _parse_yolo_line_counts(line: str) -> tuple[int, int]:
         return 1, 0
 
     coord_count = len(values)
-    if coord_count >= 8 and coord_count % 4 == 0 and _is_probable_packed_yolo_bbox(values):
-        return coord_count // 4, 0
     if coord_count >= 6 and coord_count % 2 == 0:
         return 0, 1
+    if coord_count >= 8 and coord_count % 4 == 0 and _is_probable_packed_yolo_bbox(values):
+        return coord_count // 4, 0
     return 0, 0
 
 

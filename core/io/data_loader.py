@@ -305,10 +305,10 @@ def _parse_yolo_line(line: str) -> tuple[str, Optional[int], List[float]]:
         return "bbox", class_id, values
 
     coord_count = len(values)
-    if coord_count >= 8 and coord_count % 4 == 0 and _is_probable_packed_yolo_bbox(values):
-        return "bbox_packed", class_id, values
     if coord_count >= 6 and coord_count % 2 == 0:
         return "seg", class_id, values
+    if coord_count >= 8 and coord_count % 4 == 0 and _is_probable_packed_yolo_bbox(values):
+        return "bbox_packed", class_id, values
     return "", None, []
 
 
@@ -323,6 +323,18 @@ def extract_dataset_labels(dataset_path: str) -> List[str]:
         list: List of unique class labels found
     """
     labels = set()
+
+    def _is_generated_output_path(path: str) -> bool:
+        """
+        Ignore app-generated export folders (*/output/*), including split-aware
+        paths such as train/output or val/output.
+        """
+        try:
+            rel = os.path.relpath(path, dataset_path)
+        except Exception:
+            rel = path
+        parts = [p.strip().lower() for p in rel.replace("\\", "/").split("/") if p.strip()]
+        return "output" in parts
     
     # 0. Check data.yaml (YOLO standard)
     yaml_path = os.path.join(dataset_path, "data.yaml")
@@ -383,6 +395,8 @@ def extract_dataset_labels(dataset_path: str) -> List[str]:
     # 1. Check YOLO (labels/classes.txt)
     classes_txt_paths = []
     for root, _, files in os.walk(dataset_path):
+        if _is_generated_output_path(root):
+            continue
         if "classes.txt" in files:
             classes_txt_paths.append(os.path.join(root, "classes.txt"))
     
@@ -402,6 +416,8 @@ def extract_dataset_labels(dataset_path: str) -> List[str]:
     # 2. Check Pascal VOC (Annotations/*.xml)
     xml_count = 0
     for root, _, files in os.walk(dataset_path):
+        if _is_generated_output_path(root):
+            continue
         if xml_count >= 50: break
         for file in files:
             if file.lower().endswith('.xml'):
@@ -419,8 +435,12 @@ def extract_dataset_labels(dataset_path: str) -> List[str]:
     
     # 3. Check COCO (annotations/*.json)
     for root, _, files in os.walk(dataset_path):
+        if _is_generated_output_path(root):
+            continue
         for file in files:
             if file.lower().endswith('.json'):
+                if file.upper() == "METADATA.JSON":
+                    continue
                 try:
                     with open(os.path.join(root, file), 'r') as f:
                         data = json.load(f)

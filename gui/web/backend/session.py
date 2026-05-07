@@ -21,6 +21,7 @@ class SessionState:
     )  # relative paths like "images/img001.jpg"
     labels: List[str] = field(default_factory=list)
     source_labels: List[str] = field(default_factory=list)
+    label_aliases: Dict[str, str] = field(default_factory=dict)
 
     # Core state objects
     app_state: Optional[Any] = None  # AppState instance
@@ -250,6 +251,7 @@ class SessionState:
             self.images = []
             self.labels = []
             self.source_labels = []
+            self.label_aliases = {}
             self.app_state = None
             self.controller = None
             self.ai_runner = None

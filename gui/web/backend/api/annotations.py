@@ -125,6 +125,23 @@ def _assignment_label_map(session) -> List[str]:
     return out
 
 
+def _resolve_label_alias(session, label: str) -> str:
+    aliases = getattr(session, "label_aliases", {}) or {}
+    cur = str(label or "")
+    seen = set()
+    while cur in aliases and cur not in seen:
+        seen.add(cur)
+        nxt = str(aliases.get(cur) or "").strip()
+        if not nxt or nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _apply_label_aliases(session, labels: List[str]) -> List[str]:
+    return [_resolve_label_alias(session, str(v or "")) for v in list(labels or [])]
+
+
 def _is_output_source(source_name: str) -> bool:
     src = str(source_name or "").replace("\\", "/").strip().lower()
     return src.startswith("output/") or "/output/" in src
@@ -633,6 +650,11 @@ def _load_boxes_from_annotation_files(
         except Exception as exc:
             logger.warning("load_coco_annotations (bbox) failed for '%s': %s", coco_path, exc)
 
+    try:
+        session = get_session()
+        box_labels = _apply_label_aliases(session, box_labels)
+    except Exception:
+        pass
     return boxes, box_labels
 
 
@@ -715,6 +737,11 @@ def _load_polygons_from_annotation_files(
         except Exception as exc:
             logger.warning("mask→polygons failed: %s", exc)
 
+    try:
+        session = get_session()
+        polygon_labels = _apply_label_aliases(session, polygon_labels)
+    except Exception:
+        pass
     return polygons_raw, polygon_labels
 
 
@@ -907,6 +934,10 @@ def _summarize_review_for_entry(ann: "ImageAnnotation") -> dict:
 
     for i, label in enumerate(list(ann.labels or [])):
         lbl = str(label or "").strip()
+        try:
+            lbl = _resolve_label_alias(get_session(), lbl)
+        except Exception:
+            pass
         if lbl:
             labels.add(lbl)
         severities.add(str((ann.box_severity[i] if i < len(ann.box_severity) else "unknown") or "unknown").strip() or "unknown")
@@ -919,6 +950,10 @@ def _summarize_review_for_entry(ann: "ImageAnnotation") -> dict:
 
     for i, label in enumerate(list(ann.polygon_labels or [])):
         lbl = str(label or "").strip()
+        try:
+            lbl = _resolve_label_alias(get_session(), lbl)
+        except Exception:
+            pass
         if lbl:
             labels.add(lbl)
         severities.add(str((ann.polygon_severity[i] if i < len(ann.polygon_severity) else "unknown") or "unknown").strip() or "unknown")
@@ -965,6 +1000,10 @@ def _load_metadata_review_index(dataset_path: str) -> Dict[str, dict]:
                 },
             )
             label = str(record.get("canonical_label", "")).strip()
+            try:
+                label = _resolve_label_alias(get_session(), label)
+            except Exception:
+                pass
             if label:
                 item["labels"].add(label)
             item["severities"].add(str(record.get("severity", "unknown") or "unknown").strip() or "unknown")
@@ -1004,6 +1043,12 @@ def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
             polygons.append(pts)
 
     polygon_labels = list(ann.polygon_labels or [])
+    try:
+        session = get_session()
+        box_labels = _apply_label_aliases(session, box_labels)
+        polygon_labels = _apply_label_aliases(session, polygon_labels)
+    except Exception:
+        pass
     box_instance_ids = list(getattr(ann, "box_instance_ids", []) or [])
     polygon_instance_ids = list(getattr(ann, "polygon_instance_ids", []) or [])
     box_severity = list(getattr(ann, "box_severity", []) or [])
@@ -1164,8 +1209,9 @@ def _parse_save_formats(formats: Optional[List[str]]) -> dict:
 def _accumulate_class_counts(ann: "ImageAnnotation", counts: Dict[str, int]) -> None:
     """Increment per-label totals from one annotation entry (boxes + polygons)."""
     labels = list(ann.labels or []) + list(ann.polygon_labels or [])
+    session = get_session()
     for raw in labels:
-        label = str(raw or "").strip()
+        label = _resolve_label_alias(session, str(raw or "").strip())
         if not label:
             continue
         counts[label] = counts.get(label, 0) + 1
@@ -1173,8 +1219,9 @@ def _accumulate_class_counts(ann: "ImageAnnotation", counts: Dict[str, int]) -> 
 
 def _accumulate_label_values(labels: List[str], counts: Dict[str, int]) -> None:
     """Increment per-label totals from a plain string-label list."""
+    session = get_session()
     for raw in labels:
-        label = str(raw or "").strip()
+        label = _resolve_label_alias(session, str(raw or "").strip())
         if not label:
             continue
         counts[label] = counts.get(label, 0) + 1
@@ -1391,6 +1438,12 @@ def _extract_labels_from_disk_for_image(
             coco_cache=coco_cache,
         )
 
+    try:
+        session = get_session()
+        boxes = _apply_label_aliases(session, boxes)
+        polygons = _apply_label_aliases(session, polygons)
+    except Exception:
+        pass
     return boxes, polygons
 
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import logging
 import os
+import json
 import asyncio
 import threading
 import uuid
@@ -265,6 +266,112 @@ def _normalize_labels(values: List[str]) -> List[str]:
     return out
 
 
+def _normalize_rename_log(raw_log: Any) -> List[Tuple[str, str]]:
+    out: List[Tuple[str, str]] = []
+    for item in list(raw_log or []):
+        if not isinstance(item, dict):
+            continue
+        src = str(item.get("from") or "").strip()
+        dst = str(item.get("to") or "").strip()
+        if not src or not dst or src == dst:
+            continue
+        out.append((src, dst))
+    return out
+
+
+def _resolve_label_alias(label: str, aliases: Dict[str, str]) -> str:
+    cur = str(label or "")
+    seen = set()
+    # Follow chains safely, e.g. A->B and B->C means A resolves to C.
+    while cur in aliases and cur not in seen:
+        seen.add(cur)
+        nxt = str(aliases.get(cur) or "").strip()
+        if not nxt or nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
+def _compose_label_aliases(
+    existing_aliases: Dict[str, str],
+    rename_log: List[Tuple[str, str]],
+) -> Dict[str, str]:
+    aliases: Dict[str, str] = {
+        str(k): str(v)
+        for k, v in (existing_aliases or {}).items()
+        if str(k or "").strip() and str(v or "").strip() and str(k) != str(v)
+    }
+    for src, dst_raw in rename_log:
+        src = str(src or "").strip()
+        dst = str(dst_raw or "").strip()
+        if not src or not dst or src == dst:
+            continue
+        resolved_dst = _resolve_label_alias(dst, aliases)
+        if not resolved_dst or resolved_dst == src:
+            continue
+        for key, val in list(aliases.items()):
+            if str(val) == src:
+                aliases[key] = resolved_dst
+        aliases[src] = resolved_dst
+    return aliases
+
+
+def _apply_label_renames_to_session_annotations(session, aliases: Dict[str, str]) -> int:
+    app_state = getattr(session, "app_state", None)
+    if app_state is None or not getattr(app_state, "annotations", None):
+        return 0
+    changed = 0
+    for ann in list((app_state.annotations or {}).values()):
+        if ann is None:
+            continue
+        box_labels = list(getattr(ann, "labels", []) or [])
+        poly_labels = list(getattr(ann, "polygon_labels", []) or [])
+        next_box = [_resolve_label_alias(v, aliases) for v in box_labels]
+        next_poly = [_resolve_label_alias(v, aliases) for v in poly_labels]
+        if next_box != box_labels:
+            ann.labels = next_box
+            changed += 1
+        if next_poly != poly_labels:
+            ann.polygon_labels = next_poly
+            changed += 1
+    return changed
+
+
+def _label_aliases_path(dataset_path: Path) -> Path:
+    return dataset_path / "output" / "label_aliases.json"
+
+
+def _load_persisted_label_aliases(dataset_path: Path) -> Dict[str, str]:
+    path = _label_aliases_path(dataset_path)
+    if not path.exists():
+        return {}
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            payload = json.load(f)
+    except Exception:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    aliases: Dict[str, str] = {}
+    for raw_k, raw_v in payload.items():
+        src = str(raw_k or "").strip()
+        dst = str(raw_v or "").strip()
+        if not src or not dst or src == dst:
+            continue
+        aliases[src] = dst
+    return aliases
+
+
+def _persist_label_aliases(dataset_path: Path, aliases: Dict[str, str]) -> None:
+    path = _label_aliases_path(dataset_path)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8") as f:
+            json.dump(aliases or {}, f, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        logger.warning("Could not persist label aliases to '%s': %s", path, exc)
+
+
 def _latest_cached_validation_stats(dataset_path: Path) -> Optional[DatasetStats]:
     """Return the latest successful async-validate stats for this path, if any."""
     session = get_session()
@@ -462,6 +569,7 @@ def _load_annotation_for_analytics(
     class_labels: List[str],
     source_labels: Optional[List[str]],
     assignment_labels: Optional[List[str]],
+    label_aliases: Optional[Dict[str, str]],
     image_width: int,
     image_height: int,
     app_state: Optional[AppState],
@@ -487,6 +595,8 @@ def _load_annotation_for_analytics(
             ]
             while len(polygon_labels) < len(polygons):
                 polygon_labels.append("")
+            box_labels = [_resolve_label_alias(v, label_aliases or {}) for v in box_labels]
+            polygon_labels = [_resolve_label_alias(v, label_aliases or {}) for v in polygon_labels]
 
             return boxes, box_labels, polygons, polygon_labels
 
@@ -571,6 +681,8 @@ def _load_annotation_for_analytics(
     polygon_labels = polygon_labels[: len(polygons)]
     while len(polygon_labels) < len(polygons):
         polygon_labels.append("")
+    box_labels = [_resolve_label_alias(v, label_aliases or {}) for v in box_labels]
+    polygon_labels = [_resolve_label_alias(v, label_aliases or {}) for v in polygon_labels]
 
     return boxes, box_labels, polygons, polygon_labels
 
@@ -1085,6 +1197,7 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
         session.images = images
         session.labels = list(labels)
         session.source_labels = list(source_labels or [])
+        session.label_aliases = _load_persisted_label_aliases(dataset_path)
         session.app_state = app_state
         session.controller = controller
     except Exception as exc:
@@ -1442,6 +1555,7 @@ def dataset_analytics(
                 class_labels=source_label_map or assignment_label_map,
                 source_labels=source_label_map,
                 assignment_labels=assignment_label_map,
+                label_aliases=getattr(session, "label_aliases", {}) or {},
                 image_width=width,
                 image_height=height,
                 # Read strictly from disk: app output folder first (latest
@@ -2162,6 +2276,7 @@ def rescan_dataset() -> DatasetLoadResponse:
         session.source_labels = list(extract_dataset_labels(str(dataset_path)) or [])
     except Exception:
         session.source_labels = []
+    session.label_aliases = _load_persisted_label_aliases(dataset_path)
     if session.app_state is not None:
         session.app_state.images = images
         session.app_state.dataset_path = dataset_path
@@ -2225,7 +2340,15 @@ def update_labels(body: dict) -> SuccessResponse:
         raise HTTPException(status_code=422, detail='Body must be {"labels": [...]}')
 
     new_labels = _normalize_labels([str(lbl) for lbl in new_labels])
+    rename_log = _normalize_rename_log(body.get("rename_log"))
+    session.label_aliases = _compose_label_aliases(
+        getattr(session, "label_aliases", {}) or {},
+        rename_log,
+    )
+    _apply_label_renames_to_session_annotations(session, session.label_aliases)
     session.labels = new_labels
+    if session.dataset_path:
+        _persist_label_aliases(Path(str(session.dataset_path)), session.label_aliases)
     if session.app_state is not None:
         session.app_state.class_labels = new_labels
     session.invalidate_class_counts()

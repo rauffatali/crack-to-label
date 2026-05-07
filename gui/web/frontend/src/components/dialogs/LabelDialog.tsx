@@ -110,7 +110,7 @@ export default function LabelDialog({ onClose }: LabelDialogProps) {
     try {
       const renameLog = renameLogRef.current.slice()
       const removed = storeLabels.filter((x) => !working.includes(x))
-      await api.updateDatasetLabels(working)
+      await api.updateDatasetLabels(working, renameLog)
       propagateLabelRenames(renameLog)
       // CTk parity: removed label strings in current annotations become "".
       for (const lbl of removed) {
@@ -145,7 +145,7 @@ export default function LabelDialog({ onClose }: LabelDialogProps) {
       }
     >
       <p className="text-xs text-gray-400 mb-3">
-        Manage classes for the loaded dataset (server session). Renames update the class list and matching box/polygon labels **on the current image** in the editor (save to persist files).
+        Manage classes for the loaded dataset (server session). Renames update class names dataset-wide for matching annotations and immediately update the current editor view.
       </p>
 
       <label className="label-text" htmlFor="label-pick">

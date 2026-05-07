@@ -166,9 +166,13 @@ async function getDefaultLabels(): Promise<string[]> {
   return data.labels;
 }
 
-async function updateDatasetLabels(labels: string[]): Promise<{ success: boolean; message?: string }> {
+async function updateDatasetLabels(
+  labels: string[],
+  renameLog?: { from: string; to: string }[],
+): Promise<{ success: boolean; message?: string }> {
   const { data } = await http.put<{ success: boolean; message?: string }>('/dataset/labels', {
     labels,
+    rename_log: Array.isArray(renameLog) ? renameLog : [],
   });
   return data;
 }

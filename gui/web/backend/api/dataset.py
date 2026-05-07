@@ -372,6 +372,28 @@ def _persist_label_aliases(dataset_path: Path, aliases: Dict[str, str]) -> None:
         logger.warning("Could not persist label aliases to '%s': %s", path, exc)
 
 
+def _apply_aliases_to_label_list(
+    labels: List[str],
+    aliases: Dict[str, str],
+) -> List[str]:
+    out: List[str] = []
+    seen = set()
+    for raw in list(labels or []):
+        mapped = _resolve_label_alias(str(raw or "").strip(), aliases or {})
+        if not mapped or mapped in seen:
+            continue
+        seen.add(mapped)
+        out.append(mapped)
+    # Keep alias targets discoverable even when not present in source label list.
+    for raw in list((aliases or {}).values()):
+        mapped = _resolve_label_alias(str(raw or "").strip(), aliases or {})
+        if not mapped or mapped in seen:
+            continue
+        seen.add(mapped)
+        out.append(mapped)
+    return out
+
+
 def _latest_cached_validation_stats(dataset_path: Path) -> Optional[DatasetStats]:
     """Return the latest successful async-validate stats for this path, if any."""
     session = get_session()
@@ -1075,6 +1097,7 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
 
     dataset_path = Path(raw_path)
     session = get_session()
+    persisted_aliases = _load_persisted_label_aliases(dataset_path)
 
     labels_provided = body.labels is not None
     requested_labels = _normalize_labels(list(body.labels or []))
@@ -1105,8 +1128,13 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
                 normalized_source = _normalize_labels(source_labels_fast)
                 next_labels = normalized_source if normalized_source else list(DEFAULT_LABELS)
 
+            next_labels = _apply_aliases_to_label_list(
+                next_labels,
+                getattr(session, "label_aliases", {}) or persisted_aliases,
+            )
             session.labels = list(next_labels)
             session.source_labels = list(source_labels_fast or [])
+            session.label_aliases = dict(getattr(session, "label_aliases", {}) or persisted_aliases)
             if session.app_state is not None:
                 session.app_state.class_labels = list(next_labels)
             session.invalidate_class_counts()
@@ -1165,6 +1193,7 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
         labels = _normalize_labels(list(source_labels or []))
     if not labels:
         labels = list(DEFAULT_LABELS)
+    labels = _apply_aliases_to_label_list(labels, persisted_aliases)
 
     # ---- dataset stats (best-effort) ----------------------------------------
     stats: Optional[DatasetStats] = None
@@ -1197,7 +1226,7 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
         session.images = images
         session.labels = list(labels)
         session.source_labels = list(source_labels or [])
-        session.label_aliases = _load_persisted_label_aliases(dataset_path)
+        session.label_aliases = dict(persisted_aliases)
         session.app_state = app_state
         session.controller = controller
     except Exception as exc:
@@ -2277,6 +2306,10 @@ def rescan_dataset() -> DatasetLoadResponse:
     except Exception:
         session.source_labels = []
     session.label_aliases = _load_persisted_label_aliases(dataset_path)
+    session.labels = _apply_aliases_to_label_list(
+        list(session.labels or []),
+        session.label_aliases,
+    )
     if session.app_state is not None:
         session.app_state.images = images
         session.app_state.dataset_path = dataset_path

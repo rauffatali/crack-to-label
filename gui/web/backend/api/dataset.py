@@ -307,13 +307,53 @@ def _compose_label_aliases(
         if not src or not dst or src == dst:
             continue
         resolved_dst = _resolve_label_alias(dst, aliases)
-        if not resolved_dst or resolved_dst == src:
+        # Allow explicit reversal (e.g. A->B then B->A): if resolving `dst`
+        # loops back to `src`, keep the raw destination as the intended target.
+        if resolved_dst == src:
+            resolved_dst = dst
+        if not resolved_dst:
             continue
         for key, val in list(aliases.items()):
             if str(val) == src:
                 aliases[key] = resolved_dst
         aliases[src] = resolved_dst
+    # Canonicalize chained mappings and drop no-op/self aliases.
+    canonical: Dict[str, str] = {}
+    for key, val in list(aliases.items()):
+        src = str(key or "").strip()
+        if not src:
+            continue
+        dst = _resolve_label_alias(str(val or "").strip(), aliases)
+        if not dst or dst == src:
+            continue
+        canonical[src] = dst
+    aliases = canonical
     return aliases
+
+
+def _sanitize_aliases_for_active_labels(
+    aliases: Dict[str, str],
+    active_labels: List[str],
+) -> Dict[str, str]:
+    """
+    Keep only aliases that map legacy labels to currently active labels.
+
+    This prevents stale aliases from overriding active class names on startup
+    (e.g. after renaming A->B and later B->A).
+    """
+    active = set(_normalize_labels(list(active_labels or [])))
+    out: Dict[str, str] = {}
+    for raw_src, raw_dst in list((aliases or {}).items()):
+        src = str(raw_src or "").strip()
+        dst = str(raw_dst or "").strip()
+        if not src or not dst or src == dst:
+            continue
+        if src in active:
+            continue
+        if dst not in active:
+            continue
+        out[src] = dst
+    return out
 
 
 def _apply_label_renames_to_session_annotations(session, aliases: Dict[str, str]) -> int:
@@ -1128,13 +1168,17 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
                 normalized_source = _normalize_labels(source_labels_fast)
                 next_labels = normalized_source if normalized_source else list(DEFAULT_LABELS)
 
+            active_aliases = _sanitize_aliases_for_active_labels(
+                getattr(session, "label_aliases", {}) or persisted_aliases,
+                next_labels,
+            )
             next_labels = _apply_aliases_to_label_list(
                 next_labels,
-                getattr(session, "label_aliases", {}) or persisted_aliases,
+                active_aliases,
             )
             session.labels = list(next_labels)
             session.source_labels = list(source_labels_fast or [])
-            session.label_aliases = dict(getattr(session, "label_aliases", {}) or persisted_aliases)
+            session.label_aliases = dict(active_aliases)
             if session.app_state is not None:
                 session.app_state.class_labels = list(next_labels)
             session.invalidate_class_counts()
@@ -1193,6 +1237,7 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
         labels = _normalize_labels(list(source_labels or []))
     if not labels:
         labels = list(DEFAULT_LABELS)
+    persisted_aliases = _sanitize_aliases_for_active_labels(persisted_aliases, labels)
     labels = _apply_aliases_to_label_list(labels, persisted_aliases)
 
     # ---- dataset stats (best-effort) ----------------------------------------
@@ -2306,6 +2351,10 @@ def rescan_dataset() -> DatasetLoadResponse:
     except Exception:
         session.source_labels = []
     session.label_aliases = _load_persisted_label_aliases(dataset_path)
+    session.label_aliases = _sanitize_aliases_for_active_labels(
+        session.label_aliases,
+        list(session.labels or []),
+    )
     session.labels = _apply_aliases_to_label_list(
         list(session.labels or []),
         session.label_aliases,
@@ -2377,6 +2426,10 @@ def update_labels(body: dict) -> SuccessResponse:
     session.label_aliases = _compose_label_aliases(
         getattr(session, "label_aliases", {}) or {},
         rename_log,
+    )
+    session.label_aliases = _sanitize_aliases_for_active_labels(
+        session.label_aliases,
+        new_labels,
     )
     _apply_label_renames_to_session_annotations(session, session.label_aliases)
     session.labels = new_labels

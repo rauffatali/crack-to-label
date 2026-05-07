@@ -962,7 +962,7 @@ export const useStore = create<AppStore>()(
         }
         return y
       }
-      const { boxes, polygons } = get()
+      const { boxes, polygons, sourceLabels, reviewIndexByImageId } = get()
       let changed = false
       const nextBoxes = boxes.map((b) => {
         const nl = relabel(b.label)
@@ -974,12 +974,47 @@ export const useStore = create<AppStore>()(
         if (nl !== p.label) changed = true
         return nl === p.label ? p : { ...p, label: nl }
       })
-      if (!changed) return
-      get().pushHistory()
+      const nextSourceLabels: string[] = []
+      const seenSource = new Set<string>()
+      for (const raw of sourceLabels || []) {
+        const mapped = relabel(String(raw ?? '').trim())
+        if (!mapped || seenSource.has(mapped)) continue
+        seenSource.add(mapped)
+        nextSourceLabels.push(mapped)
+      }
+      const sourceChanged =
+        nextSourceLabels.length !== (sourceLabels || []).length
+        || nextSourceLabels.some((v, i) => v !== (sourceLabels || [])[i])
+      const nextReviewIndexByImageId: Record<number, ReviewImageSummary> = {}
+      let reviewChanged = false
+      for (const [rawId, summary] of Object.entries(reviewIndexByImageId || {})) {
+        const id = Number(rawId)
+        if (!Number.isFinite(id)) continue
+        const labels = Array.isArray(summary?.labels) ? summary.labels : []
+        const relabeled: string[] = []
+        const seen = new Set<string>()
+        for (const raw of labels) {
+          const mapped = relabel(String(raw ?? '').trim())
+          if (!mapped || seen.has(mapped)) continue
+          seen.add(mapped)
+          relabeled.push(mapped)
+        }
+        const sorted = relabeled.sort((a, b) => a.localeCompare(b))
+        const prev = labels.map((v) => String(v ?? '').trim()).filter(Boolean).sort((a, b) => a.localeCompare(b))
+        const same =
+          sorted.length === prev.length
+          && sorted.every((v, i) => v === prev[i])
+        if (!same) reviewChanged = true
+        nextReviewIndexByImageId[id] = same ? summary : { ...summary, labels: sorted }
+      }
+      if (!changed && !sourceChanged && !reviewChanged) return
+      if (changed) get().pushHistory()
       set({
         boxes: nextBoxes,
         polygons: nextPolys,
-        dirtyAnnotations: true,
+        sourceLabels: nextSourceLabels,
+        reviewIndexByImageId: reviewChanged ? nextReviewIndexByImageId : reviewIndexByImageId,
+        dirtyAnnotations: changed ? true : get().dirtyAnnotations,
       })
     },
 

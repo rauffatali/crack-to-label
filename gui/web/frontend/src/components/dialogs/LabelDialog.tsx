@@ -1,124 +1,149 @@
-import { useState, useMemo, useRef, useEffect } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import ModalShell from './ModalShell'
-import { useStore } from '../../store'
+import { selectHasUnsavedChanges, useStore } from '../../store'
 import { api } from '../../api/client'
 
 interface LabelDialogProps {
   onClose: () => void
 }
 
-/**
- * Web counterpart to `gui/ctk/utils.py` LabelSelectionDialog:
- * pick existing, add (comma-separated), remove, rename with conditional visibility.
- */
+interface PendingMap {
+  from: string
+  to: string
+}
+
 export default function LabelDialog({ onClose }: LabelDialogProps) {
   const storeLabels = useStore((s) => s.labels)
+  const sourceLabels = useStore((s) => s.sourceLabels)
   const setLabels = useStore((s) => s.setLabels)
   const propagateLabelRenames = useStore((s) => s.propagateLabelRenames)
   const replaceLabelInAnnotations = useStore((s) => s.replaceLabelInAnnotations)
+  const rebaselineCurrentHistory = useStore((s) => s.rebaselineCurrentHistory)
+  const hasUnsavedChanges = useStore(selectHasUnsavedChanges)
+  const loadReviewIndex = useStore((s) => s.loadReviewIndex)
   const addToast = useStore((s) => s.addToast)
 
-  const [working, setWorking] = useState<string[]>(() => [...storeLabels])
-  const [dropdownSel, setDropdownSel] = useState<string>(() => storeLabels[0] ?? '')
-  const [inputText, setInputText] = useState<string>(() => storeLabels[0] ?? '')
+  const [workingAssignments, setWorkingAssignments] = useState<string[]>(() => [...storeLabels])
+  const [existingSel, setExistingSel] = useState<string>('')
+  const [assignmentSel, setAssignmentSel] = useState<string>('')
+  const [newAssignmentInput, setNewAssignmentInput] = useState<string>('')
+  const [pendingMaps, setPendingMaps] = useState<PendingMap[]>([])
   const [saving, setSaving] = useState(false)
-  /** Ordered renames for CTk parity: update annotation label strings on Apply. */
-  const renameLogRef = useRef<{ from: string; to: string }[]>([])
+
+  const renameLogRef = useRef<PendingMap[]>([])
 
   useEffect(() => {
     renameLogRef.current = []
   }, [])
 
-  const renameVisible = useMemo(() => {
-    const t = inputText.trim()
-    if (!t || !dropdownSel || !working.includes(dropdownSel)) return false
-    if (t === dropdownSel) return false
-    if (working.includes(t)) return false
-    return true
-  }, [inputText, dropdownSel, working])
+  const existingOptions = useMemo(() => {
+    const out: string[] = []
+    const seen = new Set<string>()
+    for (const raw of sourceLabels) {
+      const t = String(raw ?? '').trim()
+      if (!t || seen.has(t)) continue
+      seen.add(t)
+      out.push(t)
+    }
+    return out
+  }, [sourceLabels])
 
-  const onDropdownChange = (v: string) => {
-    setDropdownSel(v)
-    setInputText(v)
+  const addAssignment = () => {
+    const raw = newAssignmentInput.trim()
+    if (!raw) {
+      addToast('Type an assignment label first.', 'warning')
+      return
+    }
+    if (workingAssignments.includes(raw)) {
+      addToast('Assignment label already exists.', 'info', 2000)
+      return
+    }
+    const next = [...workingAssignments, raw]
+    setWorkingAssignments(next)
+    if (!assignmentSel) setAssignmentSel(raw)
+    setNewAssignmentInput('')
+    addToast(`Added assignment label '${raw}'.`, 'success', 2000)
   }
 
-  const addLabels = () => {
-    const parts = inputText
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean)
-    if (parts.length === 0) {
-      addToast('Type one or more labels (comma-separated).', 'warning')
+  const removeAssignment = () => {
+    if (!assignmentSel || !workingAssignments.includes(assignmentSel)) {
+      addToast('Select an assignment label first.', 'warning')
       return
     }
-    const next = [...working]
-    let added = 0
-    for (const p of parts) {
-      if (!next.includes(p)) {
-        next.push(p)
-        added++
-      }
-    }
-    if (added === 0) {
-      addToast('All typed labels already exist.', 'info', 2000)
+    const removed = assignmentSel
+    if (!window.confirm(`Remove assignment label '${removed}'?\n\nAny existing annotations using this label will be cleared (set to empty).`)) {
       return
     }
-    addToast(`Added ${added} label(s).`, 'success', 2000)
-    setWorking(next)
-    if (!(dropdownSel && next.includes(dropdownSel))) {
-      const first = next[0] ?? ''
-      setDropdownSel(first)
-      setInputText(first)
-    }
+    const next = workingAssignments.filter((x) => x !== removed)
+    setWorkingAssignments(next)
+    if (assignmentSel === removed) setAssignmentSel('')
+    addToast(`Removed assignment label '${removed}'.`, 'info', 2000)
   }
 
-  const removeLabel = () => {
-    if (!dropdownSel || !working.includes(dropdownSel)) {
-      addToast('Select a label in the list first.', 'warning')
+  const queueMap = () => {
+    const from = String(existingSel ?? '').trim()
+    const typedAssignment = newAssignmentInput.trim()
+    const selectedAssignment = String(assignmentSel ?? '').trim()
+    const to = typedAssignment || selectedAssignment
+    if (!from) {
+      addToast('Select an existing label first.', 'warning')
       return
     }
-    const removed = dropdownSel
-    if (!window.confirm(`Remove '${removed}' from class list?\n\nAny existing annotations using this label will be cleared (set to empty).`)) {
+    if (!to) {
+      addToast('Select an assignment label or type a new assignment label.', 'warning')
       return
     }
-    const next = working.filter((x) => x !== removed)
-    addToast(`Removed “${removed}”.`, 'info', 2000)
-    setWorking(next)
-    const first = next[0] ?? ''
-    setDropdownSel(first)
-    setInputText(first)
+    if (from === to) {
+      addToast('Existing and assignment labels are identical.', 'info', 2000)
+      return
+    }
+
+    if (!workingAssignments.includes(to)) {
+      setWorkingAssignments((prev) => [...prev, to])
+      setAssignmentSel(to)
+    }
+    const next = [...pendingMaps.filter((m) => m.from !== from), { from, to }]
+    setPendingMaps(next)
+    renameLogRef.current = next
+    setNewAssignmentInput('')
+    addToast(`Queued mapping '${from}' -> '${to}'.`, 'success', 2000)
   }
 
-  const renameLabel = () => {
-    if (!renameVisible) return
-    const to = inputText.trim()
-    const prev = dropdownSel
-    renameLogRef.current.push({ from: prev, to })
-    const next = working.map((x) => (x === prev ? to : x))
-    addToast(`Renamed “${prev}” → “${to}”.`, 'success', 2500)
-    setWorking(next)
-    setDropdownSel(to)
-    setInputText(to)
+  const removePendingMap = (from: string) => {
+    const next = pendingMaps.filter((m) => m.from !== from)
+    setPendingMaps(next)
+    renameLogRef.current = next
   }
 
   const handleApply = async () => {
-    if (working.length === 0) {
-      addToast('At least one label is required.', 'warning')
+    if (workingAssignments.length === 0) {
+      addToast('At least one assignment label is required.', 'warning')
       return
     }
+
     setSaving(true)
     try {
+      const hadUnsavedBefore = hasUnsavedChanges
       const renameLog = renameLogRef.current.slice()
-      const removed = storeLabels.filter((x) => !working.includes(x))
-      await api.updateDatasetLabels(working, renameLog)
+      const removed = storeLabels.filter((x) => !workingAssignments.includes(x))
+
+      await api.updateDatasetLabels(workingAssignments, renameLog)
       propagateLabelRenames(renameLog)
-      // CTk parity: removed label strings in current annotations become "".
+
       for (const lbl of removed) {
         replaceLabelInAnnotations(lbl, '')
       }
+
       renameLogRef.current = []
-      setLabels(working)
-      addToast(`Saved ${working.length} label(s).`, 'success', 2000)
+      setPendingMaps([])
+      setLabels(workingAssignments)
+      void loadReviewIndex()
+
+      if (!hadUnsavedBefore) {
+        rebaselineCurrentHistory()
+      }
+
+      addToast(`Saved ${workingAssignments.length} assignment label(s).`, 'success', 2000)
       onClose()
     } catch (err: unknown) {
       const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to update labels'
@@ -130,78 +155,109 @@ export default function LabelDialog({ onClose }: LabelDialogProps) {
 
   return (
     <ModalShell
-      title="Class labels"
+      title="Class Mapping"
       onClose={onClose}
-      widthClass="max-w-md"
+      widthClass="max-w-lg"
       footer={
         <>
           <button type="button" className="btn-secondary" onClick={onClose} disabled={saving}>
             Cancel
           </button>
           <button type="button" className="btn-primary" onClick={() => void handleApply()} disabled={saving}>
-            {saving ? 'Saving…' : 'Apply'}
+            {saving ? 'Saving...' : 'Apply'}
           </button>
         </>
       }
     >
       <p className="text-xs text-gray-400 mb-3">
-        Manage classes for the loaded dataset (server session). Renames update class names dataset-wide for matching annotations and immediately update the current editor view.
+        Select an existing label, then select an assignment label or type one in the bottom box. If both are provided, typed value is used.
       </p>
 
-      <label className="label-text" htmlFor="label-pick">
-        Existing labels
-      </label>
-      <select
-        id="label-pick"
-        className="input mt-1 text-xs"
-        value={dropdownSel}
-        onChange={(e) => onDropdownChange(e.target.value)}
-      >
-        {working.length === 0 ? (
-          <option value="">—</option>
-        ) : (
-          working.map((l) => (
+      <div className="space-y-3">
+        <label className="label-text" htmlFor="existing-label-pick">
+          Existing labels
+        </label>
+        <select
+          id="existing-label-pick"
+          className="input mt-1 text-xs"
+          value={existingSel}
+          onChange={(e) => setExistingSel(e.target.value)}
+        >
+          <option value="">(None)</option>
+          {existingOptions.map((l) => (
             <option key={l} value={l}>
               {l}
             </option>
-          ))
-        )}
-      </select>
+          ))}
+        </select>
 
-      <label className="label-text mt-3 block" htmlFor="label-input">
-        Select, type, add, or rename
-      </label>
-      <input
-        id="label-input"
-        type="text"
-        className="input mt-1 font-mono text-xs"
-        value={inputText}
-        onChange={(e) => setInputText(e.target.value)}
-        spellCheck={false}
-        placeholder="e.g. crack or crack, spalling"
-      />
+        <label className="label-text" htmlFor="assignment-label-pick">
+          Assignment labels
+        </label>
+        <select
+          id="assignment-label-pick"
+          className="input mt-1 text-xs"
+          value={assignmentSel}
+          onChange={(e) => setAssignmentSel(e.target.value)}
+        >
+          <option value="">(None)</option>
+          {workingAssignments.map((l) => (
+            <option key={l} value={l}>
+              {l}
+            </option>
+          ))}
+        </select>
 
-      <div className="flex flex-wrap gap-2 mt-4">
-        <button type="button" className="btn-secondary text-xs px-3 py-1.5 bg-green-900/40 border-green-700" onClick={addLabels}>
-          Add new
-        </button>
+      </div>
+
+      <div className="mt-3 flex gap-2">
         <button
           type="button"
-          className="btn-secondary text-xs px-3 py-1.5 bg-red-900/40 border-red-800"
-          onClick={removeLabel}
-          disabled={!dropdownSel}
+          className="btn-secondary text-xs px-3 py-1.5 bg-amber-900/40 border-amber-700"
+          onClick={queueMap}
         >
-          Remove
+          Add mapping
         </button>
-        {renameVisible && (
-          <button
-            type="button"
-            className="btn-secondary text-xs px-3 py-1.5 bg-amber-900/40 border-amber-700"
-            onClick={renameLabel}
-          >
-            Rename
+      </div>
+
+      {pendingMaps.length > 0 && (
+        <div className="mt-3 rounded border border-gray-700/70 bg-gray-900/40 p-2">
+          <p className="text-[10px] uppercase tracking-wide text-gray-400 mb-2">Pending mappings</p>
+          <div className="space-y-1.5">
+            {pendingMaps.map((m) => (
+              <div key={m.from} className="flex items-center justify-between gap-2">
+                <span className="text-xs text-gray-200 font-mono">{m.from} {'->'} {m.to}</span>
+                <button
+                  type="button"
+                  className="text-[11px] text-red-300 hover:text-red-200"
+                  onClick={() => removePendingMap(m.from)}
+                >
+                  remove
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      <div className="mt-4 pt-3 border-t border-gray-700/70">
+        <p className="text-[10px] uppercase tracking-wide text-gray-400 mb-2">Manage assignment labels</p>
+        <div className="flex gap-2">
+          <input
+            type="text"
+            className="input text-xs font-mono"
+            value={newAssignmentInput}
+            onChange={(e) => setNewAssignmentInput(e.target.value)}
+            spellCheck={false}
+            placeholder="Type assignment/rename label"
+          />
+          <button type="button" className="btn-secondary text-xs px-3 py-1.5 bg-green-900/40 border-green-700" onClick={addAssignment}>
+            Add
           </button>
-        )}
+          <button type="button" className="btn-secondary text-xs px-3 py-1.5 bg-red-900/40 border-red-800" onClick={removeAssignment} disabled={!assignmentSel || !workingAssignments.includes(assignmentSel)}>
+            Remove
+          </button>
+        </div>
       </div>
     </ModalShell>
   )

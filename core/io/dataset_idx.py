@@ -470,6 +470,7 @@ def load_or_build_index(
 ) -> DatasetIndex:
     cache_path = os.path.join(dataset_path, cache_filename)
     dir_mtimes = _dir_mtimes(dataset_path)
+    previous_label_aliases: Dict[str, str] = {}
 
     if progress_cb:
         progress_cb(0, "Checking index cache...")
@@ -478,6 +479,14 @@ def load_or_build_index(
         try:
             with open(cache_path, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            raw_aliases = data.get("label_aliases")
+            if isinstance(raw_aliases, dict):
+                for raw_k, raw_v in raw_aliases.items():
+                    src = str(raw_k or "").strip()
+                    dst = str(raw_v or "").strip()
+                    if not src or not dst or src == dst:
+                        continue
+                    previous_label_aliases[src] = dst
             if data.get("version") == INDEX_VERSION and data.get("dir_mtimes") == dir_mtimes:
                 # Reconstruct DatasetIndex from cached data
                 if progress_cb:
@@ -501,8 +510,11 @@ def load_or_build_index(
     try:
         if progress_cb:
             progress_cb(95, "Writing index cache...")
+        payload: Dict[str, Any] = asdict(index)
+        if previous_label_aliases:
+            payload["label_aliases"] = previous_label_aliases
         with open(cache_path, "w", encoding="utf-8") as f:
-            json.dump(asdict(index), f, ensure_ascii=True, indent=2)
+            json.dump(payload, f, ensure_ascii=True, indent=2)
     except Exception:
         pass
     

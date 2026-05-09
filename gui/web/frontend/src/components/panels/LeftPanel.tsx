@@ -38,6 +38,7 @@ function DatasetInfo() {
   const name = folderName(datasetPath)
   const [showClassCounts, setShowClassCounts] = useState(false)
   const [countsLoading, setCountsLoading] = useState(false)
+  const [countsHydrated, setCountsHydrated] = useState(false)
   const [countsError, setCountsError] = useState<string | null>(null)
   const [countsTotal, setCountsTotal] = useState(0)
   const [classCounts, setClassCounts] = useState<{ label: string; count: number }[]>([])
@@ -68,6 +69,7 @@ function DatasetInfo() {
       const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to load class counts'
       setCountsError(msg)
     } finally {
+      setCountsHydrated(true)
       if (!silent) setCountsLoading(false)
     }
   }, [])
@@ -81,8 +83,9 @@ function DatasetInfo() {
     // Startup hydration: pull persisted on-disk class labels (including relabeled
     // output classes) so they appear in the Labels list without opening popovers.
     if (!datasetPath || images.length === 0) return
+    setCountsHydrated(false)
     void fetchClassCounts(true)
-  }, [datasetPath, images.length, fetchClassCounts])
+  }, [datasetPath, images.length, labels.join('\u0000'), sourceLabels.join('\u0000'), fetchClassCounts])
 
   useEffect(() => {
     if (!showClassCounts) return
@@ -136,31 +139,43 @@ function DatasetInfo() {
   const displayLabels = useMemo(() => {
     const out: string[] = []
     const seen = new Set<string>()
+    const active = new Set<string>()
     const push = (raw: unknown) => {
       const label = String(raw ?? '').trim()
       if (!label || seen.has(label)) return
       seen.add(label)
       out.push(label)
     }
+    const markActive = (raw: unknown) => {
+      const label = String(raw ?? '').trim()
+      if (label) active.add(label)
+    }
+    for (const label of labels) markActive(label)
+    for (const label of sourceLabels) markActive(label)
+    for (const summary of Object.values(reviewIndexByImageId)) {
+      for (const label of summary?.labels || []) markActive(label)
+    }
     for (const label of sourceLabels) push(label)
     for (const summary of Object.values(reviewIndexByImageId)) {
       for (const label of summary?.labels || []) push(label)
     }
     for (const item of classCounts) {
-      if ((item.count ?? 0) > 0) push(item.label)
+      const label = String(item.label ?? '').trim()
+      if ((item.count ?? 0) > 0 && (!active.size || active.has(label))) push(label)
     }
-    if (out.length === 0) {
+    if (out.length === 0 && countsHydrated) {
       for (const label of labels) push(label)
     }
     return out
-  }, [sourceLabels, reviewIndexByImageId, classCounts, labels])
+  }, [sourceLabels, reviewIndexByImageId, classCounts, labels, countsHydrated])
 
   const orderedClassCounts = useMemo(() => {
     const countMap = new Map(classCounts.map((item) => [item.label, item.count] as const))
     const result = displayLabels.map((label) => ({ label, count: countMap.get(label) ?? 0 }))
     const labelSet = new Set(displayLabels)
+    const active = new Set(displayLabels)
     for (const item of classCounts) {
-      if (!labelSet.has(item.label) && (item.count ?? 0) > 0) result.push(item)
+      if (!labelSet.has(item.label) && (item.count ?? 0) > 0 && (!active.size || active.has(item.label))) result.push(item)
     }
     return result
   }, [classCounts, displayLabels])

@@ -763,6 +763,7 @@ export interface AppStore {
   setSettings: (s: Settings) => Promise<void>;
   setSelectedExportFormats: (formats: string[]) => void;
   setSaveSeverityAnnotations: (value: boolean) => void;
+  rebaselineCurrentHistory: () => void;
 
   // ── Actions: toasts ──
   addToast: (message: string, severity?: ToastSeverity, duration?: number) => void;
@@ -962,7 +963,7 @@ export const useStore = create<AppStore>()(
         }
         return y
       }
-      const { boxes, polygons, sourceLabels, reviewIndexByImageId } = get()
+      const { boxes, polygons, sourceLabels, reviewIndexByImageId, history, historyIndex } = get()
       let changed = false
       const nextBoxes = boxes.map((b) => {
         const nl = relabel(b.label)
@@ -1007,14 +1008,33 @@ export const useStore = create<AppStore>()(
         if (!same) reviewChanged = true
         nextReviewIndexByImageId[id] = same ? summary : { ...summary, labels: sorted }
       }
-      if (!changed && !sourceChanged && !reviewChanged) return
-      if (changed) get().pushHistory()
+      let historyChanged = false
+      const nextHistory = (history || []).map((snap) => {
+        let snapChanged = false
+        const snapBoxes = (snap.boxes || []).map((b) => {
+          const nl = relabel(String(b.label ?? ''))
+          if (nl !== b.label) snapChanged = true
+          return nl === b.label ? b : { ...b, label: nl }
+        })
+        const snapPolys = (snap.polygons || []).map((p) => {
+          const nl = relabel(String(p.label ?? ''))
+          if (nl !== p.label) snapChanged = true
+          return nl === p.label ? p : { ...p, label: nl }
+        })
+        if (snapChanged) {
+          historyChanged = true
+          return { ...snap, boxes: snapBoxes, polygons: snapPolys }
+        }
+        return snap
+      })
+      if (!changed && !sourceChanged && !reviewChanged && !historyChanged) return
       set({
         boxes: nextBoxes,
         polygons: nextPolys,
-        sourceLabels: nextSourceLabels,
+        sourceLabels: sourceChanged ? nextSourceLabels : sourceLabels,
+        history: historyChanged ? nextHistory : history,
+        historyIndex,
         reviewIndexByImageId: reviewChanged ? nextReviewIndexByImageId : reviewIndexByImageId,
-        dirtyAnnotations: changed ? true : get().dirtyAnnotations,
       })
     },
 
@@ -2079,6 +2099,11 @@ export const useStore = create<AppStore>()(
       set({ selectedExportFormats: cleaned })
     },
     setSaveSeverityAnnotations: (value: boolean) => set({ saveSeverityAnnotations: Boolean(value) }),
+    rebaselineCurrentHistory: () => {
+      const { boxes, polygons } = get();
+      const base = snapshot(boxes, polygons);
+      set({ history: [base], historyIndex: 0, dirtyAnnotations: false });
+    },
 
     // ── Toasts ────────────────────────────────────────────────────────────
 

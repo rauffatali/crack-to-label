@@ -15,7 +15,7 @@ import statistics
 from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException
 from fastapi import WebSocket, WebSocketDisconnect
@@ -85,6 +85,14 @@ try:
 except ImportError as _e:
     logger.error("core.controllers.annotation import failed: %s", _e)
     _CONTROLLER_OK = False
+
+try:
+    from core.io.export import sync_dataset_exports
+
+    _EXPORT_OK = True
+except ImportError as _e:
+    logger.error("core.io.export import failed: %s", _e)
+    _EXPORT_OK = False
 
 # ---------------------------------------------------------------------------
 # Default crack/pavement label set
@@ -356,6 +364,145 @@ def _sanitize_aliases_for_active_labels(
     return out
 
 
+def _detect_existing_output_export_flags(dataset_path: Path, images: List[str]) -> Dict[str, bool]:
+    """Detect which output annotation formats already exist across dataset images."""
+    flags = {
+        "export_yolo_bbox": False,
+        "export_yolo_seg": False,
+        "export_coco": False,
+        "export_voc_bbox": False,
+        "export_voc_seg": False,
+    }
+    for rel_path in list(images or []):
+        try:
+            out_files = find_output_annotation_files(rel_path, str(dataset_path))
+        except Exception:
+            out_files = {}
+        if "YOLO_BBOX" in out_files:
+            flags["export_yolo_bbox"] = True
+        if "YOLO_SEG" in out_files:
+            flags["export_yolo_seg"] = True
+        if "COCO" in out_files or "COCO_SEG" in out_files:
+            flags["export_coco"] = True
+        if "VOC" in out_files:
+            flags["export_voc_bbox"] = True
+        if "VOC_SEG" in out_files:
+            flags["export_voc_seg"] = True
+        if all(flags.values()):
+            break
+    return flags
+
+
+def _build_relabel_annotation_map(
+    *,
+    dataset_path: Path,
+    images: List[str],
+    source_labels: List[str],
+    assignment_labels: List[str],
+    aliases: Dict[str, str],
+) -> Dict[str, ImageAnnotation]:
+    """
+    Build relabeled annotations for all dataset images from persisted disk state.
+
+    This avoids dropping objects whose legacy label names are not present in the
+    current class list during bulk rewrite.
+    """
+    source_map = _normalize_labels(list(source_labels or []))
+    assignment_map = _normalize_labels(list(assignment_labels or []))
+    out: Dict[str, ImageAnnotation] = {}
+    for rel_path in list(images or []):
+        width, height = _safe_image_size(dataset_path, rel_path)
+        try:
+            boxes, box_labels, polygons, polygon_labels = _load_annotation_for_analytics(
+                dataset_path=dataset_path,
+                rel_path=rel_path,
+                class_labels=source_map or assignment_map,
+                source_labels=source_map,
+                assignment_labels=assignment_map,
+                label_aliases=aliases or {},
+                image_width=width,
+                image_height=height,
+                app_state=None,
+            )
+        except Exception:
+            boxes, box_labels, polygons, polygon_labels = [], [], [], []
+        if not boxes and not polygons:
+            continue
+        abs_path = str(dataset_path / rel_path)
+        out[abs_path] = ImageAnnotation(
+            boxes=[[float(v) for v in box[:4]] for box in (boxes or [])],
+            labels=[str(v or "") for v in (box_labels or [])],
+            polygons=[
+                [[int(pt[0]), int(pt[1])] for pt in poly if isinstance(pt, (list, tuple)) and len(pt) >= 2]
+                for poly in (polygons or [])
+            ],
+            polygon_labels=[str(v or "") for v in (polygon_labels or [])],
+        )
+    return out
+
+
+def _autosave_label_rename_outputs(
+    *,
+    dataset_path: Path,
+    images: List[str],
+    class_labels: List[str],
+    source_labels: List[str],
+    assignment_labels: List[str],
+    aliases: Dict[str, str],
+    min_area: int,
+    simplify_factor: float,
+    on_progress: Optional[Callable[[int, int], None]] = None,
+) -> Tuple[int, bool]:
+    """
+    Rewrite existing output annotation label files after class rename.
+
+    Returns:
+      (rewritten_image_count, success)
+    """
+    if not _EXPORT_OK:
+        return (0, False)
+    flags = _detect_existing_output_export_flags(dataset_path, list(images or []))
+    if not any(flags.values()):
+        return (0, True)
+
+    ann_map = _build_relabel_annotation_map(
+        dataset_path=dataset_path,
+        images=list(images or []),
+        source_labels=list(source_labels or []),
+        assignment_labels=list(assignment_labels or []),
+        aliases=dict(aliases or {}),
+    )
+    if not ann_map:
+        return (0, True)
+
+    results = sync_dataset_exports(
+        dataset_path=str(dataset_path),
+        image_files=list(images or []),
+        class_labels=list(class_labels or []),
+        labels_from_dataset=bool(class_labels),
+        in_memory_annotations=ann_map,
+        export_yolo=flags["export_yolo_bbox"] or flags["export_yolo_seg"],
+        export_yolo_bbox=flags["export_yolo_bbox"],
+        export_yolo_seg=flags["export_yolo_seg"],
+        export_coco=flags["export_coco"],
+        export_voc=flags["export_voc_bbox"] or flags["export_voc_seg"],
+        export_voc_bbox=flags["export_voc_bbox"],
+        export_voc_seg=flags["export_voc_seg"],
+        export_mask_binary=False,
+        export_mask_multiclass=False,
+        export_mask_instance=False,
+        export_mask_instance_rgb=False,
+        export_severity_annotations=False,
+        export_metadata_json=False,
+        export_block_on_unresolved_review=False,
+        min_area=min_area,
+        simplify_factor=simplify_factor,
+        on_image_progress=on_progress,
+    )
+    ok = bool(results) and all(bool(r[1]) for r in results)
+    return (len(ann_map), ok)
+
+
 def _apply_label_renames_to_session_annotations(session, aliases: Dict[str, str]) -> int:
     app_state = getattr(session, "app_state", None)
     if app_state is None or not getattr(app_state, "annotations", None):
@@ -378,22 +525,27 @@ def _apply_label_renames_to_session_annotations(session, aliases: Dict[str, str]
 
 
 def _label_aliases_path(dataset_path: Path) -> Path:
-    return dataset_path / "output" / "label_aliases.json"
+    return dataset_path / ".crack_to_label_index.json"
 
 
 def _load_persisted_label_aliases(dataset_path: Path) -> Dict[str, str]:
     path = _label_aliases_path(dataset_path)
-    if not path.exists():
+    payload: Dict[str, Any] = {}
+    if path.exists():
+        try:
+            with path.open("r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                payload = loaded
+        except Exception:
+            payload = {}
+
+    raw_aliases: Any = payload.get("label_aliases")
+    if not isinstance(raw_aliases, dict):
         return {}
-    try:
-        with path.open("r", encoding="utf-8") as f:
-            payload = json.load(f)
-    except Exception:
-        return {}
-    if not isinstance(payload, dict):
-        return {}
+
     aliases: Dict[str, str] = {}
-    for raw_k, raw_v in payload.items():
+    for raw_k, raw_v in raw_aliases.items():
         src = str(raw_k or "").strip()
         dst = str(raw_v or "").strip()
         if not src or not dst or src == dst:
@@ -405,9 +557,19 @@ def _load_persisted_label_aliases(dataset_path: Path) -> Dict[str, str]:
 def _persist_label_aliases(dataset_path: Path, aliases: Dict[str, str]) -> None:
     path = _label_aliases_path(dataset_path)
     try:
+        payload: Dict[str, Any] = {}
+        if path.exists():
+            try:
+                with path.open("r", encoding="utf-8") as f:
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    payload = loaded
+            except Exception:
+                payload = {}
         path.parent.mkdir(parents=True, exist_ok=True)
+        payload["label_aliases"] = dict(aliases or {})
         with path.open("w", encoding="utf-8") as f:
-            json.dump(aliases or {}, f, ensure_ascii=False, indent=2)
+            json.dump(payload, f, ensure_ascii=False, indent=2)
     except Exception as exc:
         logger.warning("Could not persist label aliases to '%s': %s", path, exc)
 
@@ -571,6 +733,21 @@ def _apply_precise_annotated_count(
     except Exception:
         pass
     return stats
+
+
+def _minimal_stats_from_images(dataset_path: Path, images: List[str]) -> DatasetStats:
+    """Build lightweight stats without full validation scan."""
+    total = int(len(images or []))
+    annotated = 0
+    try:
+        annotated = int(_count_annotated_images(str(dataset_path), list(images or [])))
+    except Exception:
+        annotated = 0
+    return DatasetStats(
+        total_images=total,
+        annotated_images=min(annotated, total),
+        formats=[],
+    )
 
 
 def _require_core():
@@ -1168,12 +1345,17 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
                 normalized_source = _normalize_labels(source_labels_fast)
                 next_labels = normalized_source if normalized_source else list(DEFAULT_LABELS)
 
-            active_aliases = _sanitize_aliases_for_active_labels(
-                getattr(session, "label_aliases", {}) or persisted_aliases,
-                next_labels,
-            )
+            active_aliases = getattr(session, "label_aliases", {}) or persisted_aliases
             next_labels = _apply_aliases_to_label_list(
                 next_labels,
+                active_aliases,
+            )
+            active_aliases = _sanitize_aliases_for_active_labels(
+                active_aliases,
+                next_labels,
+            )
+            source_labels_fast = _apply_aliases_to_label_list(
+                _normalize_labels(list(source_labels_fast or [])),
                 active_aliases,
             )
             session.labels = list(next_labels)
@@ -1183,6 +1365,8 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
                 session.app_state.class_labels = list(next_labels)
             session.invalidate_class_counts()
         stats_cached = _latest_cached_validation_stats(dataset_path)
+        if stats_cached is None:
+            stats_cached = _minimal_stats_from_images(dataset_path, list(session.images or []))
         stats_cached = _apply_precise_annotated_count(stats_cached, dataset_path, list(session.images or []))
         return DatasetLoadResponse(
             success=True,
@@ -1237,13 +1421,19 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
         labels = _normalize_labels(list(source_labels or []))
     if not labels:
         labels = list(DEFAULT_LABELS)
-    persisted_aliases = _sanitize_aliases_for_active_labels(persisted_aliases, labels)
     labels = _apply_aliases_to_label_list(labels, persisted_aliases)
+    persisted_aliases = _sanitize_aliases_for_active_labels(persisted_aliases, labels)
+    source_labels = _apply_aliases_to_label_list(
+        _normalize_labels(list(source_labels or [])),
+        persisted_aliases,
+    )
 
     # ---- dataset stats (best-effort) ----------------------------------------
     stats: Optional[DatasetStats] = None
     if body.skip_validation:
         stats = _latest_cached_validation_stats(dataset_path)
+        if stats is None:
+            stats = _minimal_stats_from_images(dataset_path, images)
     else:
         # Prefer index-derived stats (single scan, includes masks reliably).
         stats = _build_dataset_stats_from_index(index)
@@ -1330,6 +1520,86 @@ def validate_dataset(body: DatasetLoadRequest) -> DatasetValidateResponse:
 
 
 # ---------------------------------------------------------------------------
+# Background label-rename autosave jobs
+# ---------------------------------------------------------------------------
+
+
+def _run_label_rename_autosave_job(
+    job_id: str,
+    dataset_path: str,
+    images: List[str],
+    class_labels: List[str],
+    source_labels: List[str],
+    assignment_labels: List[str],
+    aliases: Dict[str, str],
+    min_area: int,
+    simplify_factor: float,
+) -> None:
+    session = get_session()
+
+    def _update(**kwargs):
+        session.update_dataset_job(job_id, **kwargs)
+
+    _update(
+        progress=0.01,
+        message="Preparing label-rename autosave…",
+        done=False,
+        error=None,
+        stats=None,
+        job_type="label_rename_autosave",
+    )
+
+    try:
+        def _progress(done_count: int, total_count: int) -> None:
+            total = max(1, int(total_count))
+            done = max(0, min(total, int(done_count)))
+            pct = 0.05 + 0.90 * (float(done) / float(total))
+            _update(
+                progress=pct,
+                message=f"Rewriting annotations ({done}/{total})…",
+            )
+
+        rewritten, ok = _autosave_label_rename_outputs(
+            dataset_path=Path(dataset_path),
+            images=list(images or []),
+            class_labels=list(class_labels or []),
+            source_labels=list(source_labels or []),
+            assignment_labels=list(assignment_labels or []),
+            aliases=dict(aliases or {}),
+            min_area=int(min_area),
+            simplify_factor=float(simplify_factor),
+            on_progress=_progress,
+        )
+        if ok:
+            _update(
+                progress=1.0,
+                message=f"Label rename autosave completed for {rewritten} image(s).",
+                done=True,
+                error=None,
+                stats=None,
+            )
+        else:
+            _update(
+                progress=1.0,
+                message="Label rename autosave finished with export errors.",
+                done=True,
+                error="export_failed",
+                stats=None,
+            )
+    except Exception as exc:
+        _update(
+            progress=1.0,
+            message=str(exc),
+            done=True,
+            error=str(exc),
+            stats=None,
+        )
+    finally:
+        # Disk changed; invalidate caches for counts/review/analytics.
+        session.invalidate_class_counts()
+
+
+# ---------------------------------------------------------------------------
 # POST /api/dataset/validate-async  (progress + status)
 # ---------------------------------------------------------------------------
 
@@ -1407,6 +1677,24 @@ def validate_dataset_status(job_id: str) -> DatasetValidateJobStatus:
     job = (session.dataset_jobs or {}).get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Unknown job_id.")
+    return DatasetValidateJobStatus(
+        progress=float(job.get("progress", 0.0)),
+        message=str(job.get("message", "")),
+        done=bool(job.get("done", False)),
+        error=job.get("error"),
+        stats=job.get("stats"),
+    )
+
+
+@router.get("/label-rename-status/{job_id}", response_model=DatasetValidateJobStatus)
+def label_rename_status(job_id: str) -> DatasetValidateJobStatus:
+    """Poll background label-rename autosave progress."""
+    session = get_session()
+    job = (session.dataset_jobs or {}).get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Unknown job_id.")
+    if str(job.get("job_type", "")) != "label_rename_autosave":
+        raise HTTPException(status_code=400, detail="job_id is not a label-rename autosave job.")
     return DatasetValidateJobStatus(
         progress=float(job.get("progress", 0.0)),
         message=str(job.get("message", "")),
@@ -2355,6 +2643,10 @@ def rescan_dataset() -> DatasetLoadResponse:
         session.label_aliases,
         list(session.labels or []),
     )
+    session.source_labels = _apply_aliases_to_label_list(
+        _normalize_labels(list(getattr(session, "source_labels", []) or [])),
+        session.label_aliases,
+    )
     session.labels = _apply_aliases_to_label_list(
         list(session.labels or []),
         session.label_aliases,
@@ -2433,13 +2725,66 @@ def update_labels(body: dict) -> SuccessResponse:
     )
     _apply_label_renames_to_session_annotations(session, session.label_aliases)
     session.labels = new_labels
+    session.source_labels = _apply_aliases_to_label_list(
+        _normalize_labels(list(getattr(session, "source_labels", []) or [])),
+        session.label_aliases,
+    )
     if session.dataset_path:
         _persist_label_aliases(Path(str(session.dataset_path)), session.label_aliases)
+    autosave_job_id: Optional[str] = None
+    if rename_log:
+        try:
+            dataset_path = Path(str(session.dataset_path))
+            mask_settings = session.get_mask_settings()
+            ai_settings = session.get_ai_settings()
+            polygon_detail = float(mask_settings.get("polygon_detail", 3.0))
+            simplify_factor = max(0.0, polygon_detail / 1000.0)
+            min_area = int(ai_settings.get("min_area", 0))
+
+            autosave_job_id = uuid.uuid4().hex
+            session.update_dataset_job(
+                autosave_job_id,
+                progress=0.0,
+                message="Queued label-rename autosave…",
+                done=False,
+                error=None,
+                stats=None,
+                dataset_path=str(dataset_path),
+                job_type="label_rename_autosave",
+            )
+            thread = threading.Thread(
+                target=_run_label_rename_autosave_job,
+                args=(
+                    autosave_job_id,
+                    str(dataset_path),
+                    list(session.images or []),
+                    list(new_labels or []),
+                    list(getattr(session, "source_labels", []) or []),
+                    list(new_labels or []),
+                    dict(session.label_aliases or {}),
+                    int(min_area),
+                    float(simplify_factor),
+                ),
+                daemon=True,
+                name=f"dataset-label-rename-{autosave_job_id[:8]}",
+            )
+            thread.start()
+        except Exception as exc:
+            logger.warning("Label rename autosave enqueue failed: %s", exc)
+            autosave_job_id = None
     if session.app_state is not None:
         session.app_state.class_labels = new_labels
     session.invalidate_class_counts()
-
-    return SuccessResponse(success=True, message=f"Updated {len(new_labels)} label(s).")
+    msg = f"Updated {len(new_labels)} label(s)."
+    if rename_log:
+        if autosave_job_id:
+            msg += (
+                " Label rename autosave is running in background."
+                f" Job id: {autosave_job_id}."
+            )
+        else:
+            msg += " Label rename autosave could not be started."
+    return SuccessResponse(success=True, message=msg)
 
 
 # ---------------------------------------------------------------------------

@@ -3,7 +3,8 @@ import { useStore } from '../../store'
 import { api } from '../../api/client'
 import type { PredictResponse, SAMPromptData } from '../../types'
 import { formatExportLabel } from '../../lib/exportFormatLabels'
-import { IcoInfo } from '../icons/Icons'
+import LabelingProtocolDialog from '../dialogs/LabelingProtocolDialog'
+import { IcoHelp, IcoInfo } from '../icons/Icons'
 
 const MIXED_SELECTION_LABEL = '__mixed-selection-label__'
 const MIXED_SELECTION_VALUE = '__mixed-selection-value__'
@@ -158,6 +159,7 @@ export default function RightPanel() {
   const [useMaskPrompt, setUseMaskPrompt] = useState(false)
   const [samBoxPromptSigns, setSamBoxPromptSigns] = useState<Record<string, 1 | 0>>({})
   const [showAIInfo, setShowAIInfo] = useState(false)
+  const [showProtocolGuidance, setShowProtocolGuidance] = useState(false)
   const aiInfoBtnRef = useRef<HTMLButtonElement | null>(null)
   const aiInfoPopRef = useRef<HTMLDivElement | null>(null)
   const [aiInfoAnchor, setAiInfoAnchor] = useState<{ left: number; top: number; width: number; height: number } | null>(
@@ -572,8 +574,17 @@ export default function RightPanel() {
       style={{ width: 'var(--right-panel-w, 260px)' }}
       aria-label="Right panel"
     >
-      <div className="px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-gray-500 border-b border-gray-700/60 bg-gray-800/40">
-        Labels
+      <div className="px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-gray-500 border-b border-gray-700/60 bg-gray-800/40 flex items-center gap-2">
+        <span>Labels</span>
+        <button
+          type="button"
+          className="ml-auto text-gray-400 transition-colors hover:text-gray-200"
+          aria-label="Open labeling protocol guidance"
+          title="Open labeling protocol guidance"
+          onClick={() => setShowProtocolGuidance(true)}
+        >
+          <IcoHelp />
+        </button>
       </div>
       <div className="px-3 py-3 space-y-3">
         <div>
@@ -1029,6 +1040,9 @@ export default function RightPanel() {
             </p>
           )}
         </div>
+      )}
+      {showProtocolGuidance && (
+        <LabelingProtocolDialog onClose={() => setShowProtocolGuidance(false)} />
       )}
     </aside>
   )

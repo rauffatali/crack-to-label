@@ -135,13 +135,14 @@ export default function AnnotatorPage() {
     aiStatus?.supports_point_prompt ?? aiStatus?.supports_prompt ?? false
   const supportsInteractivePrompt =
     aiStatus?.supports_interactive_prompt ?? aiStatus?.supports_prompt ?? false
+  const supportsSmartPrompt = supportsInteractivePrompt || supportsPointPrompt
   useEffect(() => {
     const pointsUnavailable = userSelectedTool === 'points' && !!aiStatus && !supportsPointPrompt
-    const smartUnavailable = userSelectedTool === 'smart' && !!aiStatus && !supportsInteractivePrompt
+    const smartUnavailable = userSelectedTool === 'smart' && !!aiStatus && !supportsSmartPrompt
     if (pointsUnavailable || smartUnavailable) {
       setActiveTool('select')
     }
-  }, [userSelectedTool, aiStatus, supportsPointPrompt, supportsInteractivePrompt, setActiveTool])
+  }, [userSelectedTool, aiStatus, supportsPointPrompt, supportsSmartPrompt, setActiveTool])
 
   // Manage SAM preview/prompt stack when the user-selected tool changes.
   useEffect(() => {
@@ -341,7 +342,8 @@ export default function AnnotatorPage() {
             const pointsOk =
               st.aiStatus?.supports_point_prompt ?? st.aiStatus?.supports_prompt ?? false
             const smartOk =
-              st.aiStatus?.supports_interactive_prompt ?? st.aiStatus?.supports_prompt ?? false
+              (st.aiStatus?.supports_interactive_prompt ?? st.aiStatus?.supports_prompt ?? false)
+              || (st.aiStatus?.supports_point_prompt ?? st.aiStatus?.supports_prompt ?? false)
             const requiresSmart = shift
             const toolOk = requiresSmart ? smartOk : pointsOk
             if (!st.aiStatus?.loaded || !toolOk) {

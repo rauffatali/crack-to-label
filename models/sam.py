@@ -419,32 +419,25 @@ class SegmentAnythingModelRunner(BaseModelRunner):
             else:
                 base_state = self._sam3_state
 
-            state = base_state
-            if hasattr(self._sam3_processor, "reset_all_prompts"):
-                try:
-                    self._sam3_processor.reset_all_prompts(state)
-                except Exception:
-                    pass
+            state = dict(base_state)
+            if isinstance(base_state.get("backbone_out"), dict):
+                state["backbone_out"] = dict(base_state["backbone_out"])
 
             if prompt.text_prompt:
                 state = self._sam3_processor.set_text_prompt(state=state, prompt=prompt.text_prompt)
 
         img_w, img_h = image.size
         box_labels = normalize_box_prompt_labels(prompt)
+        box_prompts = []
         for box, label in zip(prompt.boxes, box_labels):
             normalized = normalize_box_cxcywh(box, img_w, img_h)
-            if normalized is None:
-                continue
-            state = self._sam3_processor.add_geometric_prompt(
-                box=normalized,
-                label=bool(label),
-                state=state,
-            )
+            if normalized is not None:
+                box_prompts.append((normalized, bool(label)))
 
         # Emulate point prompts for SAM 3 via geometric_prompt.append_points.
         point_prompts = prepare_sam3_points(prompt, img_w, img_h)
-        if point_prompts:
-            state = self._append_sam3_point_prompts(state, point_prompts)
+        if box_prompts or point_prompts:
+            state = self._append_sam3_geometric_prompts(state, box_prompts, point_prompts)
 
         # SAM 3 does not support mask prompts; warn if a caller provides one.
         if prompt.mask is not None and np.asarray(prompt.mask).any():
@@ -470,26 +463,41 @@ class SegmentAnythingModelRunner(BaseModelRunner):
             prompt.negative_points or [],
         )
 
-        # Interactive refinement expects a single best mask per click sequence.
-        if (
-            self._interactive_prompt
-            and (prompt.positive_points or prompt.negative_points)
-            and len(mask_list) > 1
-        ):
-            best_idx = 0
-            if score_list:
-                try:
-                    best_idx = int(np.argmax(np.asarray(score_list, dtype=float)))
-                except Exception:
-                    best_idx = 0
-            mask_list = [mask_list[best_idx]]
-            score_list = [score_list[best_idx]] if best_idx < len(score_list) else score_list
+        # SAM3 often returns an object as several grounded mask fragments. In
+        # the Smart flow, later clicks include the previous preview as a
+        # positive box anchor, so compatible fragments inside that anchor should
+        # be merged into one preview instead of collapsing to the top fragment.
+        if (prompt.positive_points or prompt.negative_points) and len(mask_list) > 1:
+            has_positive_box = any(int(label) == 1 for label in box_labels)
+            if has_positive_box and prompt.positive_points:
+                merged_mask = np.zeros_like(np.asarray(mask_list[0], dtype=bool), dtype=bool)
+                for mask in mask_list:
+                    merged_mask |= np.asarray(mask, dtype=bool)
+                mask_list = [merged_mask]
+                valid_scores = []
+                for score in score_list:
+                    try:
+                        score_value = float(score)
+                    except (TypeError, ValueError):
+                        continue
+                    if np.isfinite(score_value):
+                        valid_scores.append(score_value)
+                score_list = [max(valid_scores)] if valid_scores else []
+            else:
+                best_idx = 0
+                if score_list:
+                    try:
+                        best_idx = int(np.argmax(np.asarray(score_list, dtype=float)))
+                    except Exception:
+                        best_idx = 0
+                mask_list = [mask_list[best_idx]]
+                score_list = [score_list[best_idx]] if best_idx < len(score_list) else score_list
 
         return self._prediction_from_masks(mask_list, (img_h, img_w), score_list)
 
     @torch.inference_mode()
-    def _append_sam3_point_prompts(self, state, point_prompts):
-        """Append point prompts to SAM 3 state and refresh grounding outputs."""
+    def _append_sam3_geometric_prompts(self, state, box_prompts, point_prompts):
+        """Append SAM3 box/point prompts to fresh state and run grounding once."""
         processor = self._sam3_processor
         model = processor.model
         device = processor.device
@@ -506,13 +514,20 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         if "geometric_prompt" not in state:
             state["geometric_prompt"] = model._get_dummy_prompt()
 
-        coords = [list(p) for p, _ in point_prompts]
-        labels = [bool(pos) for _, pos in point_prompts]
+        if box_prompts:
+            boxes = [list(box) for box, _ in box_prompts]
+            labels = [bool(label) for _, label in box_prompts]
+            boxes_tensor = torch.tensor(boxes, device=device, dtype=torch.float32).view(len(boxes), 1, 4)
+            labels_tensor = torch.tensor(labels, device=device, dtype=torch.bool).view(len(labels), 1)
+            state["geometric_prompt"].append_boxes(boxes_tensor, labels_tensor)
 
-        # append_points expects (seq_len,batch,2) coords and (seq_len,batch) labels.
-        pts_tensor = torch.tensor(coords, device=device, dtype=torch.float32).view(len(coords), 1, 2)
-        labels_tensor = torch.tensor(labels, device=device, dtype=torch.bool).view(len(labels), 1)
-        state["geometric_prompt"].append_points(pts_tensor, labels_tensor)
+        if point_prompts:
+            coords = [list(p) for p, _ in point_prompts]
+            labels = [1 if pos else 0 for _, pos in point_prompts]
+            # append_points expects (seq_len,batch,2) coords and (seq_len,batch) labels.
+            pts_tensor = torch.tensor(coords, device=device, dtype=torch.float32).view(len(coords), 1, 2)
+            labels_tensor = torch.tensor(labels, device=device, dtype=torch.long).view(len(labels), 1)
+            state["geometric_prompt"].append_points(pts_tensor, labels_tensor)
 
         return processor._forward_grounding(state)
 
@@ -552,10 +567,11 @@ class SegmentAnythingModelRunner(BaseModelRunner):
 
         * Box prompts: a mask must have its centroid inside at least one
           positive box and outside every negative box.
-        * Point prompts: a mask must cover every positive point and must not
-          cover any negative point. Positive clicks are treated as an AND
-          constraint so magic-wand refinement consistently produces a mask
-          containing all foreground clicks.
+        * Point prompts: negative clicks are a hard veto. Positive clicks are
+          ranked by agreement instead of being treated as a strict AND
+          constraint, because SAM 3 can split one object into multiple masks as
+          point count grows. Keeping the best-agreeing candidates avoids the
+          preview going empty after several corrective clicks.
         """
         has_box_prompts = bool(prompt_boxes)
         has_point_prompts = bool(positive_points or negative_points)
@@ -567,6 +583,7 @@ class SegmentAnythingModelRunner(BaseModelRunner):
 
         kept_masks: list[np.ndarray] = []
         kept_scores: list[float] = []
+        ranked_point_matches: list[int] = []
         for idx, mask in enumerate(mask_list):
             mask_bool = np.asarray(mask, dtype=bool)
             if not mask_bool.any():
@@ -584,14 +601,34 @@ class SegmentAnythingModelRunner(BaseModelRunner):
                 if negative_boxes and any(self._point_in_xyxy_box(cx, cy, box) for box in negative_boxes):
                     continue
 
-            if positive_points and not all(self._mask_covers_point(mask_bool, pt) for pt in positive_points):
-                continue
             if negative_points and any(self._mask_covers_point(mask_bool, pt) for pt in negative_points):
                 continue
+
+            positive_matches = 0
+            if positive_points:
+                positive_matches = sum(
+                    1 for pt in positive_points if self._mask_covers_point(mask_bool, pt)
+                )
+                if positive_matches == 0:
+                    continue
 
             kept_masks.append(mask)
             if idx < len(score_list):
                 kept_scores.append(score_list[idx])
+            ranked_point_matches.append(positive_matches)
+
+        if positive_points and kept_masks and not positive_boxes:
+            best_match_count = max(ranked_point_matches or [0])
+            filtered_masks: list[np.ndarray] = []
+            filtered_scores: list[float] = []
+            for idx, match_count in enumerate(ranked_point_matches):
+                if match_count != best_match_count:
+                    continue
+                filtered_masks.append(kept_masks[idx])
+                if idx < len(kept_scores):
+                    filtered_scores.append(kept_scores[idx])
+            kept_masks = filtered_masks
+            kept_scores = filtered_scores
 
         return kept_masks, kept_scores
     
@@ -790,7 +827,8 @@ class SegmentAnythingModelRunner(BaseModelRunner):
 
             boxes.append([x1, y1, x2, y2])
             labels.append("")
-            kept_scores.append(score)
+            if score is not None:
+                kept_scores.append(score)
 
         final_scores = kept_scores if kept_scores else None
         mask_out = mask_canvas if mask_id > 1 else None

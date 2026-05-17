@@ -116,6 +116,7 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
     aiStatus?.supports_point_prompt ?? aiStatus?.supports_prompt ?? false
   const supportsInteractivePrompt =
     aiStatus?.supports_interactive_prompt ?? aiStatus?.supports_prompt ?? false
+  const supportsSmartPrompt = supportsInteractivePrompt || supportsPointPrompt
 
   // Store actions
   const setActiveTool      = useStore((s) => s.setActiveTool)
@@ -251,7 +252,7 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
           disabled={
             currentImageId === null
             || !aiStatus?.loaded
-            || !supportsInteractivePrompt
+            || !supportsSmartPrompt
           }
           onClick={() => setActiveTool('smart')}
         >

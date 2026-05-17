@@ -827,6 +827,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
     is_yoloe_family = prompt_kind == "yoloe"
     is_promptable_family = prompt_kind in {"sam", "yoloe"}
     is_sam3 = is_sam_family and (("sam 3" in model_lc) or ("sam3" in model_lc))
+    supports_interactive_refinement = is_sam_family and not is_sam3
 
     # Apply runtime thresholds so Settings take effect immediately
     try:
@@ -972,7 +973,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
                         has_user_mask = getattr(prompt_item, "mask", None) is not None
                         mark(
                             prompt_image_key,
-                            interactive=is_sam_family and interactive and not has_user_mask,
+                            interactive=supports_interactive_refinement and interactive and not has_user_mask,
                         )
                     except Exception:
                         pass
@@ -1006,7 +1007,16 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
     for prediction in predictions:
         pred_boxes: List[List[float]] = [[float(v) for v in b] for b in (prediction.boxes or [])]
         pred_labels: List[str] = list(prediction.labels or [])
-        pred_scores: List[float] = list(prediction.scores or [])
+        raw_scores = list(prediction.scores or [])
+        pred_scores: List[float] = []
+        for raw_score in raw_scores:
+            try:
+                score_value = float(raw_score)
+            except (TypeError, ValueError):
+                score_value = 1.0
+            if not np.isfinite(score_value):
+                score_value = 1.0
+            pred_scores.append(score_value)
 
         while len(pred_labels) < len(pred_boxes):
             pred_labels.append("")

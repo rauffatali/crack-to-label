@@ -40,6 +40,10 @@ const CLOSE_PX      = 12   // image-space pixels to snap-close polygon to first 
 const CLOSE_DBLCLICK_PX = 50   // slightly more forgiving than snap-close for intentional finish
 const PAN_THRESHOLD = 3    // screen pixels before a select-drag becomes a pan
 
+function screenPx(px: number, zoom: number): number {
+  return px / Math.max(zoom, 0.001)
+}
+
 // ─── Background image ──────────────────────────────────────────────────────────
 
 interface BgImageProps {
@@ -150,8 +154,8 @@ function DrawPolyPreview({ d, zoom }: { d: DrawingPolygon; zoom: number }) {
   if (points.length === 0) return null
 
   const sw   = 1.5 / zoom
-  const vr   = Math.max(2.5, 5 / zoom)
-  const cr   = Math.max(5, 10 / zoom)
+  const vr   = screenPx(4, zoom)
+  const cr   = screenPx(10, zoom)
   const flat = points.flatMap(([x, y]) => [x, y])
   const last = points[points.length - 1]
 
@@ -985,7 +989,7 @@ export default function ViewportCanvas({
 
           {imageReady && samPromptStack.length > 0 &&
             samPromptStack.map((pt, i) => {
-              const vr = Math.max(3, 6 / zoom)
+              const vr = screenPx(5, zoom)
               return (
                 <Circle
                   key={`sam-${i}-${pt.x}-${pt.y}-${pt.sign}`}

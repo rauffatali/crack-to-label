@@ -31,6 +31,20 @@ function reviewBadgeColor(polygon: PolygonAnnotation): string | null {
   return null
 }
 
+const VERTEX_RADIUS_PX = 7
+const VERTEX_HIT_RADIUS_PX = 14
+const MIDPOINT_RADIUS_PX = 5
+const MIDPOINT_HIT_RADIUS_PX = 11
+const MERGE_SNAP_RADIUS_PX = 16
+
+function screenPx(px: number, zoom: number): number {
+  return px / Math.max(zoom, 0.001)
+}
+
+function hitStrokeForRadius(hitRadiusPx: number, visualRadiusPx: number, zoom: number): number {
+  return screenPx(Math.max(0, (hitRadiusPx - visualRadiusPx) * 2), zoom)
+}
+
 interface PolygonLayerProps {
   polygons: PolygonAnnotation[]
   zoom: number
@@ -195,12 +209,12 @@ const SinglePolygon = React.memo(function SinglePolygon({
         const dy = (p.y - d.mouseY) / zoom
         let [nx, ny] = clampPoint(d.origX + dx, d.origY + dy, imageWidth, imageHeight)
 
-        const snapRadius = 6
+        const snapRadius = screenPx(MERGE_SNAP_RADIUS_PX, zoom)
         let bestTarget: { targetId: string; targetVertexIndex: number; x: number; y: number; dist: number } | null = null
         const allPolygons = useStore.getState().polygons
         for (const poly of allPolygons) {
-          if (poly.id === id) continue
           for (let i = 0; i < poly.points.length; i++) {
+            if (poly.id === id && i === d.vi) continue
             const [vx, vy] = poly.points[i]
             const dist = Math.hypot(nx - vx, ny - vy)
             if (dist > snapRadius) continue
@@ -323,7 +337,10 @@ const SinglePolygon = React.memo(function SinglePolygon({
     [editModeActive, id, onInsertEdgeMidpoint],
   )
 
-  const vertexRadius = Math.max(3, 5 / zoom)
+  const vertexRadius = screenPx(VERTEX_RADIUS_PX, zoom)
+  const vertexHitStrokeWidth = hitStrokeForRadius(VERTEX_HIT_RADIUS_PX, VERTEX_RADIUS_PX, zoom)
+  const midpointRadius = screenPx(MIDPOINT_RADIUS_PX, zoom)
+  const midpointHitStrokeWidth = hitStrokeForRadius(MIDPOINT_HIT_RADIUS_PX, MIDPOINT_RADIUS_PX, zoom)
   const hitExpand = 8 / zoom
   const editVertices = editModeActive
 
@@ -411,6 +428,7 @@ const SinglePolygon = React.memo(function SinglePolygon({
             fill="#ffffff"
             stroke="#3b82f6"
             strokeWidth={1.5 / zoom}
+            hitStrokeWidth={vertexHitStrokeWidth}
             onMouseDown={(ev) => onVertexMouseDown(vi, ev)}
             onDblClick={(ev) => {
               ev.cancelBubble = true
@@ -440,10 +458,11 @@ const SinglePolygon = React.memo(function SinglePolygon({
               name="polygon-midpoint"
               x={mx}
               y={my}
-              radius={Math.max(2, 3 / zoom)}
+              radius={midpointRadius}
               fill="rgba(59,130,246,0.5)"
               stroke="rgba(255,255,255,0.3)"
               strokeWidth={0.8 / zoom}
+              hitStrokeWidth={midpointHitStrokeWidth}
               onDblClick={(ev) => onMidpointDblClick(vi, ev)}
               onMouseEnter={(ev) => {
                 ev.cancelBubble = true

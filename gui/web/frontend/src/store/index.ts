@@ -501,6 +501,32 @@ function dedupeVertices(points: [number, number][], closed: boolean): [number, n
   return cleaned;
 }
 
+function weldSinglePolygonVertices(
+  points: [number, number][],
+  sourceAnchor: number,
+  targetAnchor: number,
+): [number, number][] | null {
+  const n = points.length;
+  if (n < 4) return null;
+  if (sourceAnchor < 0 || sourceAnchor >= n || targetAnchor < 0 || targetAnchor >= n) return null;
+  if (sourceAnchor === targetAnchor) return null;
+
+  const next = points.map((p) => [p[0], p[1]] as [number, number]);
+  next[sourceAnchor] = [next[targetAnchor][0], next[targetAnchor][1]];
+
+  const adjacent =
+    Math.abs(sourceAnchor - targetAnchor) === 1
+    || Math.abs(sourceAnchor - targetAnchor) === n - 1;
+  if (adjacent && next.length > 3) {
+    // Adjacent anchors become a duplicate edge endpoint, so one point can be
+    // dropped. Non-adjacent anchors must both remain to form a pinched junction.
+    next.splice(sourceAnchor, 1);
+  }
+
+  const cleaned = dedupeVertices(next, true);
+  return cleaned.length >= 3 ? cleaned : null;
+}
+
 function stitchClosedPolygons(
   source: [number, number][],
   target: [number, number][],
@@ -555,6 +581,8 @@ export interface SamPreviewState {
   imageId: number;
   // Request/response sequence id.
   seq: number;
+  // Number of prompt clicks used to produce this preview.
+  promptCount: number;
   // Optional confidence score, 0..1.
   score?: number;
 }
@@ -1777,13 +1805,38 @@ export const useStore = create<AppStore>()(
 
       const sourceIndex = get().polygons.findIndex((p) => p.id === pending.sourceId);
       const targetIndex = get().polygons.findIndex((p) => p.id === pending.targetId);
-      if (sourceIndex < 0 || targetIndex < 0 || sourceIndex === targetIndex) {
+      if (sourceIndex < 0 || targetIndex < 0) {
         set({ pendingPolygonMerge: null });
         return false;
       }
 
       const sourcePoly = get().polygons[sourceIndex];
       const targetPoly = get().polygons[targetIndex];
+      if (sourceIndex === targetIndex) {
+        const mergedPoints = weldSinglePolygonVertices(
+          sourcePoly.points,
+          pending.sourceVertexIndex,
+          pending.targetVertexIndex,
+        );
+        if (!mergedPoints) {
+          set({ pendingPolygonMerge: null });
+          return false;
+        }
+
+        get().pushHistory();
+        set((s) => ({
+          polygons: s.polygons.map((p) =>
+            p.id === pending.sourceId
+              ? { ...p, points: mergedPoints, selected: true }
+              : { ...p, selected: false },
+          ),
+          dirtyAnnotations: true,
+          polygonVertexFocus: null,
+          pendingPolygonMerge: null,
+        }));
+        return true;
+      }
+
       const mergedPoints = stitchClosedPolygons(
         sourcePoly.points,
         targetPoly.points,
@@ -1979,12 +2032,19 @@ export const useStore = create<AppStore>()(
     clearSamPreview: () => set({ samPreview: null, samPreviewPending: false }),
 
     runSamPreview: async () => {
-      const { currentImageId, samPromptStack, aiStatus, activeTool } = get();
+      const { currentImageId, currentImageDetail, samPromptStack, samPreview, aiStatus, activeTool } = get();
       if (activeTool !== 'smart') return;
       if (currentImageId === null) return;
       const supportsInteractive =
         aiStatus?.supports_interactive_prompt ?? aiStatus?.supports_prompt ?? false;
-      if (!aiStatus?.loaded || !supportsInteractive) return;
+      const supportsPoint =
+        aiStatus?.supports_point_prompt ?? aiStatus?.supports_prompt ?? false;
+      const supportsBox =
+        aiStatus?.supports_box_prompt ?? aiStatus?.supports_prompt ?? false;
+      const modelName = (aiStatus?.model ?? '').toLowerCase();
+      const isSam3 = modelName.includes('sam 3') || modelName.includes('sam3');
+      const supportsNativeInteractive = supportsInteractive && !isSam3;
+      if (!aiStatus?.loaded || !supportsPoint) return;
       if (samPromptStack.length === 0) {
         set({ samPreview: null, samPreviewPending: false });
         return;
@@ -1993,20 +2053,69 @@ export const useStore = create<AppStore>()(
       const seq = get().samPreviewSeq + 1;
       set({ samPreviewSeq: seq, samPreviewPending: true });
 
+      const positivePromptPoints = samPromptStack
+        .filter((p) => p.sign === 1)
+        .map((p) => [Math.round(p.x), Math.round(p.y)] as [number, number]);
+      const negativePromptPoints = samPromptStack
+        .filter((p) => p.sign === 0)
+        .map((p) => [Math.round(p.x), Math.round(p.y)] as [number, number]);
+
+      const previousPreviewBox = (() => {
+        if (supportsNativeInteractive || !supportsBox) return undefined;
+        if (!samPreview || samPreview.imageId !== currentImageId || samPreview.points.length < 3) {
+          return undefined;
+        }
+        if (samPreview.promptCount === undefined || samPreview.promptCount >= samPromptStack.length) {
+          return undefined;
+        }
+        let minX = Number.POSITIVE_INFINITY;
+        let minY = Number.POSITIVE_INFINITY;
+        let maxX = Number.NEGATIVE_INFINITY;
+        let maxY = Number.NEGATIVE_INFINITY;
+        for (const [x, y] of samPreview.points) {
+          minX = Math.min(minX, x);
+          minY = Math.min(minY, y);
+          maxX = Math.max(maxX, x);
+          maxY = Math.max(maxY, y);
+        }
+        for (const [x, y] of positivePromptPoints) {
+          minX = Math.min(minX, x);
+          minY = Math.min(minY, y);
+          maxX = Math.max(maxX, x);
+          maxY = Math.max(maxY, y);
+        }
+        if (!Number.isFinite(minX) || !Number.isFinite(minY) || maxX <= minX || maxY <= minY) {
+          return undefined;
+        }
+        const imgW = currentImageDetail?.width ?? 0;
+        const imgH = currentImageDetail?.height ?? 0;
+        const span = Math.max(maxX - minX, maxY - minY);
+        const imageScale = Math.max(imgW, imgH);
+        const pad = Math.max(12, Math.min(96, Math.max(span * 0.12, imageScale * 0.025)));
+        const left = Math.floor(imgW > 0 ? Math.max(0, minX - pad) : minX - pad);
+        const top = Math.floor(imgH > 0 ? Math.max(0, minY - pad) : minY - pad);
+        const right = Math.ceil(imgW > 0 ? Math.min(imgW - 1, maxX + pad) : maxX + pad);
+        const bottom = Math.ceil(imgH > 0 ? Math.min(imgH - 1, maxY + pad) : maxY + pad);
+        if (right <= left || bottom <= top) return undefined;
+        return [
+          left,
+          top,
+          right,
+          bottom,
+        ] as [number, number, number, number];
+      })();
+
       const prompt = {
-        positive_points: samPromptStack
-          .filter((p) => p.sign === 1)
-          .map((p) => [Math.round(p.x), Math.round(p.y)] as [number, number]),
-        negative_points: samPromptStack
-          .filter((p) => p.sign === 0)
-          .map((p) => [Math.round(p.x), Math.round(p.y)] as [number, number]),
+        boxes: previousPreviewBox ? [previousPreviewBox] : undefined,
+        box_prompt_labels: previousPreviewBox ? [1 as const] : undefined,
+        positive_points: positivePromptPoints,
+        negative_points: negativePromptPoints,
       };
 
       try {
-        // ``interactive: true`` tells the backend to reuse the previous mask
-        // as refinement context so consecutive clicks *refine* the current
-        // prediction instead of jumping to a different object each call.
-        const result = await api.predict(currentImageId, prompt, { interactive: true });
+        // SAM1/2 use true mask-logit refinement. SAM3 does not expose mask
+        // refinement, so the previous preview box above acts as the anchor.
+        const result = await api.predict(currentImageId, prompt, { interactive: supportsNativeInteractive });
         const latest = get();
         // Drop stale responses (newer request, image change, or tool switch).
         if (
@@ -2048,6 +2157,7 @@ export const useStore = create<AppStore>()(
             extras: extras.length ? extras : undefined,
             imageId: currentImageId,
             seq,
+            promptCount: samPromptStack.length,
             score: primaryScore,
           },
           samPreviewPending: false,

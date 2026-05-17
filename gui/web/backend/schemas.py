@@ -158,7 +158,7 @@ class PredictResponse(BaseModel):
 
 
 class MaskSettings(BaseModel):
-    polygon_detail: float = 1.0
+    polygon_detail: float = 0.2
     polygon_min_area: int = 50
     use_connected_components: bool = False
     connectivity: int = 8

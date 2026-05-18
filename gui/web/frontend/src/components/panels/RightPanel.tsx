@@ -321,10 +321,12 @@ export default function RightPanel() {
     const txt = promptText.trim()
     const fallbackSam3Text =
       isSam3 && !txt
-        ? selectedBoxes
-            .map((b) => (b.label ?? '').trim())
-            .filter((lbl) => lbl.length > 0)
-            .at(-1) ?? ''
+        ? (() => {
+            const selectedLabels = selectedBoxes
+              .map((b) => (b.label ?? '').trim())
+              .filter((lbl) => lbl.length > 0)
+            return selectedLabels[selectedLabels.length - 1] ?? ''
+          })()
         : ''
     const effectiveTextPrompt = supportsTextPrompt ? (txt || fallbackSam3Text) : ''
     const hasBoxPrompt = supportsBoxPrompt && selectedBoxes.length > 0

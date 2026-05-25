@@ -99,6 +99,8 @@ export default function AnnotatorPage() {
   const commitSamPreview = useStore((s) => s.commitSamPreview)
   const currentImageDetail = useStore((s) => s.currentImageDetail)
   const hasMask = useStore((s) => s.currentImageDetail?.has_mask ?? false)
+  const hasPolygonMask = useStore((s) => s.currentImageDetail?.has_polygon_source ?? false)
+  const hasMaskOverlaySource = hasMask || hasPolygonMask
 
   const canvasContainerRef = useRef<HTMLDivElement>(null)
   const fitToWindow = useStore((s) => s.fitToWindow)
@@ -393,7 +395,7 @@ export default function AnnotatorPage() {
 
         case ctrl && e.key === 'm':
           e.preventDefault()
-          if (!hasMask) break
+          if (!hasMaskOverlaySource) break
           toggleMaskOverlay()
           break
 
@@ -476,7 +478,7 @@ export default function AnnotatorPage() {
     clearSamPromptPoints,
     clearSamPreview,
     commitSamPreview,
-    hasMask,
+    hasMaskOverlaySource,
   ])
 
   if (images.length === 0) return null // will redirect

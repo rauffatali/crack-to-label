@@ -631,6 +631,7 @@ export interface AppStore {
   // When non-null, temporary-select mode is active and activeTool is forced to 'select'.
   persistentTool: Tool | null;
   showMaskOverlay: boolean;
+  showBoxOverlay: boolean;
   showShortcutsHelp: boolean;
 
   // Loading / saving
@@ -758,6 +759,7 @@ export interface AppStore {
   /** Restore activeTool to the remembered persistentTool (no-op if not active). */
   exitTemporarySelect: () => void;
   toggleMaskOverlay: () => void;
+  toggleBoxOverlay: () => void;
   setShowShortcutsHelp: (show: boolean) => void;
 
   // ── Actions: viewport ──
@@ -837,6 +839,7 @@ export const useStore = create<AppStore>()(
     activeTool: 'select',
     persistentTool: null,
     showMaskOverlay: false,
+    showBoxOverlay: false,
     showShortcutsHelp: false,
 
     loadingImage: false,
@@ -905,6 +908,7 @@ export const useStore = create<AppStore>()(
         activeTool: 'select',
         persistentTool: null,
         showMaskOverlay: false,
+        showBoxOverlay: false,
         zoom: 1,
         panX: 0,
         panY: 0,
@@ -1958,6 +1962,8 @@ export const useStore = create<AppStore>()(
       }),
 
     toggleMaskOverlay: () => set((s) => ({ showMaskOverlay: !s.showMaskOverlay })),
+
+    toggleBoxOverlay: () => set((s) => ({ showBoxOverlay: !s.showBoxOverlay })),
 
     setShowShortcutsHelp: (show) => set({ showShortcutsHelp: show }),
 

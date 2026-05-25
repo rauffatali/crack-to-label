@@ -5,7 +5,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 import cv2
 import colorsys
 import numpy as np
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageFont, ImageTk
 from scipy.ndimage import label, find_objects
 
 Point = Tuple[int, int]
@@ -249,6 +249,204 @@ def mask_to_overlay_rgba(
         return None
 
 
+def _draw_label_badge(
+    draw: ImageDraw.ImageDraw,
+    x: float,
+    y: float,
+    text: str,
+    *,
+    fill: Tuple[int, int, int, int],
+    image_size: Tuple[int, int],
+) -> None:
+    if not text:
+        return
+
+    font = ImageFont.load_default()
+    try:
+        bbox = draw.textbbox((0, 0), text, font=font)
+        text_w = bbox[2] - bbox[0]
+        text_h = bbox[3] - bbox[1]
+    except Exception:
+        text_w = max(1, len(text) * 6)
+        text_h = 10
+
+    pad_x = 4
+    pad_y = 2
+    box_w = text_w + pad_x * 2
+    box_h = text_h + pad_y * 2
+    max_x = max(0, image_size[0] - box_w)
+    max_y = max(0, image_size[1] - box_h)
+    x = max(0, min(float(x), float(max_x)))
+    y = max(0, min(float(y), float(max_y)))
+
+    draw.rectangle([x, y, x + box_w, y + box_h], fill=fill)
+    draw.text((x + pad_x, y + pad_y), text, fill=(255, 255, 255, 255), font=font)
+
+
+def boxes_to_overlay_rgba(
+    boxes: Sequence[Sequence[float]],
+    size: Tuple[int, int],
+    *,
+    box_labels: Optional[Sequence[str]] = None,
+    class_labels: Optional[Sequence[str]] = None,
+    source_size: Optional[Tuple[int, int]] = None,
+    show_labels: bool = True,
+    fill_alpha: int = 36,
+    outline_alpha: int = 220,
+    line_width: int = 2,
+) -> Image.Image | None:
+    """Render box annotations as a transparent RGBA overlay."""
+    try:
+        w, h = size
+        if w <= 0 or h <= 0 or not boxes:
+            return None
+
+        labels = list(box_labels or [])
+        if len(labels) < len(boxes):
+            labels.extend(["" for _ in range(len(boxes) - len(labels))])
+        elif len(labels) > len(boxes):
+            labels = labels[: len(boxes)]
+
+        source_labels = [str(lbl or "").strip() for lbl in (class_labels or []) if str(lbl or "").strip()]
+        label_to_class_id = {lbl: idx for idx, lbl in enumerate(source_labels, start=1)}
+        color_map = build_label_color_map(source_labels, alpha=255)
+        source_w, source_h = source_size if source_size and source_size[0] > 0 and source_size[1] > 0 else (w, h)
+        scale_x = w / float(source_w)
+        scale_y = h / float(source_h)
+
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        stroke_w = max(1, int(line_width))
+        prepared: List[Tuple[float, float, float, float, Tuple[int, int, int], str]] = []
+
+        for box, label in zip(boxes, labels):
+            if len(box) < 4:
+                continue
+            try:
+                x1, y1, x2, y2 = (float(box[0]), float(box[1]), float(box[2]), float(box[3]))
+            except Exception:
+                continue
+
+            if x2 < x1:
+                x1, x2 = x2, x1
+            if y2 < y1:
+                y1, y2 = y2, y1
+
+            x1 *= scale_x
+            x2 *= scale_x
+            y1 *= scale_y
+            y2 *= scale_y
+
+            x1 = max(0.0, min(float(w), x1))
+            y1 = max(0.0, min(float(h), y1))
+            x2 = max(0.0, min(float(w), x2))
+            y2 = max(0.0, min(float(h), y2))
+            if x2 <= x1 or y2 <= y1:
+                continue
+
+            label_key = str(label or "").strip()
+            class_id = label_to_class_id.get(label_key, 1 if not label_to_class_id else 0)
+            rgba = color_map.get(class_id) if class_id > 0 else None
+            if rgba is None:
+                rgba = (255, 0, 0, 255)
+            rgb = rgba[:3]
+            prepared.append((x1, y1, x2, y2, rgb, label_key))
+
+            layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            draw = ImageDraw.Draw(layer, "RGBA")
+            fill = (*rgb, fill_alpha)
+            outline = (*rgb, outline_alpha)
+            draw.rectangle([x1, y1, x2, y2], fill=fill, outline=outline, width=stroke_w)
+            overlay = Image.alpha_composite(overlay, layer)
+
+        if show_labels:
+            draw = ImageDraw.Draw(overlay, "RGBA")
+            for x1, y1, x2, y2, rgb, label_text in prepared:
+                if not label_text:
+                    continue
+                _draw_label_badge(
+                    draw,
+                    x1,
+                    y1 - 14,
+                    label_text,
+                    fill=(*rgb, outline_alpha),
+                    image_size=(w, h),
+                )
+
+        return overlay
+    except Exception:
+        return None
+
+
+def add_mask_labels_rgba(
+    overlay: Image.Image,
+    mask: Image.Image,
+    size: Tuple[int, int],
+    class_labels: Optional[Sequence[str]] = None,
+    *,
+    label_alpha: int = 220,
+) -> Optional[Image.Image]:
+    """Draw connected-component labels on top of a mask overlay."""
+    try:
+        if overlay is None or mask is None:
+            return None
+        w, h = size
+        if w <= 0 or h <= 0:
+            return None
+
+        resized = mask.resize((w, h), Image.Resampling.NEAREST)
+        arr = np.array(resized)
+        if arr.ndim != 2:
+            return overlay
+
+        labels = [str(lbl or "").strip() for lbl in (class_labels or [])]
+        draw = ImageDraw.Draw(overlay, "RGBA")
+
+        for class_id in sorted(int(v) for v in np.unique(arr) if int(v) > 0):
+            text = labels[class_id - 1] if class_id - 1 < len(labels) else ""
+            if not text:
+                continue
+
+            component_mask = (arr == class_id).astype(np.uint8)
+            if not np.any(component_mask):
+                continue
+
+            try:
+                import cv2
+
+                n, comp = cv2.connectedComponents(component_mask)
+            except Exception:
+                n = 0
+                comp = None
+
+            if comp is None or n <= 1:
+                ys, xs = np.where(component_mask > 0)
+                if xs.size == 0 or ys.size == 0:
+                    continue
+                comps = [(float(xs.mean()), float(ys.mean()))]
+            else:
+                comps = []
+                for comp_id in range(1, n):
+                    ys, xs = np.where(comp == comp_id)
+                    if xs.size == 0 or ys.size == 0:
+                        continue
+                    comps.append((float(xs.mean()), float(ys.mean())))
+
+            color = id_to_color(class_id, alpha=label_alpha)
+            for cx, cy in comps:
+                _draw_label_badge(
+                    draw,
+                    cx - 4,
+                    cy - 10,
+                    text,
+                    fill=color,
+                    image_size=(w, h),
+                )
+
+        return overlay
+    except Exception:
+        return overlay
+
+
 def prepare_mask_overlay(
     mask: Image.Image,
     display_size: Tuple[int, int],
@@ -261,6 +459,57 @@ def prepare_mask_overlay(
     """
     overlay = mask_to_overlay_rgba(mask, display_size, color_map=color_map)
     return ImageTk.PhotoImage(overlay) if overlay else None
+
+
+def polygons_to_overlay_mask_image(
+    polygons: List[Polygon],
+    image_size: Tuple[int, int],
+    polygon_labels: Optional[Sequence[str]] = None,
+    class_labels: Optional[Sequence[str]] = None,
+) -> Optional[Image.Image]:
+    """
+    Build a raster mask image from polygon annotations for overlay rendering.
+    Prefers multiclass masks when labels are available, otherwise falls back to
+    a binary foreground mask.
+    """
+    if not polygons:
+        return None
+
+    image_width, image_height = image_size
+    if image_width <= 0 or image_height <= 0:
+        return None
+
+    labels = list(polygon_labels or [])
+    if len(labels) < len(polygons):
+        labels.extend(["" for _ in range(len(polygons) - len(labels))])
+    elif len(labels) > len(polygons):
+        labels = labels[: len(polygons)]
+
+    if class_labels and any(label for label in labels):
+        from core.io.utils import polygons_to_multiclass_mask
+
+        mask_array = polygons_to_multiclass_mask(
+            polygons,
+            labels,
+            list(class_labels),
+            image_width,
+            image_height,
+        )
+        if mask_array is not None and np.any(mask_array):
+            mode = "I;16" if mask_array.dtype == np.uint16 else "L"
+            return Image.fromarray(mask_array, mode=mode)
+
+    from core.io.utils import polygons_to_binary_mask
+
+    mask_array = polygons_to_binary_mask(
+        polygons,
+        image_width,
+        image_height,
+        output_value=1,
+    )
+    if mask_array is None or not np.any(mask_array):
+        return None
+    return Image.fromarray(mask_array, mode="L")
 
 
 def polygons_from_mask(

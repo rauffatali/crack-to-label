@@ -105,7 +105,10 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
   // Store state
   const activeTool         = useStore((s) => s.activeTool)
   const showMaskOverlay    = useStore((s) => s.showMaskOverlay)
+  const showBoxOverlay     = useStore((s) => s.showBoxOverlay)
   const hasMask            = useStore((s) => s.currentImageDetail?.has_mask ?? false)
+  const hasBoxSource       = useStore((s) => s.currentImageDetail?.has_box_source ?? false)
+  const hasPolygonMask     = useStore((s) => s.currentImageDetail?.has_polygon_source ?? false)
   const canUndo            = useStore(selectCanUndo)
   const canRedo            = useStore(selectCanRedo)
   const zoom               = useStore((s) => s.zoom)
@@ -117,10 +120,13 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
   const supportsInteractivePrompt =
     aiStatus?.supports_interactive_prompt ?? aiStatus?.supports_prompt ?? false
   const supportsSmartPrompt = supportsInteractivePrompt || supportsPointPrompt
+  const hasMaskOverlaySource = hasMask || hasPolygonMask
+  const hasBoxOverlaySource = hasBoxSource
 
   // Store actions
   const setActiveTool      = useStore((s) => s.setActiveTool)
   const toggleMaskOverlay  = useStore((s) => s.toggleMaskOverlay)
+  const toggleBoxOverlay   = useStore((s) => s.toggleBoxOverlay)
   const undo               = useStore((s) => s.undo)
   const redo               = useStore((s) => s.redo)
   const setZoom            = useStore((s) => s.setZoom)
@@ -282,12 +288,22 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
         <ToolBtn
           label="Toggle mask overlay"
           shortcut="Ctrl+M"
-          active={showMaskOverlay && hasMask}
-          disabled={currentImageId === null || !hasMask}
+          active={showMaskOverlay && hasMaskOverlaySource}
+          disabled={currentImageId === null || !hasMaskOverlaySource}
           onClick={() => toggleMaskOverlay()}
         >
           <IcoMask />
           <span className="hidden sm:inline">Mask</span>
+        </ToolBtn>
+
+        <ToolBtn
+          label="Toggle box overlay"
+          active={showBoxOverlay && hasBoxOverlaySource}
+          disabled={currentImageId === null || !hasBoxOverlaySource}
+          onClick={() => toggleBoxOverlay()}
+        >
+          <IcoBox />
+          <span className="hidden sm:inline">Box</span>
         </ToolBtn>
 
         <Sep />

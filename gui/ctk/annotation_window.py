@@ -70,6 +70,7 @@ from core.services.mask import (
     normalize_mask_values,
     polygons_from_instance_mask,
     polygons_from_mask,
+    polygons_to_overlay_mask_image,
     prepare_mask_overlay,
 )
 from core.services.polygon import (
@@ -1383,8 +1384,10 @@ class SegmentationAnnotator:
 
     def _toggle_mask_from_menu(self):
         """Toggle mask overlay from View menu checkbox."""
-        if not self.mask_available:
+        if not self._mask_overlay_available():
             self.mask_overlay_var.set(False)
+            self.mask_overlay_visible = False
+            self._hide_mask_overlay()
             return
         self.mask_overlay_visible = self.mask_overlay_var.get()
         if self.mask_overlay_visible:
@@ -1901,6 +1904,7 @@ class SegmentationAnnotator:
             "polygon" if self._selected_polygon_indices() else None
         )
         self._render_mask_polygons()
+        self._refresh_mask_overlay()
         self._schedule_tool_btn_update()
 
     def _on_label_changed(self, choice):
@@ -1967,6 +1971,53 @@ class SegmentationAnnotator:
         for rd in self._poly_list_rows:
             rd["frame"].destroy()
         self._poly_list_rows.clear()
+
+    def _mask_overlay_available(self) -> bool:
+        if self.current_mask is not None:
+            return True
+        polygons = (
+            self.mask_polygon_editor.get_polygons()
+            if self.mask_polygon_editor
+            else self.mask_polygons
+        )
+        return bool(polygons)
+
+    def _build_polygon_overlay_mask(self) -> Optional[Image.Image]:
+        if not self.original_image:
+            return None
+        polygons = (
+            self.mask_polygon_editor.get_polygons()
+            if self.mask_polygon_editor
+            else self.mask_polygons
+        )
+        if not polygons:
+            return None
+        labels = list(self.mask_polygon_labels or [])
+        if len(labels) < len(polygons):
+            labels.extend(["" for _ in range(len(polygons) - len(labels))])
+        elif len(labels) > len(polygons):
+            labels = labels[: len(polygons)]
+        return polygons_to_overlay_mask_image(
+            polygons,
+            self.original_image.size,
+            polygon_labels=labels,
+            class_labels=self.class_labels,
+        )
+
+    def _refresh_mask_overlay(self):
+        if not self._mask_overlay_available():
+            self.mask_overlay_visible = False
+            if hasattr(self, "mask_overlay_var"):
+                self.mask_overlay_var.set(False)
+            self._hide_mask_overlay()
+            self._overlay_dirty = False
+            self._sync_menu_checkboxes()
+            return
+        self._overlay_dirty = True
+        if self.mask_overlay_visible:
+            self._prepare_mask_overlay()
+            self._show_mask_overlay()
+            self._overlay_dirty = False
 
     def _update_ai_info_display(self):
         text = format_ai_info(self.ai_config)
@@ -2049,7 +2100,7 @@ class SegmentationAnnotator:
             if self.current_image_idx >= len(self.image_files):
                 image_label_text = "Done"
 
-        mask_available = self.mask_available if has_images else False
+        mask_available = self._mask_overlay_available() if has_images else False
         has_labels = bool(self.class_labels)
         label_values = list(self.class_labels) if has_labels else []
         has_selection = bool(
@@ -2275,7 +2326,7 @@ class SegmentationAnnotator:
             self.display_height,
         )
 
-        if self.current_mask and self._overlay_dirty:
+        if self._mask_overlay_available() and self._overlay_dirty:
             self._prepare_mask_overlay()
             if self.mask_overlay_visible:
                 self._show_mask_overlay()
@@ -2647,6 +2698,7 @@ class SegmentationAnnotator:
 
         self._update_box_list(refresh_ui=False)
         self._update_polygon_list(refresh_ui=False)
+        self._refresh_mask_overlay()
         self._update_tool_buttons_state()
 
     def load_mask_polygons(self):
@@ -2774,6 +2826,7 @@ class SegmentationAnnotator:
             self._store_polygons_for_current_image(
                 self.mask_polygons, self.mask_polygon_labels, refresh_ui=False
             )
+            self._refresh_mask_overlay()
             self.status_var.set(f"Loaded {len(all_polygons)} polygon(s)")
             self._update_tool_buttons_state()
         else:
@@ -3384,15 +3437,16 @@ class SegmentationAnnotator:
         self._ensure_polygon_label_count()
 
     def open_settings(self, tab: str = "Mask"):
+        mask_available = self._mask_overlay_available()
         if self._settings_window and self._settings_window.window.winfo_exists():
-            self._settings_window.set_mask_available(self.mask_available)
+            self._settings_window.set_mask_available(mask_available)
             self._settings_window.show(tab)
             return
 
         self._settings_window = SettingsWindow(
             self.root,
             self.ai_config,
-            mask_available=self.mask_available,
+            mask_available=mask_available,
             split_components_var=self.split_components_var,
             cc_connectivity_var=self.cc_connectivity_var,
             min_cc_area_var=self.min_cc_area_var,
@@ -5215,7 +5269,7 @@ Ready to annotate your images!"""
 
     def toggle_mask_overlay(self):
         """Toggle mask overlay (called from keyboard shortcut or other sources)."""
-        if not self.mask_available:
+        if not self._mask_overlay_available():
             messagebox.showinfo("Mask Overlay", "No mask is available for this image.")
             self.mask_overlay_var.set(False)
             return
@@ -5228,7 +5282,11 @@ Ready to annotate your images!"""
         self._sync_menu_checkboxes()
 
     def _ensure_mask_overlay_controller(self):
-        if self.mask_overlay_controller is None and self.mask_available and self.canvas:
+        if (
+            self.mask_overlay_controller is None
+            and self._mask_overlay_available()
+            and self.canvas
+        ):
             self.mask_overlay_controller = MaskOverlayController(
                 self.canvas, max_cache_entries=6
             )
@@ -5241,9 +5299,10 @@ Ready to annotate your images!"""
             and self.mask_overlay_controller
             and self.mask_overlay_controller.is_current(key)
             and self.mask_overlay_visible
+            and not self._overlay_dirty
         ):
             return
-        if not self.current_mask or not self.canvas_image:
+        if not self._mask_overlay_available() or not self.canvas_image:
             return
         if not self.displayed_mask:
             self._prepare_mask_overlay()
@@ -5269,16 +5328,23 @@ Ready to annotate your images!"""
     def _prepare_mask_overlay(self):
         if not self.mask_overlay_controller:
             return
-        if not self.current_mask or self.display_width <= 0 or self.display_height <= 0:
+        overlay_mask = (
+            self.current_mask
+            if self.current_mask is not None
+            else self._build_polygon_overlay_mask()
+        )
+        if not overlay_mask or self.display_width <= 0 or self.display_height <= 0:
             self.displayed_mask = None
             self.mask_overlay_controller.clear_cache()
             return
 
         key = (self.display_width, self.display_height)
         color_map = build_label_color_map(self.class_labels, alpha=110)
+        if self.current_mask is None:
+            self.mask_overlay_controller.clear_cache()
 
         def _build(size):
-            return prepare_mask_overlay(self.current_mask, size, color_map=color_map)
+            return prepare_mask_overlay(overlay_mask, size, color_map=color_map)
 
         cached = self.mask_overlay_controller.get_or_build(key, _build)
         self.displayed_mask = cached

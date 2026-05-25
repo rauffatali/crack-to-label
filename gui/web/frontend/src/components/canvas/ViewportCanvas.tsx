@@ -90,12 +90,23 @@ function BgImage({ id, width, height, cacheKey, onLoadStateChange }: BgImageProp
 
 // ─── Mask overlay ──────────────────────────────────────────────────────────────
 
-function MaskImg({ id, cacheKey }: { id: number; cacheKey?: string | number }) {
-  const [img] = useImage(api.getMaskUrl(id, cacheKey), 'anonymous')
+function MaskImg({ id, cacheKey, showLabels = false }: { id: number; cacheKey?: string | number; showLabels?: boolean }) {
+  const [img] = useImage(api.getMaskUrl(id, cacheKey, showLabels), 'anonymous')
   if (!img) return null
   return (
     <KonvaImage
-      image={img} x={0} y={0} opacity={0.5}
+      image={img} x={0} y={0} opacity={showLabels ? 0.75 : 0.5}
+      listening={false} perfectDrawEnabled={false}
+    />
+  )
+}
+
+function BoxImg({ id, cacheKey, showLabels = false }: { id: number; cacheKey?: string | number; showLabels?: boolean }) {
+  const [img] = useImage(api.getBoxUrl(id, cacheKey, showLabels), 'anonymous')
+  if (!img) return null
+  return (
+    <KonvaImage
+      image={img} x={0} y={0} opacity={showLabels ? 0.9 : 0.85}
       listening={false} perfectDrawEnabled={false}
     />
   )
@@ -323,11 +334,20 @@ export default function ViewportCanvas({
   const activeTool         = useStore(s => s.activeTool)
   const persistentTool     = useStore(s => s.persistentTool)
   const showMaskOverlay    = useStore(s => s.showMaskOverlay)
-  const hasMask            = useStore(s => s.currentImageDetail?.has_mask ?? false)
+  const showBoxOverlay     = useStore(s => s.showBoxOverlay)
   const zoom               = useStore(s => s.zoom)
   const panX               = useStore(s => s.panX)
   const panY               = useStore(s => s.panY)
   const labels             = useStore(s => s.labels)
+  const hasMaskOverlaySource =
+    !!currentImageDetail
+    && (
+      currentImageDetail.has_mask
+      || currentImageDetail.has_polygon_source
+    )
+  const hasBoxOverlaySource =
+    !!currentImageDetail
+    && currentImageDetail.has_box_source
 
   const setZoomStore   = useStore(s => s.setZoom)
   const setPan         = useStore(s => s.setPan)
@@ -950,10 +970,6 @@ export default function ViewportCanvas({
             />
           )}
 
-          {imageReady && currentImageId !== null && hasMask && showMaskOverlay && (
-            <MaskImg key={`mask-${datasetVersion}-${currentImageId}`} id={currentImageId} cacheKey={datasetVersion} />
-          )}
-
           {/* Smart tool preview polygon (gated on user-selected tool). */}
           {imageReady
             && userSelectedTool === 'smart'
@@ -1038,6 +1054,22 @@ export default function ViewportCanvas({
                 onPolygonDblClickImage={onPolyDblClickImage}
                 onInsertEdgeMidpoint={onInsertEdgeMidpoint}
               />
+              {imageReady && currentImageId !== null && hasMaskOverlaySource && showMaskOverlay && (
+                <MaskImg
+                  key={`mask-${datasetVersion}-${currentImageId}`}
+                  id={currentImageId}
+                  cacheKey={datasetVersion}
+                  showLabels={!showBoxOverlay}
+                />
+              )}
+              {imageReady && currentImageId !== null && hasBoxOverlaySource && showBoxOverlay && (
+                <BoxImg
+                  key={`box-${datasetVersion}-${currentImageId}`}
+                  id={currentImageId}
+                  cacheKey={datasetVersion}
+                  showLabels
+                />
+              )}
             </>
           )}
 

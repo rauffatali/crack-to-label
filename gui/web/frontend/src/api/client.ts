@@ -227,8 +227,14 @@ function getThumbnailUrl(id: number, cacheKey?: string | number): string {
   return withCacheKey(`${BASE_URL}/images/${id}/thumbnail`, cacheKey);
 }
 
-function getMaskUrl(id: number, cacheKey?: string | number): string {
-  return withCacheKey(`${BASE_URL}/images/${id}/mask`, cacheKey);
+function getMaskUrl(id: number, cacheKey?: string | number, showLabels = false): string {
+  const base = `${BASE_URL}/images/${id}/mask${showLabels ? '?labels=1' : ''}`;
+  return withCacheKey(base, cacheKey);
+}
+
+function getBoxUrl(id: number, cacheKey?: string | number, showLabels = false): string {
+  const base = `${BASE_URL}/images/${id}/boxes${showLabels ? '?labels=1' : ''}`;
+  return withCacheKey(base, cacheKey);
 }
 
 async function deleteImage(id: number): Promise<{ success: boolean; message?: string }> {
@@ -489,6 +495,7 @@ export const api = {
   getImageUrl,
   getThumbnailUrl,
   getMaskUrl,
+  getBoxUrl,
   deleteImage,
 
   // Annotations

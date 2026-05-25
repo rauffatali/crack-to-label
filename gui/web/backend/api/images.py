@@ -33,9 +33,12 @@ except ImportError as _e:
 
 try:
     from core.services.mask import (
+        add_mask_labels_rgba,
         build_label_color_map,
+        boxes_to_overlay_rgba,
         load_and_binarize_mask,
         mask_to_overlay_rgba,
+        polygons_to_overlay_mask_image,
     )
 
     _MASK_OK = True
@@ -319,6 +322,10 @@ def image_thumbnail(
 @router.get("/{image_id}/mask")
 def image_mask(
     image_id: int,
+    labels: bool = Query(
+        default=False,
+        description="Draw class labels on top of the overlay.",
+    ),
     size: Optional[str] = Query(
         default=None,
         description="Desired display size as WxH (e.g. '1024x768'). Defaults to original image size.",
@@ -354,6 +361,35 @@ def image_mask(
                 mask_img = None
 
     if mask_img is None:
+        try:
+            from .annotations import _load_polygons_from_annotation_files, _source_label_map
+
+            ann_files = find_annotation_files(rel_path, str(session.dataset_path))
+            class_labels = _source_label_map(session)
+            source_img = payload.get("image")
+            if source_img is not None:
+                image_width, image_height = source_img.size
+            else:
+                image_width, image_height = (0, 0)
+            polygons, polygon_labels = _load_polygons_from_annotation_files(
+                ann_files,
+                rel_path,
+                class_labels,
+                image_width=image_width,
+                image_height=image_height,
+                mask_only=False,
+            )
+            if polygons and image_width > 0 and image_height > 0:
+                mask_img = polygons_to_overlay_mask_image(
+                    polygons,
+                    (image_width, image_height),
+                    polygon_labels=polygon_labels,
+                    class_labels=class_labels,
+                )
+        except Exception:
+            mask_img = None
+
+    if mask_img is None:
         raise HTTPException(
             status_code=404,
             detail=f"No mask file found for image '{os.path.basename(rel_path)}'.",
@@ -369,9 +405,9 @@ def image_mask(
     display_size = _parse_size(size) or default_size
 
     # Build colour map from current session labels
-    labels = session.labels or []
+    class_labels = _source_label_map(session)
     try:
-        color_map = build_label_color_map(labels, alpha=140)
+        color_map = build_label_color_map(class_labels, alpha=140)
     except Exception as exc:
         logger.warning("build_label_color_map failed: %s – using defaults", exc)
         color_map = None
@@ -385,9 +421,104 @@ def image_mask(
             status_code=500, detail=f"Mask colourisation failed: {exc}"
         ) from exc
 
+    if overlay is not None and labels:
+        try:
+            overlay = add_mask_labels_rgba(
+                overlay,
+                mask_img,
+                display_size,
+                class_labels=class_labels,
+            )
+        except Exception:
+            pass
+
     if overlay is None:
         raise HTTPException(
             status_code=500, detail="Mask colourisation produced no output."
+        )
+
+    return Response(content=_pil_to_png_bytes(overlay), media_type="image/png")
+
+
+# ---------------------------------------------------------------------------
+# GET /api/images/{image_id}/boxes
+# ---------------------------------------------------------------------------
+
+
+@router.get("/{image_id}/boxes")
+def image_boxes(
+    image_id: int,
+    labels: bool = Query(
+        default=False,
+        description="Draw class labels on top of the overlay.",
+    ),
+    size: Optional[str] = Query(
+        default=None,
+        description="Desired display size as WxH (e.g. '1024x768'). Defaults to original image size.",
+    ),
+) -> Response:
+    """Return an RGBA PNG box overlay (optional `?size=WxH`; 404 if no boxes)."""
+    if not _MASK_OK:
+        raise HTTPException(
+            status_code=500, detail="core.services.mask is not importable."
+        )
+
+    session = _require_session()
+    rel_path = _get_rel_path(session, image_id)
+    payload = _load_payload(session, rel_path)
+
+    source_img = payload.get("image")
+    if source_img is not None:
+        image_width, image_height = source_img.size
+        default_size: Tuple[int, int] = source_img.size
+    else:
+        image_width, image_height = (0, 0)
+        default_size = (0, 0)
+
+    try:
+        from .annotations import _load_boxes_from_annotation_files, _source_label_map
+
+        ann_files = find_annotation_files(rel_path, str(session.dataset_path))
+        boxes, box_labels = _load_boxes_from_annotation_files(
+            ann_files,
+            rel_path,
+            _source_label_map(session),
+            image_width=image_width,
+            image_height=image_height,
+        )
+    except Exception:
+        boxes, box_labels = [], []
+
+    if not boxes:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No box file found for image '{os.path.basename(rel_path)}'.",
+        )
+
+    display_size = _parse_size(size) or default_size
+    if display_size[0] <= 0 or display_size[1] <= 0:
+        display_size = (image_width, image_height)
+
+    class_labels = _source_label_map(session)
+
+    try:
+        overlay = boxes_to_overlay_rgba(
+            boxes,
+            display_size,
+            box_labels=box_labels,
+            class_labels=class_labels,
+            source_size=(image_width, image_height),
+            show_labels=labels,
+        )
+    except Exception as exc:
+        logger.exception("boxes_to_overlay_rgba failed")
+        raise HTTPException(
+            status_code=500, detail=f"Box colourisation failed: {exc}"
+        ) from exc
+
+    if overlay is None:
+        raise HTTPException(
+            status_code=500, detail="Box colourisation produced no output."
         )
 
     return Response(content=_pil_to_png_bytes(overlay), media_type="image/png")

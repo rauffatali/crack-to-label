@@ -10,6 +10,7 @@ from typing import Callable, List, Optional
 import os
 
 from gui.ctk.utils import center_window_on_screen
+from core.labels import CORE_TARGET_LABELS
 from core.io.data_loader import get_dataset_info, extract_dataset_labels
 
 
@@ -46,8 +47,7 @@ class DatasetSetupWindow:
         self.default_btn = None
 
         # Default class labels
-        self.default_labels = ["alligator", "longitudinal", "transverse", "diagonal", 
-                               "block", "reflective", "edge", "pothole"]
+        self.default_labels = list(CORE_TARGET_LABELS)
         
         self.setup_window()
         self.setup_ui()
@@ -507,4 +507,3 @@ Please check the dataset structure and try again."""
             self.window.deiconify()
             self.window.lift()
             self.window.focus_force()
-

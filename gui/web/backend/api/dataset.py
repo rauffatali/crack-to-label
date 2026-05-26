@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException
 from fastapi import WebSocket, WebSocketDisconnect
+from core.labels import CORE_TARGET_LABELS
 
 from ..schemas import (
     DatasetLoadRequest,
@@ -99,14 +100,7 @@ except ImportError as _e:
 # ---------------------------------------------------------------------------
 
 DEFAULT_LABELS: List[str] = [
-    "alligator",
-    "longitudinal",
-    "transverse",
-    "diagonal",
-    "block",
-    "reflective",
-    "edge",
-    "pothole",
+    *CORE_TARGET_LABELS,
 ]
 
 # ---------------------------------------------------------------------------

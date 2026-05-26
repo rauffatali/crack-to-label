@@ -47,9 +47,14 @@ const CORE_CLASSES: RuleCard[] = [
     review: 'Check against deteriorated patch when the damage is inside or caused by a repair area.',
   },
   {
-    label: 'repair.patch / patch.deteriorated',
-    title: 'Patch / deteriorated patch',
+    label: 'repair.patch',
+    title: 'Patch',
     guidance: 'Visible removed, replaced, or added pavement material. Annotate the repair area separately from potholes or cracks unless they remain visibly exposed.',
+  },
+  {
+    label: 'patch.deteriorated',
+    title: 'Deteriorated patch',
+    guidance: 'Patch area with visible cracking, edge failure, settlement, pothole formation, or failed repair. Keep separate from intact repair patches.',
   },
 ]
 

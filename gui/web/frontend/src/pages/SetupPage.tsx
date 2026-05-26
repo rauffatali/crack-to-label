@@ -570,7 +570,7 @@ export default function SetupPage() {
                 id="labels-input"
                 rows={3}
                 className="input resize-none font-mono text-xs"
-                placeholder="crack, spalling, delamination, corrosion"
+                placeholder="crack.fatigue, crack.block, crack.longitudinal, pothole"
                 value={labelsInput}
                 onChange={(e) => setLabelsInput(e.target.value)}
                 disabled={busy}
@@ -583,7 +583,7 @@ export default function SetupPage() {
                 className="btn-secondary flex-1 text-xs"
                 onClick={handleUseDefaults}
                 disabled={busy}
-                title="Load the backend default labels"
+                title="Load the protocol core target labels"
               >
                 {busyOp === 'defaults' ? (
                   <>

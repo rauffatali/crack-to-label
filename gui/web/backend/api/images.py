@@ -340,6 +340,7 @@ def image_mask(
     session = _require_session()
     rel_path = _get_rel_path(session, image_id)
     payload = _load_payload(session, rel_path)
+    from .annotations import _source_label_map
 
     mask_img = payload.get("mask")
     if mask_img is None:
@@ -362,7 +363,7 @@ def image_mask(
 
     if mask_img is None:
         try:
-            from .annotations import _load_polygons_from_annotation_files, _source_label_map
+            from .annotations import _load_polygons_from_annotation_files
 
             ann_files = find_annotation_files(rel_path, str(session.dataset_path))
             class_labels = _source_label_map(session)

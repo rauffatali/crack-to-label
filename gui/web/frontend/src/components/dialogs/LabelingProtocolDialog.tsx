@@ -41,6 +41,12 @@ const CORE_CLASSES: RuleCard[] = [
     guidance: 'Cracking in asphalt overlay that follows underlying concrete joints. Use review when the joint-reflection evidence is not clear.',
   },
   {
+    label: 'crack.diagonal',
+    title: 'Diagonal / oblique crack',
+    guidance: 'Use only when the crack is clearly diagonal. Otherwise classify it as longitudinal or transverse.',
+    review: 'Optional / secondary class; keep for cases that are clearly diagonal and not better explained as another crack type.',
+  },
+  {
     label: 'pothole',
     title: 'Pothole',
     guidance: 'Bowl-shaped hole or depression with pavement surface loss. Prefer polygon or mask geometry; use one instance per distinct cavity.',
@@ -52,13 +58,16 @@ const CORE_CLASSES: RuleCard[] = [
     guidance: 'Visible removed, replaced, or added pavement material. Annotate the repair area separately from potholes or cracks unless they remain visibly exposed.',
   },
   {
-    label: 'patch.deteriorated',
+    label: 'repair.patch_deteriorated',
     title: 'Deteriorated patch',
     guidance: 'Patch area with visible cracking, edge failure, settlement, pothole formation, or failed repair. Keep separate from intact repair patches.',
   },
-]
-
-const CONDITIONAL_CLASSES: RuleCard[] = [
+  {
+    label: 'repair.sealed',
+    title: 'Sealing / crack sealant',
+    guidance: 'Use when sealant or sealing material is visibly present on a crack, joint, or surface-treatment pattern.',
+    review: 'If only sealant is visible and the underlying damage is unknown, keep repair.sealed and set needs_review=true.',
+  },
   {
     label: 'deformation.rutting',
     title: 'Rutting',
@@ -79,15 +88,28 @@ const CONDITIONAL_CLASSES: RuleCard[] = [
     title: 'Bleeding / flushing',
     guidance: 'Excess bituminous binder, often shiny or dark. Treat cautiously because lighting and wetness can mimic it.',
   },
+]
+
+const CONDITIONAL_CLASSES: RuleCard[] = [
   {
     label: 'edge.deterioration',
     title: 'Edge deterioration / dropoff',
     guidance: 'Damage or elevation difference at the lane or shoulder boundary. Include only when the edge defect is a target and visible.',
   },
   {
-    label: 'joint.spalling / joint.seal_damage',
-    title: 'Concrete joint distress',
-    guidance: 'Concrete-specific joint damage such as failed seals or chipping along slab joints. Use only for concrete pavement workflows.',
+    label: 'joint.seal_damage',
+    title: 'Joint seal damage',
+    guidance: 'Concrete-specific joint damage such as failed seals or joint seal loss. Use only for concrete pavement workflows.',
+  },
+  {
+    label: 'joint.spalling',
+    title: 'Joint spalling',
+    guidance: 'Concrete-specific chipping or breaking along slab joint edges. Use only when the joint is visible and the distress is clear.',
+  },
+  {
+    label: 'surface.scaling',
+    title: 'Scaling / map cracking',
+    guidance: 'Concrete-specific surface defect. Use only when scaling or map-like cracking is visible and consistent.',
   },
 ]
 
@@ -111,7 +133,7 @@ const SEVERITY_ROWS = [
     high: 'Large or deep cavity with safety or maintenance concern.',
   },
   {
-    family: 'Patch deterioration',
+    family: 'Patch / repair deterioration',
     low: 'Patch mostly intact with minor edge defects.',
     medium: 'Visible cracking, edge failure, or settlement.',
     high: 'Severe patch breakup, pothole formation, or failed repair.',
@@ -159,8 +181,8 @@ const REVIEW_ROWS = [
     action: 'Damage existence is uncertain or image quality prevents reliable annotation.',
   },
   {
-    trigger: 'Conditional class',
-    action: 'Classes such as rutting, bleeding, or edge dropoff are weak from image evidence.',
+    trigger: 'Conditional label',
+    action: 'Classes such as rutting, bleeding, edge dropoff, or concrete-only joint distress are weak from image evidence.',
   },
   {
     trigger: 'Source conflict',

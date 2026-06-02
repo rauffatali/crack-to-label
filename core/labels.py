@@ -15,7 +15,6 @@ CORE_TARGET_LABELS: tuple[str, ...] = (
     "crack.reflective",
     "pothole",
     "repair.patch",
-    "repair.patch_deteriorated",
     "repair.sealed",
     "deformation.rutting",
     "deformation.shoving",

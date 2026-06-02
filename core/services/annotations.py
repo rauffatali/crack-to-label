@@ -26,6 +26,8 @@ def set_boxes(entry: ImageAnnotation, boxes: List[Box], labels: List[Label] | No
     entry.box_severity = ["unknown" for _ in entry.boxes]
     entry.box_visibility = ["unknown" for _ in entry.boxes]
     entry.box_confidence = ["unknown" for _ in entry.boxes]
+    entry.box_repair_condition = ["unknown" for _ in entry.boxes]
+    entry.box_crack_type = ["unknown" for _ in entry.boxes]
     entry.box_needs_review = [False for _ in entry.boxes]
     entry.box_candidate_classes = [[] for _ in entry.boxes]
     entry.box_review_status = ["not_reviewed" for _ in entry.boxes]
@@ -47,6 +49,8 @@ def set_polygons(entry: ImageAnnotation, polygons: List[Polygon], labels: Sequen
     entry.polygon_severity = ["unknown" for _ in range(desired_len)]
     entry.polygon_visibility = ["unknown" for _ in range(desired_len)]
     entry.polygon_confidence = ["unknown" for _ in range(desired_len)]
+    entry.polygon_repair_condition = ["unknown" for _ in range(desired_len)]
+    entry.polygon_crack_type = ["unknown" for _ in range(desired_len)]
     entry.polygon_needs_review = [False for _ in range(desired_len)]
     entry.polygon_candidate_classes = [[] for _ in range(desired_len)]
     entry.polygon_review_status = ["not_reviewed" for _ in range(desired_len)]
@@ -87,6 +91,18 @@ def sync_polygons_with_labels(entry: ImageAnnotation) -> Tuple[List[Polygon], Li
     entry.polygon_severity = severity
     entry.polygon_visibility = visibility
     entry.polygon_confidence = confidence
+    repair_condition = list(getattr(entry, "polygon_repair_condition", []) or [])
+    if len(repair_condition) < len(polygons):
+        repair_condition.extend(["unknown" for _ in range(len(polygons) - len(repair_condition))])
+    elif len(repair_condition) > len(polygons):
+        repair_condition = repair_condition[: len(polygons)]
+    crack_type = list(getattr(entry, "polygon_crack_type", []) or [])
+    if len(crack_type) < len(polygons):
+        crack_type.extend(["unknown" for _ in range(len(polygons) - len(crack_type))])
+    elif len(crack_type) > len(polygons):
+        crack_type = crack_type[: len(polygons)]
+    entry.polygon_repair_condition = repair_condition
+    entry.polygon_crack_type = crack_type
     needs_review = [bool(v) for v in list(getattr(entry, "polygon_needs_review", []) or [])]
     if len(needs_review) < len(polygons):
         needs_review.extend([False for _ in range(len(polygons) - len(needs_review))])

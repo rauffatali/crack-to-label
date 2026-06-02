@@ -576,10 +576,11 @@ function AnnotationSummary() {
   const hasPolygonSource   = useStore(
     (s) => s.currentImageDetail?.has_polygon_source ?? (s.currentImageDetail?.has_mask ?? false),
   )
+  const hasMaskSource      = useStore((s) => s.currentImageDetail?.has_mask ?? false)
   const loadingAnnotations = useStore((s) => s.loadingAnnotations)
   const loadBoxesFromFiles = useStore((s) => s.loadBoxesFromFiles)
   const loadPolygonsFromFiles = useStore((s) => s.loadPolygonsFromFiles)
-  const generatePolygonsFromMask = useStore((s) => s.generatePolygonsFromMask)
+  const generateBoxesFromMask = useStore((s) => s.generateBoxesFromMask)
 
   const selectedBoxCount     = boxes.filter((b) => b.selected).length
   const selectedPolygonCount = polygons.filter((p) => p.selected).length
@@ -587,7 +588,7 @@ function AnnotationSummary() {
   const canRunActions = currentImageId !== null && !loadingAnnotations
   const canRunBoxActions = canRunActions && hasBoxSource
   const canRunPolygonActions = canRunActions && hasPolygonSource
-  const canRunMaskActions = canRunActions && (hasPolygonSource || polygons.length > 0)
+  const canRunMaskActions = canRunActions && hasMaskSource
 
   const handleLoadBoxes = useCallback(() => {
     if (!canRunBoxActions) return
@@ -601,8 +602,8 @@ function AnnotationSummary() {
 
   const handleGenerateFromMask = useCallback(() => {
     if (!canRunMaskActions) return
-    void generatePolygonsFromMask()
-  }, [canRunMaskActions, generatePolygonsFromMask])
+    void generateBoxesFromMask()
+  }, [canRunMaskActions, generateBoxesFromMask])
 
   return (
     <div>
@@ -694,7 +695,7 @@ function AnnotationSummary() {
             className="btn-secondary w-full text-xs py-1.5 disabled:opacity-40"
             disabled={!canRunMaskActions}
             onClick={handleGenerateFromMask}
-            title={canRunMaskActions ? 'Generate boxes from available mask or polygons' : 'Requires mask or polygon data for the current image'}
+            title={hasMaskSource ? 'Generate boxes from the image mask' : 'Requires an image mask for the current image'}
           >
             Generate from Mask
           </button>

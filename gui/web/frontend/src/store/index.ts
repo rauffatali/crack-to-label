@@ -41,6 +41,8 @@ function normalizeInstanceId(value: unknown): number | undefined {
 const DEFAULT_SEVERITY = 'unknown';
 const DEFAULT_VISIBILITY = 'unknown';
 const DEFAULT_CONFIDENCE = 'unknown';
+const DEFAULT_REPAIR_CONDITION = 'unknown';
+const DEFAULT_CRACK_TYPE = 'unknown';
 const DEFAULT_REVIEW_STATUS: 'reviewed' | 'not_reviewed' = 'not_reviewed';
 const DEFAULT_FILTERS: AnnotationFilterState = {
   classLabel: '__all__',
@@ -52,6 +54,15 @@ const DEFAULT_FILTERS: AnnotationFilterState = {
 function normalizeAttrValue(value: unknown, fallback: string): string {
   const text = (value ?? '').toString().trim();
   return text || fallback;
+}
+
+function isRepairClass(label: unknown): boolean {
+  const text = String(label ?? '').trim();
+  return text === 'repair.patch' || text === 'repair.sealed';
+}
+
+function isSealRepairClass(label: unknown): boolean {
+  return String(label ?? '').trim() === 'repair.sealed';
 }
 
 function normalizeReviewStatus(value: unknown): 'reviewed' | 'not_reviewed' {
@@ -250,6 +261,8 @@ function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnota
     severity: string[];
     visibility: string[];
     confidence: string[];
+    repairCondition: string[];
+    crackType: string[];
     needsReview: boolean[];
     candidateClasses: string[][];
     reviewStatus: string[];
@@ -270,6 +283,8 @@ function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnota
           severity: [normalizeAttrValue(p.severity, DEFAULT_SEVERITY)],
           visibility: [normalizeAttrValue(p.visibility, DEFAULT_VISIBILITY)],
           confidence: [normalizeAttrValue(p.confidence, DEFAULT_CONFIDENCE)],
+          repairCondition: [normalizeAttrValue(p.repair_condition, DEFAULT_REPAIR_CONDITION)],
+          crackType: [normalizeAttrValue(p.crack_type, DEFAULT_CRACK_TYPE)],
           needsReview: [Boolean(p.needs_review)],
           candidateClasses: [normalizeCandidateClasses(p.candidate_classes)],
           reviewStatus: [normalizeReviewStatus(p.review_status)],
@@ -283,6 +298,8 @@ function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnota
         g.severity.push(normalizeAttrValue(p.severity, DEFAULT_SEVERITY));
         g.visibility.push(normalizeAttrValue(p.visibility, DEFAULT_VISIBILITY));
         g.confidence.push(normalizeAttrValue(p.confidence, DEFAULT_CONFIDENCE));
+        g.repairCondition.push(normalizeAttrValue(p.repair_condition, DEFAULT_REPAIR_CONDITION));
+        g.crackType.push(normalizeAttrValue(p.crack_type, DEFAULT_CRACK_TYPE));
         g.needsReview.push(Boolean(p.needs_review));
         g.candidateClasses.push(normalizeCandidateClasses(p.candidate_classes));
         g.reviewStatus.push(normalizeReviewStatus(p.review_status));
@@ -304,6 +321,8 @@ function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnota
       severity: mostFrequentValue(g.severity, DEFAULT_SEVERITY),
       visibility: mostFrequentValue(g.visibility, DEFAULT_VISIBILITY),
       confidence: mostFrequentValue(g.confidence, DEFAULT_CONFIDENCE),
+      repair_condition: mostFrequentValue(g.repairCondition, DEFAULT_REPAIR_CONDITION),
+      crack_type: mostFrequentValue(g.crackType, DEFAULT_CRACK_TYPE),
       needs_review: g.needsReview.some(Boolean),
       candidate_classes: normalizeCandidateClasses(g.candidateClasses[0] ?? []),
       review_status: g.reviewStatus.some((s) => normalizeReviewStatus(s) === 'reviewed') ? 'reviewed' : 'not_reviewed',
@@ -335,6 +354,8 @@ function fromBackend(data: AnnotationData, allowedLabels: string[] | null): Clie
     severity: normalizeAttrValue(data.box_severity?.[i], DEFAULT_SEVERITY),
     visibility: normalizeAttrValue(data.box_visibility?.[i], DEFAULT_VISIBILITY),
     confidence: normalizeAttrValue(data.box_confidence?.[i], DEFAULT_CONFIDENCE),
+    repair_condition: normalizeAttrValue(data.box_repair_condition?.[i], DEFAULT_REPAIR_CONDITION),
+    crack_type: normalizeAttrValue(data.box_crack_type?.[i], DEFAULT_CRACK_TYPE),
     needs_review: Boolean(data.box_needs_review?.[i]),
     candidate_classes: normalizeCandidateClasses(data.box_candidate_classes?.[i]),
     review_status: normalizeReviewStatus(data.box_review_status?.[i]),
@@ -349,6 +370,8 @@ function fromBackend(data: AnnotationData, allowedLabels: string[] | null): Clie
     severity: normalizeAttrValue(data.polygon_severity?.[i], DEFAULT_SEVERITY),
     visibility: normalizeAttrValue(data.polygon_visibility?.[i], DEFAULT_VISIBILITY),
     confidence: normalizeAttrValue(data.polygon_confidence?.[i], DEFAULT_CONFIDENCE),
+    repair_condition: normalizeAttrValue(data.polygon_repair_condition?.[i], DEFAULT_REPAIR_CONDITION),
+    crack_type: normalizeAttrValue(data.polygon_crack_type?.[i], DEFAULT_CRACK_TYPE),
     needs_review: Boolean(data.polygon_needs_review?.[i]),
     candidate_classes: normalizeCandidateClasses(data.polygon_candidate_classes?.[i]),
     review_status: normalizeReviewStatus(data.polygon_review_status?.[i]),
@@ -390,6 +413,8 @@ function toBackend(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): Annot
     box_severity: effectiveBoxes.map((b) => normalizeAttrValue(b.severity, DEFAULT_SEVERITY)),
     box_visibility: effectiveBoxes.map((b) => normalizeAttrValue(b.visibility, DEFAULT_VISIBILITY)),
     box_confidence: effectiveBoxes.map((b) => normalizeAttrValue(b.confidence, DEFAULT_CONFIDENCE)),
+    box_repair_condition: effectiveBoxes.map((b) => normalizeAttrValue(b.repair_condition, DEFAULT_REPAIR_CONDITION)),
+    box_crack_type: effectiveBoxes.map((b) => normalizeAttrValue(b.crack_type, DEFAULT_CRACK_TYPE)),
     box_needs_review: effectiveBoxes.map((b) => Boolean(b.needs_review)),
     box_candidate_classes: effectiveBoxes.map((b) => normalizeCandidateClasses(b.candidate_classes)),
     box_review_status: effectiveBoxes.map((b) => normalizeReviewStatus(b.review_status)),
@@ -399,6 +424,8 @@ function toBackend(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): Annot
     polygon_severity: polygons.map((p) => normalizeAttrValue(p.severity, DEFAULT_SEVERITY)),
     polygon_visibility: polygons.map((p) => normalizeAttrValue(p.visibility, DEFAULT_VISIBILITY)),
     polygon_confidence: polygons.map((p) => normalizeAttrValue(p.confidence, DEFAULT_CONFIDENCE)),
+    polygon_repair_condition: polygons.map((p) => normalizeAttrValue(p.repair_condition, DEFAULT_REPAIR_CONDITION)),
+    polygon_crack_type: polygons.map((p) => normalizeAttrValue(p.crack_type, DEFAULT_CRACK_TYPE)),
     polygon_needs_review: polygons.map((p) => Boolean(p.needs_review)),
     polygon_candidate_classes: polygons.map((p) => normalizeCandidateClasses(p.candidate_classes)),
     polygon_review_status: polygons.map((p) => normalizeReviewStatus(p.review_status)),
@@ -426,6 +453,8 @@ function annotationFingerprint(
     severity: normalizeAttrValue(b.severity, DEFAULT_SEVERITY),
     visibility: normalizeAttrValue(b.visibility, DEFAULT_VISIBILITY),
     confidence: normalizeAttrValue(b.confidence, DEFAULT_CONFIDENCE),
+    repair_condition: normalizeAttrValue(b.repair_condition, DEFAULT_REPAIR_CONDITION),
+    crack_type: normalizeAttrValue(b.crack_type, DEFAULT_CRACK_TYPE),
     needs_review: Boolean(b.needs_review),
     candidate_classes: normalizeCandidateClasses(b.candidate_classes),
     review_status: normalizeReviewStatus(b.review_status),
@@ -437,6 +466,8 @@ function annotationFingerprint(
     severity: normalizeAttrValue(p.severity, DEFAULT_SEVERITY),
     visibility: normalizeAttrValue(p.visibility, DEFAULT_VISIBILITY),
     confidence: normalizeAttrValue(p.confidence, DEFAULT_CONFIDENCE),
+    repair_condition: normalizeAttrValue(p.repair_condition, DEFAULT_REPAIR_CONDITION),
+    crack_type: normalizeAttrValue(p.crack_type, DEFAULT_CRACK_TYPE),
     needs_review: Boolean(p.needs_review),
     candidate_classes: normalizeCandidateClasses(p.candidate_classes),
     review_status: normalizeReviewStatus(p.review_status),
@@ -709,7 +740,7 @@ export interface AppStore {
   saveCurrentAnnotations: () => Promise<boolean>;
   loadBoxesFromFiles: () => Promise<void>;
   loadPolygonsFromFiles: () => Promise<void>;
-  generatePolygonsFromMask: () => Promise<void>;
+  generateBoxesFromMask: () => Promise<void>;
   generateBoxesFromInstances: () => number;
 
   addBox: (box: Omit<BoxAnnotation, 'id' | 'selected'>) => void;
@@ -729,6 +760,8 @@ export interface AppStore {
   assignSeverityToSelected: (value: string) => void;
   assignVisibilityToSelected: (value: string) => void;
   assignConfidenceToSelected: (value: string) => void;
+  assignRepairConditionToSelected: (value: string) => void;
+  assignCrackTypeToSelected: (value: string) => void;
   assignNeedsReviewToSelected: (value: boolean) => void;
   assignReviewStatusToSelected: (value: 'reviewed' | 'not_reviewed') => void;
   assignCandidateClassesToSelected: (values: string[]) => void;
@@ -1308,9 +1341,12 @@ export const useStore = create<AppStore>()(
         );
         const relPath = images.find((img) => img.id === currentImageId)?.rel_path ?? '';
         const summary = summarizeImageFromShapes(currentImageId, relPath, boxes, polygons);
+        const saved = snapshot(boxes, polygons);
         set((s) => ({
           dirtyAnnotations: false,
           savingAnnotations: false,
+          history: [saved],
+          historyIndex: 0,
           reviewIndexByImageId: {
             ...s.reviewIndexByImageId,
             [currentImageId]: summary,
@@ -1333,13 +1369,11 @@ export const useStore = create<AppStore>()(
         const prev = get();
         const base = prev.history[0] ?? snapshot(prev.boxes, prev.polygons);
         const data = await api.loadBoxesFromFiles(currentImageId);
-        const { boxes, polygons } = fromBackend(data, get().labels);
-        const loaded = snapshot(boxes, polygons);
+        const { boxes } = fromBackend(data, get().labels);
+        const loaded = snapshot(boxes, prev.polygons);
         set({
           boxes,
-          polygons,
-          polygonVertexFocus: null,
-          pendingPolygonMerge: null,
+          polygons: prev.polygons,
           instanceDrawMode: 'auto',
           forcedInstanceId: null,
           dirtyAnnotations:
@@ -1368,10 +1402,10 @@ export const useStore = create<AppStore>()(
         const prev = get();
         const base = prev.history[0] ?? snapshot(prev.boxes, prev.polygons);
         const data = await api.loadPolygonsFromFiles(currentImageId);
-        const { boxes, polygons } = fromBackend(data, get().labels);
-        const loaded = snapshot(boxes, polygons);
+        const { polygons } = fromBackend(data, get().labels);
+        const loaded = snapshot(prev.boxes, polygons);
         set({
-          boxes,
+          boxes: prev.boxes,
           polygons,
           polygonVertexFocus: null,
           pendingPolygonMerge: null,
@@ -1395,21 +1429,19 @@ export const useStore = create<AppStore>()(
       }
     },
 
-    generatePolygonsFromMask: async () => {
+    generateBoxesFromMask: async () => {
       const { currentImageId } = get();
       if (currentImageId === null) return;
       set({ loadingAnnotations: true });
       try {
         const prev = get();
         const base = prev.history[0] ?? snapshot(prev.boxes, prev.polygons);
-        const data = await api.generatePolygonsFromMask(currentImageId);
-        const { boxes, polygons } = fromBackend(data, get().labels);
-        const generated = snapshot(boxes, polygons);
+        const data = await api.generateBoxesFromMask(currentImageId);
+        const { boxes } = fromBackend(data, get().labels);
+        const generated = snapshot(boxes, prev.polygons);
         set({
           boxes,
-          polygons,
-          polygonVertexFocus: null,
-          pendingPolygonMerge: null,
+          polygons: prev.polygons,
           instanceDrawMode: 'auto',
           forcedInstanceId: null,
           dirtyAnnotations:
@@ -1424,7 +1456,7 @@ export const useStore = create<AppStore>()(
         });
         get().addToast('Generated boxes from mask.', 'success');
       } catch (err: unknown) {
-        const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to generate polygons from mask';
+        const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to generate boxes from mask';
         get().addToast(msg, 'error');
         set({ loadingAnnotations: false });
       }
@@ -1449,6 +1481,8 @@ export const useStore = create<AppStore>()(
           severity: normalizeAttrValue((boxData as { severity?: string }).severity, s.defaultDrawSeverity),
           visibility: normalizeAttrValue((boxData as { visibility?: string }).visibility, s.defaultDrawVisibility),
           confidence: normalizeAttrValue((boxData as { confidence?: string }).confidence, s.defaultDrawConfidence),
+          repair_condition: normalizeAttrValue((boxData as { repair_condition?: string }).repair_condition, DEFAULT_REPAIR_CONDITION),
+          crack_type: normalizeAttrValue((boxData as { crack_type?: string }).crack_type, DEFAULT_CRACK_TYPE),
           needs_review: Boolean((boxData as { needs_review?: boolean }).needs_review ?? s.defaultDrawNeedsReview),
           candidate_classes: normalizeCandidateClasses((boxData as { candidate_classes?: string[] }).candidate_classes ?? s.defaultDrawCandidateClasses),
           review_status: normalizeReviewStatus((boxData as { review_status?: string }).review_status ?? s.defaultDrawReviewStatus),
@@ -1512,6 +1546,8 @@ export const useStore = create<AppStore>()(
           severity: normalizeAttrValue((polyData as { severity?: string }).severity, s.defaultDrawSeverity),
           visibility: normalizeAttrValue((polyData as { visibility?: string }).visibility, s.defaultDrawVisibility),
           confidence: normalizeAttrValue((polyData as { confidence?: string }).confidence, s.defaultDrawConfidence),
+          repair_condition: normalizeAttrValue((polyData as { repair_condition?: string }).repair_condition, DEFAULT_REPAIR_CONDITION),
+          crack_type: normalizeAttrValue((polyData as { crack_type?: string }).crack_type, DEFAULT_CRACK_TYPE),
           needs_review: Boolean((polyData as { needs_review?: boolean }).needs_review ?? s.defaultDrawNeedsReview),
           candidate_classes: normalizeCandidateClasses((polyData as { candidate_classes?: string[] }).candidate_classes ?? s.defaultDrawCandidateClasses),
           review_status: normalizeReviewStatus((polyData as { review_status?: string }).review_status ?? s.defaultDrawReviewStatus),
@@ -1644,6 +1680,44 @@ export const useStore = create<AppStore>()(
       set((s) => ({
         boxes: s.boxes.map((b) => (b.selected ? { ...b, confidence: next } : b)),
         polygons: s.polygons.map((p) => (p.selected ? { ...p, confidence: next } : p)),
+        dirtyAnnotations: true,
+      }));
+    },
+
+    assignRepairConditionToSelected: (value: string) => {
+      const next = normalizeAttrValue(value, DEFAULT_REPAIR_CONDITION);
+      const { boxes, polygons } = get();
+      const touched =
+        boxes.some((b) =>
+          b.selected && isRepairClass(b.label) && normalizeAttrValue(b.repair_condition, DEFAULT_REPAIR_CONDITION) !== next,
+        ) ||
+        polygons.some((p) =>
+          p.selected && isRepairClass(p.label) && normalizeAttrValue(p.repair_condition, DEFAULT_REPAIR_CONDITION) !== next,
+        );
+      if (!touched) return;
+      get().pushHistory();
+      set((s) => ({
+        boxes: s.boxes.map((b) => (b.selected && isRepairClass(b.label) ? { ...b, repair_condition: next } : b)),
+        polygons: s.polygons.map((p) => (p.selected && isRepairClass(p.label) ? { ...p, repair_condition: next } : p)),
+        dirtyAnnotations: true,
+      }));
+    },
+
+    assignCrackTypeToSelected: (value: string) => {
+      const next = normalizeAttrValue(value, DEFAULT_CRACK_TYPE);
+      const { boxes, polygons } = get();
+      const touched =
+        boxes.some((b) =>
+          b.selected && isSealRepairClass(b.label) && normalizeAttrValue(b.crack_type, DEFAULT_CRACK_TYPE) !== next,
+        ) ||
+        polygons.some((p) =>
+          p.selected && isSealRepairClass(p.label) && normalizeAttrValue(p.crack_type, DEFAULT_CRACK_TYPE) !== next,
+        );
+      if (!touched) return;
+      get().pushHistory();
+      set((s) => ({
+        boxes: s.boxes.map((b) => (b.selected && isSealRepairClass(b.label) ? { ...b, crack_type: next } : b)),
+        polygons: s.polygons.map((p) => (p.selected && isSealRepairClass(p.label) ? { ...p, crack_type: next } : p)),
         dirtyAnnotations: true,
       }));
     },

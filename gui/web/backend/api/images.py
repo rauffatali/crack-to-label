@@ -372,12 +372,16 @@ def image_mask(
                 image_width, image_height = source_img.size
             else:
                 image_width, image_height = (0, 0)
+            raw = payload.get("raw_size")
+            raw_size = tuple(raw) if isinstance(raw, (list, tuple)) and len(raw) >= 2 else None
             polygons, polygon_labels = _load_polygons_from_annotation_files(
                 ann_files,
                 rel_path,
                 class_labels,
                 image_width=image_width,
                 image_height=image_height,
+                image_orientation=int(payload.get("orientation", 1) or 1),
+                image_raw_size=raw_size,
                 mask_only=False,
             )
             if polygons and image_width > 0 and image_height > 0:

@@ -11,6 +11,8 @@ import numpy as np
 import hashlib
 from datetime import datetime
 
+from PIL import Image
+
 from core.state.app import ImageAnnotation
 from core.services.polygon import normalize_polygon
 from core.services.polygon import normalize_polygons
@@ -21,6 +23,7 @@ from core.io.data_loader import (
     load_yolo_annotations,
     load_coco_annotations,
 )
+from core.io.image import exif_transpose, get_exif_orientation
 from core.io.utils import (
     polygons_to_binary_mask, 
     polygons_to_multiclass_mask,
@@ -37,6 +40,25 @@ DEFAULT_MAPPING_VERSION = "1.0.0"
 DEFAULT_TAXONOMY_VERSION = "1.0.0"
 DEFAULT_PROTOCOL_VERSION = "1.0.0"
 DEFAULT_ANNOTATION_RELEASE_VERSION = "1.0.0"
+
+
+def _exif_corrected_image_geometry(image_path: str) -> Tuple[Optional[int], Optional[int], int, Optional[Tuple[int, int]], int]:
+    """
+    Return (width, height, orientation, raw_size, depth) in the same coordinate
+    frame used by the web UI after EXIF correction.
+    """
+    try:
+        from PIL import Image
+
+        with Image.open(image_path) as img:
+            orientation = get_exif_orientation(img)
+            raw_size = img.size
+            corrected = exif_transpose(img)
+            width, height = corrected.size
+            depth = 3 if corrected.mode == "RGB" else 1
+            return int(width), int(height), int(orientation or 1), raw_size, depth
+    except Exception:
+        return None, None, 1, None, 0
 
 
 def _normalize_severity_value(value: str) -> str:
@@ -230,6 +252,30 @@ def extract_annotation_review(entry) -> Tuple[List[bool], List[List[str]], List[
             list(entry.get("polygon_review_status", []) or []),
         )
     return [], [], [], [], [], []
+
+
+def extract_annotation_class_attributes(entry) -> Tuple[List[str], List[str], List[str], List[str]]:
+    """
+    Extract class-specific metadata fields for boxes and polygons.
+
+    Returns:
+        (box_repair_condition, box_crack_type, polygon_repair_condition, polygon_crack_type)
+    """
+    if ImageAnnotation and isinstance(entry, ImageAnnotation):
+        return (
+            list(getattr(entry, "box_repair_condition", []) or []),
+            list(getattr(entry, "box_crack_type", []) or []),
+            list(getattr(entry, "polygon_repair_condition", []) or []),
+            list(getattr(entry, "polygon_crack_type", []) or []),
+        )
+    if isinstance(entry, dict):
+        return (
+            list(entry.get("box_repair_condition", []) or []),
+            list(entry.get("box_crack_type", []) or []),
+            list(entry.get("polygon_repair_condition", []) or []),
+            list(entry.get("polygon_crack_type", []) or []),
+        )
+    return [], [], [], []
 
 
 def has_boxes(entry) -> bool:
@@ -625,9 +671,9 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
             
             if not os.path.exists(image_path): continue
 
-            from PIL import Image
-            with Image.open(image_path) as img:
-                width, height = img.size
+            width, height, _, _, _ = _exif_corrected_image_geometry(image_path)
+            if not width or not height:
+                continue
             
             image_rel_display = _normalize_rel_path(str(image_file))
             image_gid = _global_image_id(dataset_id, image_rel_display)
@@ -1004,10 +1050,9 @@ def export_annotations_to_voc(
             if not os.path.exists(image_path):
                 continue
             
-            from PIL import Image
-            with Image.open(image_path) as img:
-                img_width, img_height = img.size
-                img_depth = 3 if img.mode == 'RGB' else 1
+            img_width, img_height, _, _, img_depth = _exif_corrected_image_geometry(image_path)
+            if not img_width or not img_height:
+                continue
             
             root = ET.Element('annotation')
             
@@ -1275,6 +1320,8 @@ def export_annotations_to_metadata_json(
                 box_sev = list(data.get("box_severity", []) or [])
                 box_vis = list(data.get("box_visibility", []) or [])
                 box_conf = list(data.get("box_confidence", []) or [])
+                box_repair_condition = list(data.get("box_repair_condition", []) or [])
+                box_crack_type = list(data.get("box_crack_type", []) or [])
                 box_needs_review = [bool(v) for v in list(data.get("box_needs_review", []) or [])]
                 box_candidate_classes = list(data.get("box_candidate_classes", []) or [])
                 box_review_status = list(data.get("box_review_status", []) or [])
@@ -1287,6 +1334,8 @@ def export_annotations_to_metadata_json(
                 polygon_sev = list(data.get("polygon_severity", []) or [])
                 polygon_vis = list(data.get("polygon_visibility", []) or [])
                 polygon_conf = list(data.get("polygon_confidence", []) or [])
+                polygon_repair_condition = list(data.get("polygon_repair_condition", []) or [])
+                polygon_crack_type = list(data.get("polygon_crack_type", []) or [])
                 polygon_needs_review = [bool(v) for v in list(data.get("polygon_needs_review", []) or [])]
                 polygon_candidate_classes = list(data.get("polygon_candidate_classes", []) or [])
                 polygon_review_status = list(data.get("polygon_review_status", []) or [])
@@ -1343,6 +1392,8 @@ def export_annotations_to_metadata_json(
                             "severity": _norm_attr(box_sev, idx),
                             "visibility": _norm_attr(box_vis, idx),
                             "confidence": _norm_attr(box_conf, idx),
+                            "repair_condition": _norm_attr(box_repair_condition, idx),
+                            "crack_type": _norm_attr(box_crack_type, idx),
                             "needs_review": bool(box_needs_review[idx]) if idx < len(box_needs_review) else False,
                             "candidate_classes": _norm_candidates(box_candidate_classes, idx),
                             "review_status": _norm_review_status(box_review_status, idx),
@@ -1390,6 +1441,8 @@ def export_annotations_to_metadata_json(
                             "severity": _norm_attr(polygon_sev, idx),
                             "visibility": _norm_attr(polygon_vis, idx),
                             "confidence": _norm_attr(polygon_conf, idx),
+                            "repair_condition": _norm_attr(polygon_repair_condition, idx),
+                            "crack_type": _norm_attr(polygon_crack_type, idx),
                             "needs_review": bool(polygon_needs_review[idx]) if idx < len(polygon_needs_review) else False,
                             "candidate_classes": _norm_candidates(polygon_candidate_classes, idx),
                             "review_status": _norm_review_status(polygon_review_status, idx),
@@ -1699,6 +1752,8 @@ def sync_dataset_exports(
         box_severity: List[str] = []
         box_visibility: List[str] = []
         box_confidence: List[str] = []
+        box_repair_condition: List[str] = []
+        box_crack_type: List[str] = []
         box_needs_review: List[bool] = []
         box_candidate_classes: List[List[str]] = []
         box_review_status: List[str] = []
@@ -1710,6 +1765,8 @@ def sync_dataset_exports(
         polygon_severity: List[str] = []
         polygon_visibility: List[str] = []
         polygon_confidence: List[str] = []
+        polygon_repair_condition: List[str] = []
+        polygon_crack_type: List[str] = []
         polygon_needs_review: List[bool] = []
         polygon_candidate_classes: List[List[str]] = []
         polygon_review_status: List[str] = []
@@ -1720,13 +1777,15 @@ def sync_dataset_exports(
 
         img_path = os.path.join(dataset_path, fname)
         iw = ih = None
+        orientation = 1
+        raw_size = None
         if os.path.exists(img_path):
             try:
-                from PIL import Image
-                with Image.open(img_path) as img:
-                    iw, ih = img.size
+                iw, ih, orientation, raw_size, _ = _exif_corrected_image_geometry(img_path)
             except Exception:
                 iw = ih = None
+                orientation = 1
+                raw_size = None
 
         if "YOLO_SEG" in ann_files and iw and ih:
             try:
@@ -1767,11 +1826,13 @@ def sync_dataset_exports(
                 mask_path = ann_files["IMAGE_MASK"][0]
                 mask_image = load_and_binarize_mask(
                     mask_path,
-                    1,
+                    orientation,
                     target_size=(iw, ih) if iw and ih else None,
-                    raw_size=(iw, ih) if iw and ih else None,
+                    raw_size=raw_size,
                 )
                 if mask_image:
+                    if iw and ih and mask_image.size != (iw, ih):
+                        mask_image = mask_image.resize((iw, ih), Image.Resampling.NEAREST)
                     mask_array = np.array(mask_image)
                     polygons = polygons_from_mask(
                         mask_array=mask_array,
@@ -1806,6 +1867,14 @@ def sync_dataset_exports(
                 polygon_confidence.extend(["unknown" for _ in range(len(polygons) - len(polygon_confidence))])
             elif len(polygon_confidence) > len(polygons):
                 polygon_confidence = polygon_confidence[: len(polygons)]
+            if len(polygon_repair_condition) < len(polygons):
+                polygon_repair_condition.extend(["unknown" for _ in range(len(polygons) - len(polygon_repair_condition))])
+            elif len(polygon_repair_condition) > len(polygons):
+                polygon_repair_condition = polygon_repair_condition[: len(polygons)]
+            if len(polygon_crack_type) < len(polygons):
+                polygon_crack_type.extend(["unknown" for _ in range(len(polygons) - len(polygon_crack_type))])
+            elif len(polygon_crack_type) > len(polygons):
+                polygon_crack_type = polygon_crack_type[: len(polygons)]
             if len(polygon_needs_review) < len(polygons):
                 polygon_needs_review.extend([False for _ in range(len(polygons) - len(polygon_needs_review))])
             elif len(polygon_needs_review) > len(polygons):
@@ -1839,6 +1908,14 @@ def sync_dataset_exports(
             box_confidence.extend(["unknown" for _ in range(len(boxes) - len(box_confidence))])
         elif len(box_confidence) > len(boxes):
             box_confidence = box_confidence[: len(boxes)]
+        if len(box_repair_condition) < len(boxes):
+            box_repair_condition.extend(["unknown" for _ in range(len(boxes) - len(box_repair_condition))])
+        elif len(box_repair_condition) > len(boxes):
+            box_repair_condition = box_repair_condition[: len(boxes)]
+        if len(box_crack_type) < len(boxes):
+            box_crack_type.extend(["unknown" for _ in range(len(boxes) - len(box_crack_type))])
+        elif len(box_crack_type) > len(boxes):
+            box_crack_type = box_crack_type[: len(boxes)]
         if len(box_needs_review) < len(boxes):
             box_needs_review.extend([False for _ in range(len(boxes) - len(box_needs_review))])
         elif len(box_needs_review) > len(boxes):
@@ -1863,6 +1940,8 @@ def sync_dataset_exports(
                 "box_severity": box_severity,
                 "box_visibility": box_visibility,
                 "box_confidence": box_confidence,
+                "box_repair_condition": box_repair_condition,
+                "box_crack_type": box_crack_type,
                 "box_needs_review": box_needs_review,
                 "box_candidate_classes": box_candidate_classes,
                 "box_review_status": box_review_status,
@@ -1874,6 +1953,8 @@ def sync_dataset_exports(
                 "polygon_severity": polygon_severity,
                 "polygon_visibility": polygon_visibility,
                 "polygon_confidence": polygon_confidence,
+                "polygon_repair_condition": polygon_repair_condition,
+                "polygon_crack_type": polygon_crack_type,
                 "polygon_needs_review": polygon_needs_review,
                 "polygon_candidate_classes": polygon_candidate_classes,
                 "polygon_review_status": polygon_review_status,
@@ -1912,12 +1993,20 @@ def sync_dataset_exports(
             entry_polygon_candidate_classes,
             entry_polygon_review_status,
         ) = extract_annotation_review(entry)
+        (
+            entry_box_repair_condition,
+            entry_box_crack_type,
+            entry_polygon_repair_condition,
+            entry_polygon_crack_type,
+        ) = extract_annotation_class_attributes(entry)
         entry_boxes = list(entry_boxes or [])
         entry_labels = list(entry_labels or [])
         entry_box_instance_ids = list(entry_box_instance_ids or [])
         entry_box_severity = list(entry_box_severity or [])
         entry_box_visibility = list(entry_box_visibility or [])
         entry_box_confidence = list(entry_box_confidence or [])
+        entry_box_repair_condition = list(entry_box_repair_condition or [])
+        entry_box_crack_type = list(entry_box_crack_type or [])
         entry_box_needs_review = [bool(v) for v in list(entry_box_needs_review or [])]
         entry_box_candidate_classes = list(entry_box_candidate_classes or [])
         entry_box_review_status = list(entry_box_review_status or [])
@@ -1927,6 +2016,8 @@ def sync_dataset_exports(
         entry_polygon_severity = list(entry_polygon_severity or [])
         entry_polygon_visibility = list(entry_polygon_visibility or [])
         entry_polygon_confidence = list(entry_polygon_confidence or [])
+        entry_polygon_repair_condition = list(entry_polygon_repair_condition or [])
+        entry_polygon_crack_type = list(entry_polygon_crack_type or [])
         entry_polygon_needs_review = [bool(v) for v in list(entry_polygon_needs_review or [])]
         entry_polygon_candidate_classes = list(entry_polygon_candidate_classes or [])
         entry_polygon_review_status = list(entry_polygon_review_status or [])
@@ -1952,6 +2043,14 @@ def sync_dataset_exports(
                 entry_polygon_confidence.extend(["unknown" for _ in range(len(entry_polygons) - len(entry_polygon_confidence))])
             elif len(entry_polygon_confidence) > len(entry_polygons):
                 entry_polygon_confidence = entry_polygon_confidence[: len(entry_polygons)]
+            if len(entry_polygon_repair_condition) < len(entry_polygons):
+                entry_polygon_repair_condition.extend(["unknown" for _ in range(len(entry_polygons) - len(entry_polygon_repair_condition))])
+            elif len(entry_polygon_repair_condition) > len(entry_polygons):
+                entry_polygon_repair_condition = entry_polygon_repair_condition[: len(entry_polygons)]
+            if len(entry_polygon_crack_type) < len(entry_polygons):
+                entry_polygon_crack_type.extend(["unknown" for _ in range(len(entry_polygons) - len(entry_polygon_crack_type))])
+            elif len(entry_polygon_crack_type) > len(entry_polygons):
+                entry_polygon_crack_type = entry_polygon_crack_type[: len(entry_polygons)]
             if len(entry_polygon_needs_review) < len(entry_polygons):
                 entry_polygon_needs_review.extend([False for _ in range(len(entry_polygons) - len(entry_polygon_needs_review))])
             elif len(entry_polygon_needs_review) > len(entry_polygons):
@@ -1983,6 +2082,14 @@ def sync_dataset_exports(
             entry_box_confidence.extend(["unknown" for _ in range(len(entry_boxes) - len(entry_box_confidence))])
         elif len(entry_box_confidence) > len(entry_boxes):
             entry_box_confidence = entry_box_confidence[: len(entry_boxes)]
+        if len(entry_box_repair_condition) < len(entry_boxes):
+            entry_box_repair_condition.extend(["unknown" for _ in range(len(entry_boxes) - len(entry_box_repair_condition))])
+        elif len(entry_box_repair_condition) > len(entry_boxes):
+            entry_box_repair_condition = entry_box_repair_condition[: len(entry_boxes)]
+        if len(entry_box_crack_type) < len(entry_boxes):
+            entry_box_crack_type.extend(["unknown" for _ in range(len(entry_boxes) - len(entry_box_crack_type))])
+        elif len(entry_box_crack_type) > len(entry_boxes):
+            entry_box_crack_type = entry_box_crack_type[: len(entry_boxes)]
         if len(entry_box_needs_review) < len(entry_boxes):
             entry_box_needs_review.extend([False for _ in range(len(entry_boxes) - len(entry_box_needs_review))])
         elif len(entry_box_needs_review) > len(entry_boxes):
@@ -2001,6 +2108,8 @@ def sync_dataset_exports(
             "box_severity": entry_box_severity,
             "box_visibility": entry_box_visibility,
             "box_confidence": entry_box_confidence,
+            "box_repair_condition": entry_box_repair_condition,
+            "box_crack_type": entry_box_crack_type,
             "box_needs_review": entry_box_needs_review,
             "box_candidate_classes": entry_box_candidate_classes,
             "box_review_status": entry_box_review_status,
@@ -2012,6 +2121,8 @@ def sync_dataset_exports(
             "polygon_severity": entry_polygon_severity,
             "polygon_visibility": entry_polygon_visibility,
             "polygon_confidence": entry_polygon_confidence,
+            "polygon_repair_condition": entry_polygon_repair_condition,
+            "polygon_crack_type": entry_polygon_crack_type,
             "polygon_needs_review": entry_polygon_needs_review,
             "polygon_candidate_classes": entry_polygon_candidate_classes,
             "polygon_review_status": entry_polygon_review_status,
@@ -2104,9 +2215,7 @@ def sync_dataset_exports(
                 }
                 iw = ih = None
                 try:
-                    from PIL import Image
-                    with Image.open(image_path) as img:
-                        iw, ih = img.size
+                    iw, ih, _, _, _ = _exif_corrected_image_geometry(image_path)
                 except Exception:
                     iw = ih = None
                 if not iw or not ih:
@@ -2285,11 +2394,8 @@ def sync_dataset_exports(
                     polygon_labels.extend(["" for _ in range(len(polygons) - len(polygon_labels))])
                 polygon_severity = list(data.get("polygon_severity", []))
 
-                try:
-                    from PIL import Image
-                    with Image.open(image_path) as img:
-                        image_width, image_height = img.size
-                except Exception:
+                image_width, image_height, _, _, _ = _exif_corrected_image_geometry(image_path)
+                if not image_width or not image_height:
                     continue
 
                 base_name = os.path.splitext(os.path.basename(fname))[0]

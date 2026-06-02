@@ -278,7 +278,7 @@ async function loadPolygonsFromFiles(id: number): Promise<AnnotationData> {
   return data;
 }
 
-async function generatePolygonsFromMask(id: number): Promise<AnnotationData> {
+async function generateBoxesFromMask(id: number): Promise<AnnotationData> {
   const { data } = await http.post<AnnotationData>(`/images/${id}/annotations/generate-from-mask`, {});
   return data;
 }
@@ -504,7 +504,7 @@ export const api = {
   clearAnnotations,
   loadBoxesFromFiles,
   loadPolygonsFromFiles,
-  generatePolygonsFromMask,
+  generateBoxesFromMask,
   getReviewIndex,
 
   // AI

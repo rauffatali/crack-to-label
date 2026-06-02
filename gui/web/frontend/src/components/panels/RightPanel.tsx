@@ -12,6 +12,16 @@ const MIXED_SELECTION_VALUE = '__mixed-selection-value__'
 const SEVERITY_OPTIONS = ['unknown', 'low', 'medium', 'high']
 const VISIBILITY_OPTIONS = ['unknown', 'clear', 'partial', 'occluded']
 const CONFIDENCE_OPTIONS = ['unknown', 'low', 'medium', 'high']
+const REPAIR_CONDITION_OPTIONS = ['unknown', 'intact', 'deteriorated', 'failed']
+
+function isRepairClass(label: unknown): boolean {
+  const text = String(label ?? '').trim()
+  return text === 'repair.patch' || text === 'repair.sealed'
+}
+
+function isSealRepairClass(label: unknown): boolean {
+  return String(label ?? '').trim() === 'repair.sealed'
+}
 
 export default function RightPanel() {
   const labels = useStore((s) => s.labels)
@@ -20,13 +30,12 @@ export default function RightPanel() {
   const defaultDrawVisibility = useStore((s) => s.defaultDrawVisibility)
   const defaultDrawConfidence = useStore((s) => s.defaultDrawConfidence)
   const setDefaultDrawLabel = useStore((s) => s.setDefaultDrawLabel)
-  const setDefaultDrawSeverity = useStore((s) => s.setDefaultDrawSeverity)
-  const setDefaultDrawVisibility = useStore((s) => s.setDefaultDrawVisibility)
-  const setDefaultDrawConfidence = useStore((s) => s.setDefaultDrawConfidence)
   const assignLabelToSelected = useStore((s) => s.assignLabelToSelected)
   const assignSeverityToSelected = useStore((s) => s.assignSeverityToSelected)
   const assignVisibilityToSelected = useStore((s) => s.assignVisibilityToSelected)
   const assignConfidenceToSelected = useStore((s) => s.assignConfidenceToSelected)
+  const assignRepairConditionToSelected = useStore((s) => s.assignRepairConditionToSelected)
+  const assignCrackTypeToSelected = useStore((s) => s.assignCrackTypeToSelected)
   const assignNeedsReviewToSelected = useStore((s) => s.assignNeedsReviewToSelected)
   const assignReviewStatusToSelected = useStore((s) => s.assignReviewStatusToSelected)
   const assignCandidateClassesToSelected = useStore((s) => s.assignCandidateClassesToSelected)
@@ -56,6 +65,7 @@ export default function RightPanel() {
   const selectedBoxes = useMemo(() => boxes.filter((b) => b.selected), [boxes])
   const selectedPolygons = useMemo(() => polygons.filter((p) => p.selected), [polygons])
   const selectedCount = selectedBoxes.length > 0 || selectedPolygons.length > 0
+  const canEditQualityAttributes = selectedCount
   const selectionLabelValue = useMemo(() => {
     if (!selectedCount) return ''
     const selectedLabels = new Set([
@@ -104,6 +114,36 @@ export default function RightPanel() {
       ),
     [resolveSelectionValue, defaultDrawConfidence],
   )
+  const selectedRepairAnnotations = useMemo(
+    () => [
+      ...selectedBoxes.filter((b) => isRepairClass(b.label)),
+      ...selectedPolygons.filter((p) => isRepairClass(p.label)),
+    ],
+    [selectedBoxes, selectedPolygons],
+  )
+  const selectedSealAnnotations = useMemo(
+    () => [
+      ...selectedBoxes.filter((b) => isSealRepairClass(b.label)),
+      ...selectedPolygons.filter((p) => isSealRepairClass(p.label)),
+    ],
+    [selectedBoxes, selectedPolygons],
+  )
+  const canEditRepairCondition = selectedRepairAnnotations.length > 0
+  const canEditCrackType = selectedSealAnnotations.length > 0
+  const repairConditionSelectValue = useMemo(() => {
+    if (!selectedRepairAnnotations.length) return 'unknown'
+    const values = new Set(selectedRepairAnnotations.map((item) => String(item.repair_condition ?? 'unknown')))
+    return values.size === 1 ? (values.values().next().value ?? 'unknown') : MIXED_SELECTION_VALUE
+  }, [selectedRepairAnnotations])
+  const crackTypeOptions = useMemo(
+    () => ['unknown', ...labels.filter((l) => l.startsWith('crack.')).sort((a, b) => a.localeCompare(b))],
+    [labels],
+  )
+  const crackTypeSelectValue = useMemo(() => {
+    if (!selectedSealAnnotations.length) return 'unknown'
+    const values = new Set(selectedSealAnnotations.map((item) => String(item.crack_type ?? 'unknown')))
+    return values.size === 1 ? (values.values().next().value ?? 'unknown') : MIXED_SELECTION_VALUE
+  }, [selectedSealAnnotations])
   const selectedReviewStatusValue = useMemo(() => {
     if (!selectedCount) return 'not_reviewed'
     const statuses = new Set<string>([
@@ -630,21 +670,77 @@ export default function RightPanel() {
           </select>
         </div>
 
-        <div className="space-y-1">
+        <div className="border-t border-gray-700/60 pt-2 space-y-1">
+          <p className="text-[10px] text-gray-500">Class attributes</p>
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2">
+              <p className="text-[10px] text-gray-500 w-24 shrink-0">Repair condition</p>
+              <select
+                className={`input text-[11px] py-1 flex-1 min-w-0 ${canEditRepairCondition ? '' : 'opacity-60'}`}
+                value={repairConditionSelectValue}
+                disabled={!canEditRepairCondition}
+                onChange={(e) => {
+                  const v = e.target.value
+                  if (v === MIXED_SELECTION_VALUE) return
+                  assignRepairConditionToSelected(v)
+                }}
+                title="Apply repair condition to selected repair annotations."
+              >
+                {repairConditionSelectValue === MIXED_SELECTION_VALUE && (
+                  <option value={MIXED_SELECTION_VALUE} disabled>
+                    (Mixed)
+                  </option>
+                )}
+                {REPAIR_CONDITION_OPTIONS.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {opt}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex items-center gap-2">
+              <p className="text-[10px] text-gray-500 w-24 shrink-0">Crack type</p>
+              <select
+                className={`input text-[11px] py-1 flex-1 min-w-0 ${canEditCrackType ? '' : 'opacity-60'}`}
+                value={crackTypeSelectValue}
+                disabled={!canEditCrackType}
+                onChange={(e) => {
+                  const v = e.target.value
+                  if (v === MIXED_SELECTION_VALUE) return
+                  assignCrackTypeToSelected(v)
+                }}
+                title="Apply crack type metadata to selected sealed repair annotations."
+              >
+                {crackTypeSelectValue === MIXED_SELECTION_VALUE && (
+                  <option value={MIXED_SELECTION_VALUE} disabled>
+                    (Mixed)
+                  </option>
+                )}
+                {crackTypeOptions.map((opt) => (
+                  <option key={opt} value={opt}>
+                    {opt}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+        </div>
+
+        <div className="border-t border-gray-700/60 pt-2 space-y-1">
           <p className="text-[10px] text-gray-500">Quality attributes</p>
           <div className="space-y-1.5">
             <div className="flex items-center gap-2">
               <p className="text-[10px] text-gray-500 w-16 shrink-0">Severity</p>
               <select
-                className="input text-[11px] py-1 flex-1 min-w-0"
+                className={`input text-[11px] py-1 flex-1 min-w-0 ${canEditQualityAttributes ? '' : 'opacity-60'}`}
                 value={severitySelectValue}
+                disabled={!canEditQualityAttributes}
                 onChange={(e) => {
                   const v = e.target.value
                   if (v === MIXED_SELECTION_VALUE) return
-                  if (selectedCount) assignSeverityToSelected(v)
-                  else setDefaultDrawSeverity(v)
+                  assignSeverityToSelected(v)
                 }}
-                title={selectedCount ? 'Apply severity to selected shapes.' : 'Default severity for new shapes.'}
+                title="Apply severity to selected shapes."
               >
                 {selectedCount && severitySelectValue === MIXED_SELECTION_VALUE && (
                   <option value={MIXED_SELECTION_VALUE} disabled>
@@ -661,15 +757,15 @@ export default function RightPanel() {
             <div className="flex items-center gap-2">
               <p className="text-[10px] text-gray-500 w-16 shrink-0">Visibility</p>
               <select
-                className="input text-[11px] py-1 flex-1 min-w-0"
+                className={`input text-[11px] py-1 flex-1 min-w-0 ${canEditQualityAttributes ? '' : 'opacity-60'}`}
                 value={visibilitySelectValue}
+                disabled={!canEditQualityAttributes}
                 onChange={(e) => {
                   const v = e.target.value
                   if (v === MIXED_SELECTION_VALUE) return
-                  if (selectedCount) assignVisibilityToSelected(v)
-                  else setDefaultDrawVisibility(v)
+                  assignVisibilityToSelected(v)
                 }}
-                title={selectedCount ? 'Apply visibility to selected shapes.' : 'Default visibility for new shapes.'}
+                title="Apply visibility to selected shapes."
               >
                 {selectedCount && visibilitySelectValue === MIXED_SELECTION_VALUE && (
                   <option value={MIXED_SELECTION_VALUE} disabled>
@@ -686,15 +782,15 @@ export default function RightPanel() {
             <div className="flex items-center gap-2">
               <p className="text-[10px] text-gray-500 w-16 shrink-0">Confidence</p>
               <select
-                className="input text-[11px] py-1 flex-1 min-w-0"
+                className={`input text-[11px] py-1 flex-1 min-w-0 ${canEditQualityAttributes ? '' : 'opacity-60'}`}
                 value={confidenceSelectValue}
+                disabled={!canEditQualityAttributes}
                 onChange={(e) => {
                   const v = e.target.value
                   if (v === MIXED_SELECTION_VALUE) return
-                  if (selectedCount) assignConfidenceToSelected(v)
-                  else setDefaultDrawConfidence(v)
+                  assignConfidenceToSelected(v)
                 }}
-                title={selectedCount ? 'Apply confidence to selected shapes.' : 'Default confidence for new shapes.'}
+                title="Apply confidence to selected shapes."
               >
                 {selectedCount && confidenceSelectValue === MIXED_SELECTION_VALUE && (
                   <option value={MIXED_SELECTION_VALUE} disabled>
@@ -713,6 +809,7 @@ export default function RightPanel() {
                 type="checkbox"
                 className="rounded border-gray-600"
                 checked={saveSeverityAnnotations}
+                disabled={!canEditQualityAttributes}
                 onChange={(e) => setSaveSeverityAnnotations(e.target.checked)}
               />
               <span>Save severity annotations</span>
@@ -720,15 +817,16 @@ export default function RightPanel() {
           </div>
         </div>
 
-        <div
-          className={`space-y-1.5 rounded border border-red-900/40 bg-red-950/20 px-2 py-2 ${
-            selectedCount ? '' : 'opacity-60'
-          }`}
-        >
-          <div className="flex items-center justify-between gap-2">
-            <p className="text-[10px] text-red-300">Review workflow</p>
-            {!selectedCount && <span className="text-[10px] text-gray-400">Select annotation to enable</span>}
-          </div>
+        <div className="border-t border-gray-700/60 pt-2">
+          <div
+            className={`space-y-1.5 rounded border border-red-900/40 bg-red-950/20 px-2 py-2 ${
+              selectedCount ? '' : 'opacity-60'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[10px] text-red-300">Review workflow</p>
+              {!selectedCount && <span className="text-[10px] text-gray-400">Select annotation to enable</span>}
+            </div>
 
             <div className="flex items-center gap-2">
               <label className="text-[10px] text-gray-400 w-24 shrink-0">Needs review</label>
@@ -800,6 +898,7 @@ export default function RightPanel() {
                 </button>
               </div>
             )}
+          </div>
         </div>
 
         <div className="border-t border-gray-700/60 pt-2">

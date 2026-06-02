@@ -275,6 +275,8 @@ export interface AnnotationData {
   box_severity?: string[];
   box_visibility?: string[];
   box_confidence?: string[];
+  box_repair_condition?: string[];
+  box_crack_type?: string[];
   box_needs_review?: boolean[];
   box_candidate_classes?: string[][];
   box_review_status?: string[];
@@ -284,6 +286,8 @@ export interface AnnotationData {
   polygon_severity?: string[];
   polygon_visibility?: string[];
   polygon_confidence?: string[];
+  polygon_repair_condition?: string[];
+  polygon_crack_type?: string[];
   polygon_needs_review?: boolean[];
   polygon_candidate_classes?: string[][];
   polygon_review_status?: string[];
@@ -535,6 +539,8 @@ export interface BoxAnnotation {
   severity?: string;
   visibility?: string;
   confidence?: string;
+  repair_condition?: string;
+  crack_type?: string;
   needs_review?: boolean;
   candidate_classes?: string[];
   review_status?: 'reviewed' | 'not_reviewed';
@@ -552,6 +558,8 @@ export interface PolygonAnnotation {
   severity?: string;
   visibility?: string;
   confidence?: string;
+  repair_condition?: string;
+  crack_type?: string;
   needs_review?: boolean;
   candidate_classes?: string[];
   review_status?: 'reviewed' | 'not_reviewed';

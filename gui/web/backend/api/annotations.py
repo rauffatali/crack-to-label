@@ -282,6 +282,24 @@ def _image_size(dataset_path: str, rel_path: str) -> Tuple[int, int]:
     return (0, 0)
 
 
+def _image_payload_geometry(dataset_path: str, rel_path: str) -> Tuple[int, int, int, Optional[Tuple[int, int]]]:
+    """
+    Return EXIF-corrected image geometry as (width, height, orientation, raw_size).
+    Polygon coordinates in the web UI use the EXIF-corrected display frame.
+    """
+    try:
+        payload = load_image_payload(dataset_path, rel_path)
+        img = payload.get("image")
+        width, height = img.size if img is not None else (0, 0)
+        orientation = int(payload.get("orientation", 1) or 1)
+        raw = payload.get("raw_size")
+        raw_size = tuple(raw) if isinstance(raw, (list, tuple)) and len(raw) >= 2 else None
+        return int(width), int(height), orientation, raw_size
+    except Exception as exc:
+        logger.warning("Could not determine image geometry for '%s': %s", rel_path, exc)
+    return (0, 0, 1, None)
+
+
 def _polygons_tuples_to_lists(
     polygons: List[List[Tuple[int, int]]],
 ) -> List[List[List[int]]]:
@@ -311,12 +329,16 @@ def _build_annotation_entry(
     box_severity: Optional[List[str]] = None,
     box_visibility: Optional[List[str]] = None,
     box_confidence: Optional[List[str]] = None,
+    box_repair_condition: Optional[List[str]] = None,
+    box_crack_type: Optional[List[str]] = None,
     box_needs_review: Optional[List[bool]] = None,
     box_candidate_classes: Optional[List[List[str]]] = None,
     box_review_status: Optional[List[str]] = None,
     polygon_severity: Optional[List[str]] = None,
     polygon_visibility: Optional[List[str]] = None,
     polygon_confidence: Optional[List[str]] = None,
+    polygon_repair_condition: Optional[List[str]] = None,
+    polygon_crack_type: Optional[List[str]] = None,
     polygon_needs_review: Optional[List[bool]] = None,
     polygon_candidate_classes: Optional[List[List[str]]] = None,
     polygon_review_status: Optional[List[str]] = None,
@@ -427,12 +449,16 @@ def _build_annotation_entry(
     box_sev = _normalize_attr_values(box_severity, n_boxes)
     box_vis = _normalize_attr_values(box_visibility, n_boxes)
     box_conf = _normalize_attr_values(box_confidence, n_boxes)
+    box_repair = _normalize_attr_values(box_repair_condition, n_boxes)
+    box_crack = _normalize_attr_values(box_crack_type, n_boxes)
     box_review = _normalize_review_values(box_needs_review, n_boxes)
     box_candidates = _normalize_candidate_classes(box_candidate_classes, n_boxes)
     box_status = _normalize_review_status(box_review_status, n_boxes)
     poly_sev = _normalize_attr_values(polygon_severity, n_polys)
     poly_vis = _normalize_attr_values(polygon_visibility, n_polys)
     poly_conf = _normalize_attr_values(polygon_confidence, n_polys)
+    poly_repair = _normalize_attr_values(polygon_repair_condition, n_polys)
+    poly_crack = _normalize_attr_values(polygon_crack_type, n_polys)
     poly_review = _normalize_review_values(polygon_needs_review, n_polys)
     poly_candidates = _normalize_candidate_classes(polygon_candidate_classes, n_polys)
     poly_status = _normalize_review_status(polygon_review_status, n_polys)
@@ -444,6 +470,8 @@ def _build_annotation_entry(
         box_severity=box_sev,
         box_visibility=box_vis,
         box_confidence=box_conf,
+        box_repair_condition=box_repair,
+        box_crack_type=box_crack,
         box_needs_review=box_review,
         box_candidate_classes=box_candidates,
         box_review_status=box_status,
@@ -453,6 +481,8 @@ def _build_annotation_entry(
         polygon_severity=poly_sev,
         polygon_visibility=poly_vis,
         polygon_confidence=poly_conf,
+        polygon_repair_condition=poly_repair,
+        polygon_crack_type=poly_crack,
         polygon_needs_review=poly_review,
         polygon_candidate_classes=poly_candidates,
         polygon_review_status=poly_status,
@@ -468,6 +498,8 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
     box_severity = list(getattr(body, "box_severity", []) or [])
     box_visibility = list(getattr(body, "box_visibility", []) or [])
     box_confidence = list(getattr(body, "box_confidence", []) or [])
+    box_repair_condition = list(getattr(body, "box_repair_condition", []) or [])
+    box_crack_type = list(getattr(body, "box_crack_type", []) or [])
     box_needs_review = list(getattr(body, "box_needs_review", []) or [])
     box_candidate_classes = list(getattr(body, "box_candidate_classes", []) or [])
     box_review_status = list(getattr(body, "box_review_status", []) or [])
@@ -482,6 +514,8 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
     polygon_severity = list(getattr(body, "polygon_severity", []) or [])
     polygon_visibility = list(getattr(body, "polygon_visibility", []) or [])
     polygon_confidence = list(getattr(body, "polygon_confidence", []) or [])
+    polygon_repair_condition = list(getattr(body, "polygon_repair_condition", []) or [])
+    polygon_crack_type = list(getattr(body, "polygon_crack_type", []) or [])
     polygon_needs_review = list(getattr(body, "polygon_needs_review", []) or [])
     polygon_candidate_classes = list(getattr(body, "polygon_candidate_classes", []) or [])
     polygon_review_status = list(getattr(body, "polygon_review_status", []) or [])
@@ -564,12 +598,16 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
     box_severity = _normalize_attr_values(box_severity, len(boxes_clean))
     box_visibility = _normalize_attr_values(box_visibility, len(boxes_clean))
     box_confidence = _normalize_attr_values(box_confidence, len(boxes_clean))
+    box_repair_condition = _normalize_attr_values(box_repair_condition, len(boxes_clean))
+    box_crack_type = _normalize_attr_values(box_crack_type, len(boxes_clean))
     box_needs_review = _normalize_review_values(box_needs_review, len(boxes_clean))
     box_candidate_classes = _normalize_candidate_classes(box_candidate_classes, len(boxes_clean))
     box_review_status = _normalize_review_status(box_review_status, len(boxes_clean))
     polygon_severity = _normalize_attr_values(polygon_severity, len(polygons_clean))
     polygon_visibility = _normalize_attr_values(polygon_visibility, len(polygons_clean))
     polygon_confidence = _normalize_attr_values(polygon_confidence, len(polygons_clean))
+    polygon_repair_condition = _normalize_attr_values(polygon_repair_condition, len(polygons_clean))
+    polygon_crack_type = _normalize_attr_values(polygon_crack_type, len(polygons_clean))
     polygon_needs_review = _normalize_review_values(polygon_needs_review, len(polygons_clean))
     polygon_candidate_classes = _normalize_candidate_classes(polygon_candidate_classes, len(polygons_clean))
     polygon_review_status = _normalize_review_status(polygon_review_status, len(polygons_clean))
@@ -581,6 +619,8 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
         box_severity=box_severity,
         box_visibility=box_visibility,
         box_confidence=box_confidence,
+        box_repair_condition=box_repair_condition,
+        box_crack_type=box_crack_type,
         box_needs_review=box_needs_review,
         box_candidate_classes=box_candidate_classes,
         box_review_status=box_review_status,
@@ -590,6 +630,8 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
         polygon_severity=polygon_severity,
         polygon_visibility=polygon_visibility,
         polygon_confidence=polygon_confidence,
+        polygon_repair_condition=polygon_repair_condition,
+        polygon_crack_type=polygon_crack_type,
         polygon_needs_review=polygon_needs_review,
         polygon_candidate_classes=polygon_candidate_classes,
         polygon_review_status=polygon_review_status,
@@ -667,6 +709,8 @@ def _load_polygons_from_annotation_files(
     assignment_labels: Optional[List[str]] = None,
     image_width: int,
     image_height: int,
+    image_orientation: int = 1,
+    image_raw_size: Optional[Tuple[int, int]] = None,
     mask_only: bool = False,
     min_area: int = 0,
     simplify_factor: float = 0.0007,
@@ -721,7 +765,12 @@ def _load_polygons_from_annotation_files(
             from core.services.polygon import normalize_polygons
 
             mask_path = ann_files["IMAGE_MASK"][0]
-            mask_img = load_and_binarize_mask(mask_path, orientation=1, target_size=(image_width, image_height))
+            mask_img = load_and_binarize_mask(
+                mask_path,
+                orientation=image_orientation,
+                target_size=(image_width, image_height),
+                raw_size=image_raw_size,
+            )
             if mask_img:
                 if isinstance(mask_img, Image.Image) and mask_img.size != (image_width, image_height):
                     mask_img = mask_img.resize((image_width, image_height), Image.Resampling.NEAREST)
@@ -754,6 +803,8 @@ def _load_from_disk(
     assignment_labels: Optional[List[str]] = None,
     image_width: int,
     image_height: int,
+    image_orientation: int = 1,
+    image_raw_size: Optional[Tuple[int, int]] = None,
     ann_finder: Callable[[str, str], dict] = find_annotation_files,
 ) -> "ImageAnnotation":
     """
@@ -788,6 +839,8 @@ def _load_from_disk(
         assignment_labels=assignment_labels,
         image_width=image_width,
         image_height=image_height,
+        image_orientation=image_orientation,
+        image_raw_size=image_raw_size,
     )
 
     return _build_annotation_entry(boxes, box_labels, polygons_raw, polygon_labels)
@@ -907,6 +960,10 @@ def _apply_review_metadata_overlay(
         ann.box_severity[i] = _normalize_quality_attr_value(record.get("severity", ann.box_severity[i]))
         ann.box_visibility[i] = _normalize_quality_attr_value(record.get("visibility", ann.box_visibility[i]))
         ann.box_confidence[i] = _normalize_quality_attr_value(record.get("confidence", ann.box_confidence[i]))
+        ann.box_repair_condition[i] = _normalize_quality_attr_value(
+            record.get("repair_condition", ann.box_repair_condition[i])
+        )
+        ann.box_crack_type[i] = _normalize_quality_attr_value(record.get("crack_type", ann.box_crack_type[i]))
         ann.box_needs_review[i] = _needs_review(record)
         ann.box_review_status[i] = _normalize_review_status_value(record.get("review_status", "not_reviewed"))
         ann.box_candidate_classes[i] = _normalize_candidate_class_list(record.get("candidate_classes", []))
@@ -916,6 +973,10 @@ def _apply_review_metadata_overlay(
         ann.polygon_severity[i] = _normalize_quality_attr_value(record.get("severity", ann.polygon_severity[i]))
         ann.polygon_visibility[i] = _normalize_quality_attr_value(record.get("visibility", ann.polygon_visibility[i]))
         ann.polygon_confidence[i] = _normalize_quality_attr_value(record.get("confidence", ann.polygon_confidence[i]))
+        ann.polygon_repair_condition[i] = _normalize_quality_attr_value(
+            record.get("repair_condition", ann.polygon_repair_condition[i])
+        )
+        ann.polygon_crack_type[i] = _normalize_quality_attr_value(record.get("crack_type", ann.polygon_crack_type[i]))
         ann.polygon_needs_review[i] = _needs_review(record)
         ann.polygon_review_status[i] = _normalize_review_status_value(record.get("review_status", "not_reviewed"))
         ann.polygon_candidate_classes[i] = _normalize_candidate_class_list(record.get("candidate_classes", []))
@@ -1054,12 +1115,16 @@ def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
     box_severity = list(getattr(ann, "box_severity", []) or [])
     box_visibility = list(getattr(ann, "box_visibility", []) or [])
     box_confidence = list(getattr(ann, "box_confidence", []) or [])
+    box_repair_condition = list(getattr(ann, "box_repair_condition", []) or [])
+    box_crack_type = list(getattr(ann, "box_crack_type", []) or [])
     box_needs_review = [bool(v) for v in list(getattr(ann, "box_needs_review", []) or [])]
     box_candidate_classes = list(getattr(ann, "box_candidate_classes", []) or [])
     box_review_status = list(getattr(ann, "box_review_status", []) or [])
     polygon_severity = list(getattr(ann, "polygon_severity", []) or [])
     polygon_visibility = list(getattr(ann, "polygon_visibility", []) or [])
     polygon_confidence = list(getattr(ann, "polygon_confidence", []) or [])
+    polygon_repair_condition = list(getattr(ann, "polygon_repair_condition", []) or [])
+    polygon_crack_type = list(getattr(ann, "polygon_crack_type", []) or [])
     polygon_needs_review = [bool(v) for v in list(getattr(ann, "polygon_needs_review", []) or [])]
     polygon_candidate_classes = list(getattr(ann, "polygon_candidate_classes", []) or [])
     polygon_review_status = list(getattr(ann, "polygon_review_status", []) or [])
@@ -1080,6 +1145,12 @@ def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
     box_confidence = box_confidence[: len(boxes)]
     while len(box_confidence) < len(boxes):
         box_confidence.append("unknown")
+    box_repair_condition = box_repair_condition[: len(boxes)]
+    while len(box_repair_condition) < len(boxes):
+        box_repair_condition.append("unknown")
+    box_crack_type = box_crack_type[: len(boxes)]
+    while len(box_crack_type) < len(boxes):
+        box_crack_type.append("unknown")
     box_needs_review = box_needs_review[: len(boxes)]
     while len(box_needs_review) < len(boxes):
         box_needs_review.append(False)
@@ -1115,6 +1186,12 @@ def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
     polygon_confidence = polygon_confidence[: len(polygons)]
     while len(polygon_confidence) < len(polygons):
         polygon_confidence.append("unknown")
+    polygon_repair_condition = polygon_repair_condition[: len(polygons)]
+    while len(polygon_repair_condition) < len(polygons):
+        polygon_repair_condition.append("unknown")
+    polygon_crack_type = polygon_crack_type[: len(polygons)]
+    while len(polygon_crack_type) < len(polygons):
+        polygon_crack_type.append("unknown")
     polygon_needs_review = polygon_needs_review[: len(polygons)]
     while len(polygon_needs_review) < len(polygons):
         polygon_needs_review.append(False)
@@ -1142,6 +1219,8 @@ def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
         box_severity=box_severity,
         box_visibility=box_visibility,
         box_confidence=box_confidence,
+        box_repair_condition=box_repair_condition,
+        box_crack_type=box_crack_type,
         box_needs_review=box_needs_review,
         box_candidate_classes=box_candidate_classes,
         box_review_status=box_review_status,
@@ -1151,6 +1230,8 @@ def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
         polygon_severity=polygon_severity,
         polygon_visibility=polygon_visibility,
         polygon_confidence=polygon_confidence,
+        polygon_repair_condition=polygon_repair_condition,
+        polygon_crack_type=polygon_crack_type,
         polygon_needs_review=polygon_needs_review,
         polygon_candidate_classes=polygon_candidate_classes,
         polygon_review_status=polygon_review_status,
@@ -1679,9 +1760,9 @@ def get_annotations(image_id: int) -> AnnotationData:
         return _annotation_to_response(existing)
 
     # ---- Load image dimensions (needed for YOLO de-normalisation) --------
-    iw, ih = 0, 0
+    iw, ih, orientation, raw_size = 0, 0, 1, None
     try:
-        iw, ih = _image_size(dataset_path, rel_path)
+        iw, ih, orientation, raw_size = _image_payload_geometry(dataset_path, rel_path)
     except Exception as exc:
         logger.warning("Could not get image dimensions for '%s': %s", rel_path, exc)
 
@@ -1694,6 +1775,8 @@ def get_annotations(image_id: int) -> AnnotationData:
         assignment_labels=assignment_map,
         image_width=iw,
         image_height=ih,
+        image_orientation=orientation,
+        image_raw_size=raw_size,
         ann_finder=find_output_annotation_files,
     )
     _apply_review_metadata_overlay(
@@ -1821,7 +1904,7 @@ def load_boxes_from_file(image_id: int) -> AnnotationData:
     dataset_path = str(session.dataset_path)
     abs_path = _abs_path(session, rel_path)
 
-    iw, ih = _image_size(dataset_path, rel_path)
+    iw, ih, orientation, raw_size = _image_payload_geometry(dataset_path, rel_path)
     ann_files = find_annotation_files(rel_path, dataset_path)
     boxes, box_labels = _load_boxes_from_annotation_files(
         ann_files,
@@ -1841,6 +1924,8 @@ def load_boxes_from_file(image_id: int) -> AnnotationData:
         box_severity=["unknown" for _ in boxes],
         box_visibility=["unknown" for _ in boxes],
         box_confidence=["unknown" for _ in boxes],
+        box_repair_condition=["unknown" for _ in boxes],
+        box_crack_type=["unknown" for _ in boxes],
         box_needs_review=[False for _ in boxes],
         box_candidate_classes=[[] for _ in boxes],
         box_review_status=["not_reviewed" for _ in boxes],
@@ -1853,6 +1938,8 @@ def load_boxes_from_file(image_id: int) -> AnnotationData:
         polygon_severity=list(getattr(existing, "polygon_severity", []) or []),
         polygon_visibility=list(getattr(existing, "polygon_visibility", []) or []),
         polygon_confidence=list(getattr(existing, "polygon_confidence", []) or []),
+        polygon_repair_condition=list(getattr(existing, "polygon_repair_condition", []) or []),
+        polygon_crack_type=list(getattr(existing, "polygon_crack_type", []) or []),
         polygon_needs_review=list(getattr(existing, "polygon_needs_review", []) or []),
         polygon_candidate_classes=list(getattr(existing, "polygon_candidate_classes", []) or []),
         polygon_review_status=list(getattr(existing, "polygon_review_status", []) or []),
@@ -1879,7 +1966,7 @@ def load_polygons_from_file(image_id: int) -> AnnotationData:
     dataset_path = str(session.dataset_path)
     abs_path = _abs_path(session, rel_path)
 
-    iw, ih = _image_size(dataset_path, rel_path)
+    iw, ih, orientation, raw_size = _image_payload_geometry(dataset_path, rel_path)
     ann_files = find_annotation_files(rel_path, dataset_path)
 
     mask_settings = session.get_mask_settings()
@@ -1893,6 +1980,8 @@ def load_polygons_from_file(image_id: int) -> AnnotationData:
         _source_label_map(session),
         image_width=iw,
         image_height=ih,
+        image_orientation=orientation,
+        image_raw_size=raw_size,
         min_area=min_area,
         simplify_factor=simplify_factor,
     )
@@ -1908,6 +1997,8 @@ def load_polygons_from_file(image_id: int) -> AnnotationData:
         box_severity=list(getattr(existing, "box_severity", []) or []),
         box_visibility=list(getattr(existing, "box_visibility", []) or []),
         box_confidence=list(getattr(existing, "box_confidence", []) or []),
+        box_repair_condition=list(getattr(existing, "box_repair_condition", []) or []),
+        box_crack_type=list(getattr(existing, "box_crack_type", []) or []),
         box_needs_review=list(getattr(existing, "box_needs_review", []) or []),
         box_candidate_classes=list(getattr(existing, "box_candidate_classes", []) or []),
         box_review_status=list(getattr(existing, "box_review_status", []) or []),
@@ -1917,6 +2008,8 @@ def load_polygons_from_file(image_id: int) -> AnnotationData:
         polygon_severity=["unknown" for _ in polygons],
         polygon_visibility=["unknown" for _ in polygons],
         polygon_confidence=["unknown" for _ in polygons],
+        polygon_repair_condition=["unknown" for _ in polygons],
+        polygon_crack_type=["unknown" for _ in polygons],
         polygon_needs_review=[False for _ in polygons],
         polygon_candidate_classes=[[] for _ in polygons],
         polygon_review_status=["not_reviewed" for _ in polygons],
@@ -1933,8 +2026,8 @@ def load_polygons_from_file(image_id: int) -> AnnotationData:
 
 
 @router.post("/api/images/{image_id}/annotations/generate-from-mask", response_model=AnnotationData)
-def generate_polygons_from_mask(image_id: int) -> AnnotationData:
-    """Generate boxes from available image mask or polygon sources."""
+def generate_boxes_from_mask(image_id: int) -> AnnotationData:
+    """Generate boxes from the raster image mask only."""
     if not _LOADER_OK or not _STATE_OK:
         raise HTTPException(status_code=500, detail="Required core modules are not importable.")
 
@@ -1943,17 +2036,16 @@ def generate_polygons_from_mask(image_id: int) -> AnnotationData:
     dataset_path = str(session.dataset_path)
     abs_path = _abs_path(session, rel_path)
 
-    iw, ih = _image_size(dataset_path, rel_path)
+    iw, ih, orientation, raw_size = _image_payload_geometry(dataset_path, rel_path)
     ann_files = find_annotation_files(rel_path, dataset_path)
 
-    # Sources that can generate boxes:
-    # 1) Raster image masks (preferred, CTk-compatible behavior)
-    # 2) Polygon annotations from files
-    # 3) Existing in-memory polygons for the current image
     mask_path = ann_files.get("IMAGE_MASK", (None,))[0]
+    if not mask_path:
+        raise HTTPException(status_code=404, detail="No image mask file available to generate boxes.")
 
     try:
         import numpy as np
+        from PIL import Image
 
         from core.services.mask import mask_to_boxes
     except Exception as exc:
@@ -1964,64 +2056,33 @@ def generate_polygons_from_mask(image_id: int) -> AnnotationData:
     connectivity = int(mask_settings.get("connectivity", 8))
     min_component_area = int(mask_settings.get("min_area_px", 0))
     gap_closing = int(mask_settings.get("gap_closing", 0))
-    min_area = int(mask_settings.get("polygon_min_area", 0))
-    polygon_detail = float(mask_settings.get("polygon_detail", 3.0))
-    simplify_factor = max(0.0, polygon_detail / 1000.0)
-
     boxes = []
     try:
-        if mask_path:
-            mask_img = load_and_binarize_mask(mask_path, orientation=1, target_size=(iw, ih))
-            if mask_img is not None:
-                mask_array = np.array(mask_img)
-                boxes = mask_to_boxes(
-                    mask_array,
-                    split_connected_components=split_components,
-                    connectivity=connectivity,
-                    min_component_area=max(0, min_component_area),
-                    gap_closing=max(0, gap_closing),
-                )
-
-        if not boxes:
-            polygons_raw, _ = _load_polygons_from_annotation_files(
-                ann_files,
-                rel_path,
-                _source_label_map(session),
-                image_width=iw,
-                image_height=ih,
-                min_area=min_area,
-                simplify_factor=simplify_factor,
+        mask_img = load_and_binarize_mask(
+            mask_path,
+            orientation=orientation,
+            target_size=(iw, ih),
+            raw_size=raw_size,
+        )
+        if mask_img is not None:
+            if isinstance(mask_img, Image.Image) and mask_img.size != (iw, ih):
+                mask_img = mask_img.resize((iw, ih), Image.Resampling.NEAREST)
+            mask_array = np.array(mask_img)
+            boxes = mask_to_boxes(
+                mask_array,
+                split_connected_components=split_components,
+                connectivity=connectivity,
+                min_component_area=max(0, min_component_area),
+                gap_closing=max(0, gap_closing),
             )
-
-            if not polygons_raw:
-                existing = session.app_state.annotations.get(abs_path)
-                if existing and existing.polygons:
-                    polygons_raw = []
-                    for poly in existing.polygons:
-                        pts = []
-                        for pt in poly:
-                            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
-                                pts.append((int(pt[0]), int(pt[1])))
-                        if len(pts) >= 3:
-                            polygons_raw.append(pts)
-
-            if polygons_raw:
-                for poly in polygons_raw:
-                    if len(poly) < 3:
-                        continue
-                    xs = [int(pt[0]) for pt in poly]
-                    ys = [int(pt[1]) for pt in poly]
-                    x1, y1, x2, y2 = min(xs), min(ys), max(xs), max(ys)
-                    if x2 > x1 and y2 > y1:
-                        boxes.append([x1, y1, x2, y2])
     except HTTPException:
         raise
     except Exception as exc:
-        logger.warning("mask/polygon->boxes failed for '%s': %s", rel_path, exc)
-        raise HTTPException(status_code=500, detail=f"Failed to generate boxes from mask or polygons: {exc}")
+        logger.warning("mask->boxes failed for '%s': %s", rel_path, exc)
+        raise HTTPException(status_code=500, detail=f"Failed to generate boxes from mask: {exc}")
 
     if not boxes:
-        raise HTTPException(status_code=404, detail="No mask or polygon data available to generate boxes.")
+        raise HTTPException(status_code=404, detail="No boxes could be generated from the image mask.")
 
     boxes_clean = [[float(v) for v in b] for b in boxes]
     box_labels = ["" for _ in boxes_clean]
@@ -2034,6 +2095,8 @@ def generate_polygons_from_mask(image_id: int) -> AnnotationData:
         box_severity=["unknown" for _ in boxes_clean],
         box_visibility=["unknown" for _ in boxes_clean],
         box_confidence=["unknown" for _ in boxes_clean],
+        box_repair_condition=["unknown" for _ in boxes_clean],
+        box_crack_type=["unknown" for _ in boxes_clean],
         box_needs_review=[False for _ in boxes_clean],
         box_candidate_classes=[[] for _ in boxes_clean],
         box_review_status=["not_reviewed" for _ in boxes_clean],
@@ -2046,6 +2109,8 @@ def generate_polygons_from_mask(image_id: int) -> AnnotationData:
         polygon_severity=list(getattr(existing, "polygon_severity", []) or []),
         polygon_visibility=list(getattr(existing, "polygon_visibility", []) or []),
         polygon_confidence=list(getattr(existing, "polygon_confidence", []) or []),
+        polygon_repair_condition=list(getattr(existing, "polygon_repair_condition", []) or []),
+        polygon_crack_type=list(getattr(existing, "polygon_crack_type", []) or []),
         polygon_needs_review=list(getattr(existing, "polygon_needs_review", []) or []),
         polygon_candidate_classes=list(getattr(existing, "polygon_candidate_classes", []) or []),
         polygon_review_status=list(getattr(existing, "polygon_review_status", []) or []),

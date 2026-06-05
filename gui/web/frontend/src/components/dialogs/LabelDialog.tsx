@@ -65,6 +65,14 @@ export default function LabelDialog({ onClose }: LabelDialogProps) {
     addToast(`Added assignment label '${raw}'.`, 'success', 2000)
   }
 
+  const prunePendingMapsForLabel = (label: string) => {
+    const next = pendingMaps.filter((m) => m.from !== label && m.to !== label)
+    if (next.length !== pendingMaps.length) {
+      setPendingMaps(next)
+      renameLogRef.current = next
+    }
+  }
+
   const removeAssignment = () => {
     if (!assignmentSel || !workingAssignments.includes(assignmentSel)) {
       addToast('Select an assignment label first.', 'warning')
@@ -76,6 +84,7 @@ export default function LabelDialog({ onClose }: LabelDialogProps) {
     }
     const next = workingAssignments.filter((x) => x !== removed)
     setWorkingAssignments(next)
+    prunePendingMapsForLabel(removed)
     if (assignmentSel === removed) setAssignmentSel('')
     addToast(`Removed assignment label '${removed}'.`, 'info', 2000)
   }
@@ -98,15 +107,20 @@ export default function LabelDialog({ onClose }: LabelDialogProps) {
       return
     }
 
-    if (!workingAssignments.includes(to)) {
-      setWorkingAssignments((prev) => [...prev, to])
-      setAssignmentSel(to)
+    const nextAssignments = workingAssignments.filter((x) => x !== from)
+    if (!nextAssignments.includes(to)) {
+      nextAssignments.push(to)
     }
+    setWorkingAssignments(nextAssignments)
+    setAssignmentSel((current) => {
+      if (current === from || !nextAssignments.includes(current)) return to
+      return current
+    })
     const next = [...pendingMaps.filter((m) => m.from !== from), { from, to }]
     setPendingMaps(next)
     renameLogRef.current = next
     setNewAssignmentInput('')
-    addToast(`Queued mapping '${from}' -> '${to}'.`, 'success', 2000)
+    addToast(`Queued rename '${from}' -> '${to}'.`, 'success', 2000)
   }
 
   const removePendingMap = (from: string) => {
@@ -170,7 +184,7 @@ export default function LabelDialog({ onClose }: LabelDialogProps) {
       }
     >
       <p className="text-xs text-gray-400 mb-3">
-        Select an existing label, then select an assignment label or type one in the bottom box. If both are provided, typed value is used.
+        Select an existing label, then choose an assignment label or type a new one. Typing a new label renames the selected class.
       </p>
 
       <div className="space-y-3">
@@ -216,7 +230,7 @@ export default function LabelDialog({ onClose }: LabelDialogProps) {
           className="btn-secondary text-xs px-3 py-1.5 bg-amber-900/40 border-amber-700"
           onClick={queueMap}
         >
-          Add mapping
+          {newAssignmentInput.trim() ? 'Rename' : 'Add mapping'}
         </button>
       </div>
 

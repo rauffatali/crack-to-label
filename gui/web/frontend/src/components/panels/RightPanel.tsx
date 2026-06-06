@@ -516,6 +516,10 @@ export default function RightPanel() {
     () => [...annotationFormats].map((format) => formatExportLabel(format)).sort((a, b) => a.localeCompare(b)),
     [annotationFormats],
   )
+  const allSelectableSelected = useMemo(
+    () => selectableFormats.length > 0 && selectableFormats.every((format) => selectedFormats.has(format)),
+    [selectableFormats, selectedFormats],
+  )
 
   useEffect(() => {
     void api.listExportFormats().then(setFormats).catch(() => {
@@ -589,6 +593,10 @@ export default function RightPanel() {
     } else {
       setSelectedExportFormats([...selectedExportFormats, f])
     }
+  }
+
+  const selectAllFormats = () => {
+    setSelectedExportFormats([...selectableFormats])
   }
 
   const runExport = async () => {
@@ -1074,14 +1082,24 @@ export default function RightPanel() {
             </label>
           ))}
         </div>
-        <button
-          type="button"
-          className="btn-secondary w-full text-xs py-2"
-          onClick={() => setSelectedExportFormats([])}
-          disabled={exporting}
-        >
-          Clear selection
-        </button>
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            className="btn-secondary w-full text-xs py-2"
+            onClick={selectAllFormats}
+            disabled={exporting || allSelectableSelected || selectableFormats.length === 0}
+          >
+            Select all
+          </button>
+          <button
+            type="button"
+            className="btn-secondary w-full text-xs py-2"
+            onClick={() => setSelectedExportFormats([])}
+            disabled={exporting || selectedExportFormats.length === 0}
+          >
+            Clear selection
+          </button>
+        </div>
         <button
           type="button"
           className="btn-primary w-full text-xs py-2"

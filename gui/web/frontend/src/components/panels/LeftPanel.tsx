@@ -581,6 +581,8 @@ function AnnotationSummary() {
   const loadBoxesFromFiles = useStore((s) => s.loadBoxesFromFiles)
   const loadPolygonsFromFiles = useStore((s) => s.loadPolygonsFromFiles)
   const generateBoxesFromMask = useStore((s) => s.generateBoxesFromMask)
+  const clearBoxes = useStore((s) => s.clearBoxes)
+  const clearPolygons = useStore((s) => s.clearPolygons)
 
   const selectedBoxCount     = boxes.filter((b) => b.selected).length
   const selectedPolygonCount = polygons.filter((p) => p.selected).length
@@ -604,6 +606,16 @@ function AnnotationSummary() {
     if (!canRunMaskActions) return
     void generateBoxesFromMask()
   }, [canRunMaskActions, generateBoxesFromMask])
+
+  const handleClearBoxes = useCallback(() => {
+    if (!canRunActions || boxes.length === 0) return
+    clearBoxes()
+  }, [boxes.length, canRunActions, clearBoxes])
+
+  const handleClearPolygons = useCallback(() => {
+    if (!canRunActions || polygons.length === 0) return
+    clearPolygons()
+  }, [polygons.length, canRunActions, clearPolygons])
 
   return (
     <div>
@@ -670,6 +682,27 @@ function AnnotationSummary() {
             &nbsp;—&nbsp;press Del to delete
           </p>
         )}
+
+        <div className="grid grid-cols-2 gap-2">
+          <button
+            type="button"
+            className="btn-secondary text-xs py-1.5 disabled:opacity-40"
+            disabled={!canRunActions || boxes.length === 0}
+            onClick={handleClearBoxes}
+            title={boxes.length > 0 ? 'Clear all boxes on this image' : 'No boxes to clear'}
+          >
+            Clear boxes
+          </button>
+          <button
+            type="button"
+            className="btn-secondary text-xs py-1.5 disabled:opacity-40"
+            disabled={!canRunActions || polygons.length === 0}
+            onClick={handleClearPolygons}
+            title={polygons.length > 0 ? 'Clear all polygons on this image' : 'No polygons to clear'}
+          >
+            Clear polygons
+          </button>
+        </div>
 
         <div className="pt-1 space-y-1.5">
           <button

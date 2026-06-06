@@ -298,15 +298,43 @@ function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnota
     return { ...p, instance_id: assigned };
   });
 
-  if (normBoxes.length > 0) {
+  if (normPolys.length === 0) {
     return normBoxes;
   }
 
-  const existing = new Set<number>();
-  for (const b of normBoxes) {
+  const existingBoxIds = new Set<number>();
+  const existingBoxes = normBoxes.map((b) => {
     const id = normalizeInstanceId(b.instance_id);
-    if (id) existing.add(id);
-  }
+    if (id) existingBoxIds.add(id);
+    return {
+      id,
+      x1: Math.min(b.x1, b.x2),
+      y1: Math.min(b.y1, b.y2),
+      x2: Math.max(b.x1, b.x2),
+      y2: Math.max(b.y1, b.y2),
+    };
+  });
+
+  const overlapsExistingBox = (x1: number, y1: number, x2: number, y2: number): boolean => {
+    const width = Math.max(0, x2 - x1);
+    const height = Math.max(0, y2 - y1);
+    if (width <= 0 || height <= 0) return false;
+    for (const box of existingBoxes) {
+      const ix1 = Math.max(x1, box.x1);
+      const iy1 = Math.max(y1, box.y1);
+      const ix2 = Math.min(x2, box.x2);
+      const iy2 = Math.min(y2, box.y2);
+      const interW = Math.max(0, ix2 - ix1);
+      const interH = Math.max(0, iy2 - iy1);
+      if (interW <= 0 || interH <= 0) continue;
+      const inter = interW * interH;
+      const areaA = width * height;
+      const areaB = Math.max(0, box.x2 - box.x1) * Math.max(0, box.y2 - box.y1);
+      const denom = Math.max(1, Math.min(areaA, areaB));
+      if (inter / denom >= 0.85) return true;
+    }
+    return false;
+  };
 
   type Group = {
     minX: number;
@@ -365,8 +393,8 @@ function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnota
 
   const out = [...normBoxes];
   for (const [iid, g] of groups.entries()) {
-    if (existing.has(iid)) continue;
     if (!(g.maxX > g.minX && g.maxY > g.minY)) continue;
+    if (existingBoxIds.has(iid) || overlapsExistingBox(g.minX, g.minY, g.maxX, g.maxY)) continue;
     out.push({
       id: uuid(),
       x1: g.minX,
@@ -636,8 +664,8 @@ function stitchClosedPolygons(
 
 const DEFAULT_SETTINGS: Settings = {
   mask: {
-    polygon_detail: 2.0,
-    polygon_min_area: 100,
+    polygon_detail: 0.1,
+    polygon_min_area: 10,
     use_connected_components: false,
     connectivity: 8,
     min_area_px: 50,
@@ -806,11 +834,13 @@ export interface AppStore {
   updateBox: (id: string, patch: Partial<Omit<BoxAnnotation, 'id'>>) => void;
   deleteBox: (id: string) => void;
   removeBoxesByIds: (ids: string[]) => void;
+  clearBoxes: () => void;
 
   addPolygon: (polygon: Omit<PolygonAnnotation, 'id' | 'selected'>) => void;
   updatePolygon: (id: string, patch: Partial<Omit<PolygonAnnotation, 'id'>>) => void;
   deletePolygon: (id: string) => void;
   deletePolygonVertex: (id: string, vi: number) => void;
+  clearPolygons: () => void;
 
   setPolygonVertexFocus: (focus: { id: string; vi: number } | null) => void;
 
@@ -1586,6 +1616,15 @@ export const useStore = create<AppStore>()(
       }));
     },
 
+    clearBoxes: () => {
+      if (get().boxes.length === 0) return;
+      get().pushHistory();
+      set({
+        boxes: [],
+        dirtyAnnotations: true,
+      });
+    },
+
     addPolygon: (polyData) => {
       set((s) => {
         const inheritedId = selectedInstanceId(s.boxes, s.polygons);
@@ -1662,6 +1701,17 @@ export const useStore = create<AppStore>()(
         dirtyAnnotations: true,
         polygonVertexFocus: nextFocus,
       }));
+    },
+
+    clearPolygons: () => {
+      if (get().polygons.length === 0) return;
+      get().pushHistory();
+      set({
+        polygons: [],
+        pendingPolygonMerge: null,
+        polygonVertexFocus: null,
+        dirtyAnnotations: true,
+      });
     },
 
     setPolygonVertexFocus: (focus) => set({ polygonVertexFocus: focus }),

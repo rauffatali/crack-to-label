@@ -487,7 +487,7 @@ def _build_annotation_entry(
         polygon_candidate_classes=poly_candidates,
         polygon_review_status=poly_status,
     )
-    return ann
+    return _dedupe_annotation_entry(ann)
 
 
 def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
@@ -612,7 +612,7 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
     polygon_candidate_classes = _normalize_candidate_classes(polygon_candidate_classes, len(polygons_clean))
     polygon_review_status = _normalize_review_status(polygon_review_status, len(polygons_clean))
 
-    return ImageAnnotation(
+    return _dedupe_annotation_entry(ImageAnnotation(
         boxes=boxes_clean,
         labels=box_labels,
         box_instance_ids=box_ids,
@@ -635,7 +635,167 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
         polygon_needs_review=polygon_needs_review,
         polygon_candidate_classes=polygon_candidate_classes,
         polygon_review_status=polygon_review_status,
-    )
+    ))
+
+
+def _dedupe_annotation_entry(ann: "ImageAnnotation") -> "ImageAnnotation":
+    """Collapse duplicate shapes while keeping the first non-empty metadata."""
+    if ann is None:
+        return ann
+
+    ann.ensure_label_lengths()
+
+    def _box_key(box) -> str:
+        try:
+            x1 = float(box[0])
+            y1 = float(box[1])
+            x2 = float(box[2])
+            y2 = float(box[3])
+        except Exception:
+            return ""
+        left = min(x1, x2)
+        top = min(y1, y2)
+        right = max(x1, x2)
+        bottom = max(y1, y2)
+        return "|".join(f"{value:.6f}" for value in (left, top, right, bottom))
+
+    def _poly_key(poly) -> str:
+        points: List[str] = []
+        for pt in list(poly or []):
+            if len(pt) < 2:
+                continue
+            try:
+                x = int(pt[0])
+                y = int(pt[1])
+            except Exception:
+                continue
+            points.append(f"{x},{y}")
+        if len(points) < 3:
+            return ""
+        return ";".join(points)
+
+    def _is_blank(value: object) -> bool:
+        return not str(value or "").strip() or str(value or "").strip().lower() in {"unknown", "not_reviewed"}
+
+    def _merge_box_metadata(dst: int, src: int) -> None:
+        if _is_blank(ann.labels[dst]) and not _is_blank(ann.labels[src]):
+            ann.labels[dst] = ann.labels[src]
+        if int(ann.box_instance_ids[dst] or 0) <= 0 and int(ann.box_instance_ids[src] or 0) > 0:
+            ann.box_instance_ids[dst] = ann.box_instance_ids[src]
+
+        for field_name in (
+            "box_severity",
+            "box_visibility",
+            "box_confidence",
+            "box_repair_condition",
+            "box_crack_type",
+        ):
+            values = getattr(ann, field_name)
+            if _is_blank(values[dst]) and not _is_blank(values[src]):
+                values[dst] = values[src]
+
+        if bool(ann.box_needs_review[src]):
+            ann.box_needs_review[dst] = True
+
+        if not list(ann.box_candidate_classes[dst]) and list(ann.box_candidate_classes[src]):
+            ann.box_candidate_classes[dst] = list(ann.box_candidate_classes[src])
+        elif list(ann.box_candidate_classes[src]):
+            merged = list(ann.box_candidate_classes[dst] or [])
+            for value in ann.box_candidate_classes[src]:
+                if value not in merged:
+                    merged.append(value)
+            ann.box_candidate_classes[dst] = merged
+
+        if ann.box_review_status[dst] != "reviewed" and ann.box_review_status[src] == "reviewed":
+            ann.box_review_status[dst] = "reviewed"
+
+    def _merge_polygon_metadata(dst: int, src: int) -> None:
+        if _is_blank(ann.polygon_labels[dst]) and not _is_blank(ann.polygon_labels[src]):
+            ann.polygon_labels[dst] = ann.polygon_labels[src]
+        if int(ann.polygon_instance_ids[dst] or 0) <= 0 and int(ann.polygon_instance_ids[src] or 0) > 0:
+            ann.polygon_instance_ids[dst] = ann.polygon_instance_ids[src]
+
+        for field_name in (
+            "polygon_severity",
+            "polygon_visibility",
+            "polygon_confidence",
+            "polygon_repair_condition",
+            "polygon_crack_type",
+        ):
+            values = getattr(ann, field_name)
+            if _is_blank(values[dst]) and not _is_blank(values[src]):
+                values[dst] = values[src]
+
+        if bool(ann.polygon_needs_review[src]):
+            ann.polygon_needs_review[dst] = True
+
+        if not list(ann.polygon_candidate_classes[dst]) and list(ann.polygon_candidate_classes[src]):
+            ann.polygon_candidate_classes[dst] = list(ann.polygon_candidate_classes[src])
+        elif list(ann.polygon_candidate_classes[src]):
+            merged = list(ann.polygon_candidate_classes[dst] or [])
+            for value in ann.polygon_candidate_classes[src]:
+                if value not in merged:
+                    merged.append(value)
+            ann.polygon_candidate_classes[dst] = merged
+
+        if ann.polygon_review_status[dst] != "reviewed" and ann.polygon_review_status[src] == "reviewed":
+            ann.polygon_review_status[dst] = "reviewed"
+
+    seen_boxes: Dict[str, int] = {}
+    keep_box_indices: List[int] = []
+    for idx, box in enumerate(list(ann.boxes or [])):
+        key = _box_key(box)
+        if not key:
+            key = f"__box_invalid__:{idx}"
+        existing = seen_boxes.get(key)
+        if existing is None:
+            seen_boxes[key] = idx
+            keep_box_indices.append(idx)
+            continue
+        _merge_box_metadata(existing, idx)
+
+    seen_polys: Dict[str, int] = {}
+    keep_poly_indices: List[int] = []
+    for idx, poly in enumerate(list(ann.polygons or [])):
+        key = _poly_key(poly)
+        if not key:
+            key = f"__poly_invalid__:{idx}"
+        existing = seen_polys.get(key)
+        if existing is None:
+            seen_polys[key] = idx
+            keep_poly_indices.append(idx)
+            continue
+        _merge_polygon_metadata(existing, idx)
+
+    def _pick(values: List, indices: List[int]) -> List:
+        return [values[i] for i in indices if i < len(values)]
+
+    ann.boxes = _pick(list(ann.boxes or []), keep_box_indices)
+    ann.labels = _pick(list(ann.labels or []), keep_box_indices)
+    ann.box_instance_ids = _pick(list(ann.box_instance_ids or []), keep_box_indices)
+    ann.box_severity = _pick(list(ann.box_severity or []), keep_box_indices)
+    ann.box_visibility = _pick(list(ann.box_visibility or []), keep_box_indices)
+    ann.box_confidence = _pick(list(ann.box_confidence or []), keep_box_indices)
+    ann.box_repair_condition = _pick(list(ann.box_repair_condition or []), keep_box_indices)
+    ann.box_crack_type = _pick(list(ann.box_crack_type or []), keep_box_indices)
+    ann.box_needs_review = _pick(list(ann.box_needs_review or []), keep_box_indices)
+    ann.box_candidate_classes = _pick(list(ann.box_candidate_classes or []), keep_box_indices)
+    ann.box_review_status = _pick(list(ann.box_review_status or []), keep_box_indices)
+
+    ann.polygons = _pick(list(ann.polygons or []), keep_poly_indices)
+    ann.polygon_labels = _pick(list(ann.polygon_labels or []), keep_poly_indices)
+    ann.polygon_instance_ids = _pick(list(ann.polygon_instance_ids or []), keep_poly_indices)
+    ann.polygon_severity = _pick(list(ann.polygon_severity or []), keep_poly_indices)
+    ann.polygon_visibility = _pick(list(ann.polygon_visibility or []), keep_poly_indices)
+    ann.polygon_confidence = _pick(list(ann.polygon_confidence or []), keep_poly_indices)
+    ann.polygon_repair_condition = _pick(list(ann.polygon_repair_condition or []), keep_poly_indices)
+    ann.polygon_crack_type = _pick(list(ann.polygon_crack_type or []), keep_poly_indices)
+    ann.polygon_needs_review = _pick(list(ann.polygon_needs_review or []), keep_poly_indices)
+    ann.polygon_candidate_classes = _pick(list(ann.polygon_candidate_classes or []), keep_poly_indices)
+    ann.polygon_review_status = _pick(list(ann.polygon_review_status or []), keep_poly_indices)
+
+    ann.ensure_label_lengths()
+    return ann
 
 
 def _load_boxes_from_annotation_files(

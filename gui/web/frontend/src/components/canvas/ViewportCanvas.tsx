@@ -20,6 +20,8 @@ import type Konva from 'konva'
 import { useStore } from '../../store'
 import BoxLayer from './BoxLayer'
 import PolygonLayer from './PolygonLayer'
+import { BoxLabelLayer } from './BoxLayer'
+import { PolygonLabelLayer } from './PolygonLayer'
 import type { DrawingBox, DrawingPolygon } from '../../types'
 import { api } from '../../api/client'
 import ModalShell from '../dialogs/ModalShell'
@@ -1023,37 +1025,6 @@ export default function ViewportCanvas({
 
           {imageReady && (
             <>
-              <BoxLayer
-                boxes={boxes}
-                zoom={zoom}
-                imageWidth={imgW}
-                imageHeight={imgH}
-                activeTool={activeTool}
-                labels={labels}
-                onSelect={selectBox}
-                onUpdate={onBoxUpdate}
-                onEditLabel={onEditBoxLabel}
-                pushHistory={pushHistory}
-              />
-              <PolygonLayer
-                polygons={polygons}
-                zoom={zoom}
-                panX={panX}
-                panY={panY}
-                imageWidth={imgW}
-                imageHeight={imgH}
-                labels={labels}
-                activeTool={activeTool}
-                onSelect={selectPolygon}
-                pushHistory={pushHistory}
-                onUpdateVertex={onPolyVertex}
-                onSetPolygonPoints={onSetPolyPoints}
-                setPolygonVertexFocus={setPolygonVertexFocus}
-                onSplitPolygon={onSplitPolygon}
-                onPendingMergeChange={onPendingMergeChange}
-                onPolygonDblClickImage={onPolyDblClickImage}
-                onInsertEdgeMidpoint={onInsertEdgeMidpoint}
-              />
               {imageReady && currentImageId !== null && hasMaskOverlaySource && showMaskOverlay && (
                 <MaskImg
                   key={`mask-${datasetVersion}-${currentImageId}`}
@@ -1070,6 +1041,40 @@ export default function ViewportCanvas({
                   showLabels
                 />
               )}
+              <BoxLayer
+                boxes={boxes}
+                zoom={zoom}
+                imageWidth={imgW}
+                imageHeight={imgH}
+                activeTool={activeTool}
+                labels={labels}
+                showLabels={false}
+                onSelect={selectBox}
+                onUpdate={onBoxUpdate}
+                onEditLabel={onEditBoxLabel}
+                pushHistory={pushHistory}
+              />
+              <PolygonLayer
+                polygons={polygons}
+                boxes={boxes}
+                zoom={zoom}
+                panX={panX}
+                panY={panY}
+                imageWidth={imgW}
+                imageHeight={imgH}
+                labels={labels}
+                activeTool={activeTool}
+                showLabels={false}
+                onSelect={selectPolygon}
+                pushHistory={pushHistory}
+                onUpdateVertex={onPolyVertex}
+                onSetPolygonPoints={onSetPolyPoints}
+                setPolygonVertexFocus={setPolygonVertexFocus}
+                onSplitPolygon={onSplitPolygon}
+                onPendingMergeChange={onPendingMergeChange}
+                onPolygonDblClickImage={onPolyDblClickImage}
+                onInsertEdgeMidpoint={onInsertEdgeMidpoint}
+              />
             </>
           )}
 
@@ -1077,6 +1082,14 @@ export default function ViewportCanvas({
             {imageReady && drawingPolygon && <DrawPolyPreview d={drawingPolygon} zoom={zoom} />}
           </Group>
         </Layer>
+        {imageReady && (
+          <Layer listening={false}>
+            <Group x={panX} y={panY} scaleX={zoom} scaleY={zoom}>
+              <BoxLabelLayer boxes={boxes} zoom={zoom} labels={labels} />
+              <PolygonLabelLayer polygons={polygons} boxes={boxes} zoom={zoom} labels={labels} />
+            </Group>
+          </Layer>
+        )}
       </Stage>
 
       {boxLabelEditor && (

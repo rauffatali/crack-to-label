@@ -1,7 +1,7 @@
 ﻿import React, { useCallback, useEffect, useRef } from 'react'
 import { Group, Line, Circle, Text, Rect } from 'react-konva'
 import type { KonvaEventObject } from 'konva/lib/Node'
-import type { PolygonAnnotation, Tool, PolygonMergeCandidate } from '../../types'
+import type { BoxAnnotation, PolygonAnnotation, Tool, PolygonMergeCandidate } from '../../types'
 import { clampPoint, translatePolygonPoints } from '../../lib/polygonGeometry'
 import { labelToFill, labelToStroke } from '../../lib/labelColors'
 import { useStore } from '../../store'
@@ -47,6 +47,7 @@ function hitStrokeForRadius(hitRadiusPx: number, visualRadiusPx: number, zoom: n
 
 interface PolygonLayerProps {
   polygons: PolygonAnnotation[]
+  boxes: BoxAnnotation[]
   zoom: number
   panX: number
   panY: number
@@ -54,6 +55,7 @@ interface PolygonLayerProps {
   imageHeight: number
   labels: string[]
   activeTool: Tool
+  showLabels?: boolean
   onSelect: (id: string, additive: boolean) => void
   pushHistory: () => void
   onUpdateVertex: (id: string, vertexIndex: number, x: number, y: number) => void
@@ -67,6 +69,7 @@ interface PolygonLayerProps {
 
 interface SinglePolygonProps {
   polygon: PolygonAnnotation
+  boxes: BoxAnnotation[]
   zoom: number
   panX: number
   panY: number
@@ -74,6 +77,7 @@ interface SinglePolygonProps {
   imageHeight: number
   strokeColor: string
   fillColor: string
+  showLabel: boolean
   activeTool: Tool
   onSelect: (id: string, additive: boolean) => void
   pushHistory: () => void
@@ -88,6 +92,7 @@ interface SinglePolygonProps {
 
 const SinglePolygon = React.memo(function SinglePolygon({
   polygon,
+  boxes,
   zoom,
   panX,
   panY,
@@ -95,6 +100,7 @@ const SinglePolygon = React.memo(function SinglePolygon({
   imageHeight,
   strokeColor,
   fillColor,
+  showLabel,
   activeTool,
   onSelect,
   pushHistory,
@@ -146,6 +152,43 @@ const SinglePolygon = React.memo(function SinglePolygon({
   const padV = 2 / zoom
   const textW = labelText.length * fontSize * 0.6 + padH * 2
   const textH = fontSize + padV * 2
+  const polygonLabelVisible = (() => {
+    if (labelText.length === 0 || points.length < 2) return false
+    if (boxes.length === 0) return true
+
+    const px1 = Math.min(...points.map((p) => p[0]))
+    const py1 = Math.min(...points.map((p) => p[1]))
+    const px2 = Math.max(...points.map((p) => p[0]))
+    const py2 = Math.max(...points.map((p) => p[1]))
+    const polyArea = Math.max(0, px2 - px1) * Math.max(0, py2 - py1)
+    if (polyArea <= 0) return true
+
+    for (const box of boxes) {
+      if (
+        box.instance_id !== undefined
+        && polygon.instance_id !== undefined
+        && box.instance_id === polygon.instance_id
+      ) {
+        return false
+      }
+
+      const bx1 = Math.min(box.x1, box.x2)
+      const by1 = Math.min(box.y1, box.y2)
+      const bx2 = Math.max(box.x1, box.x2)
+      const by2 = Math.max(box.y1, box.y2)
+      const ix1 = Math.max(px1, bx1)
+      const iy1 = Math.max(py1, by1)
+      const ix2 = Math.min(px2, bx2)
+      const iy2 = Math.min(py2, by2)
+      const inter = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1)
+      if (inter <= 0) continue
+      const boxArea = Math.max(0, bx2 - bx1) * Math.max(0, by2 - by1)
+      const union = polyArea + boxArea - inter
+      if (union > 0 && inter / union >= 0.85) return false
+    }
+
+    return true
+  })()
 
   const toImage = useCallback(
     (sx: number, sy: number) => ({
@@ -388,7 +431,7 @@ const SinglePolygon = React.memo(function SinglePolygon({
         />
       )}
 
-      {labelText.length > 0 && points.length >= 2 && (
+      {showLabel && polygonLabelVisible && (
         <Group
           x={center.x - textW / 2}
           y={center.y - textH / 2}
@@ -508,6 +551,7 @@ const SinglePolygon = React.memo(function SinglePolygon({
 
 function PolygonLayer({
   polygons,
+  boxes,
   zoom,
   panX,
   panY,
@@ -515,6 +559,7 @@ function PolygonLayer({
   imageHeight,
   labels,
   activeTool,
+  showLabels = true,
   onSelect,
   pushHistory,
   onUpdateVertex,
@@ -531,6 +576,7 @@ function PolygonLayer({
         <SinglePolygon
           key={polygon.id}
           polygon={polygon}
+          boxes={boxes}
           zoom={zoom}
           panX={panX}
           panY={panY}
@@ -538,6 +584,7 @@ function PolygonLayer({
           imageHeight={imageHeight}
           strokeColor={labelToStroke(polygon.label, labels)}
           fillColor={labelToFill(polygon.label, labels, 0.15)}
+          showLabel={showLabels}
           activeTool={activeTool}
           onSelect={onSelect}
           pushHistory={pushHistory}
@@ -550,6 +597,102 @@ function PolygonLayer({
           onInsertEdgeMidpoint={onInsertEdgeMidpoint}
         />
       ))}
+    </>
+  )
+}
+
+interface PolygonLabelLayerProps {
+  polygons: PolygonAnnotation[]
+  boxes: BoxAnnotation[]
+  zoom: number
+  labels: string[]
+}
+
+export function PolygonLabelLayer({ polygons, boxes, zoom, labels }: PolygonLabelLayerProps) {
+  return (
+    <>
+      {polygons.map((polygon) => {
+        const points = polygon.points
+        const score = polygon.score
+        const label = polygon.label
+        const labelText =
+          score !== undefined ? `${label} ${Math.round(score * 100)}%` : label
+        if (labelText.length === 0 || points.length < 2) return null
+        const px1 = Math.min(...points.map((p) => p[0]))
+        const py1 = Math.min(...points.map((p) => p[1]))
+        const px2 = Math.max(...points.map((p) => p[0]))
+        const py2 = Math.max(...points.map((p) => p[1]))
+        const polyArea = Math.max(0, px2 - px1) * Math.max(0, py2 - py1)
+        if (polyArea <= 0) return null
+        const polyLabel = String(label ?? '').trim()
+
+        const hasMatchingBox = boxes.some((box) => {
+          if (
+            box.instance_id !== undefined
+            && polygon.instance_id !== undefined
+            && box.instance_id === polygon.instance_id
+          ) {
+            return true
+          }
+
+          const boxLabel = String(box.label ?? '').trim()
+          if (polyLabel && boxLabel && polyLabel !== boxLabel) {
+            return false
+          }
+
+          const bx1 = Math.min(box.x1, box.x2)
+          const by1 = Math.min(box.y1, box.y2)
+          const bx2 = Math.max(box.x1, box.x2)
+          const by2 = Math.max(box.y1, box.y2)
+          const ix1 = Math.max(px1, bx1)
+          const iy1 = Math.max(py1, by1)
+          const ix2 = Math.min(px2, bx2)
+          const iy2 = Math.min(py2, by2)
+          const inter = Math.max(0, ix2 - ix1) * Math.max(0, iy2 - iy1)
+          if (inter <= 0) return false
+          const boxArea = Math.max(0, bx2 - bx1) * Math.max(0, by2 - by1)
+          const coverage = Math.max(inter / Math.max(boxArea, 1), inter / Math.max(polyArea, 1))
+          return coverage >= 0.8
+        })
+        if (boxes.length > 0 && hasMatchingBox) return null
+
+        const center = centroid(points)
+        const fontSize = Math.max(10, Math.min(14, 12 / zoom))
+        const padH = 4 / zoom
+        const padV = 2 / zoom
+        const textW = labelText.length * fontSize * 0.6 + padH * 2
+        const textH = fontSize + padV * 2
+
+        return (
+          <Group
+            key={`poly-label-${polygon.id}`}
+            x={center.x - textW / 2}
+            y={center.y - textH / 2}
+            listening={false}
+          >
+            <Rect
+              x={0}
+              y={0}
+              width={textW}
+              height={textH}
+              fill={labelToStroke(label, labels)}
+              opacity={0.92}
+              cornerRadius={2 / zoom}
+              perfectDrawEnabled={false}
+            />
+            <Text
+              x={padH}
+              y={padV}
+              text={labelText}
+              fontSize={fontSize}
+              fill="#ffffff"
+              fontFamily="ui-sans-serif, system-ui, sans-serif"
+              fontStyle="600"
+              perfectDrawEnabled={false}
+            />
+          </Group>
+        )
+      })}
     </>
   )
 }

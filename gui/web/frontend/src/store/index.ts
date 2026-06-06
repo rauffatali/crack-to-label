@@ -231,6 +231,58 @@ function mostFrequentValue(values: string[], fallback: string): string {
   return best;
 }
 
+function dedupeBoxes(boxes: BoxAnnotation[]): BoxAnnotation[] {
+  const out: BoxAnnotation[] = []
+  const seen = new Map<string, number>()
+  for (const box of boxes) {
+    const x1 = Number(box.x1 ?? 0)
+    const y1 = Number(box.y1 ?? 0)
+    const x2 = Number(box.x2 ?? 0)
+    const y2 = Number(box.y2 ?? 0)
+    const key = [
+      Math.min(x1, x2).toFixed(6),
+      Math.min(y1, y2).toFixed(6),
+      Math.max(x1, x2).toFixed(6),
+      Math.max(y1, y2).toFixed(6),
+    ].join('|')
+    const existing = seen.get(key)
+    if (existing !== undefined) {
+      const currentLabel = String(out[existing]?.label ?? '').trim()
+      const nextLabel = String(box.label ?? '').trim()
+      if (!currentLabel && nextLabel) {
+        out[existing] = { ...out[existing], label: box.label }
+      }
+      continue
+    }
+    seen.set(key, out.length)
+    out.push(box)
+  }
+  return out
+}
+
+function dedupePolygons(polygons: PolygonAnnotation[]): PolygonAnnotation[] {
+  const out: PolygonAnnotation[] = []
+  const seen = new Map<string, number>()
+  for (const polygon of polygons) {
+    const pts = polygon.points
+      .map(([x, y]) => `${Number(x ?? 0).toFixed(3)},${Number(y ?? 0).toFixed(3)}`)
+      .join(';')
+    const key = pts
+    const existing = seen.get(key)
+    if (existing !== undefined) {
+      const currentLabel = String(out[existing]?.label ?? '').trim()
+      const nextLabel = String(polygon.label ?? '').trim()
+      if (!currentLabel && nextLabel) {
+        out[existing] = { ...out[existing], label: polygon.label }
+      }
+      continue
+    }
+    seen.set(key, out.length)
+    out.push(polygon)
+  }
+  return out
+}
+
 function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): BoxAnnotation[] {
   let nextId = maxInstanceId(boxes, polygons) + 1;
   const normBoxes: BoxAnnotation[] = boxes.map((b) => {
@@ -245,6 +297,10 @@ function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnota
     const assigned = nextId++;
     return { ...p, instance_id: assigned };
   });
+
+  if (normBoxes.length > 0) {
+    return normBoxes;
+  }
 
   const existing = new Set<number>();
   for (const b of normBoxes) {
@@ -378,18 +434,21 @@ function fromBackend(data: AnnotationData, allowedLabels: string[] | null): Clie
     selected: false,
   }));
 
+  const dedupedBoxes = dedupeBoxes(boxes);
+  const dedupedPolygons = dedupePolygons(polygons);
+
   // Backward compatibility for payloads without explicit instance ids.
-  let nextId = maxInstanceId(boxes, polygons) + 1;
-  for (const b of boxes) {
+  let nextId = maxInstanceId(dedupedBoxes, dedupedPolygons) + 1;
+  for (const b of dedupedBoxes) {
     if (normalizeInstanceId(b.instance_id)) continue;
     b.instance_id = nextId++;
   }
-  for (const p of polygons) {
+  for (const p of dedupedPolygons) {
     if (normalizeInstanceId(p.instance_id)) continue;
     p.instance_id = nextId++;
   }
 
-  return { boxes, polygons };
+  return { boxes: dedupedBoxes, polygons: dedupedPolygons };
 }
 
 /** Convert client annotations → backend AnnotationData */

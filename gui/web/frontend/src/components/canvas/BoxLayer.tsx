@@ -64,6 +64,7 @@ interface BoxLayerProps {
   imageHeight: number
   activeTool: Tool
   labels: string[]
+  showLabels?: boolean
   onSelect: (id: string, additive: boolean) => void
   onUpdate: (id: string, x1: number, y1: number, x2: number, y2: number) => void
   onEditLabel: (id: string) => void
@@ -79,6 +80,7 @@ interface SingleBoxProps {
   imageHeight: number
   activeTool: Tool
   color: string
+  showLabels: boolean
   onSelect: (id: string, additive: boolean) => void
   onUpdate: (id: string, x1: number, y1: number, x2: number, y2: number) => void
   onEditLabel: (id: string) => void
@@ -157,6 +159,7 @@ function SingleBox({
   imageHeight,
   activeTool,
   color,
+  showLabels,
   onSelect,
   onUpdate,
   onEditLabel,
@@ -363,7 +366,7 @@ function SingleBox({
         shadowForStrokeEnabled={false}
       />
 
-      {labelText.length > 0 && (
+      {showLabels && labelText.length > 0 && (
         <Group>
           {(() => {
             // Compact label badge sized to text.
@@ -490,6 +493,7 @@ function BoxLayer({
   imageHeight,
   activeTool,
   labels,
+  showLabels = true,
   onSelect,
   onUpdate,
   onEditLabel,
@@ -516,12 +520,76 @@ function BoxLayer({
           imageHeight={imageHeight}
           activeTool={activeTool}
           color={labelColor(box.label, labels)}
+          showLabels={showLabels}
           onSelect={onSelect}
           onUpdate={onUpdate}
           onEditLabel={onEditLabel}
           pushHistory={pushHistory}
         />
       ))}
+    </>
+  )
+}
+
+interface BoxLabelLayerProps {
+  boxes: BoxAnnotation[]
+  zoom: number
+  labels: string[]
+}
+
+export function BoxLabelLayer({ boxes, zoom, labels }: BoxLabelLayerProps) {
+  const orderedBoxes = [...boxes].sort((a, b) => {
+    const aArea = Math.abs((a.x2 - a.x1) * (a.y2 - a.y1))
+    const bArea = Math.abs((b.x2 - b.x1) * (b.y2 - b.y1))
+    if (aArea !== bArea) return bArea - aArea
+    if (a.selected !== b.selected) return Number(a.selected) - Number(b.selected)
+    return 0
+  })
+
+  return (
+    <>
+      {orderedBoxes.map((box) => {
+        const { x1, y1, label, score } = box
+        const labelText = score !== undefined
+          ? `${label} ${Math.round(score * 100)}%`
+          : label
+        if (labelText.length === 0) return null
+        const fontSize = Math.max(10, Math.min(14, 12 / zoom))
+        const padH = 4 / zoom
+        const padV = 2 / zoom
+        const textY = y1 - fontSize - padV * 2 - (1.5 / zoom)
+        const textW =
+          typeof document !== 'undefined'
+            ? measureTextWidthStage(labelText, fontSize, zoom)
+            : labelText.length * fontSize * 0.6
+        const badgeW = textW + padH * 2
+        return (
+          <Group key={`box-label-${box.id}`} listening={false}>
+            <Rect
+              x={x1}
+              y={textY - padV}
+              width={badgeW}
+              height={fontSize + padV * 2}
+              fill={labelColor(label, labels)}
+              opacity={0.92}
+              cornerRadius={2 / zoom}
+              perfectDrawEnabled={false}
+              listening={false}
+            />
+            <Text
+              x={x1 + padH}
+              y={textY}
+              text={labelText}
+              fontSize={fontSize}
+              fill="#ffffff"
+              fontFamily="ui-sans-serif, system-ui, sans-serif"
+              fontStyle="600"
+              listening={false}
+              perfectDrawEnabled={false}
+            />
+          </Group>
+        )
+      })}
     </>
   )
 }

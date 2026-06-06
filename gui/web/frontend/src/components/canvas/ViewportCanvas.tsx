@@ -1086,7 +1086,12 @@ export default function ViewportCanvas({
           <Layer listening={false}>
             <Group x={panX} y={panY} scaleX={zoom} scaleY={zoom}>
               <BoxLabelLayer boxes={boxes} zoom={zoom} labels={labels} />
-              <PolygonLabelLayer polygons={polygons} boxes={boxes} zoom={zoom} labels={labels} />
+              <PolygonLabelLayer
+                polygons={polygons}
+                boxes={boxes}
+                zoom={zoom}
+                labels={labels}
+              />
             </Group>
           </Layer>
         )}

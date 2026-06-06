@@ -311,7 +311,7 @@ def start_export(body: ExportRequest) -> JobResponse:
 
     # Read simplify factor from session mask settings
     mask_settings = session.get_mask_settings()
-    polygon_detail: float = float(mask_settings.get("polygon_detail", 3.0))
+    polygon_detail: float = float(mask_settings.get("polygon_detail", 0.1))
     simplify_factor: float = max(0.0, polygon_detail / 1000.0)
 
     ai_settings = session.get_ai_settings()

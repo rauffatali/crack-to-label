@@ -38,8 +38,8 @@ class SessionState:
     settings: Dict = field(
         default_factory=lambda: {
             "mask": {
-                "polygon_detail": 0.2,
-                "polygon_min_area": 50,
+                "polygon_detail": 0.1,
+                "polygon_min_area": 10,
                 "use_connected_components": False,
                 "connectivity": 8,
                 "min_area_px": 100,

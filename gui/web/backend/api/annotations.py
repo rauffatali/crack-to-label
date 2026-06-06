@@ -41,6 +41,7 @@ try:
         load_voc_annotations,
         load_yolo_annotations,
     )
+    from core.io.utils import polygon_to_bbox
 
     _LOADER_OK = True
 except ImportError as _e:
@@ -267,21 +268,6 @@ def _remove_output_annotations_for_image(dataset_path: str, rel_path: str) -> in
     return removed
 
 
-def _image_size(dataset_path: str, rel_path: str) -> Tuple[int, int]:
-    """
-    Return (width, height) for the given image.
-    Falls back to (0, 0) if the image cannot be opened.
-    """
-    try:
-        payload = load_image_payload(dataset_path, rel_path)
-        img = payload.get("image")
-        if img is not None:
-            return img.size  # (width, height)
-    except Exception as exc:
-        logger.warning("Could not determine image size for '%s': %s", rel_path, exc)
-    return (0, 0)
-
-
 def _image_payload_geometry(dataset_path: str, rel_path: str) -> Tuple[int, int, int, Optional[Tuple[int, int]]]:
     """
     Return EXIF-corrected image geometry as (width, height, orientation, raw_size).
@@ -317,6 +303,140 @@ def _polygons_tuples_to_lists(
         if len(serialised) >= 3:
             result.append(serialised)
     return result
+
+
+def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation":
+    """Derive missing box annotations from loaded polygons."""
+    if ann is None or ann.boxes or not ann.polygons:
+        return ann
+
+    ann.ensure_label_lengths()
+
+    def _coerce_instance_id(value, fallback: int) -> int:
+        try:
+            parsed = int(value)
+        except Exception:
+            parsed = 0
+        return parsed if parsed > 0 else fallback
+
+    def _most_frequent_non_empty(values: List[str]) -> str:
+        counts: Dict[str, int] = {}
+        best = ""
+        best_count = 0
+        for raw in values:
+            value = str(raw or "").strip()
+            if not value:
+                continue
+            counts[value] = counts.get(value, 0) + 1
+            if counts[value] > best_count:
+                best = value
+                best_count = counts[value]
+        return best
+
+    groups: Dict[int, Dict[str, object]] = {}
+
+    for idx, poly in enumerate(list(ann.polygons or [])):
+        if not isinstance(poly, (list, tuple)) or len(poly) < 3:
+            continue
+        points: List[Tuple[int, int]] = []
+        for pt in poly:
+            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                points.append((int(pt[0]), int(pt[1])))
+        if len(points) < 3:
+            continue
+
+        instance_id = _coerce_instance_id(
+            ann.polygon_instance_ids[idx] if idx < len(ann.polygon_instance_ids) else 0,
+            idx + 1,
+        )
+        group = groups.setdefault(
+            instance_id,
+            {
+                "min_x": None,
+                "min_y": None,
+                "max_x": None,
+                "max_y": None,
+                "labels": [],
+                "severity": [],
+                "visibility": [],
+                "confidence": [],
+                "repair_condition": [],
+                "crack_type": [],
+                "needs_review": [],
+                "candidate_classes": [],
+                "review_status": [],
+            },
+        )
+        x1, y1, x2, y2 = polygon_to_bbox(points)
+        group["min_x"] = x1 if group["min_x"] is None else min(int(group["min_x"]), int(x1))
+        group["min_y"] = y1 if group["min_y"] is None else min(int(group["min_y"]), int(y1))
+        group["max_x"] = x2 if group["max_x"] is None else max(int(group["max_x"]), int(x2))
+        group["max_y"] = y2 if group["max_y"] is None else max(int(group["max_y"]), int(y2))
+        group["labels"].append(str((ann.polygon_labels[idx] if idx < len(ann.polygon_labels) else "") or "").strip())
+        group["severity"].append(str((ann.polygon_severity[idx] if idx < len(ann.polygon_severity) else "unknown") or "unknown").strip() or "unknown")
+        group["visibility"].append(str((ann.polygon_visibility[idx] if idx < len(ann.polygon_visibility) else "unknown") or "unknown").strip() or "unknown")
+        group["confidence"].append(str((ann.polygon_confidence[idx] if idx < len(ann.polygon_confidence) else "unknown") or "unknown").strip() or "unknown")
+        group["repair_condition"].append(str((ann.polygon_repair_condition[idx] if idx < len(ann.polygon_repair_condition) else "unknown") or "unknown").strip() or "unknown")
+        group["crack_type"].append(str((ann.polygon_crack_type[idx] if idx < len(ann.polygon_crack_type) else "unknown") or "unknown").strip() or "unknown")
+        group["needs_review"].append(bool(ann.polygon_needs_review[idx] if idx < len(ann.polygon_needs_review) else False))
+        candidate_classes = ann.polygon_candidate_classes[idx] if idx < len(ann.polygon_candidate_classes) else []
+        group["candidate_classes"].append(list(candidate_classes or []))
+        review_status = str(ann.polygon_review_status[idx] if idx < len(ann.polygon_review_status) else "not_reviewed").strip().lower()
+        group["review_status"].append("reviewed" if review_status == "reviewed" else "not_reviewed")
+
+    if not groups:
+        return ann
+
+    boxes: List[List[float]] = []
+    labels: List[str] = []
+    box_instance_ids: List[int] = []
+    box_severity: List[str] = []
+    box_visibility: List[str] = []
+    box_confidence: List[str] = []
+    box_repair_condition: List[str] = []
+    box_crack_type: List[str] = []
+    box_needs_review: List[bool] = []
+    box_candidate_classes: List[List[str]] = []
+    box_review_status: List[str] = []
+
+    for instance_id, group in groups.items():
+        min_x = group["min_x"]
+        min_y = group["min_y"]
+        max_x = group["max_x"]
+        max_y = group["max_y"]
+        if None in (min_x, min_y, max_x, max_y):
+            continue
+        if int(max_x) <= int(min_x) or int(max_y) <= int(min_y):
+            continue
+
+        boxes.append([float(min_x), float(min_y), float(max_x), float(max_y)])
+        labels.append(_most_frequent_non_empty(list(group["labels"])))
+        box_instance_ids.append(int(instance_id))
+        box_severity.append(_most_frequent_non_empty(list(group["severity"])) or "unknown")
+        box_visibility.append(_most_frequent_non_empty(list(group["visibility"])) or "unknown")
+        box_confidence.append(_most_frequent_non_empty(list(group["confidence"])) or "unknown")
+        box_repair_condition.append(_most_frequent_non_empty(list(group["repair_condition"])) or "unknown")
+        box_crack_type.append(_most_frequent_non_empty(list(group["crack_type"])) or "unknown")
+        box_needs_review.append(any(bool(v) for v in list(group["needs_review"])))
+        candidate_classes = next((list(v) for v in list(group["candidate_classes"]) if isinstance(v, list) and v), [])
+        box_candidate_classes.append(candidate_classes)
+        box_review_status.append("reviewed" if any(str(v).strip().lower() == "reviewed" for v in list(group["review_status"])) else "not_reviewed")
+
+    if boxes:
+        ann.boxes = boxes
+        ann.labels = labels
+        ann.box_instance_ids = box_instance_ids
+        ann.box_severity = box_severity
+        ann.box_visibility = box_visibility
+        ann.box_confidence = box_confidence
+        ann.box_repair_condition = box_repair_condition
+        ann.box_crack_type = box_crack_type
+        ann.box_needs_review = box_needs_review
+        ann.box_candidate_classes = box_candidate_classes
+        ann.box_review_status = box_review_status
+
+    ann.ensure_label_lengths()
+    return ann
 
 
 def _build_annotation_entry(
@@ -487,6 +607,7 @@ def _build_annotation_entry(
         polygon_candidate_classes=poly_candidates,
         polygon_review_status=poly_status,
     )
+    ann = _synthesize_boxes_from_polygons(ann)
     return _dedupe_annotation_entry(ann)
 
 
@@ -643,6 +764,7 @@ def _dedupe_annotation_entry(ann: "ImageAnnotation") -> "ImageAnnotation":
     if ann is None:
         return ann
 
+    ann = _synthesize_boxes_from_polygons(ann)
     ann.ensure_label_lengths()
 
     def _box_key(box) -> str:
@@ -879,7 +1001,15 @@ def _load_polygons_from_annotation_files(
     polygons_raw: List = []
     polygon_labels: List[str] = []
 
-    if not mask_only and "YOLO_SEG" in ann_files and image_width > 0 and image_height > 0:
+    if not mask_only and "COCO_SEG" in ann_files:
+        try:
+            coco_path = ann_files["COCO_SEG"][0]
+            _, _, p, pl = load_coco_annotations(coco_path, rel_path)
+            polygons_raw, polygon_labels = p, pl
+        except Exception as exc:
+            logger.warning("load_coco_annotations (seg) failed for '%s': %s", coco_path, exc)
+
+    if not mask_only and not polygons_raw and "YOLO_SEG" in ann_files and image_width > 0 and image_height > 0:
         try:
             yolo_path, yolo_source = ann_files["YOLO_SEG"]
             yolo_labels = _labels_for_annotation_source(
@@ -907,14 +1037,6 @@ def _load_polygons_from_annotation_files(
             polygons_raw, polygon_labels = p, pl
         except Exception as exc:
             logger.warning("load_voc_annotations (seg) failed: %s", exc)
-
-    if not mask_only and not polygons_raw and "COCO_SEG" in ann_files:
-        try:
-            coco_path = ann_files["COCO_SEG"][0]
-            _, _, p, pl = load_coco_annotations(coco_path, rel_path)
-            polygons_raw, polygon_labels = p, pl
-        except Exception as exc:
-            logger.warning("load_coco_annotations (seg) failed for '%s': %s", coco_path, exc)
 
     if not polygons_raw and "IMAGE_MASK" in ann_files and image_width > 0 and image_height > 0:
         try:
@@ -954,6 +1076,163 @@ def _load_polygons_from_annotation_files(
     return polygons_raw, polygon_labels
 
 
+def _polygon_bounds(poly: List) -> Optional[Tuple[float, float, float, float]]:
+    pts = [
+        (float(pt[0]), float(pt[1]))
+        for pt in list(poly or [])
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2
+    ]
+    if len(pts) < 3:
+        return None
+    xs = [pt[0] for pt in pts]
+    ys = [pt[1] for pt in pts]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _bounds_overlap_score(
+    a: Optional[Tuple[float, float, float, float]],
+    b: Optional[Tuple[float, float, float, float]],
+) -> float:
+    if a is None or b is None:
+        return 0.0
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1 = max(ax1, bx1)
+    iy1 = max(ay1, by1)
+    ix2 = min(ax2, bx2)
+    iy2 = min(ay2, by2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0:
+        return 0.0
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    return inter / max(1.0, min(area_a, area_b))
+
+
+def _refine_annotation_polygons_from_mask(
+    ann: "ImageAnnotation",
+    ann_files: dict,
+    rel_path: str,
+    class_labels: List[str],
+    *,
+    source_labels: Optional[List[str]],
+    assignment_labels: Optional[List[str]],
+    image_width: int,
+    image_height: int,
+    image_orientation: int,
+    image_raw_size: Optional[Tuple[int, int]],
+    min_area: int,
+    simplify_factor: float,
+) -> "ImageAnnotation":
+    """
+    Replace saved low-detail polygon geometry with mask-derived geometry when
+    a raster mask is available, preserving labels and review metadata.
+    """
+    if not ann or "IMAGE_MASK" not in (ann_files or {}):
+        return ann
+    ann.ensure_label_lengths()
+    existing_polys = list(ann.polygons or [])
+    if not existing_polys:
+        return ann
+
+    try:
+        mask_polygons_raw, mask_labels = _load_polygons_from_annotation_files(
+            ann_files,
+            rel_path,
+            class_labels,
+            source_labels=source_labels,
+            assignment_labels=assignment_labels,
+            image_width=image_width,
+            image_height=image_height,
+            image_orientation=image_orientation,
+            image_raw_size=image_raw_size,
+            mask_only=True,
+            min_area=min_area,
+            simplify_factor=simplify_factor,
+        )
+    except Exception as exc:
+        logger.debug("mask polygon refinement failed for '%s': %s", rel_path, exc)
+        return ann
+
+    mask_polys = _polygons_tuples_to_lists(mask_polygons_raw or [])
+    if not mask_polys:
+        return ann
+    existing_points = sum(len(poly or []) for poly in existing_polys)
+    mask_points = sum(len(poly or []) for poly in mask_polys)
+    if mask_points <= existing_points:
+        return ann
+
+    old_bounds = [_polygon_bounds(poly) for poly in existing_polys]
+    used_old: set[int] = set()
+
+    def _best_old_index(new_poly: List, fallback_index: int) -> Optional[int]:
+        new_bounds = _polygon_bounds(new_poly)
+        best_idx: Optional[int] = None
+        best_score = 0.0
+        for idx, bounds in enumerate(old_bounds):
+            if idx in used_old:
+                continue
+            score = _bounds_overlap_score(new_bounds, bounds)
+            if score > best_score:
+                best_score = score
+                best_idx = idx
+        if best_idx is not None and best_score >= 0.2:
+            used_old.add(best_idx)
+            return best_idx
+        if fallback_index < len(existing_polys) and fallback_index not in used_old:
+            used_old.add(fallback_index)
+            return fallback_index
+        return None
+
+    def _get(values: List, idx: Optional[int], default):
+        if idx is not None and idx < len(values):
+            return values[idx]
+        return default
+
+    polygon_labels: List[str] = []
+    polygon_instance_ids: List[int] = []
+    polygon_severity: List[str] = []
+    polygon_visibility: List[str] = []
+    polygon_confidence: List[str] = []
+    polygon_repair_condition: List[str] = []
+    polygon_crack_type: List[str] = []
+    polygon_needs_review: List[bool] = []
+    polygon_candidate_classes: List[List[str]] = []
+    polygon_review_status: List[str] = []
+
+    for i, poly in enumerate(mask_polys):
+        old_idx = _best_old_index(poly, i)
+        mask_label = mask_labels[i] if i < len(mask_labels) else ""
+        polygon_labels.append(str(_get(ann.polygon_labels, old_idx, mask_label) or mask_label or ""))
+        polygon_instance_ids.append(int(_get(ann.polygon_instance_ids, old_idx, 0) or 0))
+        polygon_severity.append(str(_get(ann.polygon_severity, old_idx, "unknown") or "unknown"))
+        polygon_visibility.append(str(_get(ann.polygon_visibility, old_idx, "unknown") or "unknown"))
+        polygon_confidence.append(str(_get(ann.polygon_confidence, old_idx, "unknown") or "unknown"))
+        polygon_repair_condition.append(str(_get(ann.polygon_repair_condition, old_idx, "unknown") or "unknown"))
+        polygon_crack_type.append(str(_get(ann.polygon_crack_type, old_idx, "unknown") or "unknown"))
+        polygon_needs_review.append(bool(_get(ann.polygon_needs_review, old_idx, False)))
+        raw_candidates = _get(ann.polygon_candidate_classes, old_idx, [])
+        polygon_candidate_classes.append(list(raw_candidates or []))
+        polygon_review_status.append(
+            "reviewed"
+            if str(_get(ann.polygon_review_status, old_idx, "not_reviewed") or "").strip().lower() == "reviewed"
+            else "not_reviewed"
+        )
+
+    ann.polygons = mask_polys
+    ann.polygon_labels = polygon_labels
+    ann.polygon_instance_ids = polygon_instance_ids
+    ann.polygon_severity = polygon_severity
+    ann.polygon_visibility = polygon_visibility
+    ann.polygon_confidence = polygon_confidence
+    ann.polygon_repair_condition = polygon_repair_condition
+    ann.polygon_crack_type = polygon_crack_type
+    ann.polygon_needs_review = polygon_needs_review
+    ann.polygon_candidate_classes = polygon_candidate_classes
+    ann.polygon_review_status = polygon_review_status
+    return _dedupe_annotation_entry(ann)
+
+
 def _load_from_disk(
     dataset_path: str,
     rel_path: str,
@@ -965,6 +1244,9 @@ def _load_from_disk(
     image_height: int,
     image_orientation: int = 1,
     image_raw_size: Optional[Tuple[int, int]] = None,
+    min_area: int = 0,
+    simplify_factor: float = 0.0007,
+    refine_mask_polygons: bool = False,
     ann_finder: Callable[[str, str], dict] = find_annotation_files,
 ) -> "ImageAnnotation":
     """
@@ -972,7 +1254,7 @@ def _load_from_disk(
     intent as the CTk UI (`SegmentationAnnotator._hydrate_current_annotations_from_disk`):
 
     - Boxes: YOLO_BBOX > VOC > COCO
-    - Polygons: YOLO_SEG > VOC_SEG > COCO_SEG > IMAGE_MASK
+    - Polygons: COCO_SEG > YOLO_SEG > VOC_SEG > IMAGE_MASK
 
     Returns an ImageAnnotation (may be empty if no files are found).
     """
@@ -1001,9 +1283,28 @@ def _load_from_disk(
         image_height=image_height,
         image_orientation=image_orientation,
         image_raw_size=image_raw_size,
+        min_area=min_area,
+        simplify_factor=simplify_factor,
     )
 
-    return _build_annotation_entry(boxes, box_labels, polygons_raw, polygon_labels)
+    ann = _build_annotation_entry(boxes, box_labels, polygons_raw, polygon_labels)
+    if refine_mask_polygons:
+        ann = _refine_annotation_polygons_from_mask(
+            ann,
+            ann_files,
+            rel_path,
+            class_labels,
+            source_labels=source_labels,
+            assignment_labels=assignment_labels,
+            image_width=image_width,
+            image_height=image_height,
+            image_orientation=image_orientation,
+            image_raw_size=image_raw_size,
+            min_area=min_area,
+            simplify_factor=simplify_factor,
+        )
+    return ann
+
 
 
 def _normalize_review_status_value(raw: str) -> str:
@@ -1659,8 +1960,15 @@ def _extract_labels_from_disk_for_image(
             coco_cache=coco_cache,
         )
 
-    # Polygon precedence: YOLO_SEG > VOC_SEG > COCO_SEG > IMAGE_MASK
-    if "YOLO_SEG" in ann_files:
+    # Polygon precedence: COCO_SEG > YOLO_SEG > VOC_SEG > IMAGE_MASK
+    if "COCO_SEG" in ann_files:
+        polygons = _extract_coco_labels(
+            ann_files["COCO_SEG"][0],
+            rel_path,
+            for_polygons=True,
+            coco_cache=coco_cache,
+        )
+    elif "YOLO_SEG" in ann_files:
         yolo_path, yolo_source = ann_files["YOLO_SEG"]
         labels = _labels_for_annotation_source(
             yolo_source,
@@ -1671,13 +1979,6 @@ def _extract_labels_from_disk_for_image(
         polygons = _extract_yolo_labels(yolo_path, labels, for_polygons=True)
     elif "VOC_SEG" in ann_files and "VOC" in ann_files:
         polygons = _extract_voc_labels(ann_files["VOC"][0], for_polygons=True)
-    elif "COCO_SEG" in ann_files:
-        polygons = _extract_coco_labels(
-            ann_files["COCO_SEG"][0],
-            rel_path,
-            for_polygons=True,
-            coco_cache=coco_cache,
-        )
 
     try:
         session = get_session()
@@ -1926,6 +2227,11 @@ def get_annotations(image_id: int) -> AnnotationData:
     except Exception as exc:
         logger.warning("Could not get image dimensions for '%s': %s", rel_path, exc)
 
+    mask_settings = session.get_mask_settings()
+    min_area = int(mask_settings.get("polygon_min_area", 0))
+    polygon_detail = float(mask_settings.get("polygon_detail", 0.2))
+    simplify_factor = max(0.0, polygon_detail / 1000.0)
+
     # ---- Load from output-disk (resume priority) --------------------------
     ann = _load_from_disk(
         dataset_path=dataset_path,
@@ -1937,6 +2243,9 @@ def get_annotations(image_id: int) -> AnnotationData:
         image_height=ih,
         image_orientation=orientation,
         image_raw_size=raw_size,
+        min_area=min_area,
+        simplify_factor=simplify_factor,
+        refine_mask_polygons=True,
         ann_finder=find_output_annotation_files,
     )
     _apply_review_metadata_overlay(
@@ -1987,11 +2296,11 @@ def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessRespon
     session.app_state.annotations[abs_path] = ann
     session.invalidate_class_counts()
 
-    # ---- Persist empty saves by clearing stale output artifacts -----------
-    if not ann.boxes and not ann.polygons:
-        removed_count = _remove_output_annotations_for_image(dataset_path, rel_path)
+    # ---- Rewrite existing output artifacts for this image ----------------
+    removed_count = _remove_output_annotations_for_image(dataset_path, rel_path)
+    if removed_count > 0:
         logger.info(
-            "Cleared %d output annotation artifact(s) for '%s' during empty save.",
+            "Cleared %d output annotation artifact(s) for '%s' before rewrite.",
             removed_count,
             rel_path,
         )
@@ -2001,7 +2310,7 @@ def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessRespon
     if _EXPORT_OK and _LOADER_OK:
         try:
             mask_settings = session.get_mask_settings()
-            polygon_detail: float = float(mask_settings.get("polygon_detail", 3.0))
+            polygon_detail: float = float(mask_settings.get("polygon_detail", 0.1))
             simplify_factor: float = max(0.0, polygon_detail / 1000.0)
             ai_settings = session.get_ai_settings()
             min_area: int = int(ai_settings.get("min_area", 0))
@@ -2131,7 +2440,7 @@ def load_polygons_from_file(image_id: int) -> AnnotationData:
 
     mask_settings = session.get_mask_settings()
     min_area = int(mask_settings.get("polygon_min_area", 0))
-    polygon_detail = float(mask_settings.get("polygon_detail", 3.0))
+    polygon_detail = float(mask_settings.get("polygon_detail", 0.1))
     simplify_factor = max(0.0, polygon_detail / 1000.0)
 
     polygons_raw, polygon_labels = _load_polygons_from_annotation_files(

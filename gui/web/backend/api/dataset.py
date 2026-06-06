@@ -2731,7 +2731,7 @@ def update_labels(body: dict) -> SuccessResponse:
             dataset_path = Path(str(session.dataset_path))
             mask_settings = session.get_mask_settings()
             ai_settings = session.get_ai_settings()
-            polygon_detail = float(mask_settings.get("polygon_detail", 3.0))
+            polygon_detail = float(mask_settings.get("polygon_detail", 0.1))
             simplify_factor = max(0.0, polygon_detail / 1000.0)
             min_area = int(ai_settings.get("min_area", 0))
 

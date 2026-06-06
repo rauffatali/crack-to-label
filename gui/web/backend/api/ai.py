@@ -808,7 +808,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
     mask_settings = session.get_mask_settings()
 
     min_area: int = int(ai_settings.get("min_area", 500))
-    polygon_detail: float = float(mask_settings.get("polygon_detail", 3.0))
+    polygon_detail: float = float(mask_settings.get("polygon_detail", 0.1))
     simplify_factor: float = max(0.0, polygon_detail / 1000.0)
 
     # Read model id early so prompt restrictions can use it reliably.

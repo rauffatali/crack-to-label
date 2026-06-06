@@ -618,6 +618,7 @@ export function PolygonLabelLayer({ polygons, boxes, zoom, labels }: PolygonLabe
         const labelText =
           score !== undefined ? `${label} ${Math.round(score * 100)}%` : label
         if (labelText.length === 0 || points.length < 2) return null
+        if (polygon.selected) return null
         const px1 = Math.min(...points.map((p) => p[0]))
         const py1 = Math.min(...points.map((p) => p[1]))
         const px2 = Math.max(...points.map((p) => p[0]))
@@ -656,18 +657,19 @@ export function PolygonLabelLayer({ polygons, boxes, zoom, labels }: PolygonLabe
         })
         if (boxes.length > 0 && hasMatchingBox) return null
 
-        const center = centroid(points)
         const fontSize = Math.max(10, Math.min(14, 12 / zoom))
         const padH = 4 / zoom
         const padV = 2 / zoom
         const textW = labelText.length * fontSize * 0.6 + padH * 2
         const textH = fontSize + padV * 2
+        const centerX = (px1 + px2) / 2
+        const centerY = (py1 + py2) / 2
 
         return (
           <Group
             key={`poly-label-${polygon.id}`}
-            x={center.x - textW / 2}
-            y={center.y - textH / 2}
+            x={centerX - textW / 2}
+            y={centerY - textH / 2}
             listening={false}
           >
             <Rect

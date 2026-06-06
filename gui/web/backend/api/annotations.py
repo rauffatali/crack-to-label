@@ -307,7 +307,7 @@ def _polygons_tuples_to_lists(
 
 def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation":
     """Derive missing box annotations from loaded polygons."""
-    if ann is None or ann.boxes or not ann.polygons:
+    if ann is None or not ann.polygons:
         return ann
 
     ann.ensure_label_lengths()
@@ -332,6 +332,51 @@ def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation"
                 best = value
                 best_count = counts[value]
         return best
+
+    def _matches_existing_box(
+        candidate: Tuple[int, int, int, int],
+        existing: Tuple[int, int, int, int],
+    ) -> bool:
+        cx1, cy1, cx2, cy2 = candidate
+        ex1, ey1, ex2, ey2 = existing
+        ix1 = max(cx1, ex1)
+        iy1 = max(cy1, ey1)
+        ix2 = min(cx2, ex2)
+        iy2 = min(cy2, ey2)
+        inter_w = max(0, ix2 - ix1)
+        inter_h = max(0, iy2 - iy1)
+        if inter_w <= 0 or inter_h <= 0:
+            return False
+        inter = float(inter_w * inter_h)
+        area_c = float(max(0, cx2 - cx1) * max(0, cy2 - cy1))
+        area_e = float(max(0, ex2 - ex1) * max(0, ey2 - ey1))
+        if area_c <= 0 or area_e <= 0:
+            return False
+        iou = inter / max(1.0, area_c + area_e - inter)
+        cover_c = inter / max(1.0, area_c)
+        cover_e = inter / max(1.0, area_e)
+        return iou >= 0.85 or (cover_c >= 0.85 and cover_e >= 0.85)
+
+    existing_boxes: List[Tuple[int, Tuple[int, int, int, int]]] = []
+    existing_box_ids: set[int] = set()
+    for idx, box in enumerate(list(ann.boxes or [])):
+        try:
+            x1 = int(float(box[0]))
+            y1 = int(float(box[1]))
+            x2 = int(float(box[2]))
+            y2 = int(float(box[3]))
+        except Exception:
+            continue
+        bbox = (min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+        box_instance_id = 0
+        if idx < len(ann.box_instance_ids):
+            try:
+                box_instance_id = int(ann.box_instance_ids[idx])
+            except Exception:
+                box_instance_id = 0
+        if box_instance_id > 0:
+            existing_box_ids.add(box_instance_id)
+        existing_boxes.append((box_instance_id, bbox))
 
     groups: Dict[int, Dict[str, object]] = {}
 
@@ -408,6 +453,14 @@ def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation"
             continue
         if int(max_x) <= int(min_x) or int(max_y) <= int(min_y):
             continue
+        candidate_bbox = (int(min_x), int(min_y), int(max_x), int(max_y))
+        if instance_id in existing_box_ids:
+            continue
+        if any(
+            _matches_existing_box(candidate_bbox, existing_bbox)
+            for _, existing_bbox in existing_boxes
+        ):
+            continue
 
         boxes.append([float(min_x), float(min_y), float(max_x), float(max_y)])
         labels.append(_most_frequent_non_empty(list(group["labels"])))
@@ -423,17 +476,17 @@ def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation"
         box_review_status.append("reviewed" if any(str(v).strip().lower() == "reviewed" for v in list(group["review_status"])) else "not_reviewed")
 
     if boxes:
-        ann.boxes = boxes
-        ann.labels = labels
-        ann.box_instance_ids = box_instance_ids
-        ann.box_severity = box_severity
-        ann.box_visibility = box_visibility
-        ann.box_confidence = box_confidence
-        ann.box_repair_condition = box_repair_condition
-        ann.box_crack_type = box_crack_type
-        ann.box_needs_review = box_needs_review
-        ann.box_candidate_classes = box_candidate_classes
-        ann.box_review_status = box_review_status
+        ann.boxes.extend(boxes)
+        ann.labels.extend(labels)
+        ann.box_instance_ids.extend(box_instance_ids)
+        ann.box_severity.extend(box_severity)
+        ann.box_visibility.extend(box_visibility)
+        ann.box_confidence.extend(box_confidence)
+        ann.box_repair_condition.extend(box_repair_condition)
+        ann.box_crack_type.extend(box_crack_type)
+        ann.box_needs_review.extend(box_needs_review)
+        ann.box_candidate_classes.extend(box_candidate_classes)
+        ann.box_review_status.extend(box_review_status)
 
     ann.ensure_label_lengths()
     return ann

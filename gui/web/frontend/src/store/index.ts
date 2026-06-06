@@ -315,10 +315,11 @@ function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnota
     };
   });
 
-  const overlapsExistingBox = (x1: number, y1: number, x2: number, y2: number): boolean => {
+  const matchesExistingBox = (x1: number, y1: number, x2: number, y2: number): boolean => {
     const width = Math.max(0, x2 - x1);
     const height = Math.max(0, y2 - y1);
     if (width <= 0 || height <= 0) return false;
+    const areaA = width * height;
     for (const box of existingBoxes) {
       const ix1 = Math.max(x1, box.x1);
       const iy1 = Math.max(y1, box.y1);
@@ -328,10 +329,12 @@ function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnota
       const interH = Math.max(0, iy2 - iy1);
       if (interW <= 0 || interH <= 0) continue;
       const inter = interW * interH;
-      const areaA = width * height;
       const areaB = Math.max(0, box.x2 - box.x1) * Math.max(0, box.y2 - box.y1);
-      const denom = Math.max(1, Math.min(areaA, areaB));
-      if (inter / denom >= 0.85) return true;
+      const iouDenom = Math.max(1, areaA + areaB - inter);
+      const iou = inter / iouDenom;
+      const coverA = inter / Math.max(1, areaA);
+      const coverB = inter / Math.max(1, areaB);
+      if (iou >= 0.85 || (coverA >= 0.85 && coverB >= 0.85)) return true;
     }
     return false;
   };
@@ -394,7 +397,7 @@ function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnota
   const out = [...normBoxes];
   for (const [iid, g] of groups.entries()) {
     if (!(g.maxX > g.minX && g.maxY > g.minY)) continue;
-    if (existingBoxIds.has(iid) || overlapsExistingBox(g.minX, g.minY, g.maxX, g.maxY)) continue;
+    if (existingBoxIds.has(iid) || matchesExistingBox(g.minX, g.minY, g.maxX, g.maxY)) continue;
     out.push({
       id: uuid(),
       x1: g.minX,

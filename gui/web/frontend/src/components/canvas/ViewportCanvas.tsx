@@ -448,7 +448,7 @@ export default function ViewportCanvas({
   useEffect(() => {
     const onDraftUndo = (ev: Event) => {
       const e = ev as CustomEvent<{ handled: boolean }>
-      if (activeTool !== 'polygon') return
+      if (userSelectedTool !== 'polygon') return
       if (draftPolyUndoRef.current.length === 0) return
 
       const prev = draftPolyUndoRef.current.pop()
@@ -460,7 +460,7 @@ export default function ViewportCanvas({
 
     const onDraftRedo = (ev: Event) => {
       const e = ev as CustomEvent<{ handled: boolean }>
-      if (activeTool !== 'polygon') return
+      if (userSelectedTool !== 'polygon') return
       if (draftPolyRedoRef.current.length === 0) return
 
       const next = draftPolyRedoRef.current.pop()
@@ -476,12 +476,12 @@ export default function ViewportCanvas({
       window.removeEventListener('polygon-draft-undo-request', onDraftUndo)
       window.removeEventListener('polygon-draft-redo-request', onDraftRedo)
     }
-  }, [activeTool, setDP])
+  }, [userSelectedTool, setDP])
 
   useEffect(() => {
     const onDraftFinish = (ev: Event) => {
       const e = ev as CustomEvent<{ handled: boolean }>
-      if (activeTool !== 'polygon') return
+      if (userSelectedTool !== 'polygon') return
 
       const poly = dpRef.current
       if (!poly || poly.points.length < 3) return
@@ -498,7 +498,7 @@ export default function ViewportCanvas({
     return () => {
       window.removeEventListener('polygon-draft-finish-request', onDraftFinish)
     }
-  }, [activeTool, pushHistory, addPolygon, setDP, clearDraftPolygonHistory])
+  }, [userSelectedTool, pushHistory, addPolygon, setDP, clearDraftPolygonHistory])
 
   // Convert stage (screen) coords → image coords.
   const toImg = useCallback(

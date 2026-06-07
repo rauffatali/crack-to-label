@@ -199,6 +199,105 @@ def cut_polygon_chain(polygon: Polygon, anchor_idx: int) -> List[Point]:
     return chain  # starts at the vertex after anchor, ends at anchor
 
 
+def cut_polygon_chain_direction(polygon: Polygon, anchor_idx: int, direction: int) -> List[Point]:
+    n = len(polygon)
+    if n == 0:
+        return []
+    anchor_idx %= n
+    step = 1 if direction >= 0 else -1
+    next_idx = (anchor_idx + step) % n
+    chain: Polygon = []
+    i = next_idx
+    while True:
+        chain.append(polygon[i])
+        i = (i + step) % n
+        if i == next_idx:
+            break
+    return chain
+
+
+def polygon_perimeter(polygon: Polygon) -> float:
+    if len(polygon) < 2:
+        return 0.0
+    total = 0.0
+    for i in range(len(polygon)):
+        x1, y1 = polygon[i]
+        x2, y2 = polygon[(i + 1) % len(polygon)]
+        total += math.hypot(x2 - x1, y2 - y1)
+    return total
+
+
+def _orientation(a: Point, b: Point, c: Point) -> float:
+    return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+
+def _on_segment(a: Point, b: Point, p: Point) -> bool:
+    return (
+        min(a[0], b[0]) <= p[0] <= max(a[0], b[0])
+        and min(a[1], b[1]) <= p[1] <= max(a[1], b[1])
+    )
+
+
+def _segments_intersect(a: Point, b: Point, c: Point, d: Point) -> bool:
+    eps = 1e-9
+
+    def sign(v: float) -> int:
+        if v > eps:
+            return 1
+        if v < -eps:
+            return -1
+        return 0
+
+    o1 = sign(_orientation(a, b, c))
+    o2 = sign(_orientation(a, b, d))
+    o3 = sign(_orientation(c, d, a))
+    o4 = sign(_orientation(c, d, b))
+
+    if o1 == 0 and _on_segment(a, b, c):
+        return True
+    if o2 == 0 and _on_segment(a, b, d):
+        return True
+    if o3 == 0 and _on_segment(c, d, a):
+        return True
+    if o4 == 0 and _on_segment(c, d, b):
+        return True
+    return o1 * o2 < 0 and o3 * o4 < 0
+
+
+def _count_self_intersections(polygon: Polygon) -> int:
+    n = len(polygon)
+    if n < 4:
+        return 0
+    count = 0
+    for i in range(n):
+        a = polygon[i]
+        b = polygon[(i + 1) % n]
+        for j in range(i + 1, n):
+            if abs(i - j) <= 1 or (i == 0 and j == n - 1):
+                continue
+            c = polygon[j]
+            d = polygon[(j + 1) % n]
+            if _segments_intersect(a, b, c, d):
+                count += 1
+    return count
+
+
+def _stitch_closed_polygon_candidate(
+    poly_a: Polygon,
+    poly_b: Polygon,
+    anchor_a: int,
+    anchor_b: int,
+    dir_a: int,
+    dir_b: int,
+) -> List[Point]:
+    chain_a = cut_polygon_chain_direction(poly_a, anchor_a, dir_a)
+    chain_b = cut_polygon_chain_direction(poly_b, anchor_b, dir_b)
+    if not chain_a or not chain_b:
+        return []
+    merged = list(chain_a) + list(chain_b[:-1] if len(chain_b) > 1 else [])
+    return dedupe_vertices(merged, True)
+
+
 def stitch_closed_polygons(poly_a: Polygon, poly_b: Polygon, anchor_a: int, anchor_b: int) -> Polygon:
     """
     Merge two closed polygons by cutting at anchor vertices and stitching.
@@ -215,22 +314,23 @@ def stitch_closed_polygons(poly_a: Polygon, poly_b: Polygon, anchor_a: int, anch
     Returns:
         List of vertices forming the merged closed polygon, or empty if merge fails.
     """
-    # Cut each polygon at its anchor to get open chains
-    # chain_a: starts at (anchor_a + 1), ends at anchor_a
-    # chain_b: starts at (anchor_b + 1), ends at anchor_b
-    chain_a = cut_polygon_chain(poly_a, anchor_a)
-    chain_b = cut_polygon_chain(poly_b, anchor_b)
-    
-    if not chain_a or not chain_b:
+    candidates = []
+    for dir_a in (1, -1):
+        for dir_b in (1, -1):
+            merged = _stitch_closed_polygon_candidate(poly_a, poly_b, anchor_a, anchor_b, dir_a, dir_b)
+            if len(merged) < 3:
+                continue
+            candidates.append((
+                _count_self_intersections(merged),
+                polygon_perimeter(merged),
+                merged,
+            ))
+
+    if not candidates:
         return []
-    
-    # Remove the last element of chain_b (the anchor_b, duplicate of anchor_a)
-    chain_b_trimmed = chain_b[:-1] if len(chain_b) > 1 else []
-    
-    # Concatenate: chain_a keeps its anchor, chain_b loses its anchor
-    merged = list(chain_a) + list(chain_b_trimmed)
-    
-    return merged
+
+    candidates.sort(key=lambda item: (item[0], item[1]))
+    return candidates[0][2]
 
 
 def normalize_polygon(polygon: Polygon, img_width: int, img_height: int) -> List[float]:

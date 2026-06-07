@@ -591,19 +591,113 @@ function splitClosedPolygon(
   return { first, second };
 }
 
-function cutPolygonChain(points: [number, number][], anchorIdx: number): [number, number][] {
+function cutPolygonChainDirection(
+  points: [number, number][],
+  anchorIdx: number,
+  direction: 1 | -1,
+): [number, number][] {
   const n = points.length;
   if (!n) return [];
   const anchor = ((anchorIdx % n) + n) % n;
-  const start = (anchor + 1) % n;
+  const step = direction === 1 ? 1 : -1;
+  const start = (anchor + step + n) % n;
   const chain: [number, number][] = [];
   let i = start;
   while (true) {
     chain.push(points[i]);
-    i = (i + 1) % n;
+    i = (i + step + n) % n;
     if (i === start) break;
   }
   return chain;
+}
+
+function polygonPerimeter(points: [number, number][]): number {
+  if (points.length < 2) return 0;
+  let total = 0;
+  for (let i = 0; i < points.length; i++) {
+    const [x1, y1] = points[i];
+    const [x2, y2] = points[(i + 1) % points.length];
+    total += Math.hypot(x2 - x1, y2 - y1);
+  }
+  return total;
+}
+
+function orientation(
+  a: [number, number],
+  b: [number, number],
+  c: [number, number],
+): number {
+  return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+}
+
+function onSegment(
+  a: [number, number],
+  b: [number, number],
+  p: [number, number],
+): boolean {
+  return (
+    Math.min(a[0], b[0]) <= p[0]
+    && p[0] <= Math.max(a[0], b[0])
+    && Math.min(a[1], b[1]) <= p[1]
+    && p[1] <= Math.max(a[1], b[1])
+  );
+}
+
+function segmentsIntersect(
+  a: [number, number],
+  b: [number, number],
+  c: [number, number],
+  d: [number, number],
+): boolean {
+  const eps = 1e-9;
+  const sign = (v: number): -1 | 0 | 1 => {
+    if (v > eps) return 1;
+    if (v < -eps) return -1;
+    return 0;
+  };
+
+  const o1 = sign(orientation(a, b, c));
+  const o2 = sign(orientation(a, b, d));
+  const o3 = sign(orientation(c, d, a));
+  const o4 = sign(orientation(c, d, b));
+
+  if (o1 === 0 && onSegment(a, b, c)) return true;
+  if (o2 === 0 && onSegment(a, b, d)) return true;
+  if (o3 === 0 && onSegment(c, d, a)) return true;
+  if (o4 === 0 && onSegment(c, d, b)) return true;
+  return o1 * o2 < 0 && o3 * o4 < 0;
+}
+
+function countSelfIntersections(points: [number, number][]): number {
+  const n = points.length;
+  if (n < 4) return 0;
+  let count = 0;
+  for (let i = 0; i < n; i++) {
+    const a = points[i];
+    const b = points[(i + 1) % n];
+    for (let j = i + 1; j < n; j++) {
+      if (Math.abs(i - j) <= 1 || (i === 0 && j === n - 1)) continue;
+      const c = points[j];
+      const d = points[(j + 1) % n];
+      if (segmentsIntersect(a, b, c, d)) count += 1;
+    }
+  }
+  return count;
+}
+
+function stitchClosedPolygonCandidate(
+  source: [number, number][],
+  target: [number, number][],
+  sourceAnchor: number,
+  targetAnchor: number,
+  dirSource: 1 | -1,
+  dirTarget: 1 | -1,
+): [number, number][] {
+  const chainA = cutPolygonChainDirection(source, sourceAnchor, dirSource);
+  const chainB = cutPolygonChainDirection(target, targetAnchor, dirTarget);
+  if (!chainA.length || !chainB.length) return [];
+  const merged = [...chainA, ...(chainB.length > 1 ? chainB.slice(0, -1) : [])] as [number, number][];
+  return dedupeVertices(merged, true);
 }
 
 function dedupeVertices(points: [number, number][], closed: boolean): [number, number][] {
@@ -654,13 +748,29 @@ function stitchClosedPolygons(
   sourceAnchor: number,
   targetAnchor: number,
 ): [number, number][] | null {
-  const chainA = cutPolygonChain(source, sourceAnchor);
-  const chainB = cutPolygonChain(target, targetAnchor);
-  if (!chainA.length || !chainB.length) return null;
+  const candidates: Array<{ crossings: number; perimeter: number; points: [number, number][] }> = []
+  for (const dirSource of [1, -1] as const) {
+    for (const dirTarget of [1, -1] as const) {
+      const merged = stitchClosedPolygonCandidate(
+        source,
+        target,
+        sourceAnchor,
+        targetAnchor,
+        dirSource,
+        dirTarget,
+      )
+      if (merged.length < 3) continue
+      candidates.push({
+        crossings: countSelfIntersections(merged),
+        perimeter: polygonPerimeter(merged),
+        points: merged,
+      })
+    }
+  }
 
-  const merged = [...chainA, ...(chainB.length > 1 ? chainB.slice(0, -1) : [])] as [number, number][];
-  const cleaned = dedupeVertices(merged, true);
-  return cleaned.length >= 3 ? cleaned : null;
+  if (!candidates.length) return null
+  candidates.sort((a, b) => a.crossings - b.crossings || a.perimeter - b.perimeter)
+  return candidates[0].points
 }
 
 // ─── Default settings ─────────────────────────────────────────────────────────

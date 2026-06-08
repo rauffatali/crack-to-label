@@ -942,18 +942,13 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                             "segmentation": [poly_item["segmentation"]],
                         })
                 
-                # Process box annotations only when there are no polygon annotations
-                # for this image. This keeps COCO export segmentation-first and avoids
-                # duplicated box-only rows sourced from bbox annotation files.
-                if boxes and not has_polygon_annotations:
-                    seg_category_ids = set(seg_bboxes_by_category.keys())
-                    for box_item in valid_boxes:
-                        category_id = int(box_item["category_id"])
-
-                        # If segmentation annotations already exist for this class in this image,
-                        # do not add extra box-only rows for the same class.
-                        if category_id in seg_category_ids:
+                # Preserve standalone boxes even on images that also contain
+                # polygons. Boxes already linked to polygon instances are skipped.
+                if boxes:
+                    for box_idx, box_item in enumerate(valid_boxes):
+                        if has_polygon_annotations and box_idx in used_box_idxs:
                             continue
+                        category_id = int(box_item["category_id"])
                         
                         bbox_xywh = list(box_item["bbox"])
                         area = float(bbox_xywh[2] * bbox_xywh[3])

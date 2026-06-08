@@ -357,7 +357,19 @@ def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation"
         cover_e = inter / max(1.0, area_e)
         return iou >= 0.85 or (cover_c >= 0.85 and cover_e >= 0.85)
 
-    existing_boxes: List[Tuple[int, Tuple[int, int, int, int]]] = []
+    def _edges_are_close(
+        candidate: Tuple[int, int, int, int],
+        existing: Tuple[int, int, int, int],
+        tolerance: int = 2,
+    ) -> bool:
+        return all(abs(a - b) <= tolerance for a, b in zip(candidate, existing))
+
+    def _labels_are_compatible(candidate: str, existing: str) -> bool:
+        candidate_value = str(candidate or "").strip()
+        existing_value = str(existing or "").strip()
+        return not candidate_value or not existing_value or candidate_value == existing_value
+
+    existing_boxes: List[Tuple[int, int, Tuple[int, int, int, int], str]] = []
     existing_box_ids: set[int] = set()
     for idx, box in enumerate(list(ann.boxes or [])):
         try:
@@ -376,7 +388,8 @@ def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation"
                 box_instance_id = 0
         if box_instance_id > 0:
             existing_box_ids.add(box_instance_id)
-        existing_boxes.append((box_instance_id, bbox))
+        label = str(ann.labels[idx] if idx < len(ann.labels) else "").strip()
+        existing_boxes.append((idx, box_instance_id, bbox, label))
 
     groups: Dict[int, Dict[str, object]] = {}
 
@@ -454,16 +467,46 @@ def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation"
         if int(max_x) <= int(min_x) or int(max_y) <= int(min_y):
             continue
         candidate_bbox = (int(min_x), int(min_y), int(max_x), int(max_y))
-        if instance_id in existing_box_ids:
+        candidate_label = _most_frequent_non_empty(list(group["labels"]))
+
+        # Disk formats such as YOLO quantize box coordinates and do not retain
+        # the polygon/box instance relationship. Reconcile all geometric
+        # matches to the exact polygon bounds before exact de-duplication.
+        geometry_matches = [
+            box_index
+            for box_index, _, existing_bbox, existing_label in existing_boxes
+            if _labels_are_compatible(candidate_label, existing_label)
+            and (
+                _edges_are_close(candidate_bbox, existing_bbox)
+                or _matches_existing_box(candidate_bbox, existing_bbox)
+            )
+        ]
+        if geometry_matches:
+            exact_box = [float(v) for v in candidate_bbox]
+            for box_index in geometry_matches:
+                if box_index >= len(ann.boxes):
+                    continue
+                ann.boxes[box_index] = list(exact_box)
+                ann.box_instance_ids[box_index] = int(instance_id)
+                if not str(ann.labels[box_index] or "").strip() and candidate_label:
+                    ann.labels[box_index] = candidate_label
+            existing_boxes = [
+                (
+                    box_index,
+                    int(instance_id) if box_index in geometry_matches else box_instance_id,
+                    candidate_bbox if box_index in geometry_matches else existing_bbox,
+                    candidate_label if box_index in geometry_matches and candidate_label else existing_label,
+                )
+                for box_index, box_instance_id, existing_bbox, existing_label in existing_boxes
+            ]
+            existing_box_ids.add(int(instance_id))
             continue
-        if any(
-            _matches_existing_box(candidate_bbox, existing_bbox)
-            for _, existing_bbox in existing_boxes
-        ):
+
+        if instance_id in existing_box_ids:
             continue
 
         boxes.append([float(min_x), float(min_y), float(max_x), float(max_y)])
-        labels.append(_most_frequent_non_empty(list(group["labels"])))
+        labels.append(candidate_label)
         box_instance_ids.append(int(instance_id))
         box_severity.append(_most_frequent_non_empty(list(group["severity"])) or "unknown")
         box_visibility.append(_most_frequent_non_empty(list(group["visibility"])) or "unknown")
@@ -983,29 +1026,47 @@ def _load_boxes_from_annotation_files(
     image_width: int,
     image_height: int,
 ) -> Tuple[List, List[str]]:
-    """Load boxes with CTk-equivalent priority: YOLO_BBOX > VOC > COCO."""
+    """Load boxes, preferring COCO instance boxes when segmentation exists."""
     boxes: List = []
     box_labels: List[str] = []
 
-    if "YOLO_BBOX" in ann_files and image_width > 0 and image_height > 0:
+    def _load_yolo_boxes() -> Tuple[List, List[str]]:
+        if "YOLO_BBOX" not in ann_files or image_width <= 0 or image_height <= 0:
+            return [], []
+        yolo_path, yolo_source = ann_files["YOLO_BBOX"]
+        yolo_labels = _labels_for_annotation_source(
+            yolo_source,
+            source_labels=list(source_labels or []),
+            assignment_labels=list(assignment_labels or []),
+            fallback_labels=list(class_labels or []),
+        )
+        b, bl, _, _ = load_yolo_annotations(
+            yolo_path,
+            image_width,
+            image_height,
+            yolo_labels,
+            labels_from_dataset=bool(yolo_labels),
+        )
+        return b, bl
+
+    # COCO instance annotations keep polygon bboxes paired with their
+    # segmentation geometry. Prefer those exact boxes over quantized YOLO.
+    if "COCO_SEG" in ann_files and "COCO" in ann_files:
         try:
-            yolo_path, yolo_source = ann_files["YOLO_BBOX"]
-            yolo_labels = _labels_for_annotation_source(
-                yolo_source,
-                source_labels=list(source_labels or []),
-                assignment_labels=list(assignment_labels or []),
-                fallback_labels=list(class_labels or []),
+            coco_path = ann_files["COCO"][0]
+            boxes, box_labels, _, _ = load_coco_annotations(
+                coco_path,
+                rel_path,
+                include_segmentation_bboxes=True,
             )
-            b, bl, _, _ = load_yolo_annotations(
-                yolo_path,
-                image_width,
-                image_height,
-                yolo_labels,
-                labels_from_dataset=bool(yolo_labels),
-            )
-            boxes, box_labels = b, bl
         except Exception as exc:
-            logger.warning("load_yolo_annotations (bbox) failed for '%s': %s", yolo_path, exc)
+            logger.warning("load_coco_annotations (instance bbox) failed for '%s': %s", coco_path, exc)
+
+    if not boxes:
+        try:
+            boxes, box_labels = _load_yolo_boxes()
+        except Exception as exc:
+            logger.warning("load_yolo_annotations (bbox) failed: %s", exc)
 
     if not boxes and "VOC" in ann_files:
         try:
@@ -1018,12 +1079,11 @@ def _load_boxes_from_annotation_files(
     if not boxes and "COCO" in ann_files:
         try:
             coco_path = ann_files["COCO"][0]
-            b, bl, _, _ = load_coco_annotations(
+            boxes, box_labels, _, _ = load_coco_annotations(
                 coco_path,
                 rel_path,
                 include_segmentation_bboxes=True,
             )
-            boxes, box_labels = b, bl
         except Exception as exc:
             logger.warning("load_coco_annotations (bbox) failed for '%s': %s", coco_path, exc)
 

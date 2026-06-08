@@ -3,6 +3,7 @@ import { Group, Rect, Text, Circle, Line } from 'react-konva'
 import type { KonvaEventObject } from 'konva/lib/Node'
 import type { BoxAnnotation, Tool } from '../../types'
 import { labelToStroke } from '../../lib/labelColors'
+import { isPrimaryModifierActive } from '../../lib/platform'
 
 // ─── Colour helpers ───────────────────────────────────────────────────────────
 
@@ -272,7 +273,7 @@ function SingleBox({
   const onBoxMouseDown = useCallback(
     (e: KonvaEventObject<MouseEvent>) => {
       if (e.evt.button !== 0) return
-      const additive = e.evt.ctrlKey || e.evt.metaKey || e.evt.shiftKey
+      const additive = isPrimaryModifierActive(e.evt) || e.evt.shiftKey
 
       // Non-select tools reserve click-drag for drawing; edit via Select/temp-select.
       if (activeTool !== 'select') return

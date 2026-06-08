@@ -4,6 +4,13 @@ import { useStore } from '../../store'
 import { api } from '../../api/client'
 import type { AICategory, AIModelInfo, AIConfig } from '../../types'
 
+function formatDevices(devices: string[]): string {
+  return (devices || [])
+    .map((d) => String(d).trim().toUpperCase())
+    .filter(Boolean)
+    .join(' / ')
+}
+
 interface AIModelDialogProps {
   onClose: () => void
   anchorRect?: { left: number; top: number; width: number; height: number } | null
@@ -258,6 +265,11 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
             {selectedModel?.description && (
               <p className="text-xs text-gray-500 mt-1">{selectedModel.description}</p>
             )}
+            {selectedModel?.supported_devices?.length ? (
+              <p className="text-[10px] text-gray-500 mt-1">
+                Supported on: {formatDevices(selectedModel.supported_devices)}
+              </p>
+            ) : null}
           </div>
 
           <div>

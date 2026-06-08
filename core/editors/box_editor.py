@@ -13,6 +13,7 @@ import tkinter as tk
 import tkinter.font as tkfont
 
 from core.editors.base import BaseEditor, SelectionState, CanvasItemGroup
+from core.ui.platform import UI_FONT_FAMILY, shortcut_state_mask
 
 class EditMode(Enum):
     """Different modes for box interaction"""
@@ -168,7 +169,7 @@ class BoxEditor(BaseEditor):
         }
         self.box_width = 2
         self.handle_size = 8
-        self.label_font = tkfont.Font(family="Segoe UI", size=11, weight="bold")
+        self.label_font = tkfont.Font(family=UI_FONT_FAMILY, size=11, weight="bold")
         self.label_color = '#f8f8f8'
         self.label_bg_color = '#111111'
         self.label_padding = (4, 2)
@@ -176,7 +177,7 @@ class BoxEditor(BaseEditor):
 
         # Score overlay settings
         self.show_scores = False
-        self.score_font = tkfont.Font(family="Segoe UI", size=10, weight="bold")
+        self.score_font = tkfont.Font(family=UI_FONT_FAMILY, size=10, weight="bold")
         self.score_color = "#f8f8f8"
         self.score_bg_color = "#1f2937"
         self.score_padding = (4, 2)
@@ -222,7 +223,7 @@ class BoxEditor(BaseEditor):
             return
         try:
             self.canvas.focus_set()
-            ctrl_down = bool(getattr(event, "state", 0) & 0x4)
+            ctrl_down = bool(getattr(event, "state", 0) & shortcut_state_mask())
             
             x, y = self._get_canvas_coords(event)
             if self._hit_blocked_tag(x, y):
@@ -257,7 +258,7 @@ class BoxEditor(BaseEditor):
                     new_selection = boxes_under_cursor[0]
 
                 if ctrl_down:
-                    # Ctrl+Click toggles selection without entering drag/edit
+                    # Modifier-click toggles selection without entering drag/edit
                     self.select_box(new_selection, additive=True)
                     self.mode = EditMode.IDLE
                     return
@@ -704,7 +705,7 @@ class BoxEditor(BaseEditor):
             self._redraw_all()
     
     def select_box(self, index: Optional[int], additive: bool = False):
-        """Select a box by index; additive allows Ctrl+click style toggling."""
+        """Select a box by index; additive allows modifier+click style toggling."""
         old_primary = self.selection.primary
         old_selected = set(self.selection.items)
 

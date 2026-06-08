@@ -57,12 +57,14 @@ Instance segmentation:
 
 Notes:
 - SAM 3 is prompt-only: it supports boxes, points (positive/negative), and text prompts, but **not** automatic mask generation or mask-based refinement prompts. Use SAM / SAM 2.1 for those.
+- On Apple Silicon macOS, SAM 3 runs through `sam3-mac`; RF-DETR and Ultralytics models can use MPS. Torchvision R-CNN and Detectron2 use CPU instead of MPS.
 - A Detectron2 runner exists but is not listed by default in the model picker.
 
 ## Requirements
 
-- Python 3.10+ is required for the desktop app and the Python backend.
+- Python 3.12+ is required for the desktop app and the Python backend.
 - Node.js and npm are required for the web frontend.
+- Supported desktop targets are Windows and Apple Silicon macOS. The current SAM 3/PyTorch stack does not publish the required wheels for Intel macOS.
 - The desktop app, shared AI backends, and web backend Python stack are included in `pyproject.toml` (`uv sync` installs all of these).
 - The web backend also has `gui/web/backend/requirements.txt` for pip-only backend installs.
 - The web frontend uses `gui/web/frontend/package.json`.

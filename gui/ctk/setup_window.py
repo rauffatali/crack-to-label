@@ -12,6 +12,7 @@ import os
 from gui.ctk.utils import center_window_on_screen
 from core.labels import CORE_TARGET_LABELS
 from core.io.data_loader import get_dataset_info, extract_dataset_labels
+from core.ui.platform import EMOJI_FONT_FAMILY
 
 
 class DatasetSetupWindow:
@@ -97,7 +98,7 @@ class DatasetSetupWindow:
         title_label = ctk.CTkLabel(
             title_frame,
             text="🖼️ Image Annotation App Setup",
-            font=("Segoe UI Emoji", 24, "bold")
+            font=(EMOJI_FONT_FAMILY, 24, "bold")
         )
         title_label.pack()
         
@@ -507,3 +508,5 @@ Please check the dataset structure and try again."""
             self.window.deiconify()
             self.window.lift()
             self.window.focus_force()
+
+

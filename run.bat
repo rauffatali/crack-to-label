@@ -100,18 +100,33 @@ echo Error: Could not determine a stable branch to update (expected origin/main 
 exit /b 1
 
 :find_python
-set "PYTHON_CMD=python"
+set "PYTHON_CMD="
 set "PYTHON_ARGS="
-where python >nul 2>nul
-if errorlevel 1 (
-	echo Error: Python 3 is required but was not found on PATH.
-	popd
-	exit /b 1
+where py >nul 2>nul
+if not errorlevel 1 (
+	py -3.12 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" >nul 2>nul
+	if not errorlevel 1 (
+		set "PYTHON_CMD=py"
+		set "PYTHON_ARGS=-3.12"
+		exit /b 0
+	)
 )
+where python >nul 2>nul
+if not errorlevel 1 (
+	python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" >nul 2>nul
+	if not errorlevel 1 (
+		set "PYTHON_CMD=python"
+		set "PYTHON_ARGS="
+		exit /b 0
+	)
+)
+echo Error: Python 3.12 or newer is required but was not found on PATH.
+popd
+exit /b 1
 exit /b 0
 
 :check_modules
-"%PYTHON_CMD%" %PYTHON_ARGS% -c "import importlib.util, sys; missing=[name for name in sys.argv[1:] if importlib.util.find_spec(name) is None]; raise SystemExit(1 if missing else 0)" %*
+"%PYTHON_CMD%" %PYTHON_ARGS% -c "import importlib, sys; missing=[]; exec('for name in sys.argv[1:]:\n try: importlib.import_module(name)\n except Exception: missing.append(name)'); raise SystemExit(1 if missing else 0)" %*
 exit /b %ERRORLEVEL%
 
 :prompt_python_target
@@ -150,6 +165,11 @@ call :find_python || exit /b 1
 set "SYSTEM_PYTHON_CMD=%PYTHON_CMD%"
 set "SYSTEM_PYTHON_ARGS=%PYTHON_ARGS%"
 if exist "%VENV_DIR%\Scripts\python.exe" (
+	"%VENV_DIR%\Scripts\python.exe" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" >nul 2>nul
+	if errorlevel 1 (
+		echo Error: The existing .venv uses an unsupported Python version. Recreate it with Python 3.12 or newer.
+		exit /b 1
+	)
 	set "PYTHON_CMD=%VENV_DIR%\Scripts\python.exe"
 	set "PYTHON_ARGS="
 ) else (

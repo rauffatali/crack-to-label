@@ -13,6 +13,7 @@ import customtkinter as ctk
 
 from core.editors import PolygonEditor
 from core.controllers import MaskOverlayController
+from core.ui.platform import IS_MACOS, shortcut_state_mask
 from core.services.geometry import (
     image_bbox,
     image_to_display_coords,
@@ -203,7 +204,7 @@ class ManualAnnotationTool:
         self._edit_mode_active = False
         self._bind_events()
         self._prev_box_editor_enabled = self.box_editor.enabled
-        # Disable BoxEditor; enable temporarily via Ctrl+Click when needed.
+        # Disable BoxEditor; enable temporarily via the primary modifier+Click when needed.
         self.box_editor.set_enabled(False)
         self.callback = callback
         self.palette.place(in_=self.canvas, x=10, y=10)
@@ -255,7 +256,12 @@ class ManualAnnotationTool:
 
         self.canvas.bind_class(tag, "<Delete>", self._on_delete_key)
         self.canvas.bind_class(tag, "<BackSpace>", self._on_delete_key)
-        self.canvas.bind_class(tag, "<Control-a>", self._on_select_all_shortcut)
+        if IS_MACOS:
+            self.canvas.bind_class(tag, "<Command-a>", self._on_select_all_shortcut)
+            self.canvas.bind_class(tag, "<Command-A>", self._on_select_all_shortcut)
+        else:
+            self.canvas.bind_class(tag, "<Control-a>", self._on_select_all_shortcut)
+            self.canvas.bind_class(tag, "<Control-A>", self._on_select_all_shortcut)
         
         self._manual_class_bound = True
     
@@ -273,8 +279,8 @@ class ManualAnnotationTool:
         self._enable_manual_bindtag()
 
     def _is_ctrl_pressed(self, event) -> bool:
-        """Check Control modifier from Tk event state."""
-        return bool(getattr(event, "state", 0) & 0x4)
+        """Check the primary modifier from Tk event state."""
+        return bool(getattr(event, "state", 0) & shortcut_state_mask())
 
     def _is_shift_pressed(self, event) -> bool:
         """Check Shift modifier from Tk event state."""
@@ -430,7 +436,7 @@ class ManualAnnotationTool:
             return "break"
         if self.active_tool == self.TOOL_BOX:
             if self._is_ctrl_pressed(event):
-                # Ctrl+click on empty space clears box selection
+                # Modifier+click on empty space clears box selection
                 cx = int(self.canvas.canvasx(event.x))
                 cy = int(self.canvas.canvasy(event.y))
                 hit = False
@@ -443,7 +449,7 @@ class ManualAnnotationTool:
                         self.box_editor.select_box(None)
                         return "break"
 
-                # Otherwise, delegate to BoxEditor for ctrl-select/edit
+                # Otherwise, delegate to BoxEditor for modifier-select/edit
                 self._edit_mode_active = True
                 self.box_editor.set_enabled(True)
                 try:
@@ -492,7 +498,7 @@ class ManualAnnotationTool:
 
                 self._raise_annotations()
 
-                # Allow Ctrl+drag
+                # Allow modifier-drag
                 if self.polygon_editor.start_drag(point):
                     self._polygon_dragging = True
                     self._current_drag_point = point
@@ -510,7 +516,7 @@ class ManualAnnotationTool:
         if not self.active:
             return
         if self._edit_mode_active and self.active_tool == self.TOOL_BOX:
-            # Forward drag events to the BoxEditor while Ctrl-editing.
+            # Forward drag events to the BoxEditor while modifier-editing.
             try:
                 self.box_editor._on_mouse_move(event)
             except Exception:
@@ -770,7 +776,7 @@ class ManualAnnotationTool:
             return "break"
 
     def _on_select_all_shortcut(self, event=None):
-        """Ctrl+A: select all polygons and boxes (both)."""
+        """Primary modifier+A: select all polygons and boxes (both)."""
         if not self.active:
             return
         poly_count = 0
@@ -816,4 +822,3 @@ class ManualAnnotationTool:
         self.palette.place(in_=self.canvas, x=10, y=10)
         self.palette_visible = True
         self.palette.lift()
-

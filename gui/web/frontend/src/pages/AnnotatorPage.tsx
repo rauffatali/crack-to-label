@@ -6,6 +6,7 @@ import TopToolbar from '../components/panels/TopToolbar'
 import LeftPanel from '../components/panels/LeftPanel'
 import RightPanel from '../components/panels/RightPanel'
 import ViewportCanvas from '../components/canvas/ViewportCanvas'
+import { IS_MACOS, isPrimaryModifierActive } from '../lib/platform'
 
 // ─── Status bar ───────────────────────────────────────────────────────────────
 
@@ -223,7 +224,7 @@ export default function AnnotatorPage() {
     setCanvasImageSettled(false)
   }, [currentImageId])
 
-  // Ctrl/Meta hold: temporarily switch to Select.
+  // Primary modifier hold: temporarily switch to Select.
   useEffect(() => {
     const isEditable = (el: EventTarget | null): boolean => {
       if (!(el instanceof HTMLElement)) return false
@@ -232,14 +233,14 @@ export default function AnnotatorPage() {
     }
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Control' && e.key !== 'Meta') return
+      if (e.key !== (IS_MACOS ? 'Meta' : 'Control')) return
       if (e.repeat) return
       if (isEditable(e.target)) return
       enterTemporarySelect()
     }
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.key !== 'Control' && e.key !== 'Meta') return
+      if (e.key !== (IS_MACOS ? 'Meta' : 'Control')) return
       // If the *other* modifier is still held, stay in temp-select.
       if (e.key === 'Control' && e.metaKey) return
       if (e.key === 'Meta' && e.ctrlKey) return
@@ -263,15 +264,15 @@ export default function AnnotatorPage() {
       const tag = (e.target as HTMLElement).tagName
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
 
-      const ctrl = e.ctrlKey || e.metaKey
+      const primary = isPrimaryModifierActive(e)
       const shift = e.shiftKey
 
       switch (true) {
-        case e.key === 'ArrowLeft' || (e.key === 'a' && !ctrl):
+        case e.key === 'ArrowLeft' || (e.key === 'a' && !primary):
           e.preventDefault()
           void navigatePrev()
           break
-        case e.key === 'ArrowRight' || (e.key === 'd' && !ctrl):
+        case e.key === 'ArrowRight' || (e.key === 'd' && !primary):
           e.preventDefault()
           void navigateNext()
           break
@@ -287,7 +288,7 @@ export default function AnnotatorPage() {
           })()
           break
 
-        case ctrl && e.key === 'z' && !shift:
+        case primary && e.key === 'z' && !shift:
           e.preventDefault()
           {
             const req = { handled: false }
@@ -296,7 +297,7 @@ export default function AnnotatorPage() {
           }
           if (canUndo) undo()
           break
-        case (ctrl && e.key === 'y') || (ctrl && shift && e.key === 'z'):
+        case (primary && e.key === 'y') || (primary && shift && e.key === 'z'):
           e.preventDefault()
           {
             const req = { handled: false }
@@ -361,12 +362,12 @@ export default function AnnotatorPage() {
           }
           break
 
-        case ctrl && e.key === 'a':
+        case primary && e.key === 'a':
           e.preventDefault()
           selectAllAnnotations()
           break
 
-        case (e.key === 'm' || e.key === 'M') && !ctrl:
+        case (e.key === 'm' || e.key === 'M') && !primary:
           e.preventDefault()
           if (confirmPendingPolygonMerge()) {
             addToast('Merged polygons', 'success', 1800)
@@ -374,7 +375,7 @@ export default function AnnotatorPage() {
           break
 
         // Finish polygon draft or commit Smart preview.
-        case e.key === 'Enter' && !ctrl:
+        case e.key === 'Enter' && !primary:
           if (userSelectedTool === 'smart') {
             const st = useStore.getState()
             if (st.samPreview && st.samPreview.imageId === st.currentImageId) {
@@ -393,23 +394,23 @@ export default function AnnotatorPage() {
           }
           break
 
-        case ctrl && e.key === 'm':
+        case primary && e.key === 'm':
           e.preventDefault()
           if (!hasMaskOverlaySource) break
           toggleMaskOverlay()
           break
 
-        case ctrl && (e.key === '+' || e.key === '='):
+        case primary && (e.key === '+' || e.key === '='):
           e.preventDefault()
           setZoom(zoom * 1.25)
           break
 
-        case ctrl && e.key === '-':
+        case primary && e.key === '-':
           e.preventDefault()
           setZoom(zoom / 1.25)
           break
 
-        case ctrl && e.key === '0': {
+        case primary && e.key === '0': {
           e.preventDefault()
           const el = canvasContainerRef.current
           if (el) fitToWindow(el.clientWidth, el.clientHeight)

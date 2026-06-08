@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import json
 import os
-import sys
 import threading
 import tkinter as tk
 from dataclasses import replace
@@ -98,6 +97,10 @@ from gui.ctk.utils import (
     is_widget_in_hierarchy,
     position_window_near_button,
 )
+from core.ui.platform import IS_MACOS, UI_FONT_FAMILY, shortcut_event
+
+
+SHORTCUT_LABEL_PREFIX = "Cmd" if IS_MACOS else "Ctrl"
 
 
 class SegmentationAnnotator:
@@ -109,13 +112,13 @@ class SegmentationAnnotator:
         (
             "General",
             [
-                ("Ctrl+Z", "Undo last edit (box or polygon)"),
-                ("Ctrl+Y", "Redo last edit (box or polygon)"),
+                (f"{SHORTCUT_LABEL_PREFIX}+Z", "Undo last edit (box or polygon)"),
+                (f"{SHORTCUT_LABEL_PREFIX}+Y", "Redo last edit (box or polygon)"),
                 ("Delete / Backspace", "Delete selection"),
-                ("Ctrl+A", "Select all annotations (active tool)"),
-                ("Ctrl+M", "Toggle mask overlay"),
-                ("Ctrl+MouseWheel", "Zoom in/out"),
-                ("Ctrl+(+/-)", "Zoom in/out (also Ctrl+=, numpad +/-)"),
+                (f"{SHORTCUT_LABEL_PREFIX}+A", "Select all annotations (active tool)"),
+                (f"{SHORTCUT_LABEL_PREFIX}+M", "Toggle mask overlay"),
+                (f"{SHORTCUT_LABEL_PREFIX}+MouseWheel", "Zoom in/out"),
+                (f"{SHORTCUT_LABEL_PREFIX}+(+/-)", f"Zoom in/out (also {SHORTCUT_LABEL_PREFIX}+=, numpad +/-)"),
                 ("MouseWheel", "Scroll vertically"),
                 ("Shift+MouseWheel", "Scroll horizontally"),
             ],
@@ -126,17 +129,17 @@ class SegmentationAnnotator:
                 ("Left Click", "Select box"),
                 ("Drag", "Move selected box"),
                 ("Drag handle", "Resize selected box"),
-                ("Ctrl+Click", "Toggle box selection"),
+                (f"{SHORTCUT_LABEL_PREFIX}+Click", "Toggle box selection"),
                 ("Double Click", "Edit box label"),
                 ("Manual mode: Click-drag", "Draw new box"),
-                ("Manual mode: Ctrl+Click", "Select/edit box"),
+                (f"Manual mode: {SHORTCUT_LABEL_PREFIX}+Click", "Select/edit box"),
             ],
         ),
         (
             "Mask (Polygon)",
             [
                 ("Left Click", "Select polygon (edit) / add vertex (manual)"),
-                ("Ctrl+Click", "Toggle polygon selection"),
+                (f"{SHORTCUT_LABEL_PREFIX}+Click", "Toggle polygon selection"),
                 ("Drag", "Move polygon or vertex"),
                 ("Double Click", "Insert/move vertex (edit) / close polygon (manual)"),
                 ("Right Click", "Close polygon (manual)"),
@@ -325,11 +328,7 @@ class SegmentationAnnotator:
             "image_label_text": None,
         }
 
-        if sys.platform == "win32":
-            self.ui_font = "Segoe UI Emoji"
-        else:
-            # fallback – adjust to something that works on your platform
-            self.ui_font = "Segoe UI"
+        self.ui_font = UI_FONT_FAMILY
 
         self.setup_initial_ui()
         self.root.protocol("WM_DELETE_WINDOW", self._on_app_close)
@@ -772,23 +771,23 @@ class SegmentationAnnotator:
 
         # Bind events
         self.canvas.bind("<Configure>", self._on_canvas_resize)
-        self.canvas.bind("<Control-m>", lambda e: self.toggle_mask_overlay())
+        self.canvas.bind(shortcut_event("m"), lambda e: self.toggle_mask_overlay())
         self.canvas.bind("<Delete>", self._on_delete_key)
-        self.canvas.bind("<Control-MouseWheel>", self._on_mousewheel_zoom)
-        self.canvas.bind("<Control-plus>", lambda e: self._handle_zoom_shortcut(True))
+        self.canvas.bind(shortcut_event("MouseWheel"), self._on_mousewheel_zoom)
+        self.canvas.bind(shortcut_event("plus"), lambda e: self._handle_zoom_shortcut(True))
         self.canvas.bind(
-            "<Control-equal>", lambda e: self._handle_zoom_shortcut(True)
-        )  # covers Ctrl+=
+            shortcut_event("equal"), lambda e: self._handle_zoom_shortcut(True)
+        )  # covers modifier+=
         self.canvas.bind(
-            "<Control-KP_Add>", lambda e: self._handle_zoom_shortcut(True)
+            shortcut_event("KP_Add"), lambda e: self._handle_zoom_shortcut(True)
         )  # numpad +
-        self.canvas.bind("<Control-minus>", lambda e: self._handle_zoom_shortcut(False))
+        self.canvas.bind(shortcut_event("minus"), lambda e: self._handle_zoom_shortcut(False))
         self.canvas.bind(
-            "<Control-KP_Subtract>", lambda e: self._handle_zoom_shortcut(False)
+            shortcut_event("KP_Subtract"), lambda e: self._handle_zoom_shortcut(False)
         )  # numpad -
         self.canvas.bind("<MouseWheel>", self._on_mousewheel_scroll)
         self.canvas.bind("<Shift-MouseWheel>", self._on_mousewheel_horizontal)
-        self.canvas.bind("<Control-a>", self._on_select_all)
+        self.canvas.bind(shortcut_event("a"), self._on_select_all)
         self.canvas.focus_set()
 
         # Floating HUD (Head-Up Display) for Navigation & Zoom
@@ -2046,8 +2045,6 @@ class SegmentationAnnotator:
 
     def _ensure_ai_runner(self):
         """Load or reuse a runner for the currently selected configuration."""
-        import torch
-
         descriptor = find_model_descriptor(
             self.ai_config.get("category", ""), self.ai_config.get("model", "")
         )
@@ -2063,10 +2060,8 @@ class SegmentationAnnotator:
             return self._ai_runner
 
         model_params = self.ai_config.get("model_params", {})
-        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         runner = create_model_runner(
             descriptor,
-            device=device,
             model_params=model_params,
         )
         if runner is None:
@@ -4676,7 +4671,7 @@ class SegmentationAnnotator:
         return "break"
 
     def _on_select_all(self, event=None):
-        """Ctrl+A: select all annotations (boxes + mask polygons together)."""
+        """Primary modifier+A: select all annotations (boxes + mask polygons together)."""
         poly_count = 0
         box_count = 0
         if self.mask_polygon_editor and self.mask_polygon_editor.get_polygons():
@@ -5204,7 +5199,7 @@ class SegmentationAnnotator:
             w / 2,
             h / 2,
             text="🎉 Done!",
-            font=("Segoe UI", 24),
+            font=(UI_FONT_FAMILY, 24),
             fill="#2ecc71",
             tags=("completion_text",),
         )
@@ -5233,7 +5228,7 @@ Ready to annotate your images!"""
                 w / 2,
                 h / 2,
                 text=welcome_text,
-                font=("Segoe UI", 16),
+                font=(UI_FONT_FAMILY, 16),
                 justify=tk.CENTER,
                 anchor=tk.CENTER,
                 fill="gray",
@@ -5632,3 +5627,5 @@ if __name__ == "__main__":
     root = ctk.CTk()
     app = SegmentationAnnotator(root)
     root.mainloop()
+
+

@@ -260,6 +260,7 @@ class AIModelConfigPanel(ctk.CTkFrame):
             lines = [
                 f"Provider: {descriptor.provider}",
                 f"Description: {descriptor.description}",
+                f"Supported on: {' / '.join(device.upper() for device in descriptor.supported_devices)}",
             ]
             size = self.size_var.get().strip()
             if size:

@@ -14,8 +14,6 @@ try:
         RFDETRSmall,
         RFDETRMedium,
         RFDETRLarge,
-        RFDETRXLarge,
-        RFDETR2XLarge,
         RFDETRSegNano,
         RFDETRSegSmall,
         RFDETRSegMedium,
@@ -36,6 +34,12 @@ except ImportError:
     RFDETRSegLarge = None
     RFDETRSegXLarge = None
     RFDETRSeg2XLarge = None
+
+try:
+    from rfdetr_plus import RFDETRXLarge, RFDETR2XLarge
+except ImportError:
+    RFDETRXLarge = None
+    RFDETR2XLarge = None
 
 _DETR_CLASS_MAP = {
     "n": RFDETRNano,

@@ -81,25 +81,34 @@ update_repo() {
 }
 
 find_system_python() {
-	if command_exists python3; then
-		echo "python3"
-		return 0
-	fi
-	if command_exists python; then
-		echo "python"
-		return 0
-	fi
-	die "Python 3 is required but was not found on PATH."
+	local candidate
+	for candidate in python3 python; do
+		if command_exists "$candidate" && python_is_supported "$candidate"; then
+			echo "$candidate"
+			return 0
+		fi
+	done
+	die "Python 3.12 or newer is required but was not found on PATH."
+}
+
+python_is_supported() {
+	local python_cmd="$1"
+	"$python_cmd" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' >/dev/null 2>&1
 }
 
 check_python_modules() {
 	local python_cmd="$1"
 	shift
 	"$python_cmd" - "$@" <<'PY'
-import importlib.util
+import importlib
 import sys
 
-missing = [name for name in sys.argv[1:] if importlib.util.find_spec(name) is None]
+missing = []
+for name in sys.argv[1:]:
+    try:
+        importlib.import_module(name)
+    except Exception:
+        missing.append(name)
 raise SystemExit(1 if missing else 0)
 PY
 }
@@ -149,9 +158,11 @@ ensure_python_setup() {
 	local extra_requirements=()
 	local venv_exists="no"
 
-	if [[ -x "$VENV_DIR/bin/python" ]]; then
+	if [[ -x "$VENV_DIR/bin/python" ]] && python_is_supported "$VENV_DIR/bin/python"; then
 		python_cmd="$VENV_DIR/bin/python"
 		venv_exists="yes"
+	elif [[ -x "$VENV_DIR/bin/python" ]]; then
+		die "The existing .venv uses an unsupported Python version. Recreate it with Python 3.12 or newer."
 	else
 		python_cmd="$(find_system_python)"
 	fi

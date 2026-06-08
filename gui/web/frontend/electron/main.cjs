@@ -80,7 +80,7 @@ function resolvePython() {
   if (process.platform === 'win32' && fs.existsSync(venvPythonWin)) return venvPythonWin
   const venvPythonPosix = path.join(repoRoot, '.venv', 'bin', 'python')
   if (process.platform !== 'win32' && fs.existsSync(venvPythonPosix)) return venvPythonPosix
-  return 'python'
+  return process.platform === 'win32' ? 'python' : 'python3'
 }
 
 function startBackend() {

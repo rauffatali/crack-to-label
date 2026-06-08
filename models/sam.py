@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
@@ -28,14 +29,31 @@ except ImportError:  # pragma: no cover - handled at runtime
     build_sam2 = None
     SAM2ImagePredictor = None
 
-try:
-    import sam3  # type: ignore[import]
-    from sam3.model_builder import build_sam3_image_model  # type: ignore[import]
-    from sam3.model.sam3_image_processor import Sam3Processor  # type: ignore[import]
-except ImportError:  # pragma: no cover - handled at runtime
-    sam3 = None
-    build_sam3_image_model = None
-    Sam3Processor = None
+def _load_sam3_backend():
+    sam3_mac = None
+    if sys.platform == "darwin":
+        try:
+            import sam3_mac as sam3_mac_module  # type: ignore[import]
+
+            sam3_mac_module.install()
+            sam3_mac = sam3_mac_module
+        except ImportError:  # pragma: no cover - handled at runtime
+            return None, None, None, None
+        except Exception as exc:  # pragma: no cover - handled at runtime
+            logger.warning("SAM 3 macOS shim failed to initialize: %s", exc)
+            return None, None, None, None
+
+    try:
+        import sam3  # type: ignore[import]
+        from sam3.model_builder import build_sam3_image_model  # type: ignore[import]
+        from sam3.model.sam3_image_processor import Sam3Processor  # type: ignore[import]
+    except ImportError:  # pragma: no cover - handled at runtime
+        return None, None, None, None
+
+    return sam3, build_sam3_image_model, Sam3Processor, sam3_mac
+
+
+sam3, build_sam3_image_model, Sam3Processor, sam3_mac = _load_sam3_backend()
 
 if TYPE_CHECKING:
     from segment_anything import (
@@ -255,6 +273,20 @@ class SegmentAnythingModelRunner(BaseModelRunner):
     def _load_sam3(self, weights_source: str, custom_path: str):
         if build_sam3_image_model is None or Sam3Processor is None:
             raise ImportError("SAM 3 support requires the sam3 package.")
+
+        if sys.platform == "darwin" and sam3_mac is not None:
+            if weights_source == "custom":
+                raise NotImplementedError(
+                    "Custom SAM 3 weights are not supported on macOS with sam3-mac."
+                )
+
+            confidence_threshold = self.model_params.get("confidence_threshold", 0.5)
+            self._model, self._sam3_processor = sam3_mac.build_image_model(
+                confidence_threshold=float(confidence_threshold),
+            )
+            self._sam3_state = None
+            self._sam3_state_image_id = None
+            return
 
         size_key = self._resolve_size_key(
             self.SAM3_KEY,

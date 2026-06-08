@@ -117,6 +117,7 @@ class AIModelInfo(BaseModel):
     sizes: List[str]
     default_size: str
     size_labels: Dict[str, str]
+    supported_devices: List[str] = Field(default_factory=list)
 
 
 class AIConfigRequest(BaseModel):

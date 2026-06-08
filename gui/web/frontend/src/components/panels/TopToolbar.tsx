@@ -5,6 +5,7 @@ import SettingsDialog from '../dialogs/SettingsDialog'
 import AIModelDialog from '../dialogs/AIModelDialog'
 import LabelDialog from '../dialogs/LabelDialog'
 import FilterDialog from '../dialogs/FilterDialog'
+import { formatShortcutLabel } from '../../lib/platform'
 import {
   IcoBack,
   IcoBox,
@@ -70,7 +71,7 @@ function ToolBtn({
       disabled={disabled}
       aria-pressed={active}
       aria-label={label}
-      title={shortcut ? `${label}  [${shortcut}]` : label}
+      title={shortcut ? `${label}  [${formatShortcutLabel(shortcut)}]` : label}
       type="button"
     >
       {children}

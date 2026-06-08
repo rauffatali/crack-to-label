@@ -1,7 +1,7 @@
 # Core dependencies
-torch>=2.6.0
-torchvision>=0.21.0
-torchaudio>=2.6.0
+torch==2.8.0
+torchvision==0.23.0
+torchaudio==2.8.0
 opencv-python==4.7.0.72
 numpy>=1.24.4
 matplotlib==3.7.1
@@ -11,10 +11,11 @@ customtkinter>=5.2.2
 # Segment Anything dependencies
 segment-anything @ git+https://github.com/facebookresearch/segment-anything.git
 git+https://github.com/facebookresearch/sam2.git
-git+https://github.com/facebookresearch/sam3.git
+sam3 @ git+https://github.com/facebookresearch/sam3.git
+sam3-mac @ git+https://github.com/benreichman/sam3-mac.git ; sys_platform == "darwin"
 einops
-triton-windows
-decord
+triton-windows; sys_platform == 'win32'
+decord; sys_platform != 'darwin'
 pycocotools==2.0.6
 onnxruntime==1.17.0
 onnx==1.16.0
@@ -23,7 +24,7 @@ huggingface-hub>=0.18.1
 
 ultralytics>=8.2.0
 git+https://github.com/ultralytics/CLIP.git
-rfdetr>=1.4.0
+rfdetr[plus]==1.7.0
 # Optional: detectron2 (install per platform; needed for Detectron2 backends)
 
 # Data Collector dependencies

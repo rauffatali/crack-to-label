@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import tkinter as tk
 
 from core.editors.base import BaseEditor, SelectionState, CanvasItemGroup
+from core.ui.platform import shortcut_state_mask
 from core.services.polygon import polygon_area, polygon_nearest_vertex, polygon_vertex_distance, \
                                 polygon_distance_to_point, polygon_contains_point, \
                                 insert_vertex_on_edge, find_closest_edge, find_closest_vertex, \
@@ -413,7 +414,7 @@ class PolygonEditor(BaseEditor):
                 return
 
         pt = self._event_to_point(event)
-        ctrl_down = bool(getattr(event, "state", 0) & 0x4)
+        ctrl_down = bool(getattr(event, "state", 0) & shortcut_state_mask())
         picked_idx, _ = self._pick_polygon_at(pt, fast_reject=False)
 
         if picked_idx is None:
@@ -432,7 +433,7 @@ class PolygonEditor(BaseEditor):
         if not self.enabled:
             return
         state = getattr(event, "state", 0)
-        ctrl_down = bool(state & 0x4)
+        ctrl_down = bool(state & shortcut_state_mask())
         shift_down = bool(state & 0x1)
         pt = self._event_to_point(event)
 

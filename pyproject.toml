@@ -7,23 +7,23 @@ name = "crack-to-label"
 version = "0.1.0"
 description = "Annotation tool for annotating crack objects on road pavement surfaces"
 readme = "README.md"
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 authors = [
     {name = "Rauf Fatali"}
 ]
 dependencies = [
     "setuptools<71",
-    "torch>=2.6.0",
-    "torchvision>=0.21.0",
-    "torchaudio>=2.6.0",
+    "torch==2.8.0",
+    "torchvision==0.23.0",
+    "torchaudio==2.8.0",
     "opencv-python==4.7.0.72",
     "numpy>=1.24.4",
     "matplotlib==3.7.1",
     "Pillow==9.5.0",
     "customtkinter>=5.2.2",
     "einops",
-    "triton-windows",
-    "decord",
+    "triton-windows; sys_platform == 'win32'",
+    "decord; sys_platform != 'darwin'",
     "geopy==2.4.1",
     "pycocotools==2.0.6",
     "onnxruntime==1.17.0",
@@ -32,10 +32,11 @@ dependencies = [
     "huggingface-hub>=0.18.1",
     "ultralytics>=8.2.0",
     "clip",
-    "rfdetr==1.4.0.post0",
+    "rfdetr[plus]==1.7.0",
     "segment-anything",
     "sam-2",
     "sam3",
+    "sam3-mac; sys_platform == 'darwin'",
     "CTkToolTip>=0.8",
     "python-dotenv>=0.19.0",
     "requests>=2.26.0",
@@ -56,12 +57,13 @@ url = "https://download.pytorch.org/whl/cu126"
 explicit = true
 
 [tool.uv.sources]
-torch = { index = "pytorch-cu126" }
-torchvision = { index = "pytorch-cu126" }
-torchaudio = { index = "pytorch-cu126" }
+torch = { index = "pytorch-cu126", marker = "sys_platform != 'darwin'" }
+torchvision = { index = "pytorch-cu126", marker = "sys_platform != 'darwin'" }
+torchaudio = { index = "pytorch-cu126", marker = "sys_platform != 'darwin'" }
 segment-anything = { git = "https://github.com/facebookresearch/segment-anything.git" }
 sam-2 = { git = "https://github.com/facebookresearch/sam2.git" }
 sam3 = { git = "https://github.com/facebookresearch/sam3.git" }
+sam3-mac = { git = "https://github.com/benreichman/sam3-mac.git", marker = "sys_platform == 'darwin'" }
 clip = { git = "https://github.com/ultralytics/CLIP.git" }
 
 [tool.uv.extra-build-dependencies]
@@ -74,6 +76,6 @@ sam-2 = [
     { requirement = "torchvision", match-runtime = true }
 ]
 sam3 = [
-    { requirement = "torch", match-runtime = true },
-    { requirement = "torchvision", match-runtime = true }
+    "torch>=2.7.0",
+    "torchvision>=0.22.0"
 ]

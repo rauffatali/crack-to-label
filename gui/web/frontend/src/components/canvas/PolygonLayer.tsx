@@ -4,6 +4,7 @@ import type { KonvaEventObject } from 'konva/lib/Node'
 import type { BoxAnnotation, PolygonAnnotation, Tool, PolygonMergeCandidate } from '../../types'
 import { clampPoint, translatePolygonPoints } from '../../lib/polygonGeometry'
 import { labelToFill, labelToStroke } from '../../lib/labelColors'
+import { isPrimaryModifierActive } from '../../lib/platform'
 import { useStore } from '../../store'
 
 // ─── Colour helpers ───────────────────────────────────────────────────────────
@@ -312,9 +313,9 @@ const SinglePolygon = React.memo(function SinglePolygon({
   const onLineMouseDown = useCallback(
     (e: KonvaEventObject<MouseEvent>) => {
       if (e.evt.button !== 0) return
-      const additive = e.evt.ctrlKey || e.evt.metaKey || e.evt.shiftKey
+      const additive = isPrimaryModifierActive(e.evt) || e.evt.shiftKey
 
-      // Editing only runs in Select (temp-select via Ctrl/Meta).
+      // Editing only runs in Select (temp-select via the primary modifier).
       if (activeTool !== 'select') return
 
       e.cancelBubble = true

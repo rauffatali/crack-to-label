@@ -19,6 +19,9 @@ class AIModelDescriptor:
     available_sizes: Tuple[str, ...] = field(default_factory=lambda: ("default",))
     default_size: str = "default"
     size_labels: Dict[str, str] = field(default_factory=dict)
+    supported_devices: Tuple[str, ...] = field(
+        default_factory=lambda: ("cuda", "mps", "cpu")
+    )
 
 
 AI_MODEL_LIBRARY: Dict[str, List[AIModelDescriptor]] = {
@@ -60,7 +63,8 @@ AI_MODEL_LIBRARY: Dict[str, List[AIModelDescriptor]] = {
                 "Segment Anything 3: Grounded promptable segmenter driven by "
                 "text, box, or point prompts (including negative boxes / "
                 "negative points). Does not support automatic mask generation "
-                "or mask-based refinement prompts."
+                "or mask-based refinement prompts. On macOS, runs through the "
+                "sam3-mac shim on MPS or CPU."
             ),
             source="https://segment-anything.com",
             available_sizes=("default", "3.1"),
@@ -74,6 +78,7 @@ AI_MODEL_LIBRARY: Dict[str, List[AIModelDescriptor]] = {
             name="Mask R-CNN (Torchvision)",
             provider="Torchvision",
             description="Torchvision Mask R-CNN pretrained on COCO.",
+            supported_devices=("cuda", "cpu"),
             available_sizes=("R50-FPN", "R50-FPN-V2"),
             default_size="R50-FPN",
             size_labels={
@@ -85,6 +90,7 @@ AI_MODEL_LIBRARY: Dict[str, List[AIModelDescriptor]] = {
         #     name="Mask R-CNN (Detectron2)",
         #     provider="Detectron2",
         #     description="Detectron2 Mask R-CNN pretrained on COCO.",
+        #     supported_devices=("cuda", "cpu"),
         #     available_sizes=("R50-FPN", "R101-FPN"),
         #     default_size="R50-FPN",
         #     size_labels={
@@ -223,6 +229,7 @@ AI_MODEL_LIBRARY: Dict[str, List[AIModelDescriptor]] = {
             name="Faster R-CNN (Torchvision)",
             provider="Torchvision",
             description="Torchvision Faster R-CNN pretrained on COCO.",
+            supported_devices=("cuda", "cpu"),
             available_sizes=("R50-FPN", "R50-FPN-V2"),
             default_size="R50-FPN",
             size_labels={
@@ -234,6 +241,7 @@ AI_MODEL_LIBRARY: Dict[str, List[AIModelDescriptor]] = {
         #     name="Faster R-CNN (Detectron2)",
         #     provider="Detectron2",
         #     description="Detectron2 Faster R-CNN pretrained on COCO.",
+        #     supported_devices=("cuda", "cpu"),
         #     available_sizes=("R50-FPN", "R101-FPN"),
         #     default_size="R50-FPN",
         #     size_labels={

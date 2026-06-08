@@ -7,6 +7,7 @@ import AnnotatorPage from './pages/AnnotatorPage'
 import CollectorPage from './pages/CollectorPage'
 import AnalyticsPage from './pages/AnalyticsPage'
 import { tryRestoreWebSession } from './lib/sessionRestore'
+import { formatShortcutLabel } from './lib/platform'
 import type { Toast } from './types'
 import shortcutsData from './shortcuts.json'
 
@@ -99,7 +100,10 @@ function ToastContainer() {
 
 /** Mirrors `SegmentationAnnotator.SHORTCUT_BINDINGS` in `gui/ctk/annotation_window.py` + web nav. */
 type ShortcutRow = { group: string; keys: string; description: string; source?: string }
-const SHORTCUTS = shortcutsData as ShortcutRow[]
+const SHORTCUTS = shortcutsData.map((row) => ({
+  ...row,
+  keys: formatShortcutLabel(row.keys),
+})) as ShortcutRow[]
 
 function ShortcutsHelp() {
   const show = useStore((s) => s.showShortcutsHelp)

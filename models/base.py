@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+import os
 from typing import Any, List, Optional
 
 from PIL import Image
@@ -21,13 +22,70 @@ class ModelPrediction:
     mask: Optional[np.ndarray] = None
 
 
+def _mps_is_available() -> bool:
+    backend = getattr(torch.backends, "mps", None)
+    return bool(backend and backend.is_built() and backend.is_available())
+
+
+def _device_available(device_type: str) -> bool:
+    if device_type == "cuda":
+        return torch.cuda.is_available()
+    if device_type == "mps":
+        return _mps_is_available()
+    if device_type == "cpu":
+        return True
+    return False
+
+
+def resolve_runtime_device(
+    descriptor: AIModelDescriptor,
+    requested: str | torch.device | None = None,
+) -> torch.device:
+    """Pick the best runtime device supported by the model and host."""
+    supported = tuple(
+        dict.fromkeys(
+            str(device_type).strip().lower()
+            for device_type in (descriptor.supported_devices or ())
+            if str(device_type).strip()
+        )
+    ) or ("cuda", "mps", "cpu")
+    priority = ["cuda", "mps", "cpu"]
+
+    candidates: list[str] = []
+    if requested is not None:
+        requested_type = torch.device(requested).type
+        candidates.append(requested_type)
+        for kind in priority:
+            if kind not in candidates:
+                candidates.append(kind)
+    else:
+        candidates = priority
+
+    for kind in candidates:
+        if kind in supported and _device_available(kind):
+            if kind == "mps":
+                # Some otherwise supported PyTorch/model operations still lack
+                # native MPS kernels. Let them fall back to CPU instead of
+                # failing the entire inference request.
+                os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+            return torch.device(kind)
+
+    raise RuntimeError(
+        f"Model '{descriptor.name}' is not supported on this platform. "
+        f"Supported devices: {', '.join(supported)}."
+    )
+
+
 class BaseModelRunner(ABC):
     """Base interface for AI model runners."""
 
-    def __init__(self, descriptor: AIModelDescriptor, device: Optional[str] = None):
+    def __init__(
+        self,
+        descriptor: AIModelDescriptor,
+        device: str | torch.device | None = None,
+    ):
         self.descriptor = descriptor
-        target_device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-        self.device = torch.device(target_device)
+        self.device = resolve_runtime_device(descriptor, device)
         self._model = None
     
     def ensure_model_device(self) -> bool:
@@ -84,4 +142,3 @@ class BaseModelRunner(ABC):
     def prompt_predict(self, image: Image.Image, prompt: Any) -> ModelPrediction:
         """Run inference using prompt data (if supported)."""
         raise NotImplementedError("Prompt-based inference is not available for this runner.")
-

@@ -306,6 +306,7 @@ export interface AIModelInfo {
   sizes: string[];
   default_size: string;
   size_labels: Record<string, string>;
+  supported_devices: string[];
 }
 
 export interface AIConfig {

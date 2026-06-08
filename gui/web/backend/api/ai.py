@@ -542,6 +542,7 @@ def ai_models(
                 sizes=list(d.available_sizes),
                 default_size=d.default_size,
                 size_labels=dict(d.size_labels or {}),
+                supported_devices=list(d.supported_devices or []),
             )
         )
     return result

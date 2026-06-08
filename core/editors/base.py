@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+import sys
 from typing import Any, List, Optional
 
 from weakref import WeakSet
@@ -112,10 +113,18 @@ class BaseEditor(ABC):
             self._bind_default_shortcuts()
 
     def _bind_default_shortcuts(self):
-        self.canvas.bind("<Control-z>", self._handle_undo_shortcut)
-        self.canvas.bind("<Control-Z>", self._handle_undo_shortcut)
-        self.canvas.bind("<Control-y>", self._handle_redo_shortcut)
-        self.canvas.bind("<Control-Y>", self._handle_redo_shortcut)
+        if sys.platform == "darwin":
+            self.canvas.bind("<Command-z>", self._handle_undo_shortcut)
+            self.canvas.bind("<Command-Z>", self._handle_undo_shortcut)
+            self.canvas.bind("<Command-y>", self._handle_redo_shortcut)
+            self.canvas.bind("<Command-Y>", self._handle_redo_shortcut)
+            self.canvas.bind("<Command-Shift-Z>", self._handle_redo_shortcut)
+            self.canvas.bind("<Command-Shift-z>", self._handle_redo_shortcut)
+        else:
+            self.canvas.bind("<Control-z>", self._handle_undo_shortcut)
+            self.canvas.bind("<Control-Z>", self._handle_undo_shortcut)
+            self.canvas.bind("<Control-y>", self._handle_redo_shortcut)
+            self.canvas.bind("<Control-Y>", self._handle_redo_shortcut)
         self.canvas.focus_set()
 
     def _handle_undo_shortcut(self, event):

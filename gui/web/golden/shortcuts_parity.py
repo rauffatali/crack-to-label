@@ -49,7 +49,15 @@ def _ctk_rows() -> set[tuple[str, str, str]]:
     if value_node is None:
         raise RuntimeError("Could not locate SegmentationAnnotator.SHORTCUT_BINDINGS")
 
-    bindings = ast.literal_eval(value_node)
+    try:
+        bindings = ast.literal_eval(value_node)
+    except ValueError:
+        # Platform-aware CTk labels use f-strings. Evaluate only this isolated
+        # expression with the canonical Ctrl label used by shortcuts.json.
+        bindings = eval(  # noqa: S307 - expression comes from this repository
+            compile(ast.Expression(value_node), str(p), "eval"),
+            {"__builtins__": {}, "SHORTCUT_LABEL_PREFIX": "Ctrl"},
+        )
     rows: set[tuple[str, str, str]] = set()
     for group, items in bindings:
         for keys, desc in items:

@@ -517,7 +517,8 @@ def export_annotations_to_yolo_severity(
 
 def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels: List[str], 
                               image_files: List[str], dataset_path: str, include_segmentation: bool = True,
-                              source_dataset_id: Optional[str] = None) -> bool:
+                              source_dataset_id: Optional[str] = None,
+                              merge_existing: bool = False) -> bool:
     """
     Export annotations to COCO format.
     
@@ -975,6 +976,43 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                         })
         
         coco_path = os.path.join(output_dir, "_annotations.coco.json")
+        if merge_existing and os.path.exists(coco_path):
+            try:
+                with open(coco_path, "r", encoding="utf-8") as f:
+                    existing_data = json.load(f)
+
+                replacement_image_ids = {
+                    image.get("id")
+                    for image in coco_data["images"]
+                    if image.get("id") is not None
+                }
+                replacement_file_names = {
+                    _normalize_rel_path(str(image.get("file_name") or ""))
+                    for image in coco_data["images"]
+                    if str(image.get("file_name") or "").strip()
+                }
+
+                kept_images = []
+                removed_image_ids = set(replacement_image_ids)
+                for image in existing_data.get("images", []):
+                    image_id = image.get("id")
+                    file_name = _normalize_rel_path(str(image.get("file_name") or ""))
+                    if image_id in replacement_image_ids or file_name in replacement_file_names:
+                        if image_id is not None:
+                            removed_image_ids.add(image_id)
+                        continue
+                    kept_images.append(image)
+
+                kept_annotations = [
+                    annotation
+                    for annotation in existing_data.get("annotations", [])
+                    if annotation.get("image_id") not in removed_image_ids
+                ]
+                coco_data["images"] = kept_images + coco_data["images"]
+                coco_data["annotations"] = kept_annotations + coco_data["annotations"]
+            except Exception as exc:
+                print(f"Could not merge existing COCO file {coco_path}: {exc}")
+
         with open(coco_path, 'w') as f:
             json.dump(coco_data, f, indent=4)
         
@@ -1256,6 +1294,7 @@ def export_annotations_to_metadata_json(
     taxonomy_version: str = DEFAULT_TAXONOMY_VERSION,
     protocol_version: str = DEFAULT_PROTOCOL_VERSION,
     annotation_release_version: str = DEFAULT_ANNOTATION_RELEASE_VERSION,
+    merge_existing: bool = False,
 ) -> bool:
     """
     Export per-annotation metadata as a single JSON file.
@@ -1448,6 +1487,33 @@ def export_annotations_to_metadata_json(
                             "annotation_release_version": release_v,
                         }
                     )
+
+        if merge_existing and os.path.exists(output_path):
+            try:
+                with open(output_path, "r", encoding="utf-8") as f:
+                    existing_payload = json.load(f)
+
+                replacement_image_ids = {
+                    str(image.get("image_id") or "").replace("\\", "/")
+                    for image in images_payload
+                    if str(image.get("image_id") or "").strip()
+                }
+                kept_images = [
+                    image
+                    for image in existing_payload.get("images", [])
+                    if str(image.get("image_id") or "").replace("\\", "/")
+                    not in replacement_image_ids
+                ]
+                kept_annotations = [
+                    annotation
+                    for annotation in existing_payload.get("annotations", [])
+                    if str(annotation.get("image_id") or "").replace("\\", "/")
+                    not in replacement_image_ids
+                ]
+                images_payload = kept_images + images_payload
+                annotations_payload = kept_annotations + annotations_payload
+            except Exception as exc:
+                print(f"Could not merge existing metadata file {output_path}: {exc}")
 
         metadata_payload = {
             "version": "1.0.0",
@@ -1670,6 +1736,7 @@ def sync_dataset_exports(
     export_voc_seg: Optional[bool] = None,
     min_area: int = 0,
     simplify_factor: float = 0.0007,
+    incremental_shared_exports: bool = False,
     on_image_progress: Optional[Callable[[int, int], None]] = None,
     on_split_stage: Optional[Callable[[str, str], None]] = None,
 ) -> List[Tuple[str, bool, Optional[Exception]]]:
@@ -2266,6 +2333,7 @@ def sync_dataset_exports(
                 split_images,
                 dataset_path,
                 source_dataset_id=resolved_source_dataset_id,
+                merge_existing=incremental_shared_exports,
             )
             results.append((f"COCO ({split_name})", coco_ok, None if coco_ok else Exception("COCO export failed")))
             if export_severity_annotations:
@@ -2291,6 +2359,7 @@ def sync_dataset_exports(
                     split_images,
                     dataset_path,
                     source_dataset_id=resolved_source_dataset_id,
+                    merge_existing=incremental_shared_exports,
                 )
                 results.append(
                     (
@@ -2487,6 +2556,7 @@ def sync_dataset_exports(
                 taxonomy_version=resolved_taxonomy_version,
                 protocol_version=resolved_protocol_version,
                 annotation_release_version=resolved_annotation_release_version,
+                merge_existing=incremental_shared_exports,
             )
             metadata_all_ok = metadata_all_ok and metadata_ok
             results.append(

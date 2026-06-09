@@ -2484,6 +2484,7 @@ def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessRespon
                 export_block_on_unresolved_review=False,
                 min_area=min_area,
                 simplify_factor=simplify_factor,
+                incremental_shared_exports=True,
             )
 
             disk_ok = bool(results) and all(ok for _, ok, _ in results)

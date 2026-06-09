@@ -1202,7 +1202,7 @@ def _polygon_bounds(poly: List) -> Optional[Tuple[float, float, float, float]]:
     return min(xs), min(ys), max(xs), max(ys)
 
 
-def _bounds_overlap_score(
+def _bounds_match_score(
     a: Optional[Tuple[float, float, float, float]],
     b: Optional[Tuple[float, float, float, float]],
 ) -> float:
@@ -1219,7 +1219,20 @@ def _bounds_overlap_score(
         return 0.0
     area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
     area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
-    return inter / max(1.0, min(area_a, area_b))
+    if area_a <= 0 or area_b <= 0:
+        return 0.0
+
+    iou = inter / max(1.0, area_a + area_b - inter)
+    area_similarity = min(area_a, area_b) / max(area_a, area_b)
+    span = max(1.0, ax2 - ax1, ay2 - ay1, bx2 - bx1, by2 - by1)
+    edge_distance = (
+        abs(ax1 - bx1)
+        + abs(ay1 - by1)
+        + abs(ax2 - bx2)
+        + abs(ay2 - by2)
+    ) / (4.0 * span)
+    edge_similarity = max(0.0, 1.0 - edge_distance)
+    return 0.6 * iou + 0.25 * area_similarity + 0.15 * edge_similarity
 
 
 def _refine_annotation_polygons_from_mask(
@@ -1249,7 +1262,7 @@ def _refine_annotation_polygons_from_mask(
         return ann
 
     try:
-        mask_polygons_raw, mask_labels = _load_polygons_from_annotation_files(
+        mask_polygons_raw, _ = _load_polygons_from_annotation_files(
             ann_files,
             rel_path,
             class_labels,
@@ -1275,30 +1288,51 @@ def _refine_annotation_polygons_from_mask(
     if mask_points <= existing_points:
         return ann
 
+    # Refinement may change geometry, but it must never guess polygon identity.
+    # A count change means that one saved polygon was split/merged by the mask,
+    # so labels and instance metadata cannot be transferred safely.
+    if len(mask_polys) != len(existing_polys):
+        return ann
+
     old_bounds = [_polygon_bounds(poly) for poly in existing_polys]
+    new_bounds = [_polygon_bounds(poly) for poly in mask_polys]
+    scores = [
+        [_bounds_match_score(new_bound, old_bound) for old_bound in old_bounds]
+        for new_bound in new_bounds
+    ]
+
+    # If two saved polygons are similarly plausible for a mask polygon, retain
+    # the saved geometry instead of risking a label swap.
+    for row in scores:
+        ranked = sorted(row, reverse=True)
+        if not ranked or ranked[0] < 0.55:
+            return ann
+        if len(ranked) > 1 and ranked[0] - ranked[1] < 0.08:
+            return ann
+
+    candidates = sorted(
+        (
+            (score, new_idx, old_idx)
+            for new_idx, row in enumerate(scores)
+            for old_idx, score in enumerate(row)
+        ),
+        reverse=True,
+    )
+    matched_old_by_new: Dict[int, int] = {}
     used_old: set[int] = set()
+    for score, new_idx, old_idx in candidates:
+        if score < 0.55:
+            break
+        if new_idx in matched_old_by_new or old_idx in used_old:
+            continue
+        matched_old_by_new[new_idx] = old_idx
+        used_old.add(old_idx)
 
-    def _best_old_index(new_poly: List, fallback_index: int) -> Optional[int]:
-        new_bounds = _polygon_bounds(new_poly)
-        best_idx: Optional[int] = None
-        best_score = 0.0
-        for idx, bounds in enumerate(old_bounds):
-            if idx in used_old:
-                continue
-            score = _bounds_overlap_score(new_bounds, bounds)
-            if score > best_score:
-                best_score = score
-                best_idx = idx
-        if best_idx is not None and best_score >= 0.2:
-            used_old.add(best_idx)
-            return best_idx
-        if fallback_index < len(existing_polys) and fallback_index not in used_old:
-            used_old.add(fallback_index)
-            return fallback_index
-        return None
+    if len(matched_old_by_new) != len(mask_polys):
+        return ann
 
-    def _get(values: List, idx: Optional[int], default):
-        if idx is not None and idx < len(values):
+    def _get(values: List, idx: int, default):
+        if idx < len(values):
             return values[idx]
         return default
 
@@ -1314,9 +1348,8 @@ def _refine_annotation_polygons_from_mask(
     polygon_review_status: List[str] = []
 
     for i, poly in enumerate(mask_polys):
-        old_idx = _best_old_index(poly, i)
-        mask_label = mask_labels[i] if i < len(mask_labels) else ""
-        polygon_labels.append(str(_get(ann.polygon_labels, old_idx, mask_label) or mask_label or ""))
+        old_idx = matched_old_by_new[i]
+        polygon_labels.append(str(_get(ann.polygon_labels, old_idx, "") or ""))
         polygon_instance_ids.append(int(_get(ann.polygon_instance_ids, old_idx, 0) or 0))
         polygon_severity.append(str(_get(ann.polygon_severity, old_idx, "unknown") or "unknown"))
         polygon_visibility.append(str(_get(ann.polygon_visibility, old_idx, "unknown") or "unknown"))

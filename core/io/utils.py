@@ -81,7 +81,7 @@ def resolve_dataset_export_dir(
     return output_path
 
 
-def polygon_to_bbox(polygon: List[Tuple[int, int]]) -> List[int]:
+def polygon_to_bbox(polygon: List[Tuple[float, float]]) -> List[float]:
     """
     Convert a polygon to its bounding box.
     

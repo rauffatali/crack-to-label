@@ -287,19 +287,19 @@ def _image_payload_geometry(dataset_path: str, rel_path: str) -> Tuple[int, int,
 
 
 def _polygons_tuples_to_lists(
-    polygons: List[List[Tuple[int, int]]],
-) -> List[List[List[int]]]:
+    polygons: List[List[Tuple[float, float]]],
+) -> List[List[List[float]]]:
     """
     Convert load_yolo_annotations / load_coco_annotations polygon output
     (list of lists of (x, y) tuples) to the serialised format used by
-    ImageAnnotation and the API (list of lists of [x, y] int lists).
+    ImageAnnotation and the API (list of lists of [x, y] float lists).
     """
-    result: List[List[List[int]]] = []
+    result: List[List[List[float]]] = []
     for poly in polygons:
         serialised = []
         for pt in poly:
             if isinstance(pt, (list, tuple)) and len(pt) >= 2:
-                serialised.append([int(pt[0]), int(pt[1])])
+                serialised.append([float(pt[0]), float(pt[1])])
         if len(serialised) >= 3:
             result.append(serialised)
     return result
@@ -396,10 +396,10 @@ def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation"
     for idx, poly in enumerate(list(ann.polygons or [])):
         if not isinstance(poly, (list, tuple)) or len(poly) < 3:
             continue
-        points: List[Tuple[int, int]] = []
+        points: List[Tuple[float, float]] = []
         for pt in poly:
             if isinstance(pt, (list, tuple)) and len(pt) >= 2:
-                points.append((int(pt[0]), int(pt[1])))
+                points.append((float(pt[0]), float(pt[1])))
         if len(points) < 3:
             continue
 
@@ -723,7 +723,7 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
 
     polygons_clean = []
     for poly in body.polygons or []:
-        pts = [[int(pt[0]), int(pt[1])] for pt in poly if len(pt) >= 2]
+        pts = [[float(pt[0]), float(pt[1])] for pt in poly if len(pt) >= 2]
         if len(pts) >= 3:
             polygons_clean.append(pts)
     polygon_labels = list(body.polygon_labels or [])
@@ -883,11 +883,11 @@ def _dedupe_annotation_entry(ann: "ImageAnnotation") -> "ImageAnnotation":
             if len(pt) < 2:
                 continue
             try:
-                x = int(pt[0])
-                y = int(pt[1])
+                x = float(pt[0])
+                y = float(pt[1])
             except Exception:
                 continue
-            points.append(f"{x},{y}")
+            points.append(f"{x:.6f},{y:.6f}")
         if len(points) < 3:
             return ""
         return ";".join(points)
@@ -1673,7 +1673,7 @@ def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
         pts = []
         for pt in poly:
             if isinstance(pt, (list, tuple)) and len(pt) >= 2:
-                pts.append([int(pt[0]), int(pt[1])])
+                pts.append([float(pt[0]), float(pt[1])])
         if pts:
             polygons.append(pts)
 
@@ -2512,7 +2512,7 @@ def load_boxes_from_file(image_id: int) -> AnnotationData:
         box_candidate_classes=[[] for _ in boxes],
         box_review_status=["not_reviewed" for _ in boxes],
         polygons=[
-            [[int(pt[0]), int(pt[1])] for pt in poly if len(pt) >= 2]
+            [[float(pt[0]), float(pt[1])] for pt in poly if len(pt) >= 2]
             for poly in (existing.polygons or [])
         ],
         polygon_labels=list(existing.polygon_labels or []),
@@ -2683,7 +2683,7 @@ def generate_boxes_from_mask(image_id: int) -> AnnotationData:
         box_candidate_classes=[[] for _ in boxes_clean],
         box_review_status=["not_reviewed" for _ in boxes_clean],
         polygons=[
-            [[int(pt[0]), int(pt[1])] for pt in poly if len(pt) >= 2]
+            [[float(pt[0]), float(pt[1])] for pt in poly if len(pt) >= 2]
             for poly in (existing.polygons or [])
         ],
         polygon_labels=list(existing.polygon_labels or []),

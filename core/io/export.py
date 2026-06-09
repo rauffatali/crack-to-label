@@ -1408,14 +1408,14 @@ def export_annotations_to_metadata_json(
                     polygon_points = []
                     for pt in polygon:
                         if isinstance(pt, (list, tuple)) and len(pt) >= 2:
-                            polygon_points.append([int(pt[0]), int(pt[1])])
+                            polygon_points.append([float(pt[0]), float(pt[1])])
                     if len(polygon_points) < 3:
                         continue
-                    bbox = polygon_to_bbox([(int(pt[0]), int(pt[1])) for pt in polygon_points])
+                    bbox = polygon_to_bbox([(float(pt[0]), float(pt[1])) for pt in polygon_points])
                     image_gid = _global_image_id(dataset_id, image_id)
                     geometry_payload = {
                         "polygon": polygon_points,
-                        "bbox_xyxy": [int(v) for v in bbox],
+                        "bbox_xyxy": [float(v) for v in bbox],
                     }
                     key = f"{image_gid}::polygon::{inst if inst > 0 else idx + 1}::{label}::{_stable_hex(json.dumps(geometry_payload, sort_keys=True))[:16]}"
                     global_annotation_id = f"ann_{_stable_hex(key)[:20]}"

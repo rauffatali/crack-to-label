@@ -819,7 +819,7 @@ def load_yolo_annotations(
     image_height: int, 
     class_labels: List[str], 
     labels_from_dataset: bool = False
-    ) -> Tuple[List[List[int]], List[str], List[List[Tuple[int, int]]], List[str]]:
+    ) -> Tuple[List[List[int]], List[str], List[List[Tuple[float, float]]], List[str]]:
     """
     Load annotations from a YOLO format .txt file.
     Automatically detects and loads both bounding box and segmentation formats.
@@ -907,10 +907,10 @@ def load_yolo_annotations(
                         for i in range(0, len(values), 2):
                             x_norm = values[i]
                             y_norm = values[i + 1]
-                            x = int(x_norm * image_width)
-                            y = int(y_norm * image_height)
-                            x = max(0, min(image_width, x))
-                            y = max(0, min(image_height, y))
+                            x = float(x_norm * image_width)
+                            y = float(y_norm * image_height)
+                            x = max(0.0, min(float(image_width), x))
+                            y = max(0.0, min(float(image_height), y))
                             polygon.append((x, y))
                         
                         if len(polygon) >= 3:
@@ -930,7 +930,7 @@ def load_coco_annotations(
     coco_json_path: str,
     image_filename: str,
     include_segmentation_bboxes: bool = False,
-) -> Tuple[List[List[int]], List[str], List[List[Tuple[int, int]]], List[str]]:
+) -> Tuple[List[List[int]], List[str], List[List[Tuple[float, float]]], List[str]]:
     """
     Load annotations for a specific image from COCO format JSON file.
     
@@ -1002,7 +1002,7 @@ def load_coco_annotations(
                             polygon = []
                             for i in range(0, len(polygon_flat), 2):
                                 x, y = polygon_flat[i], polygon_flat[i+1]
-                                polygon.append((int(x), int(y)))
+                                polygon.append((float(x), float(y)))
                             
                             polygons.append(polygon)
                             polygon_labels.append(category_name)

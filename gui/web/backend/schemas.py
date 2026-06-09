@@ -77,7 +77,7 @@ class AnnotationData(BaseModel):
     box_needs_review: List[bool] = Field(default_factory=list)
     box_candidate_classes: List[List[str]] = Field(default_factory=list)
     box_review_status: List[str] = Field(default_factory=list)
-    polygons: List[List[List[int]]] = Field(
+    polygons: List[List[List[float]]] = Field(
         default_factory=list,
         description="Polygons as [[[x, y], ...], ...] image-pixel coords",
     )

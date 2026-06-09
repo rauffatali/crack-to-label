@@ -2068,6 +2068,7 @@ export const useStore = create<AppStore>()(
       get().pushHistory();
       set((s) => {
         const next = s.polygons.map((p) => ({ ...p, points: [...p.points] as [number, number][] }));
+        const newInstanceId = maxInstanceId(s.boxes, s.polygons) + 1;
         next[idx] = {
           ...next[idx],
           points: split.first,
@@ -2077,10 +2078,12 @@ export const useStore = create<AppStore>()(
           id: uuid(),
           points: split.second,
           label: poly.label,
-          instance_id: poly.instance_id,
+          instance_id: newInstanceId,
           severity: poly.severity,
           visibility: poly.visibility,
           confidence: poly.confidence,
+          repair_condition: poly.repair_condition,
+          crack_type: poly.crack_type,
           needs_review: poly.needs_review,
           candidate_classes: normalizeCandidateClasses(poly.candidate_classes),
           review_status: normalizeReviewStatus(poly.review_status),

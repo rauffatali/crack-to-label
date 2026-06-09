@@ -29,31 +29,45 @@ except ImportError:  # pragma: no cover - handled at runtime
     build_sam2 = None
     SAM2ImagePredictor = None
 
-def _load_sam3_backend():
-    sam3_mac = None
+sam3 = None
+build_sam3_image_model = None
+Sam3Processor = None
+sam3_mac = None
+_sam3_backend_attempted = False
+
+
+def _ensure_sam3_backend(device: str | torch.device | None = None):
+    """Load SAM 3 lazily so sam3-mac does not patch PyTorch during startup."""
+    global sam3, build_sam3_image_model, Sam3Processor, sam3_mac
+    global _sam3_backend_attempted
+
+    if _sam3_backend_attempted:
+        return sam3, build_sam3_image_model, Sam3Processor, sam3_mac
+
+    _sam3_backend_attempted = True
     if sys.platform == "darwin":
         try:
             import sam3_mac as sam3_mac_module  # type: ignore[import]
 
-            sam3_mac_module.install()
+            sam3_mac_module.install(device=str(device) if device is not None else None)
             sam3_mac = sam3_mac_module
         except ImportError:  # pragma: no cover - handled at runtime
-            return None, None, None, None
+            return sam3, build_sam3_image_model, Sam3Processor, sam3_mac
         except Exception as exc:  # pragma: no cover - handled at runtime
             logger.warning("SAM 3 macOS shim failed to initialize: %s", exc)
-            return None, None, None, None
+            return sam3, build_sam3_image_model, Sam3Processor, sam3_mac
 
     try:
-        import sam3  # type: ignore[import]
-        from sam3.model_builder import build_sam3_image_model  # type: ignore[import]
-        from sam3.model.sam3_image_processor import Sam3Processor  # type: ignore[import]
+        import sam3 as sam3_module  # type: ignore[import]
+        from sam3.model_builder import build_sam3_image_model as build_image_model  # type: ignore[import]
+        from sam3.model.sam3_image_processor import Sam3Processor as Processor  # type: ignore[import]
     except ImportError:  # pragma: no cover - handled at runtime
-        return None, None, None, None
+        return sam3, build_sam3_image_model, Sam3Processor, sam3_mac
 
+    sam3 = sam3_module
+    build_sam3_image_model = build_image_model
+    Sam3Processor = Processor
     return sam3, build_sam3_image_model, Sam3Processor, sam3_mac
-
-
-sam3, build_sam3_image_model, Sam3Processor, sam3_mac = _load_sam3_backend()
 
 if TYPE_CHECKING:
     from segment_anything import (
@@ -271,6 +285,10 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         self._sam2_mask_generator = SAM2AutomaticMaskGenerator(sam2_model, **generator_params)
 
     def _load_sam3(self, weights_source: str, custom_path: str):
+        _ensure_sam3_backend(self.device)
+        self._sam3_root = (
+            Path(sam3.__file__).resolve().parent.parent if sam3 else None
+        )
         if build_sam3_image_model is None or Sam3Processor is None:
             raise ImportError("SAM 3 support requires the sam3 package.")
 

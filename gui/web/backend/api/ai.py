@@ -472,6 +472,11 @@ def _load_model_thread(
         runner = create_model_runner(descriptor, model_params=model_params or None)
         if runner is None:
             raise RuntimeError(f"No runner available for model '{descriptor.name}'.")
+        logger.info(
+            "AI runner '%s' resolved runtime device=%s",
+            descriptor.name,
+            getattr(runner, "device", "unknown"),
+        )
 
         session.set_ai_loading(True, 0.20, "Loading model weights…")
         runner.load_weights(weights_source, custom_path)
@@ -484,9 +489,10 @@ def _load_model_thread(
         # set_ai_runner sets ai_loading=False internally
 
         logger.info(
-            "AI model '%s' (size=%s) loaded successfully.",
+            "AI model '%s' (size=%s) loaded successfully on device=%s.",
             descriptor.name,
             config.get("size"),
+            getattr(runner, "device", "unknown"),
         )
     except Exception as exc:
         logger.exception("AI model loading failed")
@@ -964,6 +970,12 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         _img_mtime = 0
     prompt_image_key = f"{session.dataset_path}|{rel_path}|{pil_image.size}|{_img_mtime}"
     interactive = bool(getattr(body, "interactive", False))
+    logger.info(
+        "Running inference with model=%s device=%s prompts=%d",
+        cfg.get("model", "unknown"),
+        getattr(runner, "device", "unknown"),
+        len(prompt_payloads),
+    )
     try:
         if prompt_payloads:
             mark = getattr(runner, "mark_prompt_image", None)
@@ -981,12 +993,13 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
                 predictions.append(runner.prompt_predict(pil_image, prompt_item))
         else:
             predictions.append(runner.predict(pil_image))
-    except NotImplementedError:
+    except NotImplementedError as exc:
+        logger.exception("Selected model does not implement the requested prediction mode")
         if prompt_payloads and is_promptable_family:
             raise HTTPException(
                 status_code=500,
-                detail="Prompt prediction failed for the selected model.",
-            )
+                detail=f"Prompt prediction failed: {exc}",
+            ) from exc
         try:
             predictions = [runner.predict(pil_image)]
         except Exception as exc:

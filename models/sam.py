@@ -296,6 +296,13 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         self._sam2_mask_generator = SAM2AutomaticMaskGenerator(sam2_model, **generator_params)
 
     def _load_sam3(self, weights_source: str, custom_path: str):
+        if sys.platform == "darwin" and self.device.type != "cpu":
+            logger.warning(
+                "Forcing SAM 3 from %s to CPU before loading on macOS.",
+                self.device,
+            )
+            self.device = torch.device("cpu")
+
         _ensure_sam3_backend(self.device)
         self._sam3_root = (
             Path(sam3.__file__).resolve().parent.parent if sam3 else None
@@ -336,6 +343,7 @@ class SegmentAnythingModelRunner(BaseModelRunner):
             )
             self._sam3_state = None
             self._sam3_state_image_id = None
+            logger.info("SAM 3 loaded on device=%s", self.device)
             return
 
         if weights_source == "custom":

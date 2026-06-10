@@ -1,5 +1,6 @@
 const path = require('path')
 const http = require('http')
+const net = require('net')
 const fs = require('fs')
 const { spawn, spawnSync } = require('child_process')
 const { app, BrowserWindow, ipcMain, dialog } = require('electron')
@@ -71,6 +72,27 @@ function waitForHttp(url, timeoutMs = 60_000) {
   })
 }
 
+function assertPortAvailable(host, port) {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer()
+    server.unref()
+    server.once('error', (err) => {
+      if (err && err.code === 'EADDRINUSE') {
+        reject(
+          new Error(
+            `Backend port ${host}:${port} is already in use. Close the previous app instance or set CTL_BACKEND_PORT.`,
+          ),
+        )
+        return
+      }
+      reject(err)
+    })
+    server.listen({ host, port, exclusive: true }, () => {
+      server.close(resolve)
+    })
+  })
+}
+
 function resolvePython() {
   if (process.env.CTL_PYTHON && String(process.env.CTL_PYTHON).trim()) {
     return String(process.env.CTL_PYTHON).trim()
@@ -83,8 +105,10 @@ function resolvePython() {
   return process.platform === 'win32' ? 'python' : 'python3'
 }
 
-function startBackend() {
+async function startBackend() {
   if (process.env.CTL_SKIP_BACKEND === '1') return
+  await assertPortAvailable(BACKEND_HOST, BACKEND_PORT)
+
   const python = resolvePython()
   const args = [
     '-m',
@@ -176,21 +200,21 @@ ipcMain.handle('browse-weights-file', async () => {
   return result.filePaths[0]
 })
 
-app.whenReady().then(() => {
-  startBackend()
-  startFrontendDevServer()
+app.whenReady().then(async () => {
+  try {
+    await startBackend()
+    startFrontendDevServer()
 
-  // Wait for backend health + frontend availability before opening the window
-  Promise.all([waitForHttp(BACKEND_HEALTH, 90_000), waitForHttp(FRONTEND_URL, 90_000)])
-    .then(() => createWindow())
-    .catch((err) => {
-      console.error(err)
-      console.error(
-        '[desktop] If the backend failed with "No module named uvicorn", activate your .venv and install backend deps.',
-      )
-      // Still open the window; it will show the connection badge.
-      createWindow()
-    })
+    // Wait for backend health + frontend availability before opening the window
+    await Promise.all([waitForHttp(BACKEND_HEALTH, 90_000), waitForHttp(FRONTEND_URL, 90_000)])
+    createWindow()
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    console.error(err)
+    dialog.showErrorBox('Crack-to-Label startup failed', message)
+    app.quit()
+    return
+  }
 
   app.on('activate', () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()

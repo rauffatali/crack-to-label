@@ -102,15 +102,15 @@ function startBackend() {
 
   backendProc = spawn(python, args, {
     cwd: repoRoot,
-    stdio: 'pipe',
+    // Let uvicorn and Python tracebacks write directly to the terminal that
+    // launched Electron. Piping through Electron can hide stderr on macOS.
+    stdio: 'inherit',
     detached: process.platform !== 'win32',
     env: { ...process.env, PYTHONPATH: mergedPyPath },
   })
   backendProc.on('error', (err) => {
     console.error('[desktop] Failed to start backend:', err)
   })
-  backendProc.stdout.on('data', (d) => process.stdout.write(String(d)))
-  backendProc.stderr.on('data', (d) => process.stderr.write(String(d)))
 }
 
 function startFrontendDevServer() {

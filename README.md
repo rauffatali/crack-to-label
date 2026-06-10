@@ -57,7 +57,7 @@ Instance segmentation:
 
 Notes:
 - SAM 3 is prompt-only: it supports boxes, points (positive/negative), and text prompts, but **not** automatic mask generation or mask-based refinement prompts. Use SAM / SAM 2.1 for those.
-- On Apple Silicon macOS, SAM 3 runs through `sam3-mac`; RF-DETR and Ultralytics models can use MPS. Torchvision R-CNN and Detectron2 use CPU instead of MPS.
+- On Apple Silicon macOS, SAM 3 runs through `sam3-mac` on CPU because its empty prompt tensors are not reliable on PyTorch MPS. RF-DETR and Ultralytics models can use MPS. Torchvision R-CNN and Detectron2 use CPU instead of MPS.
 - A Detectron2 runner exists but is not listed by default in the model picker.
 
 ## Requirements

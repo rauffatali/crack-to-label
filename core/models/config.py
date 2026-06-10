@@ -64,9 +64,11 @@ AI_MODEL_LIBRARY: Dict[str, List[AIModelDescriptor]] = {
                 "text, box, or point prompts (including negative boxes / "
                 "negative points). Does not support automatic mask generation "
                 "or mask-based refinement prompts. On macOS, runs through the "
-                "sam3-mac shim on MPS or CPU."
+                "sam3-mac shim on CPU because its empty prompt tensors are not "
+                "reliably supported by PyTorch MPS."
             ),
             source="https://segment-anything.com",
+            supported_devices=("cuda", "cpu"),
             available_sizes=("default", "3.1"),
             default_size="default",
             size_labels={

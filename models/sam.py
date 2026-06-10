@@ -127,9 +127,19 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         model_params: dict | None = None,
     ):
         super().__init__(descriptor, device=device)
+        self._sam_version = resolve_sam_version(descriptor)
+        if (
+            self._sam_version == 3
+            and sys.platform == "darwin"
+            and self.device.type == "mps"
+        ):
+            logger.warning(
+                "SAM 3 is falling back from MPS to CPU on macOS because "
+                "PyTorch MPS cannot reliably process its empty prompt tensors."
+            )
+            self.device = torch.device("cpu")
         self.model_params = model_params or {}
         self._last_low_res_logits = []
-        self._sam_version = resolve_sam_version(descriptor)
         self._sam1_mask_generator: SamAutomaticMaskGeneratorType | None = None
         self._sam1_predictor: SamPredictorType | None = None
         self._sam2_mask_generator: SAM2AutomaticMaskGeneratorType | None = None

@@ -10,6 +10,11 @@ import numpy as np
 from PIL import Image
 
 try:
+    from dotenv import load_dotenv
+except ImportError:  # pragma: no cover - dependency is optional at runtime
+    load_dotenv = None
+
+try:
     from huggingface_hub import hf_hub_download  # type: ignore[import]
 except ImportError:  # pragma: no cover - handled at runtime
     hf_hub_download = None
@@ -17,7 +22,10 @@ except ImportError:  # pragma: no cover - handled at runtime
 if os.environ.get("HF_HUB_DISABLE_XET") is None and importlib.util.find_spec("hf_xet") is None:
     os.environ["HF_HUB_DISABLE_XET"] = "1"
 
-from core.models.weights import ensure_weights_dir
+from core.models.weights import ensure_weights_dir, get_repo_root
+
+if load_dotenv is not None:
+    load_dotenv(dotenv_path=get_repo_root() / ".env", override=False)
 
 CHECKPOINTS = {
     "SAM": {
@@ -217,16 +225,19 @@ def resolve_sam2_config_path(_sam2_root: Path, relative_path: Path) -> str:
 
 
 def ensure_sam3_checkpoint(info: dict) -> str:
-    if hf_hub_download is None:
-        raise ImportError("SAM 3 support requires the huggingface-hub package.")
-    repo_id = info["repo_id"]
     filename = info.get("filename", Path(info["checkpoint_url"]).name)
-
     weights_dir = ensure_weights_dir()
     destination = weights_dir / filename
     if destination.exists():
         return str(destination)
 
+    if hf_hub_download is None:
+        raise ImportError(
+            "SAM 3 support requires either a local checkpoint at "
+            f"'{destination}' or the huggingface-hub package."
+        )
+
+    repo_id = info["repo_id"]
     token = os.environ.get("HUGGINGFACE_HUB_TOKEN") or os.environ.get("HF_TOKEN")
     repo_candidates = [repo_id]
     if repo_id == "facebook/sam3.1":
@@ -234,9 +245,7 @@ def ensure_sam3_checkpoint(info: dict) -> str:
 
     last_error: Exception | None = None
     for candidate_repo in repo_candidates:
-        auth_modes = [False]
-        if token:
-            auth_modes.append(token)
+        auth_modes = [token] if token else [False]
 
         for auth_token in auth_modes:
             try:

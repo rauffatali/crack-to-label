@@ -292,26 +292,40 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         if build_sam3_image_model is None or Sam3Processor is None:
             raise ImportError("SAM 3 support requires the sam3 package.")
 
-        if sys.platform == "darwin" and sam3_mac is not None:
-            if weights_source == "custom":
-                raise NotImplementedError(
-                    "Custom SAM 3 weights are not supported on macOS with sam3-mac."
-                )
-
-            confidence_threshold = self.model_params.get("confidence_threshold", 0.5)
-            self._model, self._sam3_processor = sam3_mac.build_image_model(
-                confidence_threshold=float(confidence_threshold),
-            )
-            self._sam3_state = None
-            self._sam3_state_image_id = None
-            return
-
         size_key = self._resolve_size_key(
             self.SAM3_KEY,
             weights_source,
             self.descriptor.default_size or "default",
         )
         info = checkpoint_info(self.SAM3_KEY, size_key)
+
+        if sys.platform == "darwin" and sam3_mac is not None:
+            if weights_source == "custom":
+                raise NotImplementedError(
+                    "Custom SAM 3 weights are not supported on macOS with sam3-mac."
+                )
+
+            checkpoint_path = ensure_sam3_checkpoint(info)
+            bpe_path = resolve_sam3_bpe_path(self._sam3_root)
+            builder_device = "cpu" if str(self.device) == "cpu" else "cuda"
+            confidence_threshold = self.model_params.get("confidence_threshold", 0.5)
+            sam3_model = build_sam3_image_model(
+                checkpoint_path=checkpoint_path,
+                bpe_path=bpe_path,
+                device=builder_device,
+                eval_mode=True,
+                load_from_HF=False,
+            )
+            sam3_model = sam3_model.float().to(self.device).eval()
+            self._model = sam3_model
+            self._sam3_processor = Sam3Processor(
+                sam3_model,
+                device=self.device,
+                confidence_threshold=float(confidence_threshold),
+            )
+            self._sam3_state = None
+            self._sam3_state_image_id = None
+            return
 
         if weights_source == "custom":
             if not custom_path:

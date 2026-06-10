@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
@@ -474,8 +475,9 @@ class SegmentAnythingModelRunner(BaseModelRunner):
 
         # Prefer caller-supplied cache key to reuse encoding across identical images.
         cache_key = self._pending_prompt_image_key if self._pending_prompt_image_key is not None else id(image)
+        img_w, img_h = image.size
 
-        with torch.inference_mode():
+        with torch.inference_mode(), self._sam3_autocast_context():
             if self._sam3_state is None or self._sam3_state_image_id != cache_key:
                 base_state = self._sam3_processor.set_image(image)
                 self._sam3_state = base_state
@@ -490,18 +492,17 @@ class SegmentAnythingModelRunner(BaseModelRunner):
             if prompt.text_prompt:
                 state = self._sam3_processor.set_text_prompt(state=state, prompt=prompt.text_prompt)
 
-        img_w, img_h = image.size
-        box_labels = normalize_box_prompt_labels(prompt)
-        box_prompts = []
-        for box, label in zip(prompt.boxes, box_labels):
-            normalized = normalize_box_cxcywh(box, img_w, img_h)
-            if normalized is not None:
-                box_prompts.append((normalized, bool(label)))
+            box_labels = normalize_box_prompt_labels(prompt)
+            box_prompts = []
+            for box, label in zip(prompt.boxes, box_labels):
+                normalized = normalize_box_cxcywh(box, img_w, img_h)
+                if normalized is not None:
+                    box_prompts.append((normalized, bool(label)))
 
-        # Emulate point prompts for SAM 3 via geometric_prompt.append_points.
-        point_prompts = prepare_sam3_points(prompt, img_w, img_h)
-        if box_prompts or point_prompts:
-            state = self._append_sam3_geometric_prompts(state, box_prompts, point_prompts)
+            # Emulate point prompts for SAM 3 via geometric_prompt.append_points.
+            point_prompts = prepare_sam3_points(prompt, img_w, img_h)
+            if box_prompts or point_prompts:
+                state = self._append_sam3_geometric_prompts(state, box_prompts, point_prompts)
 
         # SAM 3 does not support mask prompts; warn if a caller provides one.
         if prompt.mask is not None and np.asarray(prompt.mask).any():
@@ -558,6 +559,17 @@ class SegmentAnythingModelRunner(BaseModelRunner):
                 score_list = [score_list[best_idx]] if best_idx < len(score_list) else score_list
 
         return self._prediction_from_masks(mask_list, (img_h, img_w), score_list)
+
+    def _sam3_autocast_context(self):
+        processor = self._sam3_processor
+        device = getattr(processor, "device", self.device) if processor is not None else self.device
+        try:
+            device_type = torch.device(device).type
+        except (TypeError, RuntimeError):
+            device_type = str(device).split(":", 1)[0]
+        if device_type == "cuda":
+            return torch.amp.autocast(device_type="cuda", dtype=torch.bfloat16)
+        return nullcontext()
 
     @torch.inference_mode()
     def _append_sam3_geometric_prompts(self, state, box_prompts, point_prompts):

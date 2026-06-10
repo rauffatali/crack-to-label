@@ -219,7 +219,7 @@ where npm >nul 2>nul || (
 )
 echo Frontend dependencies are missing. Running npm install...
 pushd "%FRONTEND_DIR%" >nul || exit /b 1
-npm install
+call npm install
 set "NPM_STATUS=%ERRORLEVEL%"
 popd >nul
 exit /b %NPM_STATUS%
@@ -238,7 +238,7 @@ call :ensure_frontend_dependencies || exit /b 1
 set "CTL_PYTHON=%PYTHON_CMD%"
 echo Starting web app...
 pushd "%FRONTEND_DIR%" >nul || exit /b 1
-npm run desktop
+call npm run desktop
 set "EXIT_STATUS=%ERRORLEVEL%"
 popd >nul
 popd

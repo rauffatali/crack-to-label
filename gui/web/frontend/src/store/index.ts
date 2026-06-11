@@ -967,11 +967,14 @@ export interface AppStore {
   assignNeedsReviewToSelected: (value: boolean) => void;
   assignReviewStatusToSelected: (value: 'reviewed' | 'not_reviewed') => void;
   assignCandidateClassesToSelected: (values: string[]) => void;
+  assignInstanceIdToSelected: (instanceId: number) => boolean;
+  renameInstanceId: (sourceId: number, targetId: number) => boolean;
   setInstanceDrawAuto: () => void;
   useSelectedInstanceForDraw: () => boolean;
   startNewInstanceForDraw: () => number;
 
   // ── Actions: selection ──
+  selectInstance: (instanceId: number) => boolean;
   selectBox: (id: string, additive?: boolean) => void;
   selectPolygon: (id: string, additive?: boolean) => void;
   selectAllBoxes: () => void;
@@ -2008,7 +2011,76 @@ export const useStore = create<AppStore>()(
       }));
     },
 
+    assignInstanceIdToSelected: (instanceId: number) => {
+      const targetId = normalizeInstanceId(instanceId);
+      if (!targetId) return false;
+      const { boxes, polygons } = get();
+      const selectedId = selectedInstanceId(boxes, polygons);
+      const touched =
+        boxes.some((b) => b.selected && normalizeInstanceId(b.instance_id) !== targetId) ||
+        polygons.some((p) => p.selected && normalizeInstanceId(p.instance_id) !== targetId);
+      if (!touched) return false;
+
+      get().pushHistory();
+      set((s) => ({
+        boxes: s.boxes.map((b) => (b.selected ? { ...b, instance_id: targetId } : b)),
+        polygons: s.polygons.map((p) => (p.selected ? { ...p, instance_id: targetId } : p)),
+        forcedInstanceId:
+          s.instanceDrawMode === 'selected' && selectedId ? targetId : s.forcedInstanceId,
+        dirtyAnnotations: true,
+      }));
+      return true;
+    },
+
+    renameInstanceId: (sourceId: number, targetId: number) => {
+      const source = normalizeInstanceId(sourceId);
+      const target = normalizeInstanceId(targetId);
+      if (!source || !target || source === target) return false;
+      const { boxes, polygons } = get();
+      const touched =
+        boxes.some((b) => normalizeInstanceId(b.instance_id) === source) ||
+        polygons.some((p) => normalizeInstanceId(p.instance_id) === source);
+      if (!touched) return false;
+
+      get().pushHistory();
+      set((s) => ({
+        boxes: s.boxes.map((b) =>
+          normalizeInstanceId(b.instance_id) === source ? { ...b, instance_id: target } : b,
+        ),
+        polygons: s.polygons.map((p) =>
+          normalizeInstanceId(p.instance_id) === source ? { ...p, instance_id: target } : p,
+        ),
+        forcedInstanceId:
+          normalizeInstanceId(s.forcedInstanceId) === source ? target : s.forcedInstanceId,
+        dirtyAnnotations: true,
+      }));
+      return true;
+    },
+
     // ── Selection ─────────────────────────────────────────────────────────
+
+    selectInstance: (instanceId: number) => {
+      const targetId = normalizeInstanceId(instanceId);
+      if (!targetId) return false;
+      const { boxes, polygons } = get();
+      const found =
+        boxes.some((b) => normalizeInstanceId(b.instance_id) === targetId) ||
+        polygons.some((p) => normalizeInstanceId(p.instance_id) === targetId);
+      if (!found) return false;
+
+      set((s) => ({
+        boxes: s.boxes.map((b) => ({
+          ...b,
+          selected: normalizeInstanceId(b.instance_id) === targetId,
+        })),
+        polygons: s.polygons.map((p) => ({
+          ...p,
+          selected: normalizeInstanceId(p.instance_id) === targetId,
+        })),
+        polygonVertexFocus: null,
+      }));
+      return true;
+    },
 
     selectBox: (id, additive = false) => {
       set((s) => ({
@@ -2534,6 +2606,18 @@ export const useStore = create<AppStore>()(
       set((s) => ({ toasts: s.toasts.filter((t) => t.id !== id) })),
   })),
 );
+
+declare global {
+  interface Window {
+    __crackToLabelStore?: typeof useStore;
+  }
+}
+
+const isDevRuntime = Boolean((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV);
+
+if (isDevRuntime && typeof window !== 'undefined') {
+  window.__crackToLabelStore = useStore;
+}
 
 // ─── Convenience selectors ─────────────────────────────────────────────────────
 

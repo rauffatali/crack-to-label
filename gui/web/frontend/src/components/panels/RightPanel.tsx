@@ -39,6 +39,9 @@ export default function RightPanel() {
   const assignNeedsReviewToSelected = useStore((s) => s.assignNeedsReviewToSelected)
   const assignReviewStatusToSelected = useStore((s) => s.assignReviewStatusToSelected)
   const assignCandidateClassesToSelected = useStore((s) => s.assignCandidateClassesToSelected)
+  const assignInstanceIdToSelected = useStore((s) => s.assignInstanceIdToSelected)
+  const renameInstanceId = useStore((s) => s.renameInstanceId)
+  const selectInstance = useStore((s) => s.selectInstance)
   const instanceDrawMode = useStore((s) => s.instanceDrawMode)
   const forcedInstanceId = useStore((s) => s.forcedInstanceId)
   const setInstanceDrawAuto = useStore((s) => s.setInstanceDrawAuto)
@@ -188,6 +191,28 @@ export default function RightPanel() {
     return ids
   }, [selectedBoxes, selectedPolygons])
   const selectedSingleInstanceId = selectedInstanceIds.size === 1 ? Array.from(selectedInstanceIds)[0] : null
+  const selectedAnnotationCount = selectedBoxes.length + selectedPolygons.length
+  const allInstanceIds = useMemo(() => {
+    const ids = new Set<number>()
+    boxes.forEach((b) => {
+      const id = Number(b.instance_id ?? 0)
+      if (Number.isFinite(id) && id > 0) ids.add(Math.trunc(id))
+    })
+    polygons.forEach((p) => {
+      const id = Number(p.instance_id ?? 0)
+      if (Number.isFinite(id) && id > 0) ids.add(Math.trunc(id))
+    })
+    return ids
+  }, [boxes, polygons])
+  const nextFreeInstanceId = useMemo(
+    () => Math.max(0, ...Array.from(allInstanceIds)) + 1,
+    [allInstanceIds],
+  )
+  const selectedSourceMemberCount = useMemo(() => {
+    if (!selectedSingleInstanceId) return 0
+    return boxes.filter((b) => Number(b.instance_id) === selectedSingleInstanceId).length
+      + polygons.filter((p) => Number(p.instance_id) === selectedSingleInstanceId).length
+  }, [boxes, polygons, selectedSingleInstanceId])
   const effectiveActiveInstanceId = useMemo(() => {
     const forced = Number(forcedInstanceId ?? 0)
     if ((instanceDrawMode === 'new' || instanceDrawMode === 'selected') && forced > 0) return Math.trunc(forced)
@@ -196,6 +221,8 @@ export default function RightPanel() {
   }, [forcedInstanceId, instanceDrawMode, selectedSingleInstanceId])
 
   const [promptText, setPromptText] = useState('')
+  const [instanceEditScope, setInstanceEditScope] = useState<'whole' | 'selected'>('selected')
+  const [instanceTargetText, setInstanceTargetText] = useState('')
   const [useMaskPrompt, setUseMaskPrompt] = useState(false)
   const [samBoxPromptSigns, setSamBoxPromptSigns] = useState<Record<string, 1 | 0>>({})
   const [showAIInfo, setShowAIInfo] = useState(false)
@@ -224,6 +251,32 @@ export default function RightPanel() {
   const infoPointPromptText = !isLoaded ? '-' : supportsPointPrompt ? 'supported' : 'not supported'
   const infoTextPromptText = !isLoaded ? '-' : supportsTextPrompt ? 'supported' : 'not supported'
   const infoMaskPromptText = !isLoaded ? '-' : supportsMaskPrompt ? 'supported' : 'not supported'
+
+  useEffect(() => {
+    if (selectedSingleInstanceId) {
+      setInstanceEditScope('whole')
+      setInstanceTargetText(String(selectedSingleInstanceId))
+    } else {
+      setInstanceEditScope('selected')
+      setInstanceTargetText('')
+    }
+  }, [selectedSingleInstanceId])
+
+  const parsedInstanceTarget = useMemo(() => {
+    const value = Number(instanceTargetText)
+    if (!Number.isFinite(value) || value <= 0 || !Number.isInteger(value)) return null
+    return value
+  }, [instanceTargetText])
+  const targetMergesExistingInstance = Boolean(
+    parsedInstanceTarget
+      && allInstanceIds.has(parsedInstanceTarget)
+      && parsedInstanceTarget !== selectedSingleInstanceId,
+  )
+  const selectedOnlySplitsInstance = Boolean(
+    instanceEditScope === 'selected'
+      && selectedSingleInstanceId
+      && selectedAnnotationCount < selectedSourceMemberCount,
+  )
 
   useEffect(() => {
     if (isSam1Or2 && promptText) {
@@ -911,12 +964,130 @@ export default function RightPanel() {
 
         <div className="border-t border-gray-700/60 pt-2">
           <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-500">Instance IDs</p>
-          <p className="text-[10px] text-gray-500">Control instance draw mode.</p>
+          <p className="text-[10px] text-gray-500">Edit existing assignments or control draw mode.</p>
         </div>
 
         <div className="rounded border border-gray-700/70 bg-gray-900/40 p-2 space-y-1.5">
+          <div className={`space-y-1.5 ${selectedCount ? '' : 'opacity-60'}`}>
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-[10px] uppercase tracking-wide text-gray-500">Edit assignment</p>
+              <span className="text-[10px] text-gray-400 tabular-nums">
+                {!selectedCount
+                  ? 'No selection'
+                  : selectedSingleInstanceId
+                    ? `Current #${selectedSingleInstanceId}`
+                    : `Mixed (${selectedInstanceIds.size})`}
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1">
+              <input
+                className="input text-[11px] py-1 min-w-0 flex-1"
+                type="number"
+                min={1}
+                step={1}
+                value={instanceTargetText}
+                disabled={!selectedCount}
+                placeholder="Target ID"
+                aria-label="Target instance ID"
+                onChange={(e) => setInstanceTargetText(e.target.value)}
+              />
+              <button
+                type="button"
+                className="btn-secondary text-[10px] py-1 px-2 shrink-0"
+                disabled={!selectedCount}
+                onClick={() => setInstanceTargetText(String(nextFreeInstanceId))}
+                title="Use the next unused instance ID"
+              >
+                Next free
+              </button>
+            </div>
+
+            <div className="grid grid-cols-2 gap-1 text-[10px] text-gray-400">
+              <label
+                className={`flex items-center gap-1.5 rounded border border-gray-700/70 px-2 py-1 ${
+                  selectedSingleInstanceId ? 'cursor-pointer' : 'opacity-50'
+                }`}
+                title="Rename every box and polygon that shares the selected instance ID."
+              >
+                <input
+                  type="radio"
+                  name="instance-edit-scope"
+                  checked={instanceEditScope === 'whole'}
+                  disabled={!selectedSingleInstanceId}
+                  onChange={() => setInstanceEditScope('whole')}
+                />
+                Whole instance
+              </label>
+              <label
+                className="flex items-center gap-1.5 rounded border border-gray-700/70 px-2 py-1 cursor-pointer"
+                title="Change only the explicitly selected annotations."
+              >
+                <input
+                  type="radio"
+                  name="instance-edit-scope"
+                  checked={instanceEditScope === 'selected'}
+                  disabled={!selectedCount}
+                  onChange={() => setInstanceEditScope('selected')}
+                />
+                Selected only
+              </label>
+            </div>
+
+            {targetMergesExistingInstance && (
+              <p className="text-[10px] text-amber-400">
+                Target #{parsedInstanceTarget} already exists. Applying will merge the assignments.
+              </p>
+            )}
+            {selectedOnlySplitsInstance && (
+              <p className="text-[10px] text-amber-400">
+                Selected-only mode will leave other members of instance #{selectedSingleInstanceId} unchanged.
+              </p>
+            )}
+
+            <div className="grid grid-cols-2 gap-1">
+              <button
+                type="button"
+                className="btn-primary text-[10px] py-1"
+                disabled={!selectedCount || !parsedInstanceTarget}
+                onClick={() => {
+                  if (!parsedInstanceTarget) {
+                    addToast('Enter a positive integer instance ID.', 'warning', 1800)
+                    return
+                  }
+                  const changed =
+                    instanceEditScope === 'whole' && selectedSingleInstanceId
+                      ? renameInstanceId(selectedSingleInstanceId, parsedInstanceTarget)
+                      : assignInstanceIdToSelected(parsedInstanceTarget)
+                  if (changed) {
+                    addToast(`Assigned instance #${parsedInstanceTarget}.`, 'success', 1600)
+                  } else {
+                    addToast('The selected annotations already use that instance ID.', 'info', 1600)
+                  }
+                }}
+                title="Apply the target instance ID"
+              >
+                Apply ID
+              </button>
+              <button
+                type="button"
+                className="btn-secondary text-[10px] py-1"
+                disabled={!selectedSingleInstanceId}
+                onClick={() => {
+                  if (!selectedSingleInstanceId) return
+                  selectInstance(selectedSingleInstanceId)
+                }}
+                title="Select every box and polygon with this instance ID"
+              >
+                Select whole
+              </button>
+            </div>
+          </div>
+
+          <div className="border-t border-gray-700/60 pt-1.5" />
+
           <div className="flex items-center justify-between gap-2">
-            <p className="text-[10px] uppercase tracking-wide text-gray-500">Instance</p>
+            <p className="text-[10px] uppercase tracking-wide text-gray-500">Draw instance</p>
             <span className="text-[10px] text-gray-400 tabular-nums">
               {effectiveActiveInstanceId ? `#${effectiveActiveInstanceId}` : '—'}
             </span>

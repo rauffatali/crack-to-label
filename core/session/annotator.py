@@ -223,6 +223,7 @@ class AnnotationSession:
             self.state.class_labels,
             image_files,
             self.state.dataset_path,
+            include_segmentation=False,
         )
     
     def auto_save_voc(self):

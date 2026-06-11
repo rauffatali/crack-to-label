@@ -516,9 +516,9 @@ def export_annotations_to_yolo_severity(
 
 
 def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels: List[str], 
-                              image_files: List[str], dataset_path: str, include_segmentation: bool = True,
-                              source_dataset_id: Optional[str] = None,
-                              merge_existing: bool = False) -> bool:
+                               image_files: List[str], dataset_path: str, include_segmentation: bool = True,
+                               source_dataset_id: Optional[str] = None,
+                               merge_existing: bool = False) -> bool:
     """
     Export annotations to COCO format.
     
@@ -636,6 +636,50 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
             if w <= 0 or h <= 0:
                 return None
             return [x1, y1, w, h]
+
+        def _append_unique_box(
+            target: List[Dict[str, Any]],
+            box_item: Dict[str, Any],
+            iou_threshold: float = 0.85,
+            edge_tolerance: float = 2.0,
+        ) -> bool:
+            """Append a detection box unless the same class already has it."""
+            category_id = int(box_item["category_id"])
+            bbox_xywh = list(box_item["bbox"])
+            for existing in target:
+                if int(existing["category_id"]) != category_id:
+                    continue
+                existing_bbox = list(existing["bbox"])
+                if _bbox_iou_xywh(bbox_xywh, existing_bbox) >= iou_threshold:
+                    return False
+                box_edges = (
+                    float(bbox_xywh[0]),
+                    float(bbox_xywh[1]),
+                    float(bbox_xywh[0]) + float(bbox_xywh[2]),
+                    float(bbox_xywh[1]) + float(bbox_xywh[3]),
+                )
+                existing_edges = (
+                    float(existing_bbox[0]),
+                    float(existing_bbox[1]),
+                    float(existing_bbox[0]) + float(existing_bbox[2]),
+                    float(existing_bbox[1]) + float(existing_bbox[3]),
+                )
+                if all(abs(a - b) <= edge_tolerance for a, b in zip(box_edges, existing_edges)):
+                    return False
+                box_area = max(0.0, float(bbox_xywh[2])) * max(0.0, float(bbox_xywh[3]))
+                existing_area = max(0.0, float(existing_bbox[2])) * max(0.0, float(existing_bbox[3]))
+                area_ratio = (
+                    min(box_area, existing_area) / max(box_area, existing_area)
+                    if box_area > 0 and existing_area > 0
+                    else 0.0
+                )
+                if area_ratio >= 0.6 and (
+                    _bbox_contains_xywh(existing_bbox, bbox_xywh)
+                    or _bbox_contains_xywh(bbox_xywh, existing_bbox)
+                ):
+                    return False
+            target.append(box_item)
+            return True
         
         # Initialize COCO format structure
         coco_data = {
@@ -741,7 +785,6 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                 elif len(polygon_instance_ids) > len(polygons):
                     polygon_instance_ids = polygon_instance_ids[: len(polygons)]
 
-                seg_bboxes_by_category: Dict[int, List[List[float]]] = {}
                 valid_boxes: List[Dict[str, Any]] = []
                 for box, label, instance_id in zip(boxes, labels, box_instance_ids):
                     label_key = str(label).strip() if label is not None else ""
@@ -763,53 +806,80 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                         }
                     )
 
+                valid_polygons: List[Dict[str, Any]] = []
+                for poly_idx, polygon in enumerate(polygons):
+                    label = polygon_labels[poly_idx] if poly_idx < len(polygon_labels) else ""
+                    label_key = str(label).strip() if label is not None else ""
+                    if not label_key:
+                        label_key = fallback_polygon_label
+                    category_id = label_to_category_id.get(label_key)
+                    if not category_id:
+                        continue
+                    if not polygon or len(polygon) < 3:
+                        continue
+
+                    bbox = polygon_to_bbox(polygon)
+                    x1, y1, x2, y2 = bbox
+                    bbox_width = x2 - x1
+                    bbox_height = y2 - y1
+                    if bbox_width <= 0 or bbox_height <= 0:
+                        continue
+                    bbox_xywh = [x1, y1, bbox_width, bbox_height]
+
+                    flat_polygon = []
+                    for x, y in polygon:
+                        flat_polygon.extend([float(x), float(y)])
+
+                    valid_polygons.append(
+                        {
+                            "poly_idx": poly_idx,
+                            "category_id": category_id,
+                            "bbox": bbox_xywh,
+                            "segmentation": flat_polygon,
+                            "area": _polygon_area(polygon),
+                            "instance_id": None,
+                        }
+                    )
+                    if poly_idx < len(polygon_instance_ids):
+                        try:
+                            parsed_instance_id = int(polygon_instance_ids[poly_idx])
+                            if parsed_instance_id > 0:
+                                valid_polygons[-1]["instance_id"] = parsed_instance_id
+                        except Exception:
+                            pass
+
+                if not include_segmentation:
+                    detection_boxes: List[Dict[str, Any]] = []
+                    for poly_item in valid_polygons:
+                        _append_unique_box(
+                            detection_boxes,
+                            {
+                                "category_id": int(poly_item["category_id"]),
+                                "bbox": list(poly_item["bbox"]),
+                            },
+                        )
+                    for box_item in valid_boxes:
+                        _append_unique_box(detection_boxes, box_item)
+
+                    for box_item in detection_boxes:
+                        category_id = int(box_item["category_id"])
+                        bbox_xywh = list(box_item["bbox"])
+                        area = float(bbox_xywh[2] * bbox_xywh[3])
+                        coco_ann_id, global_ann_id = _next_annotation_ids()
+                        coco_data["annotations"].append({
+                            "id": coco_ann_id,
+                            "global_annotation_id": global_ann_id,
+                            "image_id": image_id,
+                            "category_id": category_id,
+                            "bbox": bbox_xywh,
+                            "area": area,
+                            "iscrowd": 0,
+                        })
+                    continue
+
                 # Process polygon annotations if available and segmentation is enabled
                 has_polygon_annotations = bool(include_segmentation and polygons)
                 if has_polygon_annotations:
-                    valid_polygons: List[Dict[str, Any]] = []
-                    for poly_idx, polygon in enumerate(polygons):
-                        label = polygon_labels[poly_idx] if poly_idx < len(polygon_labels) else ""
-                        label_key = str(label).strip() if label is not None else ""
-                        if not label_key:
-                            label_key = fallback_polygon_label
-                        category_id = label_to_category_id.get(label_key)
-                        if not category_id:
-                            continue
-                        if not polygon or len(polygon) < 3:
-                            continue
-                        
-                        # Get bounding box from polygon
-                        bbox = polygon_to_bbox(polygon)
-                        x1, y1, x2, y2 = bbox
-                        bbox_width = x2 - x1
-                        bbox_height = y2 - y1
-                        if bbox_width <= 0 or bbox_height <= 0:
-                            continue
-                        bbox_xywh = [x1, y1, bbox_width, bbox_height]
-                        
-                        # Flatten polygon to COCO segmentation format [[x1, y1, x2, y2, ...]]
-                        flat_polygon = []
-                        for x, y in polygon:
-                            flat_polygon.extend([float(x), float(y)])
-
-                        valid_polygons.append(
-                            {
-                                "poly_idx": poly_idx,
-                                "category_id": category_id,
-                                "bbox": bbox_xywh,
-                                "segmentation": flat_polygon,
-                                "area": _polygon_area(polygon),
-                                "instance_id": None,
-                            }
-                        )
-                        if poly_idx < len(polygon_instance_ids):
-                            try:
-                                parsed_instance_id = int(polygon_instance_ids[poly_idx])
-                                if parsed_instance_id > 0:
-                                    valid_polygons[-1]["instance_id"] = parsed_instance_id
-                            except Exception:
-                                pass
-
                     assigned_poly_idxs = set()
                     used_box_idxs = set()
 
@@ -849,7 +919,6 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                         area = sum(float(p["area"]) for p in poly_items)
                         if area <= 0:
                             area = float(box_bbox[2] * box_bbox[3])
-                        seg_bboxes_by_category.setdefault(category_id, []).append(list(box_bbox))
                         coco_ann_id, global_ann_id = _next_annotation_ids()
                         coco_data["annotations"].append({
                             "id": coco_ann_id,
@@ -908,7 +977,6 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                         area = sum(float(p["area"]) for p in poly_items)
                         if area <= 0:
                             area = float(box_item["bbox"][2] * box_item["bbox"][3])
-                        seg_bboxes_by_category.setdefault(category_id, []).append(list(box_item["bbox"]))
                         coco_ann_id, global_ann_id = _next_annotation_ids()
                         coco_data["annotations"].append({
                             "id": coco_ann_id,
@@ -930,7 +998,6 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                         area = float(poly_item["area"])
                         if area <= 0:
                             area = float(bbox_xywh[2] * bbox_xywh[3])
-                        seg_bboxes_by_category.setdefault(category_id, []).append(bbox_xywh)
                         coco_ann_id, global_ann_id = _next_annotation_ids()
                         coco_data["annotations"].append({
                             "id": coco_ann_id,
@@ -941,38 +1008,6 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                             "area": area,
                             "iscrowd": 0,
                             "segmentation": [poly_item["segmentation"]],
-                        })
-                
-                # Preserve standalone boxes even on images that also contain
-                # polygons. Boxes already linked to polygon instances are skipped.
-                if boxes:
-                    for box_idx, box_item in enumerate(valid_boxes):
-                        if has_polygon_annotations and box_idx in used_box_idxs:
-                            continue
-                        category_id = int(box_item["category_id"])
-                        
-                        bbox_xywh = list(box_item["bbox"])
-                        area = float(bbox_xywh[2] * bbox_xywh[3])
-
-                        # Avoid duplicate box-only entries when a segmentation annotation
-                        # already represents the same object for this class.
-                        duplicate_of_seg = False
-                        for seg_bbox in seg_bboxes_by_category.get(category_id, []):
-                            if _bbox_iou_xywh(bbox_xywh, seg_bbox) >= 0.9:
-                                duplicate_of_seg = True
-                                break
-                        if duplicate_of_seg:
-                            continue
-                        coco_ann_id, global_ann_id = _next_annotation_ids()
-                        coco_data["annotations"].append({
-                            "id": coco_ann_id,
-                            "global_annotation_id": global_ann_id,
-                            "image_id": image_id,
-                            "category_id": category_id,
-                            "bbox": bbox_xywh,
-                            "area": area,
-                            "iscrowd": 0,
-                            "segmentation": []
                         })
         
         coco_path = os.path.join(output_dir, "_annotations.coco.json")
@@ -2324,18 +2359,43 @@ def sync_dataset_exports(
             if on_split_stage is not None:
                 on_split_stage("COCO", split_name)
             has_any_polygons = any(bool(entry.get("polygons")) for entry in split_annotations.values())
-            coco_kind_dir = "instance" if has_any_polygons else "bbox"
-            coco_output_dir = os.path.join(output_root, coco_kind_dir, "coco")
-            coco_ok = export_annotations_to_coco(
+            bbox_coco_output_dir = os.path.join(output_root, "bbox", "coco")
+            bbox_coco_ok = export_annotations_to_coco(
                 split_annotations,
-                coco_output_dir,
+                bbox_coco_output_dir,
                 class_labels,
                 split_images,
                 dataset_path,
+                include_segmentation=False,
                 source_dataset_id=resolved_source_dataset_id,
                 merge_existing=incremental_shared_exports,
             )
-            results.append((f"COCO ({split_name})", coco_ok, None if coco_ok else Exception("COCO export failed")))
+            results.append(
+                (
+                    f"COCO Bbox ({split_name})",
+                    bbox_coco_ok,
+                    None if bbox_coco_ok else Exception("COCO bbox export failed"),
+                )
+            )
+            if has_any_polygons or incremental_shared_exports:
+                instance_coco_output_dir = os.path.join(output_root, "instance", "coco")
+                instance_coco_ok = export_annotations_to_coco(
+                    split_annotations,
+                    instance_coco_output_dir,
+                    class_labels,
+                    split_images,
+                    dataset_path,
+                    include_segmentation=True,
+                    source_dataset_id=resolved_source_dataset_id,
+                    merge_existing=incremental_shared_exports,
+                )
+                results.append(
+                    (
+                        f"COCO Instance ({split_name})",
+                        instance_coco_ok,
+                        None if instance_coco_ok else Exception("COCO instance export failed"),
+                    )
+                )
             if export_severity_annotations:
                 severity_split_annotations: Dict[str, Dict[str, object]] = {}
                 for image_path, data in split_annotations.items():
@@ -2350,24 +2410,43 @@ def sync_dataset_exports(
                 severity_has_polygons = any(
                     bool(entry.get("polygons")) for entry in severity_split_annotations.values()
                 )
-                severity_kind_dir = "instance" if severity_has_polygons else "bbox"
-                severity_coco_output_dir = os.path.join(output_root, "severity", "coco", severity_kind_dir)
-                coco_severity_ok = export_annotations_to_coco(
+                severity_bbox_coco_output_dir = os.path.join(output_root, "severity", "coco", "bbox")
+                coco_severity_bbox_ok = export_annotations_to_coco(
                     severity_split_annotations,
-                    severity_coco_output_dir,
+                    severity_bbox_coco_output_dir,
                     SEVERITY_EXPORT_LEVELS,
                     split_images,
                     dataset_path,
+                    include_segmentation=False,
                     source_dataset_id=resolved_source_dataset_id,
                     merge_existing=incremental_shared_exports,
                 )
                 results.append(
                     (
-                        f"COCO Severity ({split_name})",
-                        coco_severity_ok,
-                        None if coco_severity_ok else Exception("COCO severity export failed"),
+                        f"COCO Severity Bbox ({split_name})",
+                        coco_severity_bbox_ok,
+                        None if coco_severity_bbox_ok else Exception("COCO severity bbox export failed"),
                     )
                 )
+                if severity_has_polygons or incremental_shared_exports:
+                    severity_instance_coco_output_dir = os.path.join(output_root, "severity", "coco", "instance")
+                    coco_severity_instance_ok = export_annotations_to_coco(
+                        severity_split_annotations,
+                        severity_instance_coco_output_dir,
+                        SEVERITY_EXPORT_LEVELS,
+                        split_images,
+                        dataset_path,
+                        include_segmentation=True,
+                        source_dataset_id=resolved_source_dataset_id,
+                        merge_existing=incremental_shared_exports,
+                    )
+                    results.append(
+                        (
+                            f"COCO Severity Instance ({split_name})",
+                            coco_severity_instance_ok,
+                            None if coco_severity_instance_ok else Exception("COCO severity instance export failed"),
+                        )
+                    )
 
         if export_voc_any:
             if on_split_stage is not None:

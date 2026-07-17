@@ -100,13 +100,13 @@ def filter_prediction_by_label(prediction, label: str):
     if not prediction.labels:
         return None
 
-    target = label.strip()
+    target = label.strip().lower()
     if not target:
         return None
 
     matched = [
         idx for idx, lbl in enumerate(prediction.labels)
-        if str(lbl).strip() == target
+        if target in str(lbl).strip().lower()
     ]
     if not matched:
         return None

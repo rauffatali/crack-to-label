@@ -24,6 +24,31 @@ def resolve_hypes_key(model_name: str, models: Dict[str, Any]) -> str:
         return "SAM 3"
     if model_name.startswith("YOLO") and "YOLO" in models:
         return "YOLO"
+    if model_name == "Mask2Former (Transformers)" and "Mask2Former Semantic (Transformers)" in models:
+        return "Mask2Former Semantic (Transformers)"
+    if model_name == "OneFormer (Transformers)" and "OneFormer Semantic (Transformers)" in models:
+        return "OneFormer Semantic (Transformers)"
+    if (
+        model_name.endswith("(Transformers)")
+        and "detr" in model_name.lower()
+        and "segmentation" in model_name.lower()
+        and model_name.startswith("RF-DETR")
+        and "RF-DETR Segmentation (Transformers)" in models
+    ):
+        return "RF-DETR Segmentation (Transformers)"
+    if (
+        model_name.endswith("(Transformers)")
+        and "detr" in model_name.lower()
+        and "segmentation" in model_name.lower()
+        and "DETR Segmentation (Transformers)" in models
+    ):
+        return "DETR Segmentation (Transformers)"
+    if (
+        model_name.endswith("(Transformers)")
+        and "detr" in model_name.lower()
+        and "DETR (Transformers)" in models
+    ):
+        return "DETR (Transformers)"
     if model_name.startswith("RF-DETR") and "RF-DETR" in models:
         return "RF-DETR"
     if model_name in (

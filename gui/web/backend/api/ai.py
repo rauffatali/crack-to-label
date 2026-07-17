@@ -107,6 +107,7 @@ try:
         find_model_descriptor,
         get_category_names,
         get_models_for_category,
+        normalize_model_backend_filter,
     )
 
     _CONFIG_OK = True
@@ -148,6 +149,15 @@ except ImportError as _e:
     _PROMPT_OK = False
     prompt_capabilities = None  # type: ignore[assignment,misc]
     prompt_model_kind = None  # type: ignore[assignment,misc]
+
+try:
+    from core.models.utils import filter_prediction_by_label
+
+    _MODEL_UTILS_OK = True
+except ImportError as _e:
+    logger.warning("core.models.utils import failed: %s", _e)
+    _MODEL_UTILS_OK = False
+    filter_prediction_by_label = None  # type: ignore[assignment,misc]
 
 try:
     from core.services.mask import polygons_from_instance_mask, polygons_from_mask
@@ -509,13 +519,16 @@ def _load_model_thread(
 
 
 @router.get("/categories", response_model=List[AICategory])
-def ai_categories() -> List[AICategory]:
+def ai_categories(
+    backend_filter: str = Query("all", description="Catalog backend filter"),
+) -> List[AICategory]:
     """List AI model categories (available=True when models are configured)."""
     _require_config()
 
+    backend_filter = normalize_model_backend_filter(backend_filter)
     categories: List[AICategory] = []
     for name in get_category_names():
-        models = get_models_for_category(name)
+        models = get_models_for_category(name, backend_filter=backend_filter)
         categories.append(AICategory(name=name, available=len(models) > 0))
     return categories
 
@@ -528,11 +541,13 @@ def ai_categories() -> List[AICategory]:
 @router.get("/models", response_model=List[AIModelInfo])
 def ai_models(
     category: str = Query(..., description="Model category name"),
+    backend_filter: str = Query("all", description="Catalog backend filter"),
 ) -> List[AIModelInfo]:
     """List model descriptors for a category."""
     _require_config()
 
-    descriptors = get_models_for_category(category)
+    backend_filter = normalize_model_backend_filter(backend_filter)
+    descriptors = get_models_for_category(category, backend_filter=backend_filter)
     if not descriptors:
         raise HTTPException(
             status_code=404,
@@ -544,10 +559,16 @@ def ai_models(
         result.append(
             AIModelInfo(
                 name=d.name,
+                provider=d.provider or "",
                 description=d.description or "",
+                source=d.source,
+                source_label=d.source_label or "",
+                backend=d.backend or "native",
+                runner_key=d.runner_key or "",
                 sizes=list(d.available_sizes),
                 default_size=d.default_size,
                 size_labels=dict(d.size_labels or {}),
+                checkpoint_ids=dict(d.checkpoint_ids or {}),
                 supported_devices=list(d.supported_devices or []),
             )
         )
@@ -630,7 +651,11 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
         model_params.setdefault("iou", iou_thr)
         # RF-DETR / DETR-style runners use `threshold` (or `confidence`) rather than YOLO's `conf`.
         name_lc = str(descriptor.name or "").lower()
-        if "detr" in name_lc:
+        if (
+            "detr" in name_lc
+            or "mask2former instance" in name_lc
+            or "oneformer instance" in name_lc
+        ):
             model_params.setdefault("threshold", confidence)
     try:
         stored_mp = (ai_settings.get("model_params", {}) or {}) if isinstance(ai_settings, dict) else {}
@@ -651,6 +676,9 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
     config: Dict = {
         "category": body.category,
         "model": body.model,
+        "provider": descriptor.provider,
+        "backend": descriptor.backend,
+        "source": descriptor.source,
         "size": body.size,
         "weights": body.weights,
         "custom_path": body.custom_path,
@@ -832,9 +860,19 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         prompt_kind = "sam" if "sam" in model_lc else "none"
     is_sam_family = prompt_kind == "sam"
     is_yoloe_family = prompt_kind == "yoloe"
-    is_promptable_family = prompt_kind in {"sam", "yoloe"}
+    is_clipseg_family = prompt_kind == "clipseg"
+    is_seggpt_family = prompt_kind == "seggpt"
+    is_promptable_family = prompt_kind in {"sam", "yoloe", "clipseg", "seggpt"}
     is_sam3 = is_sam_family and (("sam 3" in model_lc) or ("sam3" in model_lc))
     supports_interactive_refinement = is_sam_family and not is_sam3
+    label_filter = ""
+    if body.prompt is not None and not is_promptable_family:
+        try:
+            raw_text = getattr(body.prompt, "text_prompt", None)
+            if isinstance(raw_text, str):
+                label_filter = raw_text.strip()
+        except Exception:
+            label_filter = ""
 
     # Apply runtime thresholds so Settings take effect immediately
     try:
@@ -843,8 +881,18 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
 
         mp = getattr(runner, "model_params", None)
         if isinstance(mp, dict):
+            stored_mp = (ai_settings.get("model_params", {}) or {}) if isinstance(ai_settings, dict) else {}
+            for key, value in dict(stored_mp).items():
+                if key and value is not None and key not in ("size",):
+                    mp[key] = value
+
+            if any(key in model_lc for key in ("yolos", "d-fine", "dfine", "deim")):
+                mp["conf"] = confidence
+                mp["threshold"] = confidence
+            elif "mask2former instance" in model_lc or "oneformer instance" in model_lc:
+                mp["threshold"] = confidence
             # YOLO-family (Ultralytics)
-            if "yolo" in model_lc:
+            elif "yolo" in model_lc:
                 mp["conf"] = confidence
                 mp["iou"] = iou_thr
             # DETR-family (Roboflow RF-DETR / DETR-style)
@@ -894,6 +942,73 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
                     has_supported_inputs = bool(prompt_payload.text_prompt or prompt_payload.boxes)
                     if has_supported_inputs:
                         prompt_payloads.append(prompt_payload)
+
+        elif is_clipseg_family:
+            if mask_polygons:
+                raise HTTPException(
+                    status_code=400,
+                    detail="CLIPSeg does not support mask prompts. Use a text prompt.",
+                )
+            if prompt_payload is not None:
+                if prompt_payload.boxes:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="CLIPSeg does not support box prompts. Use a text prompt.",
+                    )
+                if prompt_payload.positive_points or prompt_payload.negative_points:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="CLIPSeg does not support point prompts. Use a text prompt.",
+                    )
+                if not prompt_payload.text_prompt:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="CLIPSeg requires a text prompt.",
+                    )
+                prompt_payload.boxes = []
+                prompt_payload.box_labels = []
+                prompt_payload.box_prompt_labels = []
+                prompt_payload.positive_points = []
+                prompt_payload.negative_points = []
+                prompt_payload.mask = None
+                prompt_payloads.append(prompt_payload)
+
+        elif is_seggpt_family:
+            if prompt_payload is not None:
+                if prompt_payload.boxes:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="SegGPT does not support box prompts in this app. Use a mask prompt.",
+                    )
+                if prompt_payload.positive_points or prompt_payload.negative_points:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="SegGPT does not support point prompts in this app. Use a mask prompt.",
+                    )
+                if prompt_payload.text_prompt:
+                    raise HTTPException(
+                        status_code=400,
+                        detail="SegGPT does not support text prompts. Use a mask prompt.",
+                    )
+            if not mask_polygons:
+                raise HTTPException(
+                    status_code=400,
+                    detail="SegGPT requires a selected polygon mask prompt.",
+                )
+            if _SAM_OK and SAMPrompt is not None:
+                prompt_cls = SAMPrompt
+            else:
+                prompt_cls = _GenericPromptPayload
+            for poly in mask_polygons:
+                mask_arr = _rasterize_polygon_mask(poly, pil_image.size)
+                if mask_arr is None:
+                    continue
+                prompt_payloads.append(prompt_cls(mask=mask_arr))
+            if not prompt_payloads:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Mask prompt polygon is invalid or empty. Select a valid polygon and try again.",
+                )
 
         elif mask_polygons:
             if is_sam3:
@@ -993,6 +1108,15 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
                 predictions.append(runner.prompt_predict(pil_image, prompt_item))
         else:
             predictions.append(runner.predict(pil_image))
+            if label_filter and _MODEL_UTILS_OK and filter_prediction_by_label is not None:
+                filtered = filter_prediction_by_label(predictions[-1], label_filter)
+                if filtered is None:
+                    predictions[-1].boxes = []
+                    predictions[-1].labels = []
+                    predictions[-1].scores = []
+                    predictions[-1].mask = None
+                else:
+                    predictions[-1] = filtered
     except NotImplementedError as exc:
         logger.exception("Selected model does not implement the requested prediction mode")
         if prompt_payloads and is_promptable_family:
@@ -1002,6 +1126,15 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
             ) from exc
         try:
             predictions = [runner.predict(pil_image)]
+            if label_filter and _MODEL_UTILS_OK and filter_prediction_by_label is not None:
+                filtered = filter_prediction_by_label(predictions[-1], label_filter)
+                if filtered is None:
+                    predictions[-1].boxes = []
+                    predictions[-1].labels = []
+                    predictions[-1].scores = []
+                    predictions[-1].mask = None
+                else:
+                    predictions[-1] = filtered
         except Exception as exc:
             logger.exception("runner.predict failed")
             raise HTTPException(

@@ -98,18 +98,33 @@ export default function SettingsDialog({
     const m = model.toLowerCase()
     if (!model) return []
 
-    const isYolo = m.includes('yolo')
+    const isHfObjectDetector = m.includes('yolos') || m.includes('d-fine') || m.includes('dfine') || m.includes('deim')
+    const isYolo = m.includes('yolo') && !isHfObjectDetector
     const isDetr = m.includes('detr')
     const isSam = m.includes('sam')
     const isRcnn = m.includes('rcnn') || m.includes('r-cnn')
     const isMaskRcnn = m.includes('mask r-cnn') || m.includes('mask rcnn')
+    const isSegmentation = m.includes('segmentation')
+    const isClipSeg = m.includes('clipseg')
+    const isSegGpt = m.includes('seggpt')
+    const isHfSemanticSegmentation =
+      m.includes('segformer')
+      || isClipSeg
+      || isSegGpt
+      || (m.includes('mask2former') && !m.includes('instance'))
+      || (m.includes('oneformer') && !m.includes('instance'))
+    const isHfInstanceSegmentation = m.includes('mask2former instance') || m.includes('oneformer instance')
 
     const allowCommon = new Set<string>()
     const allowModelParamsBasic = new Set<string>()
     const allowModelParamsAdvanced = new Set<string>()
 
     // Common knobs only for detector-style models.
-    if (isYolo) {
+    if (isHfObjectDetector) {
+      allowCommon.add('min_area')
+      allowCommon.add('confidence')
+      allowModelParamsBasic.add('max_detections')
+    } else if (isYolo) {
       allowCommon.add('min_area')
       allowCommon.add('confidence')
       allowCommon.add('iou_threshold')
@@ -118,7 +133,34 @@ export default function SettingsDialog({
     } else if (isDetr) {
       allowCommon.add('min_area')
       allowCommon.add('confidence')
+      allowModelParamsBasic.add('max_detections')
+      if (isSegmentation) {
+        allowModelParamsBasic.add('max_input_size')
+        allowModelParamsBasic.add('mask_threshold')
+        allowModelParamsAdvanced.add('overlap_mask_area_threshold')
+        allowModelParamsAdvanced.add('fallback_to_cpu_on_oom')
+      } else {
+        allowModelParamsAdvanced.add('use_focal_loss')
+      }
       // IoU NMS isn't used by RF-DETR runner; keep UI minimal.
+    } else if (isHfInstanceSegmentation) {
+      allowCommon.add('min_area')
+      allowCommon.add('confidence')
+      allowModelParamsBasic.add('max_detections')
+      allowModelParamsBasic.add('max_input_size')
+      allowModelParamsBasic.add('mask_threshold')
+      allowModelParamsAdvanced.add('overlap_mask_area_threshold')
+    } else if (isHfSemanticSegmentation) {
+      allowCommon.add('min_area')
+      if (isClipSeg) {
+        allowModelParamsBasic.add('mask_threshold')
+        allowModelParamsBasic.add('max_detections')
+      } else if (isSegGpt) {
+        allowModelParamsBasic.add('num_labels')
+      } else {
+        allowModelParamsBasic.add('max_input_size')
+        allowModelParamsBasic.add('max_classes')
+      }
     } else if (isSam) {
       // SAM is mask-first: surface SAM quality/sampling knobs instead of generic conf/iou.
       allowCommon.add('min_area')

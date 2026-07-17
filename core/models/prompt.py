@@ -10,7 +10,7 @@ def _model_name(ai_config: Dict[str, Any] | None) -> str:
 
 
 def prompt_model_kind(ai_config: Dict[str, Any] | None) -> str:
-    """Return prompt model kind: ``sam``, ``yoloe``, or ``none``."""
+    """Return prompt model kind: ``sam``, ``yoloe``, ``clipseg``, ``seggpt``, or ``none``."""
     model_name = _model_name(ai_config)
     if not model_name:
         return "none"
@@ -18,6 +18,10 @@ def prompt_model_kind(ai_config: Dict[str, Any] | None) -> str:
         return "sam"
     if "yolo26-e" in model_name or "yoloe" in model_name:
         return "yoloe"
+    if "clipseg" in model_name:
+        return "clipseg"
+    if "seggpt" in model_name:
+        return "seggpt"
     return "none"
 
 
@@ -57,6 +61,28 @@ def prompt_capabilities(ai_config: Dict[str, Any] | None) -> Dict[str, Any]:
             "supports_text_prompt": True,
             "supports_point_prompt": False,
             "supports_mask_prompt": False,
+            "supports_interactive_prompt": False,
+        }
+
+    if kind == "clipseg":
+        return {
+            "prompt_family": "clipseg",
+            "supports_prompt": True,
+            "supports_box_prompt": False,
+            "supports_text_prompt": True,
+            "supports_point_prompt": False,
+            "supports_mask_prompt": False,
+            "supports_interactive_prompt": False,
+        }
+
+    if kind == "seggpt":
+        return {
+            "prompt_family": "seggpt",
+            "supports_prompt": True,
+            "supports_box_prompt": False,
+            "supports_text_prompt": False,
+            "supports_point_prompt": False,
+            "supports_mask_prompt": True,
             "supports_interactive_prompt": False,
         }
 

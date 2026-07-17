@@ -302,16 +302,25 @@ export interface AICategory {
 
 export interface AIModelInfo {
   name: string;
+  provider?: string;
   description: string;
+  source?: string | null;
+  source_label?: string;
+  backend?: string;
+  runner_key?: string;
   sizes: string[];
   default_size: string;
   size_labels: Record<string, string>;
+  checkpoint_ids?: Record<string, string>;
   supported_devices: string[];
 }
 
 export interface AIConfig {
   category: string;
   model: string;
+  provider?: string;
+  backend?: string;
+  source?: string | null;
   size: string;
   weights: string;
   custom_path?: string;
@@ -323,7 +332,7 @@ export interface AIStatus {
   model: string | null;
   progress: number;
   message: string;
-  prompt_family?: 'none' | 'sam' | 'yoloe';
+  prompt_family?: 'none' | 'sam' | 'yoloe' | 'clipseg' | 'seggpt';
   supports_prompt?: boolean;
   supports_box_prompt?: boolean;
   supports_text_prompt?: boolean;

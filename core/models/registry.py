@@ -9,7 +9,11 @@ from models import (
     YOLOModelRunner,
     TorchvisionRCNNRunner,
     Detectron2RCNNRunner,
-    RFDETRModelRunner
+    RFDETRModelRunner,
+    HFDETRModelRunner,
+    HFObjectDetectionModelRunner,
+    HFSegmentAnythingRunner,
+    HFSegmentationModelRunner,
 )
 
 _RUNNER_MAP: dict[str, Type[BaseModelRunner]] = {
@@ -31,6 +35,13 @@ _RUNNER_MAP: dict[str, Type[BaseModelRunner]] = {
     "RF-DETR Segmentation": RFDETRModelRunner,
 }
 
+_BACKEND_RUNNER_MAP: dict[tuple[str, str], Type[BaseModelRunner]] = {
+    ("hf", "detr"): HFDETRModelRunner,
+    ("hf", "sam"): HFSegmentAnythingRunner,
+    ("hf", "object-detection"): HFObjectDetectionModelRunner,
+    ("hf", "segmentation"): HFSegmentationModelRunner,
+}
+
 
 def create_model_runner(
     descriptor: AIModelDescriptor,
@@ -40,7 +51,15 @@ def create_model_runner(
 ) -> Optional[BaseModelRunner]:
     """Return a runner that knows how to load and run the requested descriptor."""
 
-    runner_cls = _RUNNER_MAP.get(descriptor.name)
+    backend = (getattr(descriptor, "backend", "") or "").strip().lower()
+    runner_key = (getattr(descriptor, "runner_key", "") or "").strip().lower()
+
+    runner_cls = None
+    if backend and backend != "native" and runner_key:
+        runner_cls = _BACKEND_RUNNER_MAP.get((backend, runner_key))
+
+    if runner_cls is None:
+        runner_cls = _RUNNER_MAP.get(descriptor.name)
     if runner_cls is None:
         name_lower = descriptor.name.lower()
         provider_lower = descriptor.provider.lower() if descriptor.provider else ""

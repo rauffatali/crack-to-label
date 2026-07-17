@@ -190,6 +190,284 @@ models:
         type: bool
         default: false
         description: Class-agnostic NMS for overlapping boxes across classes.
+  YOLOS (Transformers):
+    params:
+      - key: conf
+        label: Confidence Threshold
+        type: float
+        default: 0.25
+        min: 0.0
+        max: 1.0
+        description: Minimum confidence score for Hugging Face YOLOS detections.
+      - key: max_detections
+        label: Max Detections
+        type: int
+        default: 100
+        min: 1
+        description: Maximum number of highest-scoring YOLOS detections to keep.
+  D-FINE (Transformers):
+    params:
+      - key: conf
+        label: Confidence Threshold
+        type: float
+        default: 0.5
+        min: 0.0
+        max: 1.0
+        description: Minimum confidence score for Hugging Face D-FINE detections.
+      - key: max_detections
+        label: Max Detections
+        type: int
+        default: 100
+        min: 1
+        description: Maximum number of highest-scoring D-FINE detections to keep.
+  DEIMv2 (Transformers):
+    params:
+      - key: conf
+        label: Confidence Threshold
+        type: float
+        default: 0.5
+        min: 0.0
+        max: 1.0
+        description: Minimum confidence score for Hugging Face DEIMv2 detections.
+      - key: max_detections
+        label: Max Detections
+        type: int
+        default: 100
+        min: 1
+        description: Maximum number of highest-scoring DEIMv2 detections to keep.
+  SegFormer (Transformers):
+    params:
+      - key: max_input_size
+        label: Max Input Size
+        type: int
+        default: 0
+        min: 0
+        max: 2048
+        description: Optional cap for the preprocessed image size; 0 keeps the checkpoint processor default.
+      - key: max_classes
+        label: Max Classes
+        type: int
+        default: 0
+        min: 0
+        max: 512
+        description: Optional limit on the number of semantic classes converted to polygons; 0 keeps all classes present.
+  Mask2Former Semantic (Transformers):
+    params:
+      - key: max_input_size
+        label: Max Input Size
+        type: int
+        default: 0
+        min: 0
+        max: 2048
+        description: Optional cap for the preprocessed image size; 0 keeps the checkpoint processor default.
+      - key: max_classes
+        label: Max Classes
+        type: int
+        default: 0
+        min: 0
+        max: 512
+        description: Optional limit on the number of semantic classes converted to polygons; 0 keeps all classes present.
+  OneFormer Semantic (Transformers):
+    params:
+      - key: max_input_size
+        label: Max Input Size
+        type: int
+        default: 0
+        min: 0
+        max: 2048
+        description: Optional cap for the preprocessed image size; 0 keeps the checkpoint processor default.
+      - key: max_classes
+        label: Max Classes
+        type: int
+        default: 0
+        min: 0
+        max: 512
+        description: Optional limit on the number of semantic classes converted to polygons; 0 keeps all classes present.
+  CLIPSeg (Transformers):
+    params:
+      - key: mask_threshold
+        label: Mask Threshold
+        type: float
+        default: 0.5
+        min: 0.0
+        max: 1.0
+        description: Probability threshold used to binarize CLIPSeg text-prompt masks.
+      - key: max_detections
+        label: Max Prompts
+        type: int
+        default: 10
+        min: 1
+        max: 100
+        description: Maximum number of comma-separated text prompts to convert into masks.
+  Mask2Former Instance (Transformers):
+    params:
+      - key: threshold
+        label: Confidence Threshold
+        type: float
+        default: 0.5
+        min: 0.0
+        max: 1.0
+        description: Minimum confidence score for Mask2Former instance segments.
+      - key: max_detections
+        label: Max Detections
+        type: int
+        default: 100
+        min: 1
+        description: Maximum number of highest-scoring Mask2Former instances to keep.
+      - key: max_input_size
+        label: Max Input Size
+        type: int
+        default: 0
+        min: 0
+        max: 2048
+        description: Optional cap for the preprocessed image size; 0 keeps the checkpoint processor default.
+      - key: mask_threshold
+        label: Mask Threshold
+        type: float
+        default: 0.5
+        min: 0.0
+        max: 1.0
+        description: Threshold used to binarize predicted instance masks.
+      - key: overlap_mask_area_threshold
+        label: Overlap Mask Area Threshold
+        type: float
+        default: 0.8
+        min: 0.0
+        max: 1.0
+        description: Overlap filtering threshold for Mask2Former instance segmentation post-processing.
+  OneFormer Instance (Transformers):
+    params:
+      - key: threshold
+        label: Confidence Threshold
+        type: float
+        default: 0.5
+        min: 0.0
+        max: 1.0
+        description: Minimum confidence score for OneFormer instance segments.
+      - key: max_detections
+        label: Max Detections
+        type: int
+        default: 100
+        min: 1
+        description: Maximum number of highest-scoring OneFormer instances to keep.
+      - key: max_input_size
+        label: Max Input Size
+        type: int
+        default: 0
+        min: 0
+        max: 2048
+        description: Optional cap for the preprocessed image size; 0 keeps the checkpoint processor default.
+      - key: mask_threshold
+        label: Mask Threshold
+        type: float
+        default: 0.5
+        min: 0.0
+        max: 1.0
+        description: Threshold used to binarize predicted instance masks.
+      - key: overlap_mask_area_threshold
+        label: Overlap Mask Area Threshold
+        type: float
+        default: 0.8
+        min: 0.0
+        max: 1.0
+        description: Overlap filtering threshold for OneFormer instance segmentation post-processing.
+  SegGPT (Transformers):
+    params:
+      - key: num_labels
+        label: Number of Prompt Labels
+        type: int
+        default: 1
+        min: 1
+        max: 255
+        description: Number of foreground labels represented by the SegGPT prompt mask.
+  DETR (Transformers):
+    params:
+      - key: threshold
+        label: Confidence Threshold
+        type: float
+        default: 0.5
+        min: 0.0
+        max: 1.0
+        description: Minimum confidence score for Hugging Face DETR-family detections.
+      - key: max_detections
+        label: Max Detections
+        type: int
+        default: 100
+        min: 1
+        description: Maximum number of highest-scoring DETR-family detections to keep.
+      - key: use_focal_loss
+        label: Use Focal-Loss Postprocess
+        type: bool
+        default: true
+        description: Applies focal-loss scoring in processors that expose this option, such as RT-DETR.
+  DETR Segmentation (Transformers):
+    params:
+      - key: threshold
+        label: Confidence Threshold
+        type: float
+        default: 0.5
+        min: 0.0
+        max: 1.0
+        description: Minimum confidence score for Hugging Face DETR-family segmentation instances.
+      - key: max_detections
+        label: Max Detections
+        type: int
+        default: 100
+        min: 1
+        description: Maximum number of highest-scoring DETR-family segmentation instances to keep.
+      - key: max_input_size
+        label: Max Input Size
+        type: int
+        default: 640
+        min: 256
+        max: 1333
+        description: Caps the longest preprocessed image edge before DETR segmentation inference to reduce GPU memory use.
+      - key: mask_threshold
+        label: Mask Threshold
+        type: float
+        default: 0.5
+        min: 0.0
+        max: 1.0
+        description: Threshold used to binarize predicted instance masks.
+      - key: overlap_mask_area_threshold
+        label: Overlap Mask Area Threshold
+        type: float
+        default: 0.8
+        min: 0.0
+        max: 1.0
+        description: Overlap filtering threshold for DETR-style instance segmentation post-processing.
+      - key: fallback_to_cpu_on_oom
+        label: Fall Back to CPU on CUDA OOM
+        type: bool
+        default: true
+        description: If CUDA runs out of memory, retry the same inference on CPU instead of failing.
+  RF-DETR Segmentation (Transformers):
+    params:
+      - key: threshold
+        label: Confidence Threshold
+        type: float
+        default: 0.5
+        min: 0.0
+        max: 1.0
+        description: Minimum confidence score for Hugging Face RF-DETR segmentation instances.
+      - key: max_detections
+        label: Max Detections
+        type: int
+        default: 100
+        min: 1
+        description: Maximum number of highest-scoring RF-DETR segmentation instances to keep.
+      - key: mask_threshold
+        label: Mask Threshold
+        type: float
+        default: 0.0
+        min: 0.0
+        max: 1.0
+        description: Threshold used by RF-DETR to binarize predicted instance masks.
+      - key: fallback_to_cpu_on_oom
+        label: Fall Back to CPU on CUDA OOM
+        type: bool
+        default: true
+        description: If CUDA runs out of memory, retry the same inference on CPU instead of failing.
   R-CNN (Torchvision):
     params:
       - key: box_score_thresh

@@ -239,6 +239,8 @@ export default function RightPanel() {
   const promptFamily = aiStatus?.prompt_family ?? (aiStatus?.supports_prompt ? 'sam' : 'none')
   const isSamSelected = promptFamily === 'sam'
   const isYoloESelected = promptFamily === 'yoloe'
+  const isClipSegSelected = promptFamily === 'clipseg'
+  const isSegGptSelected = promptFamily === 'seggpt'
   const isSam3 = isSamSelected && (modelNameLc.includes('sam 3') || modelNameLc.includes('sam3'))
   const isSam1Or2 = isSamSelected && !isSam3
   const supportsBoxPrompt = aiStatus?.supports_box_prompt ?? Boolean(aiStatus?.supports_prompt)
@@ -346,7 +348,7 @@ export default function RightPanel() {
         pushHistory()
       }
 
-      const label = useStore.getState().defaultDrawLabel ?? ''
+      const fallbackLabel = useStore.getState().defaultDrawLabel ?? ''
 
       result.boxes.forEach((box, i) => {
         addBox({
@@ -354,15 +356,16 @@ export default function RightPanel() {
           y1: box[1],
           x2: box[2],
           y2: box[3],
-          label,
+          label: result.labels?.[i] || fallbackLabel,
           score: result.scores[i],
         })
       })
 
-      result.polygons.forEach((pts) => {
+      const polygonLabelOffset = result.boxes.length
+      result.polygons.forEach((pts, i) => {
         addPolygon({
           points: pts as [number, number][],
-          label,
+          label: result.labels?.[polygonLabelOffset + i] || fallbackLabel,
         })
       })
     },
@@ -441,6 +444,14 @@ export default function RightPanel() {
       addToast('SAM v1/v2 do not support text-only prompts. Select boxes, points, or a mask prompt.', 'warning')
       return
     }
+    if (isClipSegSelected && !effectiveTextPrompt) {
+      addToast('CLIPSeg requires a text prompt.', 'warning')
+      return
+    }
+    if (isSegGptSelected && !wantsMask) {
+      addToast('SegGPT requires a selected polygon mask prompt.', 'warning')
+      return
+    }
 
     const roundedBoxes = selectedBoxes.map((b) => [
       Math.round(Math.min(b.x1, b.x2)),
@@ -460,7 +471,7 @@ export default function RightPanel() {
       : undefined
 
     let prompt: SAMPromptData | undefined
-    if ((isSamSelected || isYoloESelected) && (hasBoxPrompt || hasPointPrompt || effectiveTextPrompt || wantsMask)) {
+    if ((isSamSelected || isYoloESelected || isClipSegSelected || isSegGptSelected) && (hasBoxPrompt || hasPointPrompt || effectiveTextPrompt || wantsMask)) {
       if (isYoloESelected) {
         prompt = {
           boxes: roundedBoxes.length > 0 ? roundedBoxes : undefined,
@@ -469,6 +480,21 @@ export default function RightPanel() {
               ? selectedBoxes.map((b) => (b.label ? b.label : null))
               : undefined,
           text_prompt: effectiveTextPrompt || undefined,
+        }
+      } else if (isClipSegSelected) {
+        prompt = {
+          text_prompt: effectiveTextPrompt || undefined,
+        }
+      } else if (isSegGptSelected) {
+        prompt = {
+          mask_polygon:
+            roundedMaskPolygons.length === 1
+              ? roundedMaskPolygons[0]
+              : undefined,
+          mask_polygons:
+            roundedMaskPolygons.length > 1
+              ? roundedMaskPolygons
+              : undefined,
         }
       } else {
         prompt = {
@@ -497,6 +523,10 @@ export default function RightPanel() {
               ? roundedMaskPolygons
             : undefined,
         }
+      }
+    } else if (promptFamily === 'none' && effectiveTextPrompt) {
+      prompt = {
+        text_prompt: effectiveTextPrompt,
       }
     }
 
@@ -537,6 +567,8 @@ export default function RightPanel() {
     useMaskPrompt,
     isSamSelected,
     isYoloESelected,
+    isClipSegSelected,
+    isSegGptSelected,
     isSam3,
     supportsBoxPrompt,
     supportsPointPrompt,

@@ -11,6 +11,35 @@ function formatDevices(devices: string[]): string {
     .join(' / ')
 }
 
+function formatBackend(backend?: string): string {
+  const value = String(backend || 'native').trim().toLowerCase()
+  if (value === 'hf') return 'Hugging Face Transformers'
+  if (value === 'native') return 'Source'
+  if (value === 'ultralytics') return 'Ultralytics'
+  if (value === 'torchvision') return 'Torchvision'
+  if (value === 'roboflow') return 'Roboflow'
+  return value
+}
+
+function formatModelSource(model?: AIModelInfo): string {
+  if (!model) return ''
+  const explicitLabel = String(model.source_label || '').trim()
+  if (explicitLabel) return explicitLabel
+  const backend = formatBackend(model.backend)
+  const runner = String(model.runner_key || '').trim()
+  if (runner) return `${backend} | ${runner.toUpperCase()}`
+  return backend
+}
+
+const backendFilters = [
+  { value: 'all', label: 'All' },
+  { value: 'native', label: 'Source' },
+  { value: 'hf', label: 'Hugging Face' },
+  { value: 'ultralytics', label: 'Ultralytics' },
+  { value: 'torchvision', label: 'Torchvision' },
+  { value: 'roboflow', label: 'Roboflow' },
+]
+
 interface AIModelDialogProps {
   onClose: () => void
   anchorRect?: { left: number; top: number; width: number; height: number } | null
@@ -28,6 +57,7 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
   const [loading, setLoading] = useState(true)
   const [applying, setApplying] = useState(false)
 
+  const [backendFilter, setBackendFilter] = useState('all')
   const [category, setCategory] = useState('')
   const [modelName, setModelName] = useState('')
   const [size, setSize] = useState('')
@@ -41,22 +71,26 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
   const loadCategories = useCallback(async () => {
     setLoading(true)
     try {
-      const cats = await api.getAICategories()
+      const cats = await api.getAICategories(backendFilter)
       setCategories(cats)
       const firstAvail = cats.find((c) => c.available)?.name ?? cats[0]?.name ?? ''
       const existing = await api.getAIConfig()
-      if (existing?.category && cats.some((c) => c.name === existing.category && c.available)) {
-        setCategory(existing.category)
-      } else {
-        setCategory(firstAvail)
-      }
+      setCategory((current) => {
+        if (existing?.category && cats.some((c) => c.name === existing.category && c.available)) {
+          return existing.category
+        }
+        if (current && cats.some((c) => c.name === current && c.available)) {
+          return current
+        }
+        return firstAvail
+      })
     } catch (err: unknown) {
       const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to load AI categories'
       addToast(msg, 'error')
     } finally {
       setLoading(false)
     }
-  }, [addToast])
+  }, [addToast, backendFilter])
 
   useEffect(() => {
     void loadCategories()
@@ -68,7 +102,7 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
     let cancelled = false
     ;(async () => {
       try {
-        const list = await api.getAIModels(category)
+        const list = await api.getAIModels(category, backendFilter)
         if (cancelled) return
         setModels(list)
         const cfg = await api.getAIConfig()
@@ -91,9 +125,10 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
     return () => {
       cancelled = true
     }
-  }, [category])
+  }, [category, backendFilter])
 
   const selectedModel = models.find((m) => m.name === modelName)
+  const selectedModelSource = selectedModel?.source || ''
   const categoryMeta = categories.find((c) => c.name === category)
   const categoryOk = Boolean(categoryMeta?.available)
   const canApply =
@@ -233,6 +268,21 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
           )}
 
           <div>
+            <span className="label-text">Backend</span>
+            <select
+              className="input mt-1"
+              value={backendFilter}
+              onChange={(e) => setBackendFilter(e.target.value)}
+            >
+              {backendFilters.map((option) => (
+                <option key={option.value} value={option.value}>
+                  {option.label}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
             <span className="label-text">Category</span>
             <select
               className="input mt-1"
@@ -264,6 +314,28 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
             </select>
             {selectedModel?.description && (
               <p className="text-xs text-gray-500 mt-1">{selectedModel.description}</p>
+            )}
+            {selectedModel?.provider && (
+              <p className="text-[10px] text-gray-500 mt-1">
+                Publisher: {selectedModel.provider}
+              </p>
+            )}
+            {selectedModel?.backend && (
+              <p className="text-[10px] text-gray-500 mt-1">
+                Source:{' '}
+                {selectedModelSource ? (
+                  <a
+                    href={selectedModelSource}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-blue-400 hover:text-blue-300 underline underline-offset-2"
+                  >
+                    {formatModelSource(selectedModel)}
+                  </a>
+                ) : (
+                  formatModelSource(selectedModel)
+                )}
+              </p>
             )}
             {selectedModel?.supported_devices?.length ? (
               <p className="text-[10px] text-gray-500 mt-1">

@@ -292,14 +292,16 @@ async function getReviewIndex(): Promise<ReviewIndexResponse> {
 
 // ─── AI ──────────────────────────────────────────────────────────────────────
 
-async function getAICategories(): Promise<AICategory[]> {
-  const { data } = await http.get<AICategory[]>('/ai/categories');
+async function getAICategories(backendFilter = 'all'): Promise<AICategory[]> {
+  const { data } = await http.get<AICategory[]>('/ai/categories', {
+    params: { backend_filter: backendFilter },
+  });
   return data;
 }
 
-async function getAIModels(category: string): Promise<AIModelInfo[]> {
+async function getAIModels(category: string, backendFilter = 'all'): Promise<AIModelInfo[]> {
   const { data } = await http.get<AIModelInfo[]>('/ai/models', {
-    params: { category },
+    params: { category, backend_filter: backendFilter },
   });
   return data;
 }

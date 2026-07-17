@@ -113,10 +113,16 @@ class AICategory(BaseModel):
 
 class AIModelInfo(BaseModel):
     name: str
+    provider: str = ""
     description: str
+    source: Optional[str] = None
+    source_label: str = ""
+    backend: str = "native"
+    runner_key: str = ""
     sizes: List[str]
     default_size: str
     size_labels: Dict[str, str]
+    checkpoint_ids: Dict[str, str] = Field(default_factory=dict)
     supported_devices: List[str] = Field(default_factory=list)
 
 

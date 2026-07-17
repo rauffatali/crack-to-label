@@ -11,9 +11,11 @@ import customtkinter as ctk
 from core.models.config import (
     find_model_descriptor,
     get_category_names,
+    get_model_backend_filters,
     get_models_for_category,
     get_size_display,
     is_category_available,
+    normalize_model_backend_filter,
 )
 
 from gui.ctk.utils import center_window_on_parent
@@ -36,6 +38,11 @@ class AIModelConfigPanel(ctk.CTkFrame):
         self.on_apply = on_apply
         self.on_cancel = on_cancel
 
+        self._backend_options = self._build_backend_options()
+        self._selected_backend_filter = self._resolve_initial_backend_filter(initial_config)
+        self.backend_var = ctk.StringVar(
+            value=self._display_for_backend_filter(self._selected_backend_filter)
+        )
         self._category_options = self._build_category_options()
         self._selected_category = self._resolve_initial_category(
             str(initial_config.get("category", ""))
@@ -51,16 +58,37 @@ class AIModelConfigPanel(ctk.CTkFrame):
         self._build_ui()
         self._update_model_options()
 
+    def _build_backend_options(self):
+        return [
+            {"filter": key, "display": label}
+            for key, label in get_model_backend_filters().items()
+        ]
+
+    def _resolve_initial_backend_filter(self, initial_config: Dict[str, object]) -> str:
+        raw_explicit = initial_config.get("model_backend_filter")
+        if raw_explicit not in (None, ""):
+            return normalize_model_backend_filter(raw_explicit)
+
+        backend = str(initial_config.get("backend", "") or "").strip().lower()
+        provider = str(initial_config.get("provider", "") or "").strip().lower()
+        if backend == "hf":
+            return "hf"
+        if backend in {"native", "ultralytics", "torchvision", "roboflow"}:
+            return backend
+        if provider in {"ultralytics", "torchvision", "roboflow"}:
+            return provider
+        return "all"
+
     def _build_category_options(self):
         options = []
         for name in get_category_names():
-            enabled = is_category_available(name)
+            enabled = is_category_available(name, backend_filter=self._selected_backend_filter)
             display = name if enabled else f"{name} (unavailable)"
             options.append({"category": name, "display": display, "enabled": enabled})
         return options
 
     def _resolve_initial_category(self, preferred: str) -> str:
-        if preferred and is_category_available(preferred):
+        if preferred and is_category_available(preferred, backend_filter=self._selected_backend_filter):
             return preferred
 
         for option in self._category_options:
@@ -75,11 +103,27 @@ class AIModelConfigPanel(ctk.CTkFrame):
                 return option["display"]
         return category
 
+    def _display_for_backend_filter(self, backend_filter: str) -> str:
+        for option in self._backend_options:
+            if option["filter"] == backend_filter:
+                return option["display"]
+        return self._backend_options[0]["display"] if self._backend_options else backend_filter
+
     def _build_ui(self):
         content = ctk.CTkFrame(self, corner_radius=0, fg_color="transparent")
         content.pack(fill="both", expand=True, padx=15, pady=15)
 
         ctk.CTkLabel(content, text="AI Model Configuration", font=("Roboto Medium", 16)).pack(anchor="w", pady=(0, 10))
+
+        ctk.CTkLabel(content, text="Backend", font=("Roboto", 11, "bold")).pack(anchor="w")
+        self.backend_combo = ctk.CTkComboBox(
+            content,
+            values=[opt["display"] for opt in self._backend_options],
+            variable=self.backend_var,
+            command=self._on_backend_change,
+            state="readonly",
+        )
+        self.backend_combo.pack(fill="x", pady=(0, 10))
 
         ctk.CTkLabel(content, text="Model Category", font=("Roboto", 11, "bold")).pack(anchor="w")
         self.category_combo = ctk.CTkComboBox(
@@ -220,14 +264,44 @@ class AIModelConfigPanel(ctk.CTkFrame):
         self.category_var.set(option["display"])
         self._update_model_options()
 
+    def _on_backend_change(self, choice: str):
+        option = self._backend_option_for_display(choice)
+        if option is None:
+            return
+
+        self._selected_backend_filter = option["filter"]
+        self.backend_var.set(option["display"])
+        self._category_options = self._build_category_options()
+        self.category_combo.configure(values=[opt["display"] for opt in self._category_options])
+
+        if not is_category_available(self._selected_category, backend_filter=self._selected_backend_filter):
+            self._selected_category = self._resolve_initial_category("")
+
+        display = self._display_for_category(self._selected_category)
+        self.category_var.set(display)
+        self._last_valid_category_display = display
+        self._update_model_options()
+
     def _option_for_display(self, display: str):
         for option in self._category_options:
             if option["display"] == display:
                 return option
         return None
 
+    def _backend_option_for_display(self, display: str):
+        for option in self._backend_options:
+            if option["display"] == display:
+                return option
+        return None
+
     def _update_model_options(self):
-        models = [model.name for model in get_models_for_category(self._selected_category)]
+        models = [
+            model.name
+            for model in get_models_for_category(
+                self._selected_category,
+                backend_filter=self._selected_backend_filter,
+            )
+        ]
         self.model_combo.configure(values=models)
         if self.model_var.get() not in models:
             self.model_var.set(models[0] if models else "")
@@ -259,6 +333,7 @@ class AIModelConfigPanel(ctk.CTkFrame):
         if descriptor:
             lines = [
                 f"Provider: {descriptor.provider}",
+                f"Backend: {descriptor.backend}",
                 f"Description: {descriptor.description}",
                 f"Supported on: {' / '.join(device.upper() for device in descriptor.supported_devices)}",
             ]
@@ -277,6 +352,7 @@ class AIModelConfigPanel(ctk.CTkFrame):
 
     def _set_controls_state(self, enabled: bool):
         state = "normal" if enabled else "disabled"
+        self.backend_combo.configure(state=state)
         self.category_combo.configure(state=state)
         self.model_combo.configure(state=state)
         self.size_combo.configure(state=state)
@@ -316,6 +392,8 @@ class AIModelConfigPanel(ctk.CTkFrame):
             "category": category,
             "model": descriptor.name if descriptor else model,
             "provider": descriptor.provider if descriptor else "",
+            "backend": descriptor.backend if descriptor else "native",
+            "model_backend_filter": self._selected_backend_filter,
             "weights": self.weights_var.get(),
             "custom_weights_path": self.custom_path_var.get().strip() if self.weights_var.get() == "custom" else "",
             "size": self.size_var.get().strip(),
@@ -339,7 +417,7 @@ class AIModelConfigWindow:
         self.window = ctk.CTkToplevel(self.parent)
         self.window.title("AI Model Configuration")
         self.width = 640
-        self.height = 570
+        self.height = 615
         self.window.geometry(f"{self.width}x{self.height}")
         self.window.resizable(False, False)
         self.window.transient(self.parent)

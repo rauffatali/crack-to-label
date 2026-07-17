@@ -74,8 +74,8 @@ ultralytics = [
     { requirement = "torchvision", match-runtime = true }
 ]
 sam-2 = [
-    { requirement = "torch", match-runtime = true },
-    { requirement = "torchvision", match-runtime = true }
+    "torch>=2.7.0",
+    "torchvision>=0.22.0"
 ]
 sam3 = [
     "torch>=2.7.0",

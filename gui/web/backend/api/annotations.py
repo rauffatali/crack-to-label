@@ -22,6 +22,13 @@ from fastapi import APIRouter, HTTPException
 
 from ..schemas import AnnotationData, SaveAnnotationRequest, SuccessResponse
 from ..session import get_session
+from ..services.annotation_persistence.annotation_save_transaction import (
+    AnnotationPersistenceError,
+    AnnotationValidationError,
+    run_annotation_save_transaction,
+    validate_annotation_geometry,
+)
+from ..services.annotation_persistence.save_coordination import dataset_export_lock
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +64,7 @@ except ImportError as _e:
     _STATE_OK = False
 
 try:
-    from core.io.export import sync_dataset_exports
+    from core.io.export import _default_source_dataset_id, sync_dataset_exports
 
     _EXPORT_OK = True
 except ImportError as _e:
@@ -199,6 +206,9 @@ def _remove_output_annotations_for_image(dataset_path: str, rel_path: str) -> in
         base_dir / "output" / "bbox" / "yolo" / f"{base_name}.txt",
         base_dir / "output" / "mask" / "yolo" / f"{base_name}.txt",
         base_dir / "output" / "bbox" / "voc" / f"{base_name}.xml",
+        base_dir / "output" / "severity" / "yolo" / "bbox" / f"{base_name}.txt",
+        base_dir / "output" / "severity" / "yolo" / "seg" / f"{base_name}.txt",
+        base_dir / "output" / "severity" / "voc" / "bbox" / "voc" / f"{base_name}.xml",
     ]
     for path in direct_files:
         if _unlink_if_exists(path):
@@ -212,6 +222,9 @@ def _remove_output_annotations_for_image(dataset_path: str, rel_path: str) -> in
         base_dir / "output" / "mask" / "instance_rgb_mask",
         base_dir / "output" / "mask" / "voc" / "SegmentationClass",
         base_dir / "output" / "mask" / "voc" / "SegmentationObject",
+        base_dir / "output" / "severity" / "mask" / "multiclass_mask",
+        base_dir / "output" / "severity" / "voc" / "mask" / "voc" / "SegmentationClass",
+        base_dir / "output" / "severity" / "voc" / "mask" / "voc" / "SegmentationObject",
     ]
     for mask_dir in mask_dirs:
         if not mask_dir.exists():
@@ -224,6 +237,8 @@ def _remove_output_annotations_for_image(dataset_path: str, rel_path: str) -> in
     coco_dirs = [
         base_dir / "output" / "bbox" / "coco",
         base_dir / "output" / "instance" / "coco",
+        base_dir / "output" / "severity" / "coco" / "bbox",
+        base_dir / "output" / "severity" / "coco" / "instance",
     ]
     coco_names = ["_annotations.coco.json", "annotations.json", "instances.json", "coco.json"]
     for coco_dir in coco_dirs:
@@ -2411,8 +2426,7 @@ def get_annotations(image_id: int) -> AnnotationData:
 # ---------------------------------------------------------------------------
 
 
-@router.put("/api/images/{image_id}/annotations", response_model=SuccessResponse)
-def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessResponse:
+def _put_annotations_legacy(image_id: int, body: SaveAnnotationRequest) -> SuccessResponse:
     """
     Save annotations for an image.
 
@@ -2502,6 +2516,126 @@ def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessRespon
         msg = "Annotations saved in memory only (disk write failed or unavailable)."
 
     return SuccessResponse(success=True, message=msg)
+
+
+@router.put("/api/images/{image_id}/annotations", response_model=SuccessResponse)
+def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessResponse:
+    """Stage and commit selected outputs before updating in-memory state."""
+    if not _STATE_OK:
+        raise HTTPException(status_code=500, detail="core.state.app is not importable.")
+
+    session = _require_session()
+    rel_path = _get_rel_path(session, image_id)
+    dataset_path = str(session.dataset_path)
+    abs_path = _abs_path(session, rel_path)
+    requested_formats = [
+        str(value or "").strip()
+        for value in list(body.export_formats or [])
+        if str(value or "").strip()
+    ]
+    if not requested_formats:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "code": "ANNOTATION_FORMAT_REQUIRED",
+                "message": "Select at least one annotation export format before saving.",
+            },
+        )
+
+    ann = _annotation_from_payload(body)
+    try:
+        validate_annotation_geometry(ann)
+    except (AnnotationValidationError, TypeError, ValueError, OverflowError) as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "ANNOTATION_INVALID", "message": str(exc)},
+        ) from exc
+
+    if not (_EXPORT_OK and _LOADER_OK):
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "code": "ANNOTATION_PERSISTENCE_UNAVAILABLE",
+                "message": "Annotation export support is unavailable. Retry after restarting the application.",
+            },
+        )
+
+    polygon_detail = float(session.get_mask_settings().get("polygon_detail", 0.1))
+    simplify_factor = max(0.0, polygon_detail / 1000.0)
+    min_area = int(session.get_ai_settings().get("min_area", 0))
+    flags = _parse_save_formats(body.export_formats)
+    source_dataset_id = _default_source_dataset_id(dataset_path)
+
+    def _prepare_stage(staged_dataset: Path) -> None:
+        _remove_output_annotations_for_image(str(staged_dataset), rel_path)
+
+    def _export_stage(staged_dataset: Path):
+        staged_abs_path = str(staged_dataset / rel_path)
+        results = sync_dataset_exports(
+            dataset_path=str(staged_dataset),
+            image_files=[rel_path],
+            class_labels=session.labels or [],
+            labels_from_dataset=bool(session.labels),
+            in_memory_annotations={staged_abs_path: ann},
+            export_yolo=flags["export_yolo_bbox"] or flags["export_yolo_seg"],
+            export_yolo_bbox=flags["export_yolo_bbox"],
+            export_yolo_seg=flags["export_yolo_seg"],
+            export_coco=flags["export_coco"],
+            export_voc=flags["export_voc_bbox"] or flags["export_voc_seg"],
+            export_voc_bbox=flags["export_voc_bbox"],
+            export_voc_seg=flags["export_voc_seg"],
+            export_mask_binary=flags["export_mask_binary"],
+            export_mask_multiclass=flags["export_mask_multiclass"],
+            export_mask_instance=flags["export_mask_instance"],
+            export_mask_instance_rgb=flags["export_mask_instance_rgb"],
+            export_severity_annotations=bool(body.save_severity_annotations),
+            export_metadata_json=flags["export_metadata_json"],
+            export_block_on_unresolved_review=False,
+            min_area=min_area,
+            simplify_factor=simplify_factor,
+            incremental_shared_exports=True,
+            source_dataset_id=source_dataset_id,
+        )
+        if not results or any(not ok for _, ok, _ in results):
+            raise AnnotationPersistenceError(
+                "One or more annotation formats could not be staged. Existing outputs were not changed."
+            )
+        # VOC serializers embed the source image path; restore the live root
+        # before promotion so staged paths never leak into committed artifacts.
+        staged_prefix = str(staged_dataset)
+        for xml_path in staged_dataset.rglob("*.xml"):
+            text = xml_path.read_text(encoding="utf-8")
+            if staged_prefix in text:
+                xml_path.write_text(text.replace(staged_prefix, dataset_path), encoding="utf-8")
+        return results
+
+    try:
+        with dataset_export_lock(dataset_path):
+            run_annotation_save_transaction(
+                dataset_root=Path(dataset_path),
+                rel_path=rel_path,
+                prepare_stage=_prepare_stage,
+                stage_export=_export_stage,
+            )
+            session.app_state.annotations[abs_path] = ann
+            session.invalidate_class_counts()
+    except AnnotationPersistenceError as exc:
+        logger.warning("Annotation save transaction failed for image id %d", image_id)
+        raise HTTPException(
+            status_code=500,
+            detail={"code": "ANNOTATION_PERSISTENCE_FAILED", "message": str(exc)},
+        ) from exc
+    except Exception as exc:
+        logger.exception("Unexpected annotation save failure for image id %d", image_id)
+        raise HTTPException(
+            status_code=500,
+            detail={
+                "code": "ANNOTATION_PERSISTENCE_FAILED",
+                "message": "Annotations could not be saved. Existing outputs were preserved; retry the save.",
+            },
+        ) from exc
+
+    return SuccessResponse(success=True, message="Annotations saved.")
 
 
 # ---------------------------------------------------------------------------

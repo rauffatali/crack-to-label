@@ -22,6 +22,7 @@ from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 
 from ..schemas import ExportRequest, JobResponse, JobStatus, SuccessResponse
 from ..session import get_session
+from ..services.annotation_persistence.save_coordination import dataset_export_lock
 
 logger = logging.getLogger(__name__)
 
@@ -196,7 +197,8 @@ def _run_export(
     # ---- Run sync ----------------------------------------------------------
     try:
         _update(progress=0.05, message=f"Exporting {total_images} images…")
-        results: List[Tuple[str, bool, Optional[Exception]]] = sync_dataset_exports(
+        with dataset_export_lock(dataset_path):
+            results: List[Tuple[str, bool, Optional[Exception]]] = sync_dataset_exports(
             dataset_path=dataset_path,
             image_files=image_files,
             class_labels=class_labels,

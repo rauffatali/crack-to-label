@@ -1379,7 +1379,8 @@ export const useStore = create<AppStore>()(
           get().addToast('Select at least one export format before saving annotations.', 'warning');
           return;
         }
-        await get().saveCurrentAnnotations();
+        const saved = await get().saveCurrentAnnotations();
+        if (!saved) return;
       }
 
       const requestSeq = ++navigateRequestSeq;

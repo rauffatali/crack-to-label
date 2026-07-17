@@ -77,7 +77,7 @@ http.interceptors.response.use(
     } else if (typeof detail === 'string') {
       message = detail;
     } else if (detail && typeof detail === 'object') {
-      message = JSON.stringify(detail);
+      message = typeof detail.message === 'string' ? detail.message : JSON.stringify(detail);
     } else if (typeof err?.response?.data?.message === 'string') {
       message = err.response.data.message;
     } else if (typeof err?.message === 'string') {

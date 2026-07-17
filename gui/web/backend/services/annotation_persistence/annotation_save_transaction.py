@@ -26,11 +26,21 @@ def validate_annotation_geometry(annotation: object) -> None:
     for index, box in enumerate(list(getattr(annotation, "boxes", []) or [])):
         if not isinstance(box, (list, tuple)) or len(box) != 4:
             raise AnnotationValidationError(f"Box {index + 1} must contain four coordinates.")
-        values = [float(value) for value in box]
+        try:
+            values = [float(value) for value in box]
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise AnnotationValidationError(f"Box {index + 1} contains a non-numeric coordinate.") from exc
         if not all(math.isfinite(value) for value in values):
             raise AnnotationValidationError(f"Box {index + 1} contains a non-finite coordinate.")
-        if values[2] <= values[0] or values[3] <= values[1]:
+        normalized = [min(values[0], values[2]), min(values[1], values[3]), max(values[0], values[2]), max(values[1], values[3])]
+        if normalized[2] <= normalized[0] or normalized[3] <= normalized[1]:
             raise AnnotationValidationError(f"Box {index + 1} has invalid bounds.")
+        try:
+            box[:] = normalized
+        except (TypeError, AttributeError):
+            # Immutable tuples are still valid after validation; exporters
+            # already normalize their coordinate handling.
+            pass
 
     for index, polygon in enumerate(list(getattr(annotation, "polygons", []) or [])):
         if not isinstance(polygon, (list, tuple)) or len(polygon) < 3:
@@ -39,7 +49,12 @@ def validate_annotation_geometry(annotation: object) -> None:
         for point in polygon:
             if not isinstance(point, (list, tuple)) or len(point) != 2:
                 raise AnnotationValidationError(f"Polygon {index + 1} contains an invalid point.")
-            pair = (float(point[0]), float(point[1]))
+            try:
+                pair = (float(point[0]), float(point[1]))
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise AnnotationValidationError(
+                    f"Polygon {index + 1} contains a non-numeric coordinate."
+                ) from exc
             if not all(math.isfinite(value) for value in pair):
                 raise AnnotationValidationError(f"Polygon {index + 1} contains a non-finite coordinate.")
             points.append(pair)

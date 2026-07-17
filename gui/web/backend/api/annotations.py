@@ -2581,8 +2581,11 @@ def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessRespon
             },
         )
 
-    ann = _annotation_from_payload(body)
     try:
+        # Validate the raw payload before normalization so malformed polygon
+        # points cannot be silently filtered out by _annotation_from_payload.
+        validate_annotation_geometry(body)
+        ann = _annotation_from_payload(body)
         validate_annotation_geometry(ann)
     except (AnnotationValidationError, TypeError, ValueError, OverflowError) as exc:
         raise HTTPException(

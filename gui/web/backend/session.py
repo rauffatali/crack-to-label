@@ -5,6 +5,7 @@ Server-side singleton session state for the crack-to-label web backend.
 from __future__ import annotations
 
 import threading
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -33,6 +34,16 @@ class SessionState:
     ai_loading: bool = False
     ai_loading_progress: float = 0.0
     ai_loading_message: str = ""
+    ai_attempt_id: Optional[str] = None
+    ai_error_code: Optional[str] = None
+
+    # Hugging Face authentication is deliberately kept separate from the
+    # serializable AI configuration.  The raw token is process-memory only.
+    hf_token: Optional[str] = field(default=None, repr=False)
+    hf_token_source: str = "none"
+    hf_token_validation: str = "unknown"
+    hf_account: Optional[str] = None
+    hf_persistence_confirmed: bool = False
 
     # User-tunable settings (mirrors CTk SettingsWindow defaults)
     settings: Dict = field(
@@ -164,6 +175,45 @@ class SessionState:
             self.ai_loading = loading
             self.ai_loading_progress = progress
             self.ai_loading_message = message
+            if loading:
+                self.ai_error_code = None
+
+    def begin_ai_attempt(self, config: Dict) -> str:
+        """Invalidate all previous loaders and return the active attempt ID."""
+        attempt_id = uuid.uuid4().hex
+        with self._lock:
+            self.ai_attempt_id = attempt_id
+            self.ai_loading = True
+            self.ai_loading_progress = 0.0
+            self.ai_loading_message = "Starting…"
+            self.ai_runner = None
+            self.ai_error_code = None
+            self.ai_config = config
+        return attempt_id
+
+    def is_current_ai_attempt(self, attempt_id: str) -> bool:
+        with self._lock:
+            return bool(attempt_id) and attempt_id == self.ai_attempt_id
+
+    def set_hf_session(self, token: str, *, source: str, account: Optional[str]) -> None:
+        with self._lock:
+            self.hf_token = token
+            self.hf_token_source = source
+            self.hf_token_validation = "valid"
+            self.hf_account = account
+            self.hf_persistence_confirmed = False
+
+    def set_hf_persistence_confirmed(self, confirmed: bool) -> None:
+        with self._lock:
+            self.hf_persistence_confirmed = bool(confirmed)
+
+    def clear_hf_session(self) -> None:
+        with self._lock:
+            self.hf_token = None
+            self.hf_token_source = "none"
+            self.hf_token_validation = "unknown"
+            self.hf_account = None
+            self.hf_persistence_confirmed = False
 
     def set_ai_runner(
         self, runner: Optional[Any], config: Optional[Dict] = None
@@ -175,6 +225,8 @@ class SessionState:
                 self.ai_config = config
             self.ai_loading = False
             self.ai_loading_progress = 1.0 if runner is not None else 0.0
+            if runner is not None:
+                self.ai_error_code = None
 
     def invalidate_class_counts(self) -> None:
         """Mark cached class counts as stale after dataset/annotation mutations.
@@ -259,6 +311,8 @@ class SessionState:
             self.ai_loading = False
             self.ai_loading_progress = 0.0
             self.ai_loading_message = ""
+            self.ai_attempt_id = None
+            self.ai_error_code = None
             self.export_jobs = {}
             self.dataset_jobs = {}
             self.collector_jobs = {}

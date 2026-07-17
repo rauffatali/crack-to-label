@@ -323,7 +323,7 @@ class SegmentAnythingModelRunner(BaseModelRunner):
                     "Custom SAM 3 weights are not supported on macOS with sam3-mac."
                 )
 
-            checkpoint_path = ensure_sam3_checkpoint(info)
+            checkpoint_path = ensure_sam3_checkpoint(info, getattr(self, "hf_token", None))
             bpe_path = resolve_sam3_bpe_path(self._sam3_root)
             builder_device = "cpu" if str(self.device) == "cpu" else "cuda"
             confidence_threshold = self.model_params.get("confidence_threshold", 0.5)
@@ -351,7 +351,7 @@ class SegmentAnythingModelRunner(BaseModelRunner):
                 raise ValueError("Custom weights path is required for SAM 3.")
             checkpoint_path = custom_path
         else:
-            checkpoint_path = ensure_sam3_checkpoint(info)
+            checkpoint_path = ensure_sam3_checkpoint(info, getattr(self, "hf_token", None))
 
         bpe_path = resolve_sam3_bpe_path(self._sam3_root)
         sam3_model = build_sam3_image_model(

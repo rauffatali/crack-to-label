@@ -313,6 +313,14 @@ export interface AIModelInfo {
   size_labels: Record<string, string>;
   checkpoint_ids?: Record<string, string>;
   supported_devices: string[];
+  gated?: boolean;
+  auth_provider?: string | null;
+  repository_id?: string | null;
+  repository_revision?: string | null;
+  repository_filename?: string | null;
+  repository_access_url?: string | null;
+  repository_ids?: Record<string, string>;
+  repository_filenames?: Record<string, string>;
 }
 
 export interface AIConfig {
@@ -324,6 +332,7 @@ export interface AIConfig {
   size: string;
   weights: string;
   custom_path?: string;
+  load_attempt_id?: string;
 }
 
 export interface AIStatus {
@@ -339,6 +348,28 @@ export interface AIStatus {
   supports_point_prompt?: boolean;
   supports_mask_prompt?: boolean;
   supports_interactive_prompt?: boolean;
+  error_code?: string | null;
+  load_attempt_id?: string | null;
+  auth_required?: boolean;
+}
+
+export interface HFAuthStatus {
+  configured: boolean;
+  source: string;
+  validation: string;
+  account?: string | null;
+  persistence_confirmed: boolean;
+}
+
+export interface HFAuthValidation {
+  valid: boolean;
+  code: string;
+  message: string;
+  account?: string | null;
+  repository_id?: string | null;
+  repository_access: boolean;
+  persistence_confirmed: boolean;
+  load_attempt_id?: string | null;
 }
 
 export interface SAMPromptData {

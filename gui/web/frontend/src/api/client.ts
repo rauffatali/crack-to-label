@@ -13,6 +13,8 @@ import type {
   AnnotationData,
   AICategory,
   AIModelInfo,
+  HFAuthStatus,
+  HFAuthValidation,
   AIConfig,
   AIStatus,
   SAMPromptData,
@@ -311,9 +313,25 @@ async function getAIConfig(): Promise<AIConfig | null> {
   return data.config ?? null;
 }
 
-async function setAIConfig(config: AIConfig): Promise<{ success: boolean }> {
-  const { data } = await http.post<{ success: boolean }>('/ai/config', config);
+async function setAIConfig(config: AIConfig): Promise<{ success: boolean; load_attempt_id?: string | null }> {
+  const { data } = await http.post<{ success: boolean; load_attempt_id?: string | null }>('/ai/config', config);
   return data;
+}
+
+async function getAIAuthStatus(): Promise<HFAuthStatus> {
+  const { data } = await http.get<HFAuthStatus>('/ai/auth/status')
+  return data
+}
+
+async function validateAIAuth(request: {
+  model_id: string
+  category?: string
+  size?: string
+  token: string
+  load_attempt_id?: string
+}): Promise<HFAuthValidation> {
+  const { data } = await http.post<HFAuthValidation>('/ai/auth/validate', request)
+  return data
 }
 
 async function uploadCustomWeights(file: File): Promise<{ ok: boolean; path?: string }> {
@@ -514,6 +532,8 @@ export const api = {
   getAIModels,
   getAIConfig,
   setAIConfig,
+  getAIAuthStatus,
+  validateAIAuth,
   uploadCustomWeights,
   getAIStatus,
   predict,

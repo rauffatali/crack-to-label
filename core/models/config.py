@@ -26,6 +26,15 @@ class AIModelDescriptor:
     supported_devices: Tuple[str, ...] = field(
         default_factory=lambda: ("cuda", "mps", "cpu")
     )
+    # Hugging Face repository metadata
+    gated: bool = False
+    auth_provider: Optional[str] = None
+    repository_id: Optional[str] = None
+    repository_revision: Optional[str] = None
+    repository_filename: Optional[str] = None
+    repository_access_url: Optional[str] = None
+    repository_ids: Dict[str, str] = field(default_factory=dict)
+    repository_filenames: Dict[str, str] = field(default_factory=dict)
 
 
 MODEL_BACKEND_FILTER_LABELS: Dict[str, str] = {
@@ -197,6 +206,14 @@ AI_MODEL_LIBRARY: Dict[str, List[AIModelDescriptor]] = {
                 "default": "base",
                 "3.1": "3.1 multiplex",
             },
+            gated=True,
+            auth_provider="huggingface",
+            repository_id="facebook/sam3",
+            repository_revision="main",
+            repository_filename="sam3.pt",
+            repository_access_url="https://huggingface.co/facebook/sam3",
+            repository_ids={"default": "facebook/sam3", "3.1": "facebook/sam3.1"},
+            repository_filenames={"default": "sam3.pt", "3.1": "sam3.1_multiplex.pt"},
         ),
         AIModelDescriptor(
             name="Mask R-CNN (Torchvision)",

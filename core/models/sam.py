@@ -224,7 +224,7 @@ def resolve_sam2_config_path(_sam2_root: Path, relative_path: Path) -> str:
     return str((_sam2_root / relative_path).resolve())
 
 
-def ensure_sam3_checkpoint(info: dict) -> str:
+def ensure_sam3_checkpoint(info: dict, token: str | None = None) -> str:
     filename = info.get("filename", Path(info["checkpoint_url"]).name)
     weights_dir = ensure_weights_dir()
     destination = weights_dir / filename
@@ -238,14 +238,16 @@ def ensure_sam3_checkpoint(info: dict) -> str:
         )
 
     repo_id = info["repo_id"]
-    token = os.environ.get("HUGGINGFACE_HUB_TOKEN") or os.environ.get("HF_TOKEN")
+    token = token or os.environ.get("HF_TOKEN") or os.environ.get("HUGGING_FACE_HUB_TOKEN") or os.environ.get("HUGGINGFACE_HUB_TOKEN")
     repo_candidates = [repo_id]
     if repo_id == "facebook/sam3.1":
         repo_candidates.append("facebook/sam3")
 
     last_error: Exception | None = None
     for candidate_repo in repo_candidates:
-        auth_modes = [token] if token else [False]
+        # Omit the token when none is configured so huggingface_hub can use its
+        # own credential cache for public or already-authorized repositories.
+        auth_modes = [token] if token else [None]
 
         for auth_token in auth_modes:
             try:

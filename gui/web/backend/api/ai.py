@@ -16,7 +16,9 @@ WebSocket routes (no prefix):
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 import logging
+from pathlib import Path
 import threading
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -26,6 +28,7 @@ from fastapi import (
     APIRouter,
     HTTPException,
     Query,
+    Request,
     WebSocket,
     WebSocketDisconnect,
     UploadFile,
@@ -37,11 +40,23 @@ from ..schemas import (
     AIConfigRequest,
     AIModelInfo,
     AIStatusResponse,
+    HFAuthStatusResponse,
+    HFAuthValidateRequest,
+    HFAuthValidateResponse,
     PredictRequest,
     PredictResponse,
     SuccessResponse,
 )
 from ..session import get_session
+from core.services.huggingface_auth import (
+    HFErrorCode,
+    HFAuthError,
+    classify_hf_exception,
+    is_loopback_request,
+    persist_hf_token,
+    resolve_token,
+    validate_token_for_descriptor,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -464,6 +479,70 @@ def _polygon_anchor_point(points: Any, size_wh: tuple[int, int]) -> Optional[tup
 # ---------------------------------------------------------------------------
 
 
+def _auth_descriptor_for_size(descriptor, size: str):
+    """Return approved repository metadata for the selected descriptor/size."""
+    if getattr(descriptor, "name", "") != "SAM 3":
+        return descriptor
+    try:
+        from core.models.sam import checkpoint_info
+
+        info = checkpoint_info("SAM3", size)
+        return replace(
+            descriptor,
+            repository_id=info.get("repo_id"),
+            repository_filename=info.get("filename"),
+            repository_revision="main",
+            repository_access_url=f"https://huggingface.co/{info.get('repo_id')}",
+        )
+    except Exception:
+        return descriptor
+
+
+def _local_weights_complete(descriptor, size: str, weights_source: str, custom_path: str) -> bool:
+    """Perform a conservative local check for known gated native checkpoints."""
+    if weights_source == "custom":
+        return bool(custom_path and Path(custom_path).is_file())
+    if getattr(descriptor, "name", "") == "SAM 3":
+        try:
+            from core.models.sam import checkpoint_info
+            from core.models.weights import ensure_weights_dir
+
+            filename = checkpoint_info("SAM3", size).get("filename")
+            return bool(filename and (ensure_weights_dir() / filename).is_file())
+        except Exception:
+            return False
+    if getattr(descriptor, "backend", "") == "hf":
+        repository_id = getattr(descriptor, "repository_id", None)
+        filename = getattr(descriptor, "repository_filename", None)
+        if repository_id and filename:
+            try:
+                from huggingface_hub import try_to_load_from_cache
+                from core.models.weights import ensure_weights_dir
+
+                cached = try_to_load_from_cache(
+                    repository_id,
+                    filename,
+                    cache_dir=str(ensure_weights_dir() / "huggingface" / "hub"),
+                    revision=getattr(descriptor, "repository_revision", None),
+                )
+                return bool(cached)
+            except Exception:
+                return False
+    return False
+
+
+def _set_safe_load_error(session, attempt_id: str, exc: BaseException) -> None:
+    classified = classify_hf_exception(exc)
+    with session._lock:
+        if session.ai_attempt_id != attempt_id:
+            return
+        session.ai_loading = False
+        session.ai_loading_progress = 0.0
+        session.ai_error_code = classified.code.value
+        session.ai_loading_message = classified.safe_message
+        session.ai_runner = None
+
+
 def _load_model_thread(
     session,
     descriptor,
@@ -471,9 +550,12 @@ def _load_model_thread(
     custom_path: str,
     config: Dict,
     model_params: Dict,
+    attempt_id: str,
 ) -> None:
     """Load a model runner in a background thread and report progress to session."""
     try:
+        if not session.is_current_ai_attempt(attempt_id):
+            return
         session.set_ai_loading(True, 0.05, "Initialising model runner…")
 
         if not _REGISTRY_OK:
@@ -488,12 +570,17 @@ def _load_model_thread(
             getattr(runner, "device", "unknown"),
         )
 
+        setattr(runner, "hf_token", resolve_token(session).token)
+        if not session.is_current_ai_attempt(attempt_id):
+            return
         session.set_ai_loading(True, 0.20, "Loading model weights…")
         runner.load_weights(weights_source, custom_path)
 
         # Keep model params/tensors on the same device
         runner.ensure_model_device()
 
+        if not session.is_current_ai_attempt(attempt_id):
+            return
         session.set_ai_loading(True, 0.95, "Finalising…")
         session.set_ai_runner(runner, config)
         # set_ai_runner sets ai_loading=False internally
@@ -505,12 +592,13 @@ def _load_model_thread(
             getattr(runner, "device", "unknown"),
         )
     except Exception as exc:
-        logger.exception("AI model loading failed")
-        with session._lock:
-            session.ai_loading = False
-            session.ai_loading_progress = 0.0
-            session.ai_loading_message = f"Error: {exc}"
-            session.ai_runner = None
+        classified = classify_hf_exception(exc)
+        logger.error(
+            "AI model loading failed code=%s type=%s",
+            classified.code.value,
+            type(exc).__name__,
+        )
+        _set_safe_load_error(session, attempt_id, exc)
 
 
 # ---------------------------------------------------------------------------
@@ -570,9 +658,120 @@ def ai_models(
                 size_labels=dict(d.size_labels or {}),
                 checkpoint_ids=dict(d.checkpoint_ids or {}),
                 supported_devices=list(d.supported_devices or []),
+                gated=bool(getattr(d, "gated", False)),
+                auth_provider=getattr(d, "auth_provider", None),
+                repository_id=getattr(d, "repository_id", None),
+                repository_revision=getattr(d, "repository_revision", None),
+                repository_filename=getattr(d, "repository_filename", None),
+                repository_access_url=getattr(d, "repository_access_url", None),
+                repository_ids=dict(getattr(d, "repository_ids", {}) or {}),
+                repository_filenames=dict(getattr(d, "repository_filenames", {}) or {}),
             )
         )
     return result
+
+
+# ---------------------------------------------------------------------------
+# Hugging Face authentication
+# ---------------------------------------------------------------------------
+
+
+@router.get("/auth/status", response_model=HFAuthStatusResponse)
+def hf_auth_status() -> HFAuthStatusResponse:
+    session = _require_session()
+    resolution = resolve_token(session)
+    with session._lock:
+        validation = session.hf_token_validation
+        account = session.hf_account
+        persistence = session.hf_persistence_confirmed
+    return HFAuthStatusResponse(
+        configured=resolution.configured,
+        source=resolution.source,
+        validation=validation,
+        account=account,
+        persistence_confirmed=persistence,
+    )
+
+
+@router.post("/auth/validate", response_model=HFAuthValidateResponse)
+def hf_auth_validate(
+    body: HFAuthValidateRequest,
+    request: Request,
+) -> HFAuthValidateResponse:
+    if not is_loopback_request(request):
+        raise HTTPException(
+            status_code=403,
+            detail="Hugging Face token submission is available only from the local application.",
+        )
+    _require_config()
+    session = _require_session()
+    category = body.category or ""
+    descriptor = None
+    if category:
+        descriptor = find_model_descriptor(category, body.model_id)
+    else:
+        for candidate_category in get_category_names():
+            descriptor = find_model_descriptor(candidate_category, body.model_id)
+            if descriptor is not None:
+                category = candidate_category
+                break
+    if descriptor is None:
+        raise HTTPException(status_code=404, detail="The selected model is not available.")
+    if body.load_attempt_id and not session.is_current_ai_attempt(body.load_attempt_id):
+        return HFAuthValidateResponse(
+            valid=False,
+            code=HFErrorCode.STALE_LOAD_ATTEMPT.value,
+            message="That model-load request is no longer active.",
+            load_attempt_id=body.load_attempt_id,
+        )
+
+    selected_descriptor = _auth_descriptor_for_size(descriptor, body.size or descriptor.default_size)
+    try:
+        result = validate_token_for_descriptor(body.token, selected_descriptor)
+        session.set_hf_session(body.token, source="session", account=result.account)
+        try:
+            persist_hf_token(body.token)
+            session.set_hf_persistence_confirmed(True)
+        except HFAuthError as exc:
+            # The validated token remains available for this process/session.
+            logger.error("Hugging Face token persistence failed code=%s", exc.code.value)
+            return HFAuthValidateResponse(
+                valid=True,
+                code=exc.code.value,
+                message=exc.safe_message,
+                account=result.account,
+                repository_id=result.repository_id,
+                repository_access=result.repository_access,
+                persistence_confirmed=False,
+                load_attempt_id=body.load_attempt_id,
+            )
+        return HFAuthValidateResponse(
+            valid=True,
+            code="ok",
+            message="Token and repository access validated. The model can be retried.",
+            account=result.account,
+            repository_id=result.repository_id,
+            repository_access=result.repository_access,
+            persistence_confirmed=True,
+            load_attempt_id=body.load_attempt_id,
+        )
+    except HFAuthError as exc:
+        with session._lock:
+            session.hf_token_validation = "invalid"
+        logger.info("Hugging Face validation failed code=%s", exc.code.value)
+        return HFAuthValidateResponse(
+            valid=False,
+            code=exc.code.value,
+            message=exc.safe_message,
+            load_attempt_id=body.load_attempt_id,
+        )
+
+
+@router.delete("/auth/session", response_model=HFAuthStatusResponse)
+def hf_auth_clear() -> HFAuthStatusResponse:
+    session = _require_session()
+    session.clear_hf_session()
+    return hf_auth_status()
 
 
 # ---------------------------------------------------------------------------
@@ -682,9 +881,31 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
         "size": body.size,
         "weights": body.weights,
         "custom_path": body.custom_path,
+        "gated": bool(getattr(descriptor, "gated", False)),
+        "repository_id": getattr(_auth_descriptor_for_size(descriptor, body.size), "repository_id", None),
     }
 
     # Abort any in-progress load and start fresh
+    if body.load_attempt_id and not session.is_current_ai_attempt(body.load_attempt_id):
+        raise HTTPException(status_code=409, detail="That model-load request is no longer active.")
+    attempt_id = session.begin_ai_attempt(config)
+    token_resolution = resolve_token(session)
+    if (
+        bool(getattr(descriptor, "gated", False))
+        and body.weights != "custom"
+        and not _local_weights_complete(descriptor, body.size, weights_source, custom_path)
+        and not token_resolution.configured
+    ):
+        with session._lock:
+            session.ai_loading = False
+            session.ai_loading_progress = 0.0
+            session.ai_error_code = HFErrorCode.MISSING_TOKEN.value
+            session.ai_loading_message = "A Hugging Face access token is required for this model."
+        return SuccessResponse(
+            success=True,
+            message="Authentication is required before downloading this model.",
+            load_attempt_id=attempt_id,
+        )
     with session._lock:
         if session.ai_loading:
             logger.info(
@@ -698,7 +919,7 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
 
     thread = threading.Thread(
         target=_load_model_thread,
-        args=(session, descriptor, weights_source, custom_path, config, model_params),
+        args=(session, descriptor, weights_source, custom_path, config, model_params, attempt_id),
         daemon=True,
         name=f"ai-loader-{body.model}-{body.size}",
     )
@@ -710,6 +931,7 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
             f"Loading '{body.model}' ({body.size}) in background. "
             "Poll GET /api/ai/status for progress."
         ),
+        load_attempt_id=attempt_id,
     )
 
 
@@ -728,6 +950,8 @@ def ai_status() -> AIStatusResponse:
         progress = session.ai_loading_progress
         message = session.ai_loading_message
         config = session.ai_config
+        error_code = session.ai_error_code
+        attempt_id = session.ai_attempt_id
 
     model_label: Optional[str] = None
     if config:
@@ -764,6 +988,16 @@ def ai_status() -> AIStatusResponse:
         supports_point_prompt=bool(caps.get("supports_point_prompt", False)),
         supports_mask_prompt=bool(caps.get("supports_mask_prompt", False)),
         supports_interactive_prompt=bool(caps.get("supports_interactive_prompt", False)),
+        error_code=error_code,
+        load_attempt_id=attempt_id,
+        auth_required=error_code in {
+            HFErrorCode.MISSING_TOKEN.value,
+            HFErrorCode.INVALID_TOKEN.value,
+            HFErrorCode.REPOSITORY_ACCESS_REQUIRED.value,
+            HFErrorCode.REPOSITORY_ACCESS_PENDING.value,
+            HFErrorCode.REPOSITORY_ACCESS_DENIED.value,
+            HFErrorCode.REPOSITORY_TERMS_REQUIRED.value,
+        },
     )
 
 

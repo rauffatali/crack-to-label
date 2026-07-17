@@ -36,6 +36,7 @@ class HuggingFaceModelRunner(BaseModelRunner):
         self.model_params = model_params or {}
         self._processor = None
         self._checkpoint_id = ""
+        self.hf_token: str | None = None
 
     def _cache_dir(self) -> str:
         """Return this app's local Hugging Face cache directory."""
@@ -67,6 +68,8 @@ class HuggingFaceModelRunner(BaseModelRunner):
             "trust_remote_code": False,
             "cache_dir": self._cache_dir(),
         }
+        if self.hf_token:
+            kwargs["token"] = self.hf_token
         revision = self.model_params.get("revision")
         if revision:
             kwargs["revision"] = str(revision)

@@ -67,6 +67,14 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
   const canUploadWeights = typeof window !== 'undefined' && !canBrowseWeights
   const [uploadingWeights, setUploadingWeights] = useState(false)
   const [weightsFile, setWeightsFile] = useState<File | null>(null)
+  const [authOpen, setAuthOpen] = useState(false)
+  const [authToken, setAuthToken] = useState('')
+  const [showAuthToken, setShowAuthToken] = useState(false)
+  const [authBusy, setAuthBusy] = useState(false)
+  const [authError, setAuthError] = useState('')
+  const [authAccount, setAuthAccount] = useState<string | null>(null)
+  const [authAttemptId, setAuthAttemptId] = useState<string | null>(null)
+  const [pendingBody, setPendingBody] = useState<AIConfig | null>(null)
 
   const loadCategories = useCallback(async () => {
     setLoading(true)
@@ -129,6 +137,7 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
 
   const selectedModel = models.find((m) => m.name === modelName)
   const selectedModelSource = selectedModel?.source || ''
+  const selectedRepository = selectedModel?.repository_ids?.[size] || selectedModel?.repository_id || ''
   const categoryMeta = categories.find((c) => c.name === category)
   const categoryOk = Boolean(categoryMeta?.available)
   const canApply =
@@ -142,6 +151,46 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
       setSize(selectedModel.default_size)
     }
   }, [selectedModel, size])
+
+  const waitForModelLoad = async (body: AIConfig, attemptId?: string | null) => {
+    const deadline = Date.now() + 120_000
+    while (Date.now() < deadline) {
+      await loadAIStatus()
+      const status = useStore.getState().aiStatus
+      if (!status) {
+        addToast('Model status unavailable.', 'error', 10_000)
+        return
+      }
+      if (!status.loading) {
+        const s = status
+        const authCodes = new Set([
+          'missing_token',
+          'invalid_token',
+          'repository_access_required',
+          'repository_access_pending',
+          'repository_access_denied',
+          'repository_terms_required',
+        ])
+        if (s.auth_required || authCodes.has(String(s.error_code || ''))) {
+          setPendingBody(body)
+          setAuthAttemptId(s.load_attempt_id ?? attemptId ?? null)
+          setAuthError(s.message || 'Authentication is required for this model.')
+          setAuthOpen(true)
+          return
+        }
+        if (s.loaded) {
+          addToast(`Model loaded: ${s.model ?? body.model}`, 'success', 4000)
+          onClose()
+        } else {
+          addToast(s.message || 'Model loading failed.', 'error', 10_000)
+        }
+        return
+      }
+      await new Promise((r) => setTimeout(r, 450))
+    }
+    addToast('Model load still running — check the toolbar status badge.', 'warning', 6000)
+    onClose()
+  }
 
   const handleApply = async () => {
     if (!category || !modelName || !size) {
@@ -169,28 +218,8 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
     try {
       await api.setAIConfig(body)
       setAIConfigStore(body)
-      const deadline = Date.now() + 120_000
-      while (Date.now() < deadline) {
-        await loadAIStatus()
-        const s = useStore.getState().aiStatus
-        if (!s?.loading) {
-          if (s?.loaded) {
-            addToast(`Model loaded: ${s.model ?? body.model}`, 'success', 4000)
-            onClose()
-          } else if (s?.message?.toLowerCase().includes('error')) {
-            addToast(s.message, 'error', 10_000)
-          } else if (s?.message) {
-            addToast(s.message, 'warning', 8000)
-            onClose()
-          } else {
-            onClose()
-          }
-          return
-        }
-        await new Promise((r) => setTimeout(r, 450))
-      }
-      addToast('Model load still running — check the toolbar status badge.', 'warning', 6000)
-      onClose()
+      await waitForModelLoad(body)
+      return
     } catch (err: unknown) {
       const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to apply AI config'
       addToast(msg, 'error')
@@ -199,7 +228,51 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
     }
   }
 
+  const handleAuthSubmit = async () => {
+    if (!pendingBody || !authToken.trim()) {
+      setAuthError('Enter a Hugging Face access token.')
+      return
+    }
+    setAuthBusy(true)
+    setAuthError('')
+    try {
+      const result = await api.validateAIAuth({
+        model_id: pendingBody.model,
+        category: pendingBody.category,
+        size: pendingBody.size,
+        token: authToken,
+        load_attempt_id: authAttemptId ?? undefined,
+      })
+      setAuthToken('')
+      setShowAuthToken(false)
+      if (!result.valid) {
+        setAuthError(result.message)
+        return
+      }
+      setAuthAccount(result.account ?? null)
+      if (result.account) {
+        addToast(`Authenticated Hugging Face account: ${result.account}`, 'success', 5000)
+      }
+      setAuthOpen(false)
+      setApplying(true)
+      await api.setAIConfig({ ...pendingBody, load_attempt_id: authAttemptId ?? undefined })
+      setAIConfigStore(pendingBody)
+      if (!result.persistence_confirmed) {
+        addToast(result.message, 'warning', 10_000)
+      }
+      await waitForModelLoad(pendingBody)
+      return
+    } catch (err: unknown) {
+      const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Hugging Face authentication failed.'
+      setAuthError(msg)
+    } finally {
+      setAuthBusy(false)
+      setApplying(false)
+    }
+  }
+
   return (
+    <>
     <ModalShell
       title="AI model"
       onClose={onClose}
@@ -314,6 +387,11 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
             </select>
             {selectedModel?.description && (
               <p className="text-xs text-gray-500 mt-1">{selectedModel.description}</p>
+            )}
+            {selectedModel?.gated && (
+              <p className="text-xs text-amber-200/90 bg-amber-950/50 border border-amber-800/60 rounded px-2 py-2 mt-2 leading-snug">
+                Gated Hugging Face repository. Access must be requested or accepted externally before a token can load this model.
+              </p>
             )}
             {selectedModel?.provider && (
               <p className="text-[10px] text-gray-500 mt-1">
@@ -454,5 +532,86 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
         </div>
       )}
     </ModalShell>
+    {authOpen && pendingBody && (
+      <ModalShell
+        title="Hugging Face access required"
+        onClose={() => {
+          setAuthOpen(false)
+          setAuthToken('')
+          setShowAuthToken(false)
+          setAuthError('')
+        }}
+        widthClass="w-[min(460px,95vw)]"
+        footer={
+          <>
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={authBusy}
+              onClick={() => {
+                setAuthOpen(false)
+                setAuthToken('')
+                setShowAuthToken(false)
+              }}
+            >
+              Cancel
+            </button>
+            <button type="button" className="btn-primary" disabled={authBusy || !authToken.trim()} onClick={() => void handleAuthSubmit()}>
+              {authBusy ? 'Validating…' : 'Validate & retry'}
+            </button>
+          </>
+        }
+      >
+        <div className="space-y-3 text-sm">
+          <p className="text-amber-200 leading-snug">
+            {authError || 'This model uses a gated Hugging Face repository.'}
+          </p>
+          <p className="text-gray-300 leading-snug">
+            Repository: <span className="font-mono text-xs">{selectedRepository || 'approved Hugging Face repository'}</span>
+          </p>
+          {selectedRepository && (
+            <a
+              href={`https://huggingface.co/${selectedRepository}`}
+              target="_blank"
+              rel="noreferrer"
+              className="text-blue-300 underline underline-offset-2"
+            >
+              Open repository access guidance
+            </a>
+          )}
+          <p className="text-gray-400 leading-snug">
+            You must request access to, or accept the terms of, this repository on Hugging Face first. A valid token does not grant repository access.
+          </p>
+          <p className="text-gray-400 leading-snug">
+            The validated token will be stored immediately as <code>HF_TOKEN</code> in the local plain-text project <code>.env</code> file. A minimally scoped read-only token is recommended.
+          </p>
+          {authAccount && <p className="text-green-300">Authenticated account: {authAccount}</p>}
+          <div>
+            <label className="label-text" htmlFor="hf-token-input">Hugging Face access token</label>
+            <input
+              id="hf-token-input"
+              type={showAuthToken ? 'text' : 'password'}
+              className="input mt-1 w-full font-mono text-xs"
+              value={authToken}
+              onChange={(e) => setAuthToken(e.target.value)}
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="hf_…"
+            />
+            <button
+              type="button"
+              className="text-[10px] text-blue-300 mt-1"
+              onClick={() => setShowAuthToken((value) => !value)}
+            >
+              {showAuthToken ? 'Hide token' : 'Show token'}
+            </button>
+          </div>
+          <p className="text-[10px] text-gray-500">
+            Only the token is needed; do not enter a username, email, or password. The token is not saved in browser storage.
+          </p>
+        </div>
+      </ModalShell>
+    )}
+    </>
   )
 }

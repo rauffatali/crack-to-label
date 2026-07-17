@@ -124,6 +124,14 @@ class AIModelInfo(BaseModel):
     size_labels: Dict[str, str]
     checkpoint_ids: Dict[str, str] = Field(default_factory=dict)
     supported_devices: List[str] = Field(default_factory=list)
+    gated: bool = False
+    auth_provider: Optional[str] = None
+    repository_id: Optional[str] = None
+    repository_revision: Optional[str] = None
+    repository_filename: Optional[str] = None
+    repository_access_url: Optional[str] = None
+    repository_ids: Dict[str, str] = Field(default_factory=dict)
+    repository_filenames: Dict[str, str] = Field(default_factory=dict)
 
 
 class AIConfigRequest(BaseModel):
@@ -132,6 +140,34 @@ class AIConfigRequest(BaseModel):
     size: str
     weights: str = "pretrained"
     custom_path: Optional[str] = None
+    load_attempt_id: Optional[str] = None
+
+
+class HFAuthValidateRequest(BaseModel):
+    model_id: str
+    category: Optional[str] = None
+    size: Optional[str] = None
+    token: str
+    load_attempt_id: Optional[str] = None
+
+
+class HFAuthStatusResponse(BaseModel):
+    configured: bool = False
+    source: str = "none"
+    validation: str = "unknown"
+    account: Optional[str] = None
+    persistence_confirmed: bool = False
+
+
+class HFAuthValidateResponse(BaseModel):
+    valid: bool
+    code: str
+    message: str
+    account: Optional[str] = None
+    repository_id: Optional[str] = None
+    repository_access: bool = False
+    persistence_confirmed: bool = False
+    load_attempt_id: Optional[str] = None
 
 
 class SAMPromptData(BaseModel):
@@ -405,6 +441,9 @@ class AIStatusResponse(BaseModel):
     supports_point_prompt: bool = False
     supports_mask_prompt: bool = False
     supports_interactive_prompt: bool = False
+    error_code: Optional[str] = None
+    load_attempt_id: Optional[str] = None
+    auth_required: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -415,6 +454,7 @@ class AIStatusResponse(BaseModel):
 class SuccessResponse(BaseModel):
     success: bool = True
     message: Optional[str] = None
+    load_attempt_id: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------

@@ -29,6 +29,8 @@ from ..services.annotation_persistence.annotation_save_transaction import (
     validate_annotation_geometry,
 )
 from ..services.annotation_persistence.save_coordination import dataset_export_lock
+from ..services.annotation_persistence.metadata_matcher import match_review_metadata
+from core.io.annotation_metadata import default_source_dataset_id
 
 logger = logging.getLogger(__name__)
 
@@ -1576,9 +1578,28 @@ def _apply_review_metadata_overlay(
         return bool(record.get("needs_review", False))
 
     ann.ensure_label_lengths()
+    source_dataset_id = default_source_dataset_id(dataset_path)
+    box_result = match_review_metadata(
+        kind="bbox",
+        geometries=list(ann.boxes or []),
+        labels=list(ann.labels or []),
+        instance_ids=list(ann.box_instance_ids or []),
+        records=box_records,
+        source_dataset_id=source_dataset_id,
+        image_id=image_key,
+    )
+    polygon_result = match_review_metadata(
+        kind="polygon",
+        geometries=list(ann.polygons or []),
+        labels=list(ann.polygon_labels or []),
+        instance_ids=list(ann.polygon_instance_ids or []),
+        records=polygon_records,
+        source_dataset_id=source_dataset_id,
+        image_id=image_key,
+    )
 
-    for i in range(min(len(ann.boxes), len(box_records))):
-        record = box_records[i]
+    for i, record_index in box_result.matches.items():
+        record = box_records[record_index]
         ann.box_severity[i] = _normalize_quality_attr_value(record.get("severity", ann.box_severity[i]))
         ann.box_visibility[i] = _normalize_quality_attr_value(record.get("visibility", ann.box_visibility[i]))
         ann.box_confidence[i] = _normalize_quality_attr_value(record.get("confidence", ann.box_confidence[i]))
@@ -1586,12 +1607,15 @@ def _apply_review_metadata_overlay(
             record.get("repair_condition", ann.box_repair_condition[i])
         )
         ann.box_crack_type[i] = _normalize_quality_attr_value(record.get("crack_type", ann.box_crack_type[i]))
-        ann.box_needs_review[i] = _needs_review(record)
-        ann.box_review_status[i] = _normalize_review_status_value(record.get("review_status", "not_reviewed"))
-        ann.box_candidate_classes[i] = _normalize_candidate_class_list(record.get("candidate_classes", []))
+        if "needs_review" in record:
+            ann.box_needs_review[i] = _needs_review(record)
+        if "review_status" in record:
+            ann.box_review_status[i] = _normalize_review_status_value(record.get("review_status"))
+        if "candidate_classes" in record:
+            ann.box_candidate_classes[i] = _normalize_candidate_class_list(record.get("candidate_classes"))
 
-    for i in range(min(len(ann.polygons), len(polygon_records))):
-        record = polygon_records[i]
+    for i, record_index in polygon_result.matches.items():
+        record = polygon_records[record_index]
         ann.polygon_severity[i] = _normalize_quality_attr_value(record.get("severity", ann.polygon_severity[i]))
         ann.polygon_visibility[i] = _normalize_quality_attr_value(record.get("visibility", ann.polygon_visibility[i]))
         ann.polygon_confidence[i] = _normalize_quality_attr_value(record.get("confidence", ann.polygon_confidence[i]))
@@ -1599,9 +1623,24 @@ def _apply_review_metadata_overlay(
             record.get("repair_condition", ann.polygon_repair_condition[i])
         )
         ann.polygon_crack_type[i] = _normalize_quality_attr_value(record.get("crack_type", ann.polygon_crack_type[i]))
-        ann.polygon_needs_review[i] = _needs_review(record)
-        ann.polygon_review_status[i] = _normalize_review_status_value(record.get("review_status", "not_reviewed"))
-        ann.polygon_candidate_classes[i] = _normalize_candidate_class_list(record.get("candidate_classes", []))
+        if "needs_review" in record:
+            ann.polygon_needs_review[i] = _needs_review(record)
+        if "review_status" in record:
+            ann.polygon_review_status[i] = _normalize_review_status_value(record.get("review_status"))
+        if "candidate_classes" in record:
+            ann.polygon_candidate_classes[i] = _normalize_candidate_class_list(record.get("candidate_classes"))
+
+    for kind, result in (("bbox", box_result), ("polygon", polygon_result)):
+        if result.unmatched_targets or result.unmatched_records or result.ambiguous_targets:
+            logger.warning(
+                "Review metadata overlay incomplete for '%s' (%s): "
+                "%d current unmatched, %d sidecar unmatched, %d ambiguous current",
+                image_key,
+                kind,
+                len(result.unmatched_targets),
+                len(result.unmatched_records),
+                len(result.ambiguous_targets),
+            )
 
     ann.ensure_label_lengths()
 

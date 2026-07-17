@@ -32,6 +32,7 @@ from core.io.utils import (
     polygon_to_bbox,
     resolve_dataset_export_dir,
 )
+from core.io.annotation_metadata import default_source_dataset_id, metadata_annotation_id
 
 SEVERITY_EXPORT_LEVELS = ["low", "medium", "high"]
 SEVERITY_EXPORT_SET = set(SEVERITY_EXPORT_LEVELS)
@@ -86,8 +87,7 @@ def _global_image_id(source_dataset_id: str, image_rel_path: str) -> str:
 
 
 def _default_source_dataset_id(dataset_path: str) -> str:
-    root = os.path.normpath(str(dataset_path or ""))
-    return os.path.basename(root.rstrip("\\/")) or "dataset"
+    return default_source_dataset_id(dataset_path)
 
 
 def _build_severity_annotations(
@@ -1442,8 +1442,9 @@ def export_annotations_to_metadata_json(
                     inst = int(box_ids[idx]) if idx < len(box_ids) and int(box_ids[idx]) > 0 else 0
                     image_gid = _global_image_id(dataset_id, image_id)
                     geometry_payload = {"bbox_xyxy": [x1, y1, x2, y2]}
-                    key = f"{image_gid}::bbox::{inst if inst > 0 else idx + 1}::{label}::{_stable_hex(json.dumps(geometry_payload, sort_keys=True))[:16]}"
-                    global_annotation_id = f"ann_{_stable_hex(key)[:20]}"
+                    global_annotation_id = metadata_annotation_id(
+                        dataset_id, image_id, "bbox", idx, label, inst, geometry_payload
+                    )
                     original_label = str(box_original_labels[idx]).strip() if idx < len(box_original_labels) else label
                     original_format = str(box_original_formats[idx]).strip() if idx < len(box_original_formats) else "unknown"
                     annotations_payload.append(
@@ -1491,8 +1492,9 @@ def export_annotations_to_metadata_json(
                         "polygon": polygon_points,
                         "bbox_xyxy": [float(v) for v in bbox],
                     }
-                    key = f"{image_gid}::polygon::{inst if inst > 0 else idx + 1}::{label}::{_stable_hex(json.dumps(geometry_payload, sort_keys=True))[:16]}"
-                    global_annotation_id = f"ann_{_stable_hex(key)[:20]}"
+                    global_annotation_id = metadata_annotation_id(
+                        dataset_id, image_id, "polygon", idx, label, inst, geometry_payload
+                    )
                     original_label = str(polygon_original_labels[idx]).strip() if idx < len(polygon_original_labels) else label
                     original_format = str(polygon_original_formats[idx]).strip() if idx < len(polygon_original_formats) else "unknown"
                     annotations_payload.append(

@@ -74,12 +74,17 @@ def load_images(
     return index.images
 
 
-def load_image_and_mask_pil(image_path: str, mask_path: str) -> Tuple[Optional[Image.Image], Optional[np.ndarray]]:
+def load_image_and_mask_pil(
+    image_path: str,
+    mask_path: str,
+    *,
+    orientation_cache_dir: Optional[str] = None,
+) -> Tuple[Optional[Image.Image], Optional[np.ndarray]]:
     """
     Load image (PIL) and its corresponding mask (numpy), using one image open.
     """
     try:
-        from core.io.image import get_exif_orientation, apply_exif_orientation
+        from core.io.image import get_exif_orientation
 
         image_pil = Image.open(image_path)
         orientation = get_exif_orientation(image_pil)
@@ -88,31 +93,19 @@ def load_image_and_mask_pil(image_path: str, mask_path: str) -> Tuple[Optional[I
         if not os.path.exists(mask_path):
             return image_transposed, None
 
-        mask_pil = Image.open(mask_path)
-        mask_size = mask_pil.size
-        apply_orientation = orientation > 1
-        if apply_orientation and mask_size == image_transposed.size:
-            apply_orientation = False
-
-        if apply_orientation and orientation in (5, 6, 7, 8):
-            mask_ratio = mask_size[0] / mask_size[1]
-            raw_ratio = image_pil.size[0] / image_pil.size[1]
-            target_ratio = image_transposed.size[0] / image_transposed.size[1]
-            if abs(mask_ratio - target_ratio) < abs(mask_ratio - raw_ratio):
-                apply_orientation = False
-
-        if apply_orientation:
-            mask_pil = apply_exif_orientation(mask_pil, orientation)
-
-        raw_mask = np.array(mask_pil)
-        raw_mask = collapse_mask_channels(raw_mask)
-
-        if raw_mask is None or raw_mask.size == 0:
+        mask_pil = load_and_binarize_mask(
+            mask_path,
+            orientation=orientation,
+            target_size=image_transposed.size,
+            raw_size=image_pil.size,
+            corrected_image=image_transposed,
+            image_path=image_path,
+            dataset_root=os.path.commonpath([os.path.dirname(image_path), os.path.dirname(mask_path)]),
+            orientation_cache_dir=orientation_cache_dir,
+        )
+        if mask_pil is None:
             return image_transposed, None
-
-        mask = normalize_mask_values(raw_mask, preserve_instances=True)
-        if mask is None or mask.size == 0:
-            return image_transposed, None
+        mask = np.array(mask_pil)
 
         if (image_transposed.height, image_transposed.width) != mask.shape[:2]:
             mask = cv2.resize(
@@ -153,7 +146,12 @@ def load_image_and_mask_cached(image_path: str, mask_path: str) -> Tuple[Optiona
     )
 
 
-def load_image_payload(dataset_path: str, fname: str) -> dict:
+def load_image_payload(
+    dataset_path: str,
+    fname: str,
+    *,
+    orientation_cache_dir: Optional[str] = None,
+) -> dict:
     path = os.path.join(dataset_path, fname)
     img_raw = Image.open(path)
     raw_size = img_raw.size
@@ -181,6 +179,10 @@ def load_image_payload(dataset_path: str, fname: str) -> dict:
             orientation,
             target_size=image.size if image else None,
             raw_size=raw_size,
+            corrected_image=image,
+            image_path=path,
+            dataset_root=dataset_path,
+            orientation_cache_dir=orientation_cache_dir,
         )
         if mask and image and mask.size != image.size:
             mask = mask.resize(image.size, Image.Resampling.NEAREST)

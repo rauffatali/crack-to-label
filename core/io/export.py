@@ -1928,6 +1928,8 @@ def sync_dataset_exports(
                     orientation,
                     target_size=(iw, ih) if iw and ih else None,
                     raw_size=raw_size,
+                    image_path=img_path,
+                    dataset_root=dataset_path,
                 )
                 if mask_image:
                     if iw and ih and mask_image.size != (iw, ih):

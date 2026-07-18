@@ -164,7 +164,12 @@ def normalize_mask_values(mask: np.ndarray, preserve_instances: bool = True) -> 
 
 def load_and_binarize_mask(
         path: str, orientation: int = 1, target_size: Optional[Tuple[int, int]] = None,
-        raw_size: Optional[Tuple[int, int]] = None) -> Image.Image | None:
+        raw_size: Optional[Tuple[int, int]] = None, *,
+        corrected_image: Optional[Image.Image] = None,
+        explicit_orientation_decision: Optional[str] = None,
+        image_path: Optional[str] = None,
+        dataset_root: Optional[str] = None,
+        orientation_cache_dir: Optional[str] = None) -> Image.Image | None:
     """
     Load a mask image and return a normalized single-channel PIL Image.
     - Preserves discrete instance/label ids when present.
@@ -177,34 +182,41 @@ def load_and_binarize_mask(
         orientation: EXIF orientation value (1-8) to apply, default 1 (no transformation).
         target_size: If provided and mask size already matches, skip orientation transform.
         raw_size: Original image size before EXIF transpose (used to infer mask alignment).
+        corrected_image: Optional EXIF-corrected source image used for ambiguous alignment scoring.
+        explicit_orientation_decision: Optional trusted ``"apply"`` or ``"skip"`` override.
+        image_path: Source image path, used for scoring and cache invalidation.
+        dataset_root: Dataset root used only to derive a stable hashed cache identity.
+        orientation_cache_dir: Optional cache root override, primarily for disposable tests.
     """
     try:
         from core.io.image import apply_exif_orientation
-        m = Image.open(path)
-        mask_size = m.size
-
-        apply_orientation = orientation > 1
-        if apply_orientation and target_size and mask_size == target_size:
-            apply_orientation = False
-
-        if apply_orientation and raw_size and target_size and orientation in (5, 6, 7, 8):
-            mask_ratio = mask_size[0] / mask_size[1]
-            raw_ratio = raw_size[0] / raw_size[1]
-            target_ratio = target_size[0] / target_size[1]
-            if abs(mask_ratio - target_ratio) < abs(mask_ratio - raw_ratio):
-                apply_orientation = False
-
-        if apply_orientation:
+        from core.services.mask_orientation import resolve_mask_orientation
+        with Image.open(path) as source_mask:
+            raw_mask = collapse_mask_channels(np.array(source_mask))
+        arr = normalize_mask_values(raw_mask, preserve_instances=True)
+        if arr is None:
+            return None
+        mode = "I;16" if arr.dtype == np.uint16 else "L"
+        m = Image.fromarray(arr, mode=mode)
+        resolution = resolve_mask_orientation(
+            m,
+            orientation=orientation,
+            target_size=target_size,
+            raw_size=raw_size,
+            corrected_image=corrected_image,
+            explicit_decision=explicit_orientation_decision,
+            image_path=image_path,
+            mask_path=path,
+            dataset_root=dataset_root,
+            cache_dir=orientation_cache_dir,
+        )
+        if resolution.apply_orientation:
             m = apply_exif_orientation(m, orientation)
     except Exception:
         return None
 
     try:
         arr = np.array(m)
-        arr = collapse_mask_channels(arr)
-        arr = normalize_mask_values(arr, preserve_instances=True)
-        if arr is None:
-            return None
         mode = "I;16" if arr.dtype == np.uint16 else "L"
         return Image.fromarray(arr, mode=mode)
     except Exception:

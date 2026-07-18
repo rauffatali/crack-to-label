@@ -357,6 +357,9 @@ def image_mask(
                     orientation=orientation,
                     target_size=target_size,
                     raw_size=raw_size,
+                    corrected_image=source_img,
+                    image_path=str(session.dataset_path / rel_path),
+                    dataset_root=str(session.dataset_path),
                 )
             except Exception:
                 mask_img = None

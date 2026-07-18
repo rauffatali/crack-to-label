@@ -1182,6 +1182,8 @@ def _load_polygons_from_annotation_files(
                 orientation=image_orientation,
                 target_size=(image_width, image_height),
                 raw_size=image_raw_size,
+                image_path=os.path.join(dataset_path, rel_path),
+                dataset_root=dataset_path,
             )
             if mask_img:
                 if isinstance(mask_img, Image.Image) and mask_img.size != (image_width, image_height):
@@ -2855,6 +2857,8 @@ def generate_boxes_from_mask(image_id: int) -> AnnotationData:
             orientation=orientation,
             target_size=(iw, ih),
             raw_size=raw_size,
+            image_path=os.path.join(dataset_path, rel_path),
+            dataset_root=dataset_path,
         )
         if mask_img is not None:
             if isinstance(mask_img, Image.Image) and mask_img.size != (iw, ih):

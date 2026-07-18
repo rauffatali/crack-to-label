@@ -2577,6 +2577,9 @@ class SegmentationAnnotator:
                     if self.original_image
                     else None,
                     raw_size=getattr(self, "original_image_raw_size", None),
+                    corrected_image=self.original_image,
+                    image_path=os.path.join(self.dataset_path, fname),
+                    dataset_root=self.dataset_path,
                 )
                 if (
                     mask_image
@@ -2848,6 +2851,9 @@ class SegmentationAnnotator:
                 orientation,
                 target_size=self.original_image.size if self.original_image else None,
                 raw_size=getattr(self, "original_image_raw_size", None),
+                corrected_image=self.original_image,
+                image_path=os.path.join(self.dataset_path, fname),
+                dataset_root=self.dataset_path,
             )
             # Resize mask to match the image size to keep polygons aligned
             if m and self.original_image and m.size != self.original_image.size:

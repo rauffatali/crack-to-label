@@ -540,7 +540,20 @@ def _set_safe_load_error(session, attempt_id: str, exc: BaseException) -> None:
         session.ai_loading_progress = 0.0
         session.ai_error_code = classified.code.value
         session.ai_loading_message = classified.safe_message
-        session.ai_runner = None
+
+
+def _dispose_runner(runner: Any) -> None:
+    """Best-effort cleanup for a runner no longer usable."""
+    if runner is None:
+        return
+    for name in ("close", "shutdown", "unload", "dispose"):
+        hook = getattr(runner, name, None)
+        if callable(hook):
+            try:
+                hook()
+            except Exception:
+                logger.exception("AI runner cleanup hook '%s' failed", name)
+            return
 
 
 def _load_model_thread(
@@ -553,6 +566,7 @@ def _load_model_thread(
     attempt_id: str,
 ) -> None:
     """Load a model runner in a background thread and report progress to session."""
+    runner = None
     try:
         if not session.is_current_ai_attempt(attempt_id):
             return
@@ -572,6 +586,7 @@ def _load_model_thread(
 
         setattr(runner, "hf_token", resolve_token(session).token)
         if not session.is_current_ai_attempt(attempt_id):
+            _dispose_runner(runner)
             return
         session.set_ai_loading(True, 0.20, "Loading model weights…")
         runner.load_weights(weights_source, custom_path)
@@ -580,9 +595,13 @@ def _load_model_thread(
         runner.ensure_model_device()
 
         if not session.is_current_ai_attempt(attempt_id):
+            _dispose_runner(runner)
             return
         session.set_ai_loading(True, 0.95, "Finalising…")
-        session.set_ai_runner(runner, config)
+        previous = session.set_ai_runner(runner, config)
+        if previous is not None and previous is not runner:
+            with session.prediction_lock_for(previous):
+                _dispose_runner(previous)
         # set_ai_runner sets ai_loading=False internally
 
         logger.info(
@@ -592,6 +611,7 @@ def _load_model_thread(
             getattr(runner, "device", "unknown"),
         )
     except Exception as exc:
+        _dispose_runner(runner)
         classified = classify_hf_exception(exc)
         logger.error(
             "AI model loading failed code=%s type=%s",
@@ -914,7 +934,6 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
         session.ai_loading = True
         session.ai_loading_progress = 0.0
         session.ai_loading_message = "Starting…"
-        session.ai_runner = None
         session.ai_config = config
 
     thread = threading.Thread(
@@ -1034,6 +1053,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
     with session._lock:
         runner = session.ai_runner
         loading = session.ai_loading
+        attempt_id = session.ai_attempt_id
 
     if runner is None:
         if loading:
@@ -1312,6 +1332,9 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
 
     # Run inference
     predictions: List[Any] = []
+    prediction_lock = session.prediction_lock_for(runner)
+    if not session.is_current_runner(runner, attempt_id):
+        raise HTTPException(status_code=409, detail="Prediction request is stale; reload the active model.")
     # Cache key for prompt inference (includes mtime to invalidate on change).
     try:
         _img_mtime = int((session.dataset_path / rel_path).stat().st_mtime)
@@ -1339,9 +1362,15 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
                         )
                     except Exception:
                         pass
-                predictions.append(runner.prompt_predict(pil_image, prompt_item))
+                with prediction_lock:
+                    if not session.is_current_runner(runner, attempt_id):
+                        raise HTTPException(status_code=409, detail="Prediction request is stale; reload the active model.")
+                    predictions.append(runner.prompt_predict(pil_image, prompt_item))
         else:
-            predictions.append(runner.predict(pil_image))
+            with prediction_lock:
+                if not session.is_current_runner(runner, attempt_id):
+                    raise HTTPException(status_code=409, detail="Prediction request is stale; reload the active model.")
+                predictions.append(runner.predict(pil_image))
             if label_filter and _MODEL_UTILS_OK and filter_prediction_by_label is not None:
                 filtered = filter_prediction_by_label(predictions[-1], label_filter)
                 if filtered is None:
@@ -1359,7 +1388,10 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
                 detail=f"Prompt prediction failed: {exc}",
             ) from exc
         try:
-            predictions = [runner.predict(pil_image)]
+            with prediction_lock:
+                if not session.is_current_runner(runner, attempt_id):
+                    raise HTTPException(status_code=409, detail="Prediction request is stale; reload the active model.")
+                predictions = [runner.predict(pil_image)]
             if label_filter and _MODEL_UTILS_OK and filter_prediction_by_label is not None:
                 filtered = filter_prediction_by_label(predictions[-1], label_filter)
                 if filtered is None:
@@ -1374,9 +1406,14 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
             raise HTTPException(
                 status_code=500, detail=f"Inference failed: {exc}"
             ) from exc
+    except HTTPException:
+        raise
     except Exception as exc:
         logger.exception("Inference raised an exception")
         raise HTTPException(status_code=500, detail=f"Inference failed: {exc}") from exc
+
+    if not session.is_current_runner(runner, attempt_id):
+        raise HTTPException(status_code=409, detail="Prediction result is stale; discard and retry.")
 
     # Process results
     boxes: List[List[float]] = []

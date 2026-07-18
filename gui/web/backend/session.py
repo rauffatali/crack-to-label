@@ -88,6 +88,11 @@ class SessionState:
         repr=False,
         compare=False,
     )
+    # Runner-scoped inference locks.  The mapping is protected by ``_lock``;
+    # the locks themselves are held only around model inference.
+    _ai_prediction_locks: Dict[int, threading.Lock] = field(
+        default_factory=dict, repr=False, compare=False
+    )
 
     def is_loaded(self) -> bool:
         """Return True when a dataset has been successfully loaded."""
@@ -186,7 +191,6 @@ class SessionState:
             self.ai_loading = True
             self.ai_loading_progress = 0.0
             self.ai_loading_message = "Starting…"
-            self.ai_runner = None
             self.ai_error_code = None
             self.ai_config = config
         return attempt_id
@@ -194,6 +198,22 @@ class SessionState:
     def is_current_ai_attempt(self, attempt_id: str) -> bool:
         with self._lock:
             return bool(attempt_id) and attempt_id == self.ai_attempt_id
+
+    def prediction_lock_for(self, runner: Any) -> threading.Lock:
+        """Return the process-local lock associated with one runner instance."""
+        key = id(runner)
+        with self._lock:
+            return self._ai_prediction_locks.setdefault(key, threading.Lock())
+
+    def is_current_runner(self, runner: Any, attempt_id: Optional[str]) -> bool:
+        """Check that a captured runner and load generation are still active."""
+        with self._lock:
+            return (
+                runner is not None
+                and runner is self.ai_runner
+                and bool(attempt_id)
+                and attempt_id == self.ai_attempt_id
+            )
 
     def set_hf_session(self, token: str, *, source: str, account: Optional[str]) -> None:
         with self._lock:
@@ -217,9 +237,10 @@ class SessionState:
 
     def set_ai_runner(
         self, runner: Optional[Any], config: Optional[Dict] = None
-    ) -> None:
+    ) -> Optional[Any]:
         """Thread-safe setter for the AI runner."""
         with self._lock:
+            previous = self.ai_runner
             self.ai_runner = runner
             if config is not None:
                 self.ai_config = config
@@ -227,6 +248,7 @@ class SessionState:
             self.ai_loading_progress = 1.0 if runner is not None else 0.0
             if runner is not None:
                 self.ai_error_code = None
+            return previous
 
     def invalidate_class_counts(self) -> None:
         """Mark cached class counts as stale after dataset/annotation mutations.
@@ -307,6 +329,7 @@ class SessionState:
             self.app_state = None
             self.controller = None
             self.ai_runner = None
+            self._ai_prediction_locks = {}
             self.ai_config = None
             self.ai_loading = False
             self.ai_loading_progress = 0.0

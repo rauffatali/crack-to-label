@@ -79,6 +79,7 @@ from core.services.polygon import (
 )
 from core.session.annotator import AnnotationSession
 from core.state import AppState, UIState, ViewportState
+from core.state.annotation_provenance import AnnotationProvenance, provenance_list, safe_model_id
 from core.tools.tool_manager import ToolManager
 from core.ui.canvas_adapter import CanvasAdapter
 from core.view.renderer import ViewportRenderer
@@ -2641,10 +2642,16 @@ class SegmentationAnnotator:
 
         if loaded_boxes:
             self.controller.set_boxes_for_current(boxes, labels)
+            entry = self.controller.current_entry()
+            if entry is not None:
+                entry.box_provenance = provenance_list(None, len(boxes))
             self._store_scores_for_current([None for _ in boxes])
 
         if loaded_polygons:
             self.controller.set_polygons_for_current(polygons, polygon_labels)
+            entry = self.controller.current_entry()
+            if entry is not None:
+                entry.polygon_provenance = provenance_list(None, len(polygons))
 
     def _load_existing_annotations(self):
         """Load existing annotations from state, hydrating from disk on first view."""
@@ -3253,6 +3260,14 @@ class SegmentationAnnotator:
 
         if boxes_changed:
             self.controller.set_boxes_for_current(boxes, labels)
+            entry = self.controller.current_entry()
+            if entry is not None:
+                entry.ensure_label_lengths()
+                for idx in range(len(entry.boxes)):
+                    entry.box_provenance[idx] = AnnotationProvenance(
+                        origin="manual", ai_assisted=False,
+                        human_modified=False, human_confirmed=True,
+                    )
             self._store_scores_for_current([None for _ in boxes])
             self._apply_boxes_to_editor(record_history=True)
             if (
@@ -3270,6 +3285,14 @@ class SegmentationAnnotator:
             self.controller.set_polygons_for_current(
                 self.mask_polygons, self.mask_polygon_labels
             )
+            entry = self.controller.current_entry()
+            if entry is not None:
+                entry.ensure_label_lengths()
+                for idx in range(len(entry.polygons)):
+                    entry.polygon_provenance[idx] = AnnotationProvenance(
+                        origin="manual", ai_assisted=False,
+                        human_modified=False, human_confirmed=True,
+                    )
 
             if self.mask_polygon_editor:
                 self.mask_polygon_editor.reset(self.mask_polygons)
@@ -4080,6 +4103,12 @@ class SegmentationAnnotator:
         self.box_editor.set_boxes(scaled, labels, scores=pred_scores)
         self._store_scores_for_current(pred_scores)
         self.session.sync_editor_to_state(scaled, labels)
+        entry = self.controller.current_entry()
+        if entry is not None:
+            entry.ensure_label_lengths()
+            model_id, model_version = safe_model_id(self.ai_config)
+            for idx in range(max(0, len(entry.boxes) - added_count), len(entry.boxes)):
+                entry.box_provenance[idx] = AnnotationProvenance(origin="ai", ai_assisted=True, model_id=model_id, model_version=model_version, initial_score=pred_scores[idx - (len(entry.boxes) - added_count)] if idx - (len(entry.boxes) - added_count) < len(pred_scores) else None, human_confirmed=True)
 
         if self.canvas_image:
             canvas_bbox = image_bbox(self.canvas, self.canvas_image)
@@ -4251,6 +4280,16 @@ class SegmentationAnnotator:
             self._store_polygons_for_current_image(
                 self.mask_polygons, self.mask_polygon_labels, refresh_ui=False
             )
+            entry = self.controller.current_entry()
+            if entry is not None:
+                entry.ensure_label_lengths()
+                model_id, model_version = safe_model_id(self.ai_config)
+                start = max(0, len(entry.polygons) - len(normalized))
+                for idx in range(start, len(entry.polygons)):
+                    entry.polygon_provenance[idx] = AnnotationProvenance(
+                        origin="ai", ai_assisted=True, model_id=model_id,
+                        model_version=model_version, human_confirmed=True,
+                    )
 
         self._update_polygon_list(refresh_ui=False)
         self._update_tool_buttons_state()

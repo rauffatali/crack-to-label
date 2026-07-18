@@ -14,6 +14,11 @@ const VISIBILITY_OPTIONS = ['unknown', 'clear', 'partial', 'occluded']
 const CONFIDENCE_OPTIONS = ['unknown', 'low', 'medium', 'high']
 const REPAIR_CONDITION_OPTIONS = ['unknown', 'intact', 'deteriorated', 'failed']
 
+function safeModelId(value: unknown): string | null {
+  const text = String(value ?? '').trim().replace(/\\/g, '/').split('/').pop() ?? ''
+  return text ? `model:${text.slice(0, 160)}` : null
+}
+
 function isRepairClass(label: unknown): boolean {
   const text = String(label ?? '').trim()
   return text === 'repair.patch' || text === 'repair.sealed'
@@ -358,6 +363,7 @@ export default function RightPanel() {
           y2: box[3],
           label: result.labels?.[i] || fallbackLabel,
           score: result.scores[i],
+          provenance: { origin: 'ai', ai_assisted: true, model_id: safeModelId(aiStatus?.model), initial_score: Number.isFinite(result.scores?.[i]) ? result.scores[i] : null, human_modified: false, human_confirmed: true },
         })
       })
 
@@ -366,10 +372,11 @@ export default function RightPanel() {
         addPolygon({
           points: pts as [number, number][],
           label: result.labels?.[polygonLabelOffset + i] || fallbackLabel,
+          provenance: { origin: 'ai', ai_assisted: true, model_id: safeModelId(aiStatus?.model), initial_score: null, human_modified: false, human_confirmed: true },
         })
       })
     },
-    [addBox, addPolygon, pushHistory],
+    [addBox, addPolygon, pushHistory, aiStatus?.model],
   )
 
   const filterPredictResultByPrompt = useCallback((result: PredictResponse, prompt: string): PredictResponse => {

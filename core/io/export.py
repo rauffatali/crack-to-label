@@ -14,6 +14,7 @@ from datetime import datetime
 from PIL import Image
 
 from core.state.app import ImageAnnotation
+from core.state.annotation_provenance import provenance_from_value
 from core.services.polygon import normalize_polygon
 from core.services.polygon import normalize_polygons
 from core.services.mask import load_and_binarize_mask, polygons_from_mask
@@ -1396,6 +1397,7 @@ def export_annotations_to_metadata_json(
                 box_review_status = list(data.get("box_review_status", []) or [])
                 box_original_labels = list(data.get("box_original_labels", []) or [])
                 box_original_formats = list(data.get("box_original_formats", []) or [])
+                box_provenance = list(data.get("box_provenance", []) or [])
 
                 polygons = list(data.get("polygons", []) or [])
                 polygon_labels = list(data.get("polygon_labels", []) or [])
@@ -1410,6 +1412,7 @@ def export_annotations_to_metadata_json(
                 polygon_review_status = list(data.get("polygon_review_status", []) or [])
                 polygon_original_labels = list(data.get("polygon_original_labels", []) or [])
                 polygon_original_formats = list(data.get("polygon_original_formats", []) or [])
+                polygon_provenance = list(data.get("polygon_provenance", []) or [])
 
                 def _norm_candidates(values: List[List[str]], idx: int) -> List[str]:
                     if idx >= len(values):
@@ -1433,6 +1436,12 @@ def export_annotations_to_metadata_json(
                         if status == "reviewed":
                             return "reviewed"
                     return "not_reviewed"
+
+                def _optional_provenance(values: List[object], idx: int) -> Optional[dict]:
+                    if idx >= len(values) or values[idx] is None:
+                        return None
+                    value = provenance_from_value(values[idx])
+                    return value.to_dict() if value.origin != "unknown" or value.ai_assisted or value.model_id or value.initial_score is not None else None
 
                 for idx, box in enumerate(boxes):
                     if not isinstance(box, (list, tuple)) or len(box) < 4:
@@ -1472,6 +1481,7 @@ def export_annotations_to_metadata_json(
                             "taxonomy_version": taxonomy_v,
                             "protocol_version": protocol_v,
                             "annotation_release_version": release_v,
+                            **({"provenance": _optional_provenance(box_provenance, idx)} if _optional_provenance(box_provenance, idx) else {}),
                         }
                     )
 
@@ -1522,6 +1532,7 @@ def export_annotations_to_metadata_json(
                             "taxonomy_version": taxonomy_v,
                             "protocol_version": protocol_v,
                             "annotation_release_version": release_v,
+                            **({"provenance": _optional_provenance(polygon_provenance, idx)} if _optional_provenance(polygon_provenance, idx) else {}),
                         }
                     )
 
@@ -1858,6 +1869,7 @@ def sync_dataset_exports(
         box_review_status: List[str] = []
         box_original_labels: List[str] = []
         box_original_formats: List[str] = []
+        box_provenance: List[object] = []
         polygons: List[List[Tuple[int, int]]] = []
         polygon_labels: List[str] = []
         polygon_instance_ids: List[int] = []
@@ -1871,6 +1883,7 @@ def sync_dataset_exports(
         polygon_review_status: List[str] = []
         polygon_original_labels: List[str] = []
         polygon_original_formats: List[str] = []
+        polygon_provenance: List[object] = []
         box_source_format = "unknown"
         polygon_source_format = "unknown"
 
@@ -2028,9 +2041,11 @@ def sync_dataset_exports(
         if len(box_original_formats) < len(boxes):
             box_original_formats.extend([box_source_format for _ in range(len(boxes) - len(box_original_formats))])
         box_original_formats = box_original_formats[: len(boxes)]
+        box_provenance = [provenance_from_value(None, default_origin="imported") for _ in boxes]
         if len(polygon_original_formats) < len(polygons):
             polygon_original_formats.extend([polygon_source_format for _ in range(len(polygons) - len(polygon_original_formats))])
         polygon_original_formats = polygon_original_formats[: len(polygons)]
+        polygon_provenance = [provenance_from_value(None, default_origin="imported") for _ in polygons]
 
         if boxes or polygons:
             split = _split_key(fname)
@@ -2048,6 +2063,7 @@ def sync_dataset_exports(
                 "box_review_status": box_review_status,
                 "box_original_labels": box_original_labels,
                 "box_original_formats": box_original_formats,
+                "box_provenance": box_provenance,
                 "polygons": polygons,
                 "polygon_labels": polygon_labels,
                 "polygon_instance_ids": polygon_instance_ids,
@@ -2061,6 +2077,7 @@ def sync_dataset_exports(
                 "polygon_review_status": polygon_review_status,
                 "polygon_original_labels": polygon_original_labels,
                 "polygon_original_formats": polygon_original_formats,
+                "polygon_provenance": polygon_provenance,
             }
 
         if on_image_progress is not None:
@@ -2199,8 +2216,10 @@ def sync_dataset_exports(
         entry_box_review_status = _normalize_review_status(entry_box_review_status, len(entry_boxes))
         entry_box_original_labels = list(entry_labels)
         entry_box_original_formats = ["in_memory" for _ in entry_boxes]
+        entry_box_provenance = list(getattr(entry, "box_provenance", []) or [])
         entry_polygon_original_labels = list(entry_polygon_labels)
         entry_polygon_original_formats = ["in_memory" for _ in entry_polygons]
+        entry_polygon_provenance = list(getattr(entry, "polygon_provenance", []) or [])
 
         collected_by_split.setdefault(split, {})[os.path.normpath(str(image_path))] = {
             "boxes": entry_boxes,
@@ -2216,6 +2235,7 @@ def sync_dataset_exports(
             "box_review_status": entry_box_review_status,
             "box_original_labels": entry_box_original_labels,
             "box_original_formats": entry_box_original_formats,
+            "box_provenance": entry_box_provenance,
             "polygons": entry_polygons,
             "polygon_labels": entry_polygon_labels,
             "polygon_instance_ids": entry_polygon_instance_ids,
@@ -2229,6 +2249,7 @@ def sync_dataset_exports(
             "polygon_review_status": entry_polygon_review_status,
             "polygon_original_labels": entry_polygon_original_labels,
             "polygon_original_formats": entry_polygon_original_formats,
+            "polygon_provenance": entry_polygon_provenance,
         }
 
     results: List[Tuple[str, bool, Optional[Exception]]] = []

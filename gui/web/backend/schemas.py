@@ -7,6 +7,8 @@ from __future__ import annotations
 from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
+from pydantic import field_validator
+import math
 
 # ---------------------------------------------------------------------------
 # Dataset
@@ -62,6 +64,41 @@ class DatasetValidateResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 
+class AnnotationProvenanceData(BaseModel):
+    origin: str = "unknown"
+    ai_assisted: bool = False
+    model_id: Optional[str] = None
+    model_version: Optional[str] = None
+    initial_score: Optional[float] = None
+    human_modified: bool = False
+    human_confirmed: Optional[bool] = None
+
+    @field_validator("origin")
+    @classmethod
+    def _origin(cls, value: str) -> str:
+        value = str(value or "unknown").strip().lower()
+        if value not in {"manual", "ai", "imported", "derived", "unknown"}:
+            raise ValueError("invalid provenance origin")
+        return value
+
+    @field_validator("initial_score")
+    @classmethod
+    def _score(cls, value: Optional[float]) -> Optional[float]:
+        if value is not None and not math.isfinite(float(value)):
+            raise ValueError("initial_score must be finite")
+        return value
+
+    @field_validator("model_id", "model_version")
+    @classmethod
+    def _identifier(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        value = str(value).strip()
+        if len(value) > 160:
+            raise ValueError("provenance identifier is too long")
+        return value or None
+
+
 class AnnotationData(BaseModel):
     boxes: List[List[float]] = Field(
         default_factory=list,
@@ -77,6 +114,7 @@ class AnnotationData(BaseModel):
     box_needs_review: List[bool] = Field(default_factory=list)
     box_candidate_classes: List[List[str]] = Field(default_factory=list)
     box_review_status: List[str] = Field(default_factory=list)
+    box_provenance: List[Optional[AnnotationProvenanceData]] = Field(default_factory=list)
     polygons: List[List[List[float]]] = Field(
         default_factory=list,
         description="Polygons as [[[x, y], ...], ...] image-pixel coords",
@@ -91,6 +129,7 @@ class AnnotationData(BaseModel):
     polygon_needs_review: List[bool] = Field(default_factory=list)
     polygon_candidate_classes: List[List[str]] = Field(default_factory=list)
     polygon_review_status: List[str] = Field(default_factory=list)
+    polygon_provenance: List[Optional[AnnotationProvenanceData]] = Field(default_factory=list)
 
 
 class SaveAnnotationRequest(AnnotationData):

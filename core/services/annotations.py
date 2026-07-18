@@ -4,6 +4,7 @@ from typing import Dict, List, Tuple, Sequence
 
 from core.state.app import ImageAnnotation
 from core.services.polygon import serialize_polygons, deserialize_polygons, normalize_polygons
+from core.state.annotation_provenance import AnnotationProvenance, provenance_list
 
 Box = List[float] # [x1, y1, x2, y2] in image coords
 Label = str
@@ -11,6 +12,7 @@ Polygon = List[Tuple[int, int]]
 PolygonLabel = str
 
 def set_boxes(entry: ImageAnnotation, boxes: List[Box], labels: List[Label] | None = None) -> None:
+    previous_provenance = list(getattr(entry, "box_provenance", []) or [])
     entry.boxes = boxes or []
     if labels is None:
         entry.labels = ["" for _ in entry.boxes]
@@ -31,9 +33,11 @@ def set_boxes(entry: ImageAnnotation, boxes: List[Box], labels: List[Label] | No
     entry.box_needs_review = [False for _ in entry.boxes]
     entry.box_candidate_classes = [[] for _ in entry.boxes]
     entry.box_review_status = ["not_reviewed" for _ in entry.boxes]
+    entry.box_provenance = provenance_list(previous_provenance, len(entry.boxes), default_origin="manual")
 
 
 def set_polygons(entry: ImageAnnotation, polygons: List[Polygon], labels: Sequence[PolygonLabel] | None = None) -> None:
+    previous_provenance = list(getattr(entry, "polygon_provenance", []) or [])
     entry.polygons = serialize_polygons(polygons)
     desired_len = len(polygons)
     if labels is None:
@@ -54,6 +58,7 @@ def set_polygons(entry: ImageAnnotation, polygons: List[Polygon], labels: Sequen
     entry.polygon_needs_review = [False for _ in range(desired_len)]
     entry.polygon_candidate_classes = [[] for _ in range(desired_len)]
     entry.polygon_review_status = ["not_reviewed" for _ in range(desired_len)]
+    entry.polygon_provenance = provenance_list(previous_provenance, desired_len, default_origin="manual")
 
 
 def sync_polygons_with_labels(entry: ImageAnnotation) -> Tuple[List[Polygon], List[PolygonLabel]]:
@@ -128,6 +133,7 @@ def sync_polygons_with_labels(entry: ImageAnnotation) -> Tuple[List[Polygon], Li
     entry.polygon_needs_review = needs_review
     entry.polygon_candidate_classes = normalized_candidates
     entry.polygon_review_status = review_status
+    entry.polygon_provenance = provenance_list(getattr(entry, "polygon_provenance", []), len(polygons))
     entry.polygons = serialize_polygons(polygons)
     return polygons, labels
 

@@ -280,6 +280,7 @@ export interface AnnotationData {
   box_needs_review?: boolean[];
   box_candidate_classes?: string[][];
   box_review_status?: string[];
+  box_provenance?: (AnnotationProvenance | null)[];
   polygons: [number, number][][];              // [[x, y], …] in image coords
   polygon_labels: string[];
   polygon_instance_ids?: number[];
@@ -291,6 +292,18 @@ export interface AnnotationData {
   polygon_needs_review?: boolean[];
   polygon_candidate_classes?: string[][];
   polygon_review_status?: string[];
+  polygon_provenance?: (AnnotationProvenance | null)[];
+}
+
+export type AnnotationOrigin = 'manual' | 'ai' | 'imported' | 'derived' | 'unknown';
+export interface AnnotationProvenance {
+  origin: AnnotationOrigin;
+  ai_assisted: boolean;
+  model_id?: string | null;
+  model_version?: string | null;
+  initial_score?: number | null;
+  human_modified?: boolean;
+  human_confirmed?: boolean | null;
 }
 
 // ─── AI types ────────────────────────────────────────────────────────────────
@@ -586,6 +599,7 @@ export interface BoxAnnotation {
   candidate_classes?: string[];
   review_status?: 'reviewed' | 'not_reviewed';
   score?: number;
+  provenance?: AnnotationProvenance;
   selected: boolean;
 }
 
@@ -605,6 +619,7 @@ export interface PolygonAnnotation {
   candidate_classes?: string[];
   review_status?: 'reviewed' | 'not_reviewed';
   score?: number;
+  provenance?: AnnotationProvenance;
   selected: boolean;
 }
 

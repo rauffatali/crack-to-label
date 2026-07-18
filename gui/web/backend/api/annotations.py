@@ -31,6 +31,7 @@ from ..services.annotation_persistence.annotation_save_transaction import (
 from ..services.annotation_persistence.save_coordination import dataset_export_lock
 from ..services.annotation_persistence.metadata_matcher import match_review_metadata
 from core.io.annotation_metadata import default_source_dataset_id
+from core.state.annotation_provenance import AnnotationProvenance, provenance_list
 
 logger = logging.getLogger(__name__)
 
@@ -440,6 +441,7 @@ def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation"
                 "needs_review": [],
                 "candidate_classes": [],
                 "review_status": [],
+                "provenance": [],
             },
         )
         x1, y1, x2, y2 = polygon_to_bbox(points)
@@ -458,6 +460,7 @@ def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation"
         group["candidate_classes"].append(list(candidate_classes or []))
         review_status = str(ann.polygon_review_status[idx] if idx < len(ann.polygon_review_status) else "not_reviewed").strip().lower()
         group["review_status"].append("reviewed" if review_status == "reviewed" else "not_reviewed")
+        group["provenance"].append(ann.polygon_provenance[idx] if idx < len(ann.polygon_provenance) else AnnotationProvenance(origin="derived"))
 
     if not groups:
         return ann
@@ -473,6 +476,7 @@ def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation"
     box_needs_review: List[bool] = []
     box_candidate_classes: List[List[str]] = []
     box_review_status: List[str] = []
+    box_provenance: List[AnnotationProvenance] = []
 
     for instance_id, group in groups.items():
         min_x = group["min_x"]
@@ -507,6 +511,10 @@ def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation"
                 ann.box_instance_ids[box_index] = int(instance_id)
                 if not str(ann.labels[box_index] or "").strip() and candidate_label:
                     ann.labels[box_index] = candidate_label
+                if getattr(ann.box_provenance[box_index], "origin", "unknown") == "unknown":
+                    source_prov = next((p for p in list(group["provenance"]) if getattr(p, "origin", "unknown") != "unknown"), None)
+                    if source_prov is not None:
+                        ann.box_provenance[box_index] = source_prov
             existing_boxes = [
                 (
                     box_index,
@@ -534,6 +542,7 @@ def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation"
         candidate_classes = next((list(v) for v in list(group["candidate_classes"]) if isinstance(v, list) and v), [])
         box_candidate_classes.append(candidate_classes)
         box_review_status.append("reviewed" if any(str(v).strip().lower() == "reviewed" for v in list(group["review_status"])) else "not_reviewed")
+        box_provenance.append(next((p for p in list(group["provenance"]) if getattr(p, "origin", "unknown") != "unknown"), AnnotationProvenance(origin="derived")))
 
     if boxes:
         ann.boxes.extend(boxes)
@@ -547,6 +556,7 @@ def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation"
         ann.box_needs_review.extend(box_needs_review)
         ann.box_candidate_classes.extend(box_candidate_classes)
         ann.box_review_status.extend(box_review_status)
+        ann.box_provenance.extend(box_provenance)
 
     ann.ensure_label_lengths()
     return ann
@@ -575,6 +585,8 @@ def _build_annotation_entry(
     polygon_needs_review: Optional[List[bool]] = None,
     polygon_candidate_classes: Optional[List[List[str]]] = None,
     polygon_review_status: Optional[List[str]] = None,
+    box_provenance: Optional[List[object]] = None,
+    polygon_provenance: Optional[List[object]] = None,
 ) -> "ImageAnnotation":
     """
     Construct an ImageAnnotation from raw loader output.
@@ -695,6 +707,8 @@ def _build_annotation_entry(
     poly_review = _normalize_review_values(polygon_needs_review, n_polys)
     poly_candidates = _normalize_candidate_classes(polygon_candidate_classes, n_polys)
     poly_status = _normalize_review_status(polygon_review_status, n_polys)
+    box_prov = provenance_list(box_provenance, n_boxes, default_origin="imported")
+    poly_prov = provenance_list(polygon_provenance, n_polys, default_origin="imported")
 
     ann = ImageAnnotation(
         boxes=boxes_clean,
@@ -708,6 +722,7 @@ def _build_annotation_entry(
         box_needs_review=box_review,
         box_candidate_classes=box_candidates,
         box_review_status=box_status,
+        box_provenance=box_prov,
         polygons=polygons_serialised,
         polygon_labels=pl,
         polygon_instance_ids=poly_ids,
@@ -719,6 +734,7 @@ def _build_annotation_entry(
         polygon_needs_review=poly_review,
         polygon_candidate_classes=poly_candidates,
         polygon_review_status=poly_status,
+        polygon_provenance=poly_prov,
     )
     ann = _synthesize_boxes_from_polygons(ann)
     return _dedupe_annotation_entry(ann)
@@ -737,6 +753,7 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
     box_needs_review = list(getattr(body, "box_needs_review", []) or [])
     box_candidate_classes = list(getattr(body, "box_candidate_classes", []) or [])
     box_review_status = list(getattr(body, "box_review_status", []) or [])
+    box_provenance = list(getattr(body, "box_provenance", []) or [])
 
     polygons_clean = []
     for poly in body.polygons or []:
@@ -753,6 +770,7 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
     polygon_needs_review = list(getattr(body, "polygon_needs_review", []) or [])
     polygon_candidate_classes = list(getattr(body, "polygon_candidate_classes", []) or [])
     polygon_review_status = list(getattr(body, "polygon_review_status", []) or [])
+    polygon_provenance = list(getattr(body, "polygon_provenance", []) or [])
 
     while len(box_labels) < len(boxes_clean):
         box_labels.append("")
@@ -845,6 +863,8 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
     polygon_needs_review = _normalize_review_values(polygon_needs_review, len(polygons_clean))
     polygon_candidate_classes = _normalize_candidate_classes(polygon_candidate_classes, len(polygons_clean))
     polygon_review_status = _normalize_review_status(polygon_review_status, len(polygons_clean))
+    box_provenance = provenance_list(box_provenance, len(boxes_clean))
+    polygon_provenance = provenance_list(polygon_provenance, len(polygons_clean))
 
     return _dedupe_annotation_entry(ImageAnnotation(
         boxes=boxes_clean,
@@ -858,6 +878,7 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
         box_needs_review=box_needs_review,
         box_candidate_classes=box_candidate_classes,
         box_review_status=box_review_status,
+        box_provenance=[p.to_dict() if hasattr(p, "to_dict") else p for p in box_provenance],
         polygons=polygons_clean,
         polygon_labels=polygon_labels,
         polygon_instance_ids=poly_ids,
@@ -869,6 +890,7 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
         polygon_needs_review=polygon_needs_review,
         polygon_candidate_classes=polygon_candidate_classes,
         polygon_review_status=polygon_review_status,
+        polygon_provenance=[p.to_dict() if hasattr(p, "to_dict") else p for p in polygon_provenance],
     ))
 
 
@@ -1016,6 +1038,7 @@ def _dedupe_annotation_entry(ann: "ImageAnnotation") -> "ImageAnnotation":
     ann.box_needs_review = _pick(list(ann.box_needs_review or []), keep_box_indices)
     ann.box_candidate_classes = _pick(list(ann.box_candidate_classes or []), keep_box_indices)
     ann.box_review_status = _pick(list(ann.box_review_status or []), keep_box_indices)
+    ann.box_provenance = _pick(list(ann.box_provenance or []), keep_box_indices)
 
     ann.polygons = _pick(list(ann.polygons or []), keep_poly_indices)
     ann.polygon_labels = _pick(list(ann.polygon_labels or []), keep_poly_indices)
@@ -1028,6 +1051,7 @@ def _dedupe_annotation_entry(ann: "ImageAnnotation") -> "ImageAnnotation":
     ann.polygon_needs_review = _pick(list(ann.polygon_needs_review or []), keep_poly_indices)
     ann.polygon_candidate_classes = _pick(list(ann.polygon_candidate_classes or []), keep_poly_indices)
     ann.polygon_review_status = _pick(list(ann.polygon_review_status or []), keep_poly_indices)
+    ann.polygon_provenance = _pick(list(ann.polygon_provenance or []), keep_poly_indices)
 
     ann.ensure_label_lengths()
     return ann
@@ -1615,6 +1639,8 @@ def _apply_review_metadata_overlay(
             ann.box_review_status[i] = _normalize_review_status_value(record.get("review_status"))
         if "candidate_classes" in record:
             ann.box_candidate_classes[i] = _normalize_candidate_class_list(record.get("candidate_classes"))
+        if isinstance(record.get("provenance"), dict):
+            ann.box_provenance[i] = provenance_from_value(record.get("provenance"))
 
     for i, record_index in polygon_result.matches.items():
         record = polygon_records[record_index]
@@ -1631,6 +1657,8 @@ def _apply_review_metadata_overlay(
             ann.polygon_review_status[i] = _normalize_review_status_value(record.get("review_status"))
         if "candidate_classes" in record:
             ann.polygon_candidate_classes[i] = _normalize_candidate_class_list(record.get("candidate_classes"))
+        if isinstance(record.get("provenance"), dict):
+            ann.polygon_provenance[i] = provenance_from_value(record.get("provenance"))
 
     for kind, result in (("bbox", box_result), ("polygon", polygon_result)):
         if result.unmatched_targets or result.unmatched_records or result.ambiguous_targets:
@@ -1783,6 +1811,7 @@ def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
     box_needs_review = [bool(v) for v in list(getattr(ann, "box_needs_review", []) or [])]
     box_candidate_classes = list(getattr(ann, "box_candidate_classes", []) or [])
     box_review_status = list(getattr(ann, "box_review_status", []) or [])
+    box_provenance = list(getattr(ann, "box_provenance", []) or [])
     polygon_severity = list(getattr(ann, "polygon_severity", []) or [])
     polygon_visibility = list(getattr(ann, "polygon_visibility", []) or [])
     polygon_confidence = list(getattr(ann, "polygon_confidence", []) or [])
@@ -1791,6 +1820,7 @@ def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
     polygon_needs_review = [bool(v) for v in list(getattr(ann, "polygon_needs_review", []) or [])]
     polygon_candidate_classes = list(getattr(ann, "polygon_candidate_classes", []) or [])
     polygon_review_status = list(getattr(ann, "polygon_review_status", []) or [])
+    polygon_provenance = list(getattr(ann, "polygon_provenance", []) or [])
 
     # Trim label lists to match
     box_labels = box_labels[: len(boxes)]
@@ -1833,6 +1863,7 @@ def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
     ]
     while len(box_review_status) < len(boxes):
         box_review_status.append("not_reviewed")
+    box_provenance = provenance_list(box_provenance, len(boxes))
 
     polygon_labels = polygon_labels[: len(polygons)]
     while len(polygon_labels) < len(polygons):
@@ -1874,6 +1905,7 @@ def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
     ]
     while len(polygon_review_status) < len(polygons):
         polygon_review_status.append("not_reviewed")
+    polygon_provenance = provenance_list(polygon_provenance, len(polygons))
 
     return AnnotationData(
         boxes=boxes,
@@ -1887,6 +1919,7 @@ def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
         box_needs_review=box_needs_review,
         box_candidate_classes=box_candidate_classes,
         box_review_status=box_review_status,
+        box_provenance=[p.to_dict() if hasattr(p, "to_dict") else p for p in box_provenance],
         polygons=polygons,
         polygon_labels=polygon_labels,
         polygon_instance_ids=polygon_instance_ids,
@@ -1898,6 +1931,7 @@ def _annotation_to_response(ann: "ImageAnnotation") -> AnnotationData:
         polygon_needs_review=polygon_needs_review,
         polygon_candidate_classes=polygon_candidate_classes,
         polygon_review_status=polygon_review_status,
+        polygon_provenance=[p.to_dict() if hasattr(p, "to_dict") else p for p in polygon_provenance],
     )
 
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, List, Tuple
+from core.state.annotation_provenance import AnnotationProvenance, provenance_list
 
 
 Box = List[float]  # [x1, y1, x2, y2] in image coords
@@ -23,6 +24,7 @@ class ImageAnnotation:
     box_needs_review: List[bool] = field(default_factory=list)
     box_candidate_classes: List[List[str]] = field(default_factory=list)
     box_review_status: List[str] = field(default_factory=list)
+    box_provenance: List[AnnotationProvenance] = field(default_factory=list)
     polygons: List[SerializedPolygon] = field(default_factory=list)
     polygon_labels: List[str] = field(default_factory=list)
     polygon_instance_ids: List[int] = field(default_factory=list)
@@ -34,6 +36,7 @@ class ImageAnnotation:
     polygon_needs_review: List[bool] = field(default_factory=list)
     polygon_candidate_classes: List[List[str]] = field(default_factory=list)
     polygon_review_status: List[str] = field(default_factory=list)
+    polygon_provenance: List[AnnotationProvenance] = field(default_factory=list)
 
     def ensure_label_lengths(self):
         def _resize(values: List[str], target: int, default: str = "unknown") -> List[str]:
@@ -89,6 +92,7 @@ class ImageAnnotation:
         self.box_needs_review = _resize_bool(self.box_needs_review, len(self.boxes), default=False)
         self.box_candidate_classes = _resize_nested(self.box_candidate_classes, len(self.boxes))
         self.box_review_status = _resize_review_status(self.box_review_status, len(self.boxes))
+        self.box_provenance = provenance_list(self.box_provenance, len(self.boxes))
         if len(self.polygon_labels) < len(self.polygons):
             self.polygon_labels.extend(["" for _ in range(len(self.polygons) - len(self.polygon_labels))])
         elif len(self.polygon_labels) > len(self.polygons):
@@ -105,6 +109,7 @@ class ImageAnnotation:
         self.polygon_needs_review = _resize_bool(self.polygon_needs_review, len(self.polygons), default=False)
         self.polygon_candidate_classes = _resize_nested(self.polygon_candidate_classes, len(self.polygons))
         self.polygon_review_status = _resize_review_status(self.polygon_review_status, len(self.polygons))
+        self.polygon_provenance = provenance_list(self.polygon_provenance, len(self.polygons))
 
 
 @dataclass

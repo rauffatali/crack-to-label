@@ -19,6 +19,7 @@ import type {
   Toast,
   ToastSeverity,
   PolygonMergeCandidate,
+  AnnotationProvenance,
 } from '../types';
 import { persistCurrentImage, persistDatasetLoaded } from '../lib/sessionPersistence';
 
@@ -80,6 +81,16 @@ function normalizeCandidateClasses(value: unknown): string[] {
     out.push(text);
   }
   return out;
+}
+
+function markHumanModified<T extends { provenance?: AnnotationProvenance }>(item: T): T {
+  if (!item.provenance?.ai_assisted) return item;
+  return { ...item, provenance: { ...item.provenance, human_modified: true, human_confirmed: true } };
+}
+
+function safeModelId(value: unknown): string | null {
+  const text = String(value ?? '').trim().replace(/\\/g, '/').split('/').pop() ?? '';
+  return text ? `model:${text.slice(0, 160)}` : null;
 }
 
 function isDefaultFilterState(filters: AnnotationFilterState): boolean {
@@ -446,6 +457,7 @@ function fromBackend(data: AnnotationData, allowedLabels: string[] | null): Clie
     needs_review: Boolean(data.box_needs_review?.[i]),
     candidate_classes: normalizeCandidateClasses(data.box_candidate_classes?.[i]),
     review_status: normalizeReviewStatus(data.box_review_status?.[i]),
+    provenance: normalizeProvenance(data.box_provenance?.[i]),
     selected: false,
   }));
 
@@ -462,6 +474,7 @@ function fromBackend(data: AnnotationData, allowedLabels: string[] | null): Clie
     needs_review: Boolean(data.polygon_needs_review?.[i]),
     candidate_classes: normalizeCandidateClasses(data.polygon_candidate_classes?.[i]),
     review_status: normalizeReviewStatus(data.polygon_review_status?.[i]),
+    provenance: normalizeProvenance(data.polygon_provenance?.[i]),
     selected: false,
   }));
 
@@ -508,6 +521,7 @@ function toBackend(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): Annot
     box_needs_review: effectiveBoxes.map((b) => Boolean(b.needs_review)),
     box_candidate_classes: effectiveBoxes.map((b) => normalizeCandidateClasses(b.candidate_classes)),
     box_review_status: effectiveBoxes.map((b) => normalizeReviewStatus(b.review_status)),
+    box_provenance: effectiveBoxes.map((b) => b.provenance ?? null),
     polygons: polygons.map((p) => p.points),
     polygon_labels: polygons.map((p) => p.label),
     polygon_instance_ids: polyInstanceIds,
@@ -519,6 +533,7 @@ function toBackend(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): Annot
     polygon_needs_review: polygons.map((p) => Boolean(p.needs_review)),
     polygon_candidate_classes: polygons.map((p) => normalizeCandidateClasses(p.candidate_classes)),
     polygon_review_status: polygons.map((p) => normalizeReviewStatus(p.review_status)),
+    polygon_provenance: polygons.map((p) => p.provenance ?? null),
   };
 }
 
@@ -1644,6 +1659,11 @@ export const useStore = create<AppStore>()(
         const base = prev.history[0] ?? snapshot(prev.boxes, prev.polygons);
         const data = await api.generateBoxesFromMask(currentImageId);
         const { boxes } = fromBackend(data, get().labels);
+        for (const box of boxes) {
+          if (!box.provenance || box.provenance.origin === 'unknown') {
+            box.provenance = { origin: 'derived', ai_assisted: false, human_confirmed: true, human_modified: false };
+          }
+        }
         const generated = snapshot(boxes, prev.polygons);
         set({
           boxes,
@@ -1692,6 +1712,7 @@ export const useStore = create<AppStore>()(
           needs_review: Boolean((boxData as { needs_review?: boolean }).needs_review ?? s.defaultDrawNeedsReview),
           candidate_classes: normalizeCandidateClasses((boxData as { candidate_classes?: string[] }).candidate_classes ?? s.defaultDrawCandidateClasses),
           review_status: normalizeReviewStatus((boxData as { review_status?: string }).review_status ?? s.defaultDrawReviewStatus),
+          provenance: (boxData as BoxAnnotation).provenance ?? { origin: 'manual', ai_assisted: false, human_modified: false, human_confirmed: true },
           id: uuid(),
           selected: false,
         };
@@ -1708,7 +1729,7 @@ export const useStore = create<AppStore>()(
 
     updateBox: (id, patch) => {
       set((s) => ({
-        boxes: s.boxes.map((b) => (b.id === id ? { ...b, ...patch } : b)),
+        boxes: s.boxes.map((b) => (b.id === id ? markHumanModified({ ...b, ...patch }) : b)),
         dirtyAnnotations: true,
       }));
     },
@@ -1766,6 +1787,7 @@ export const useStore = create<AppStore>()(
           needs_review: Boolean((polyData as { needs_review?: boolean }).needs_review ?? s.defaultDrawNeedsReview),
           candidate_classes: normalizeCandidateClasses((polyData as { candidate_classes?: string[] }).candidate_classes ?? s.defaultDrawCandidateClasses),
           review_status: normalizeReviewStatus((polyData as { review_status?: string }).review_status ?? s.defaultDrawReviewStatus),
+          provenance: (polyData as PolygonAnnotation).provenance ?? { origin: 'manual', ai_assisted: false, human_modified: false, human_confirmed: true },
           id: uuid(),
           selected: false,
         };
@@ -1782,7 +1804,7 @@ export const useStore = create<AppStore>()(
 
     updatePolygon: (id, patch) => {
       set((s) => ({
-        polygons: s.polygons.map((p) => (p.id === id ? { ...p, ...patch } : p)),
+        polygons: s.polygons.map((p) => (p.id === id ? markHumanModified({ ...p, ...patch }) : p)),
         dirtyAnnotations: true,
       }));
     },
@@ -2550,11 +2572,18 @@ export const useStore = create<AppStore>()(
     },
 
     commitSamPreview: (label) => {
-      const { samPreview, defaultDrawLabel } = get();
+      const { samPreview, defaultDrawLabel, aiStatus, polygons } = get();
       if (!samPreview || samPreview.points.length < 3) return false;
       get().pushHistory();
       const finalLabel = (label ?? defaultDrawLabel ?? '').toString();
-      get().addPolygon({ points: samPreview.points, label: finalLabel });
+      const selected = polygons.find((p) => p.selected);
+      const origin = selected?.provenance?.origin ?? 'ai';
+      const provenance: AnnotationProvenance = { origin, ai_assisted: true, model_id: safeModelId(aiStatus?.model), initial_score: samPreview.score ?? null, human_modified: false, human_confirmed: true };
+      if (selected) {
+        set((s) => ({ polygons: s.polygons.map((p) => p.id === selected.id ? { ...p, points: samPreview.points, label: finalLabel || p.label, provenance } : p), dirtyAnnotations: true }));
+      } else {
+        get().addPolygon({ points: samPreview.points, label: finalLabel, provenance });
+      }
       set({
         samPreview: null,
         samPreviewPending: false,
@@ -2612,6 +2641,14 @@ declare global {
   interface Window {
     __crackToLabelStore?: typeof useStore;
   }
+}
+
+function normalizeProvenance(value: unknown): AnnotationProvenance {
+  const raw = (value && typeof value === 'object') ? value as Partial<AnnotationProvenance> : {};
+  const origins = new Set(['manual', 'ai', 'imported', 'derived', 'unknown']);
+  const origin = origins.has(String(raw.origin ?? 'unknown')) ? String(raw.origin) as AnnotationProvenance['origin'] : 'unknown';
+  const score = typeof raw.initial_score === 'number' && Number.isFinite(raw.initial_score) ? raw.initial_score : null;
+  return { origin, ai_assisted: Boolean(raw.ai_assisted), model_id: raw.model_id ?? null, model_version: raw.model_version ?? null, initial_score: score, human_modified: Boolean(raw.human_modified), human_confirmed: raw.human_confirmed ?? null };
 }
 
 const isDevRuntime = Boolean((import.meta as unknown as { env?: { DEV?: boolean } }).env?.DEV);

@@ -58,6 +58,16 @@ const http = axios.create({
   headers: { 'Content-Type': 'application/json' },
 });
 
+export function isStaleAIPredictionError(error: unknown): boolean {
+  const err = error as { response?: { status?: number; data?: { detail?: unknown } } };
+  if (err?.response?.status !== 409) return false;
+  const detail = err.response.data?.detail;
+  return typeof detail === 'string' && (
+    detail.startsWith('Prediction request is stale')
+    || detail.startsWith('Prediction result is stale')
+  );
+}
+
 // Response interceptor for uniform error handling.
 
 http.interceptors.response.use(

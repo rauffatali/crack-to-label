@@ -600,8 +600,10 @@ def _load_model_thread(
         session.set_ai_loading(True, 0.95, "Finalising…")
         previous = session.set_ai_runner(runner, config)
         if previous is not None and previous is not runner:
-            with session.prediction_lock_for(previous):
+            previous_lock = session.prediction_lock_for(previous)
+            with previous_lock:
                 _dispose_runner(previous)
+                session.discard_prediction_lock(previous, previous_lock)
         # set_ai_runner sets ai_loading=False internally
 
         logger.info(

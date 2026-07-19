@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import threading
 import uuid
+import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 @dataclass
@@ -83,14 +84,16 @@ class SessionState:
     annotation_mutation_ts: int = 0
 
     # Thread-safety lock (excluded from repr/eq).
-    _lock: threading.Lock = field(
-        default_factory=threading.Lock,
+    _lock: threading.RLock = field(
+        default_factory=threading.RLock,
         repr=False,
         compare=False,
     )
     # Runner-scoped inference locks.  The mapping is protected by ``_lock``;
     # the locks themselves are held only around model inference.
-    _ai_prediction_locks: Dict[int, threading.Lock] = field(
+    _ai_prediction_locks: Dict[
+        int, Tuple[weakref.ReferenceType[Any], threading.Lock]
+    ] = field(
         default_factory=dict, repr=False, compare=False
     )
 
@@ -203,7 +206,20 @@ class SessionState:
         """Return the process-local lock associated with one runner instance."""
         key = id(runner)
         with self._lock:
-            return self._ai_prediction_locks.setdefault(key, threading.Lock())
+            entry = self._ai_prediction_locks.get(key)
+            if entry is not None and entry[0]() is runner:
+                return entry[1]
+
+            def _remove(dead_ref: weakref.ReferenceType[Any]) -> None:
+                with self._lock:
+                    current = self._ai_prediction_locks.get(key)
+                    if current is not None and current[0] is dead_ref:
+                        self._ai_prediction_locks.pop(key, None)
+
+            runner_ref = weakref.ref(runner, _remove)
+            lock = threading.Lock()
+            self._ai_prediction_locks[key] = (runner_ref, lock)
+            return lock
 
     def is_current_runner(self, runner: Any, attempt_id: Optional[str]) -> bool:
         """Check that a captured runner and load generation are still active."""
@@ -214,6 +230,16 @@ class SessionState:
                 and bool(attempt_id)
                 and attempt_id == self.ai_attempt_id
             )
+
+    def discard_prediction_lock(
+        self, runner: Any, lock: threading.Lock
+    ) -> None:
+        """Remove a retired runner's lock after cleanup has acquired that lock."""
+        key = id(runner)
+        with self._lock:
+            entry = self._ai_prediction_locks.get(key)
+            if entry is not None and entry[0]() is runner and entry[1] is lock:
+                self._ai_prediction_locks.pop(key, None)
 
     def set_hf_session(self, token: str, *, source: str, account: Optional[str]) -> None:
         with self._lock:

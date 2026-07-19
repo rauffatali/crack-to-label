@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
 import { useStore } from '../../store'
-import { api } from '../../api/client'
+import { api, isStaleAIPredictionError } from '../../api/client'
 import type { PredictResponse, SAMPromptData } from '../../types'
 import { formatExportLabel } from '../../lib/exportFormatLabels'
 import LabelingProtocolDialog from '../dialogs/LabelingProtocolDialog'
@@ -559,6 +559,7 @@ export default function RightPanel() {
       else addToast('Predict complete.', 'success', 2500)
       if (stack.length > 0) clearSamPromptPoints()
     } catch (err: unknown) {
+      if (isStaleAIPredictionError(err)) return
       const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Prediction failed'
       addToast(msg, 'error')
     } finally {

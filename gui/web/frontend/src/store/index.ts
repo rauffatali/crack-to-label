@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import { subscribeWithSelector } from 'zustand/middleware';
-import { api } from '../api/client';
+import { api, isStaleAIPredictionError } from '../api/client';
 import type {
   ImageInfo,
   ImageDetail,
@@ -2566,6 +2566,7 @@ export const useStore = create<AppStore>()(
         // Drop stale errors; surface fresh ones as a toast.
         if (seq !== get().samPreviewSeq) return;
         set({ samPreviewPending: false });
+        if (isStaleAIPredictionError(err)) return;
         const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Smart prediction failed';
         get().addToast(msg, 'error', 3000);
       }

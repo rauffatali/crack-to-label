@@ -62,6 +62,10 @@ export function isStaleAIPredictionError(error: unknown): boolean {
   const err = error as { response?: { status?: number; data?: { detail?: unknown } } };
   if (err?.response?.status !== 409) return false;
   const detail = err.response.data?.detail;
+  if (detail && typeof detail === 'object' && 'code' in detail) {
+    return (detail as { code?: unknown }).code === 'AI_PREDICTION_STALE';
+  }
+  // Compatibility with older backends that returned a plain string detail.
   return typeof detail === 'string' && (
     detail.startsWith('Prediction request is stale')
     || detail.startsWith('Prediction result is stale')

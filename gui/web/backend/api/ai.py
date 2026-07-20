@@ -556,6 +556,14 @@ def _dispose_runner(runner: Any) -> None:
             return
 
 
+def _stale_prediction_error(message: str) -> HTTPException:
+    """Build the stable error envelope used for expected stale predictions."""
+    return HTTPException(
+        status_code=409,
+        detail={"code": "AI_PREDICTION_STALE", "message": message},
+    )
+
+
 def _load_model_thread(
     session,
     descriptor,
@@ -1336,7 +1344,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
     predictions: List[Any] = []
     prediction_lock = session.prediction_lock_for(runner)
     if not session.is_current_runner(runner, attempt_id):
-        raise HTTPException(status_code=409, detail="Prediction request is stale; reload the active model.")
+        raise _stale_prediction_error("Prediction request is stale; reload the active model.")
     # Cache key for prompt inference (includes mtime to invalidate on change).
     try:
         _img_mtime = int((session.dataset_path / rel_path).stat().st_mtime)
@@ -1366,12 +1374,12 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
                         pass
                 with prediction_lock:
                     if not session.is_current_runner(runner, attempt_id):
-                        raise HTTPException(status_code=409, detail="Prediction request is stale; reload the active model.")
+                        raise _stale_prediction_error("Prediction request is stale; reload the active model.")
                     predictions.append(runner.prompt_predict(pil_image, prompt_item))
         else:
             with prediction_lock:
                 if not session.is_current_runner(runner, attempt_id):
-                    raise HTTPException(status_code=409, detail="Prediction request is stale; reload the active model.")
+                    raise _stale_prediction_error("Prediction request is stale; reload the active model.")
                 predictions.append(runner.predict(pil_image))
             if label_filter and _MODEL_UTILS_OK and filter_prediction_by_label is not None:
                 filtered = filter_prediction_by_label(predictions[-1], label_filter)
@@ -1392,7 +1400,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         try:
             with prediction_lock:
                 if not session.is_current_runner(runner, attempt_id):
-                    raise HTTPException(status_code=409, detail="Prediction request is stale; reload the active model.")
+                    raise _stale_prediction_error("Prediction request is stale; reload the active model.")
                 predictions = [runner.predict(pil_image)]
             if label_filter and _MODEL_UTILS_OK and filter_prediction_by_label is not None:
                 filtered = filter_prediction_by_label(predictions[-1], label_filter)
@@ -1415,7 +1423,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         raise HTTPException(status_code=500, detail=f"Inference failed: {exc}") from exc
 
     if not session.is_current_runner(runner, attempt_id):
-        raise HTTPException(status_code=409, detail="Prediction result is stale; discard and retry.")
+        raise _stale_prediction_error("Prediction result is stale; discard and retry.")
 
     # Process results
     boxes: List[List[float]] = []

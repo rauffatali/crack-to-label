@@ -32,6 +32,7 @@ from ..schemas import (
     SuccessResponse,
 )
 from ..session import get_session
+from ..services.annotation_persistence.save_coordination import dataset_export_lock
 
 try:
     from PIL import Image, ImageDraw
@@ -469,30 +470,31 @@ def _autosave_label_rename_outputs(
     if not ann_map:
         return (0, True)
 
-    results = sync_dataset_exports(
-        dataset_path=str(dataset_path),
-        image_files=list(images or []),
-        class_labels=list(class_labels or []),
-        labels_from_dataset=bool(class_labels),
-        in_memory_annotations=ann_map,
-        export_yolo=flags["export_yolo_bbox"] or flags["export_yolo_seg"],
-        export_yolo_bbox=flags["export_yolo_bbox"],
-        export_yolo_seg=flags["export_yolo_seg"],
-        export_coco=flags["export_coco"],
-        export_voc=flags["export_voc_bbox"] or flags["export_voc_seg"],
-        export_voc_bbox=flags["export_voc_bbox"],
-        export_voc_seg=flags["export_voc_seg"],
-        export_mask_binary=False,
-        export_mask_multiclass=False,
-        export_mask_instance=False,
-        export_mask_instance_rgb=False,
-        export_severity_annotations=False,
-        export_metadata_json=False,
-        export_block_on_unresolved_review=False,
-        min_area=min_area,
-        simplify_factor=simplify_factor,
-        on_image_progress=on_progress,
-    )
+    with dataset_export_lock(str(dataset_path)):
+        results = sync_dataset_exports(
+            dataset_path=str(dataset_path),
+            image_files=list(images or []),
+            class_labels=list(class_labels or []),
+            labels_from_dataset=bool(class_labels),
+            in_memory_annotations=ann_map,
+            export_yolo=flags["export_yolo_bbox"] or flags["export_yolo_seg"],
+            export_yolo_bbox=flags["export_yolo_bbox"],
+            export_yolo_seg=flags["export_yolo_seg"],
+            export_coco=flags["export_coco"],
+            export_voc=flags["export_voc_bbox"] or flags["export_voc_seg"],
+            export_voc_bbox=flags["export_voc_bbox"],
+            export_voc_seg=flags["export_voc_seg"],
+            export_mask_binary=False,
+            export_mask_multiclass=False,
+            export_mask_instance=False,
+            export_mask_instance_rgb=False,
+            export_severity_annotations=False,
+            export_metadata_json=False,
+            export_block_on_unresolved_review=False,
+            min_area=min_area,
+            simplify_factor=simplify_factor,
+            on_image_progress=on_progress,
+        )
     ok = bool(results) and all(bool(r[1]) for r in results)
     return (len(ann_map), ok)
 

@@ -156,7 +156,6 @@ def _run_export(
 
     dataset_path: str = str(session.dataset_path)
     image_files: List[str] = list(session.images)
-    class_labels: List[str] = list(session.labels or [])
     total_images: int = len(image_files)
 
     # Collect in-memory (dirty) annotations from AppState so that any
@@ -198,6 +197,7 @@ def _run_export(
     try:
         _update(progress=0.05, message=f"Exporting {total_images} images…")
         with dataset_export_lock(dataset_path):
+            class_labels: List[str] = list(session.labels or [])
             results: List[Tuple[str, bool, Optional[Exception]]] = sync_dataset_exports(
             dataset_path=dataset_path,
             image_files=image_files,

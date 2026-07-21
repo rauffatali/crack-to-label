@@ -347,6 +347,7 @@ class SessionState:
     def reset(self) -> None:
         """Clear all session state (called when a new dataset is loaded)."""
         with self._lock:
+            previous_dataset = self.dataset_path
             self.dataset_path = None
             self.images = []
             self.labels = []
@@ -372,6 +373,17 @@ class SessionState:
             self.analytics_cache = {}
             self.annotation_mutation_ts = 0
             # settings intentionally preserved across dataset loads
+        if previous_dataset is not None:
+            try:
+                from .services.annotation_persistence.save_coordination import (
+                    clear_dataset_export_generation,
+                )
+
+                clear_dataset_export_generation(str(previous_dataset))
+            except Exception:
+                # Generation cleanup is process-local bookkeeping; a failed
+                # cleanup must not prevent a dataset switch.
+                pass
 
 
 # ---------------------------------------------------------------------------

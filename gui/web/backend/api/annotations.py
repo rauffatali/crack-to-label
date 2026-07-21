@@ -2652,8 +2652,8 @@ def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessRespon
         results = sync_dataset_exports(
             dataset_path=str(staged_dataset),
             image_files=[rel_path],
-            class_labels=session.labels or [],
-            labels_from_dataset=bool(session.labels),
+            class_labels=class_labels,
+            labels_from_dataset=bool(class_labels),
             in_memory_annotations={staged_abs_path: ann},
             export_yolo=flags["export_yolo_bbox"] or flags["export_yolo_seg"],
             export_yolo_bbox=flags["export_yolo_bbox"],
@@ -2689,6 +2689,7 @@ def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessRespon
 
     try:
         with dataset_export_lock(dataset_path):
+            class_labels = list(session.labels or [])
             run_annotation_save_transaction(
                 dataset_root=Path(dataset_path),
                 rel_path=rel_path,

@@ -322,7 +322,7 @@ def start_export(body: ExportRequest) -> JobResponse:
     # Create job entry
     job_id: str = str(uuid.uuid4())
     enabled_parts = [k for k, v in flags.items() if v]
-    session.update_export_job(
+    session.create_export_job(
         job_id,
         progress=0.0,
         message=f"Queued… formats={body.formats} flags={enabled_parts}",
@@ -371,8 +371,7 @@ def export_status(job_id: str) -> JobStatus:
     """Poll export job status (404 if job_id is unknown)."""
     session = get_session()
 
-    with session._lock:
-        job = session.export_jobs.get(job_id)
+    job = session.get_export_job(job_id)
 
     if job is None:
         raise HTTPException(
@@ -467,8 +466,7 @@ async def ws_export_progress(websocket: WebSocket, job_id: str) -> None:
 
     try:
         while True:
-            with session._lock:
-                job = session.export_jobs.get(job_id)
+            job = session.get_export_job(job_id)
 
             if job is None:
                 await websocket.send_json(

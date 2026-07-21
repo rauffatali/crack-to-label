@@ -19,7 +19,7 @@ from PIL import Image, ImageOps
 
 from core.io.image import apply_exif_orientation
 from core.io.image import get_exif_orientation
-from core.io.utils import image_mask_patterns
+from core.io.utils import image_annotation_dir, image_mask_patterns
 
 logger = logging.getLogger(__name__)
 
@@ -54,9 +54,15 @@ MIXED_MINORITY_COUNT = 2
 # 96 deterministically spread candidates in a large dataset index.
 DATASET_SAMPLE_MAX = 9
 DATASET_SCAN_LIMIT = 96
+# Application-managed orientation decisions are reconstructable. Keep a
+# generous recent set while preventing one cache file per historical dataset
+# from accumulating indefinitely in long-lived installations.
+MAX_ORIENTATION_CACHE_FILES = 128
+# Diagnostic suppression is also process-local and reconstructable.
+MAX_AMBIGUOUS_WARNING_KEYS = 256
 
 _CACHE_LOCK = threading.RLock()
-_WARNED_AMBIGUOUS: set[tuple[str, int]] = set()
+_WARNED_AMBIGUOUS: dict[tuple[str, int], None] = {}
 
 
 @dataclass(frozen=True)
@@ -213,12 +219,44 @@ def _write_cache(path: Path, payload: dict) -> None:
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temp_path, path)
+        _prune_cache_files(path.parent, keep=path)
     finally:
         if temp_path and os.path.exists(temp_path):
             try:
                 os.unlink(temp_path)
             except OSError:
                 pass
+
+
+def _prune_cache_files(cache_dir: Path, *, keep: Path) -> None:
+    """Keep the newest bounded set of orientation cache records."""
+    candidates = []
+    try:
+        for candidate in cache_dir.glob("*.json"):
+            try:
+                candidates.append((candidate.stat().st_mtime_ns, candidate.name, candidate))
+            except OSError:
+                continue
+    except OSError:
+        return
+    excess = len(candidates) - MAX_ORIENTATION_CACHE_FILES
+    if excess <= 0:
+        return
+    keep_resolved = keep.resolve()
+    removable = [
+        item
+        for item in sorted(candidates, key=lambda item: (item[0], item[1]))
+        if item[2].resolve() != keep_resolved
+    ]
+    for _, _, candidate in removable[:excess]:
+        try:
+            candidate.unlink()
+        except OSError as exc:
+            logger.warning(
+                "Could not remove stale mask-orientation cache '%s': %s",
+                candidate.name,
+                exc,
+            )
 
 
 def _scaled_size(size: Tuple[int, int]) -> Tuple[int, int]:
@@ -362,7 +400,10 @@ def _bounded_dataset_images(dataset_root: str, current_image: Optional[str]) -> 
         payload = json.loads(index_path.read_text(encoding="utf-8"))
         images = [str(root / rel) for rel in payload.get("images", []) if isinstance(rel, str)]
     except Exception:
-        for image_root in [root / "images"] + [root / split / "images" for split in ("train", "val", "valid", "test")]:
+        for image_root in [root / "images"] + [
+            root / split / "images"
+            for split in ("train", "val", "valid", "validation", "test")
+        ]:
             if not image_root.is_dir():
                 continue
             for directory, dirnames, filenames in os.walk(image_root):
@@ -414,14 +455,14 @@ def _mask_for_candidate(
     ):
         return current_mask_path
 
-    root = Path(dataset_root)
     image = Path(image_path)
-    candidate_dirs: list[Path] = []
-    if image.parent.name.lower() == "images":
-        candidate_dirs.append(image.parent.parent / "masks")
-    candidate_dirs.append(root / "masks")
-    if current_mask_path:
-        candidate_dirs.append(Path(current_mask_path).parent)
+    try:
+        relative_image = os.path.relpath(str(image), dataset_root)
+    except Exception:
+        return None
+    candidate_dirs = [
+        Path(image_annotation_dir(dataset_root, relative_image, "masks"))
+    ]
 
     seen: set[str] = set()
     for directory in candidate_dirs:
@@ -733,7 +774,12 @@ def resolve_mask_orientation(
         )
         warning_key = (dataset_id, orientation)
         if warning_key not in _WARNED_AMBIGUOUS:
-            _WARNED_AMBIGUOUS.add(warning_key)
+            if len(_WARNED_AMBIGUOUS) >= MAX_AMBIGUOUS_WARNING_KEYS:
+                try:
+                    _WARNED_AMBIGUOUS.pop(next(iter(_WARNED_AMBIGUOUS)))
+                except StopIteration:
+                    pass
+            _WARNED_AMBIGUOUS[warning_key] = None
             logger.warning(
                 "Mask orientation was ambiguous (orientation=%d, mask_size=%s, raw_size=%s, target_size=%s); "
                 "using the legacy compatibility decision '%s'.",

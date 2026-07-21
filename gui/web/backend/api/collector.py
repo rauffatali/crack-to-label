@@ -758,7 +758,7 @@ def collector_start(body: CollectorStartRequest) -> JobResponse:
     params["provider"] = provider
 
     job_id = uuid.uuid4().hex
-    session.update_collector_job(
+    session.create_collector_job(
         job_id,
         progress=0.0,
         message="Queued…",

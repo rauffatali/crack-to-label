@@ -31,6 +31,7 @@ from core.io.utils import (
     polygons_to_instance_mask, 
     polygons_to_instance_rgb,
     polygon_to_bbox,
+    image_output_group,
     resolve_dataset_export_dir,
 )
 from core.io.annotation_metadata import default_source_dataset_id, metadata_annotation_id
@@ -329,14 +330,9 @@ def export_annotations_to_yolo(annotations: Dict, output_dir: str, image_width: 
             dataset_root_str = str(dataset_root) if dataset_root else None
             if dataset_root_str and image_path.startswith(dataset_root_str):
                 rel_path = os.path.relpath(image_path, dataset_root_str)
-                parts = rel_path.replace("\\", "/").split("/")
-                
-                # Check if it matches split structure: split_name/images/file.ext
-                if len(parts) > 1 and parts[-2] == "images":
-                    split_dir = os.path.dirname(os.path.dirname(rel_path))  # e.g. "train"
-                    base_output = os.path.join(dataset_root_str, split_dir, "output")
-                else:
-                    base_output = os.path.join(dataset_root_str, "output")
+                base_output = resolve_dataset_export_dir(
+                    dataset_root_str, rel_path, "output", use_split_dirs=True
+                )
             
             image_name = os.path.basename(image_path)
             base_name = os.path.splitext(image_name)[0]
@@ -453,12 +449,9 @@ def export_annotations_to_yolo_severity(
             dataset_root_str = str(dataset_root) if dataset_root else None
             if dataset_root_str and image_path.startswith(dataset_root_str):
                 rel_path = os.path.relpath(image_path, dataset_root_str)
-                parts = rel_path.replace("\\", "/").split("/")
-                if len(parts) > 1 and parts[-2] == "images":
-                    split_dir = os.path.dirname(os.path.dirname(rel_path))
-                    base_output = os.path.join(dataset_root_str, split_dir, "output")
-                else:
-                    base_output = os.path.join(dataset_root_str, "output")
+                base_output = resolve_dataset_export_dir(
+                    dataset_root_str, rel_path, "output", use_split_dirs=True
+                )
 
             image_name = os.path.basename(image_path)
             base_name = os.path.splitext(image_name)[0]
@@ -1097,13 +1090,9 @@ def export_annotations_to_voc(
             dataset_path_str = str(dataset_path) if dataset_path else None
             if dataset_path_str and image_path.startswith(dataset_path_str):
                 rel_path = os.path.relpath(image_path, dataset_path_str)
-                parts = rel_path.replace("\\", "/").split("/")
-                
-                if len(parts) > 1 and parts[-2] == "images":
-                    split_dir = os.path.dirname(os.path.dirname(rel_path))
-                    base_output = os.path.join(dataset_path_str, split_dir, "output")
-                else:
-                    base_output = os.path.join(dataset_path_str, "output")
+                base_output = resolve_dataset_export_dir(
+                    dataset_path_str, rel_path, "output", use_split_dirs=True
+                )
 
             if variant_prefix:
                 xml_target_dir = os.path.join(base_output, variant_prefix, "bbox", "voc")
@@ -1795,11 +1784,7 @@ def sync_dataset_exports(
     """
 
     def _split_key(fname: str) -> str:
-        norm = fname.replace("\\", "/")
-        parts = norm.split("/") if norm else []
-        if len(parts) > 1 and parts[-2].lower() == "images":
-            return os.path.dirname(os.path.dirname(norm)).replace("\\", "/")
-        return ""
+        return image_output_group(fname)
 
     def _normalize_review_status(values: List[str], count: int) -> List[str]:
         out = []

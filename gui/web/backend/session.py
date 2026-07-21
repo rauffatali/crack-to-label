@@ -12,6 +12,40 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 
+# Keep enough terminal history for normal HTTP/WebSocket polling while
+# preventing process-lifetime growth. Queued/running entries never count
+# toward this bound and are never evicted.
+MAX_RETAINED_TERMINAL_JOBS = 64
+
+
+def _prune_terminal_jobs(registry: Dict[str, Dict]) -> None:
+    terminal_ids = [
+        job_id
+        for job_id, entry in registry.items()
+        if bool(entry.get("done", False))
+    ]
+    excess = len(terminal_ids) - MAX_RETAINED_TERMINAL_JOBS
+    for job_id in terminal_ids[: max(0, excess)]:
+        registry.pop(job_id, None)
+
+
+def _update_existing_job(
+    registry: Dict[str, Dict], job_id: str, updates: Dict[str, Any]
+) -> bool:
+    entry = registry.get(job_id)
+    if entry is None:
+        return False
+    was_done = bool(entry.get("done", False))
+    entry.update(updates)
+    if bool(entry.get("done", False)) and not was_done:
+        # Plain dicts preserve insertion order. Reinsert on the terminal
+        # transition so capacity eviction follows completion order rather
+        # than creation order (a long-running old job remains recent).
+        registry[job_id] = registry.pop(job_id)
+    _prune_terminal_jobs(registry)
+    return True
+
+
 @dataclass
 class SessionState:
     """Mutable server-side state for the current annotation session."""
@@ -107,52 +141,74 @@ class SessionState:
     def get_ai_settings(self) -> Dict:
         return self.settings.get("ai", {})
 
-    def update_export_job(self, job_id: str, **kwargs) -> None:
-        """Thread-safe update of a single export-job entry."""
+    def create_export_job(self, job_id: str, **kwargs) -> None:
+        """Create one export job and prune only eligible terminal history."""
         with self._lock:
-            entry = self.export_jobs.setdefault(
-                job_id,
-                {
-                    "progress": 0.0,
-                    "message": "",
-                    "done": False,
-                    "error": None,
-                },
-            )
+            entry = {
+                "progress": 0.0,
+                "message": "",
+                "done": False,
+                "error": None,
+            }
             entry.update(kwargs)
+            self.export_jobs[job_id] = entry
+            _prune_terminal_jobs(self.export_jobs)
 
-    def update_dataset_job(self, job_id: str, **kwargs) -> None:
-        """Thread-safe update of a single dataset-job entry."""
+    def update_export_job(self, job_id: str, **kwargs) -> bool:
+        """Update an existing export job without reviving reset work."""
         with self._lock:
-            entry = self.dataset_jobs.setdefault(
-                job_id,
-                {
-                    "progress": 0.0,
-                    "message": "",
-                    "done": False,
-                    "error": None,
-                    "stats": None,
-                },
-            )
-            entry.update(kwargs)
+            return _update_existing_job(self.export_jobs, job_id, kwargs)
 
-    def update_collector_job(self, job_id: str, **kwargs) -> None:
-        """Thread-safe update of a single collector-job entry."""
+    def get_export_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
-            entry = self.collector_jobs.setdefault(
-                job_id,
-                {
-                    "progress": 0.0,
-                    "message": "",
-                    "done": False,
-                    "error": None,
-                    "images_added": 0,
-                    "collected_rel_paths": [],
-                    "stop_requested": False,
-                    "stopped": False,
-                },
-            )
+            entry = self.export_jobs.get(job_id)
+            return dict(entry) if entry is not None else None
+
+    def create_dataset_job(self, job_id: str, **kwargs) -> None:
+        """Create one dataset job and prune only eligible terminal history."""
+        with self._lock:
+            entry = {
+                "progress": 0.0,
+                "message": "",
+                "done": False,
+                "error": None,
+                "stats": None,
+            }
             entry.update(kwargs)
+            self.dataset_jobs[job_id] = entry
+            _prune_terminal_jobs(self.dataset_jobs)
+
+    def update_dataset_job(self, job_id: str, **kwargs) -> bool:
+        """Update an existing dataset job without reviving reset work."""
+        with self._lock:
+            return _update_existing_job(self.dataset_jobs, job_id, kwargs)
+
+    def get_dataset_job(self, job_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            entry = self.dataset_jobs.get(job_id)
+            return dict(entry) if entry is not None else None
+
+    def create_collector_job(self, job_id: str, **kwargs) -> None:
+        """Create one collector job and prune only eligible terminal history."""
+        with self._lock:
+            entry = {
+                "progress": 0.0,
+                "message": "",
+                "done": False,
+                "error": None,
+                "images_added": 0,
+                "collected_rel_paths": [],
+                "stop_requested": False,
+                "stopped": False,
+            }
+            entry.update(kwargs)
+            self.collector_jobs[job_id] = entry
+            _prune_terminal_jobs(self.collector_jobs)
+
+    def update_collector_job(self, job_id: str, **kwargs) -> bool:
+        """Update an existing collector job without reviving reset work."""
+        with self._lock:
+            return _update_existing_job(self.collector_jobs, job_id, kwargs)
 
     def get_collector_job(self, job_id: str) -> Optional[Dict[str, Any]]:
         """Thread-safe read of collector job payload."""

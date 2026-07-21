@@ -55,7 +55,7 @@ try:
         load_voc_annotations,
         load_yolo_annotations,
     )
-    from core.io.utils import polygon_to_bbox
+    from core.io.utils import polygon_to_bbox, resolve_dataset_export_dir
 
     _LOADER_OK = True
 except ImportError as _e:
@@ -176,11 +176,10 @@ def _labels_for_annotation_source(
 
 def _output_base_dir(dataset_path: str, rel_path: str) -> Path:
     """Resolve split-aware base output directory (e.g. dataset/train/output)."""
-    parts = rel_path.replace("\\", "/").split("/")
-    parent_dir = ""
-    if len(parts) > 1 and parts[-2] == "images":
-        parent_dir = os.path.dirname(os.path.dirname(rel_path))
-    return Path(dataset_path) / parent_dir if parent_dir else Path(dataset_path)
+    output_dir = resolve_dataset_export_dir(
+        dataset_path, rel_path, "output", use_split_dirs=True
+    )
+    return Path(output_dir).parent
 
 
 def _unlink_if_exists(path: Path) -> bool:
@@ -1539,14 +1538,12 @@ def _normalize_candidate_class_list(raw: object) -> List[str]:
 
 def _candidate_metadata_paths_for_image(dataset_path: str, rel_path: str) -> List[str]:
     """Return metadata paths to try for one image (split-first, then legacy root)."""
-    rel_norm = str(rel_path or "").replace("\\", "/").strip()
     paths: List[str] = []
-    if rel_norm:
-        parts = rel_norm.split("/")
-        if len(parts) > 1 and parts[-2].lower() == "images":
-            split_dir = os.path.dirname(os.path.dirname(rel_norm)).replace("\\", "/")
-            if split_dir:
-                paths.append(os.path.join(dataset_path, split_dir, "output", "METADATA.json"))
+    if str(rel_path or "").strip():
+        output_dir = resolve_dataset_export_dir(
+            dataset_path, rel_path, "output", use_split_dirs=True
+        )
+        paths.append(os.path.join(output_dir, "METADATA.json"))
     paths.append(os.path.join(dataset_path, "output", "METADATA.json"))
     dedup: List[str] = []
     seen = set()
@@ -1561,14 +1558,10 @@ def _candidate_metadata_paths_for_image(dataset_path: str, rel_path: str) -> Lis
 
 def _all_metadata_paths(dataset_path: str) -> List[str]:
     """Return all known metadata files (split outputs + legacy root)."""
-    candidates: List[str] = [os.path.join(dataset_path, "output", "METADATA.json")]
-    dataset_root = os.path.normpath(str(dataset_path))
+    dataset_root = Path(dataset_path)
+    candidates: List[str] = [str(dataset_root / "output" / "METADATA.json")]
     try:
-        for name in os.listdir(dataset_root):
-            split_root = os.path.join(dataset_root, name)
-            if not os.path.isdir(split_root):
-                continue
-            candidates.append(os.path.join(split_root, "output", "METADATA.json"))
+        candidates.extend(str(path) for path in dataset_root.rglob("METADATA.json"))
     except Exception:
         pass
     out: List[str] = []

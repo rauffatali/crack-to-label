@@ -5,11 +5,13 @@ from __future__ import annotations
 import os
 import threading
 from contextlib import contextmanager
-from typing import Dict, Iterator
+from typing import Dict, Iterator, Tuple
 
 
 _locks_guard = threading.Lock()
-_dataset_locks: Dict[str, threading.RLock] = {}
+# The reference count includes holders and waiters. Entries are removed only
+# after the last participant releases, preventing two locks for one dataset.
+_dataset_locks: Dict[str, Tuple[threading.RLock, int]] = {}
 _dataset_generations: Dict[str, int] = {}
 _generation_sequence = 0
 
@@ -23,9 +25,25 @@ def dataset_export_lock(dataset_path: str) -> Iterator[None]:
     """Serialize save-time and dataset-wide exporters for one dataset."""
     key = _dataset_key(dataset_path)
     with _locks_guard:
-        lock = _dataset_locks.setdefault(key, threading.RLock())
-    with lock:
+        entry = _dataset_locks.get(key)
+        lock, users = entry if entry is not None else (threading.RLock(), 0)
+        _dataset_locks[key] = (lock, users + 1)
+    acquired = False
+    try:
+        lock.acquire()
+        acquired = True
         yield
+    finally:
+        if acquired:
+            lock.release()
+        with _locks_guard:
+            current = _dataset_locks.get(key)
+            if current is not None and current[0] is lock:
+                remaining = current[1] - 1
+                if remaining <= 0:
+                    _dataset_locks.pop(key, None)
+                else:
+                    _dataset_locks[key] = (lock, remaining)
 
 
 def current_dataset_export_generation(dataset_path: str) -> int:

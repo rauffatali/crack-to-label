@@ -6,6 +6,51 @@ import os
 import numpy as np
 
 
+def image_path_context(relative_image_path: str) -> Tuple[str, str]:
+    """Return ``(dataset_prefix, path_below_images)`` for an image path.
+
+    Both supported split layouts are normalized without discarding nested path
+    components::
+
+        train/images/region/a.jpg -> ("train", "region/a.jpg")
+        images/train/region/a.jpg -> ("", "train/region/a.jpg")
+
+    A path without an ``images`` component is treated as dataset-root relative.
+    """
+    norm = str(relative_image_path or "").replace("\\", "/").strip("/")
+    parts = [part for part in norm.split("/") if part not in {"", "."}]
+    try:
+        images_index = next(
+            index for index, part in enumerate(parts) if part.lower() == "images"
+        )
+    except StopIteration:
+        return "", "/".join(parts)
+
+    dataset_prefix = "/".join(parts[:images_index])
+    below_images = "/".join(parts[images_index + 1 :])
+    return dataset_prefix, below_images
+
+
+def image_annotation_dir(
+    dataset_root: str,
+    relative_image_path: str,
+    annotation_dir: str,
+) -> str:
+    """Resolve a split/nested sibling annotation directory for an image."""
+    dataset_prefix, below_images = image_path_context(relative_image_path)
+    relative_parent = os.path.dirname(below_images.replace("/", os.sep))
+    return os.path.normpath(
+        os.path.join(dataset_root, dataset_prefix, annotation_dir, relative_parent)
+    )
+
+
+def image_output_group(relative_image_path: str) -> str:
+    """Return the stable relative output group for an image path."""
+    dataset_prefix, below_images = image_path_context(relative_image_path)
+    relative_parent = os.path.dirname(below_images.replace("/", os.sep))
+    return os.path.join(dataset_prefix, relative_parent).replace("\\", "/").strip("/")
+
+
 def image_mask_patterns(base_name: str) -> List[str]:
     return [
         f"{base_name}_mask.png",
@@ -58,14 +103,12 @@ def resolve_dataset_export_dir(
     Returns:
         str: Full path to the directory where exports should be saved (created if missing).
     """
-    rel = (relative_image_path or "").replace("\\", "/")
-    parts = rel.split("/") if rel else []
     base_dir = dataset_root
 
-    if use_split_dirs and len(parts) > 1 and parts[-2].lower() == "images":
-        parent_dir = os.path.dirname(os.path.dirname(rel))
-        if parent_dir:
-            base_dir = os.path.join(dataset_root, parent_dir)
+    if use_split_dirs:
+        output_group = image_output_group(relative_image_path)
+        if output_group:
+            base_dir = os.path.join(dataset_root, output_group)
     base_dir = os.path.normpath(base_dir)
 
     candidates = list(preferred_variants) if preferred_variants else []

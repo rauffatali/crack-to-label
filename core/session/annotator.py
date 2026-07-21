@@ -9,14 +9,14 @@ from typing import List, Tuple, Optional, Dict
 
 from core.state import AppState, SessionDisplayState
 from core.controllers import AnnotationController
-from core.io.data_loader import load_image_and_mask_cached, find_mask_file
+from core.io.data_loader import load_image_and_mask_cached, find_image_mask_path
 from core.io.export import (
     export_annotations_to_yolo,
     export_annotations_to_coco,
     export_annotations_to_voc,
     export_mask_from_polygons,
 )
-from core.io.utils import resolve_dataset_export_dir
+from core.io.utils import image_output_group, resolve_dataset_export_dir
 from core.services.canvas_bounds import scale_boxes_to_display, scale_boxes_to_image
 from core.services.mask import build_label_color_map
 
@@ -35,10 +35,15 @@ class AnnotationSession:
         self._prefetch_lock = threading.Lock()
         self._prefetch_executor = ThreadPoolExecutor(max_workers=1)
         self._prefetch_cache = {}
+        self._prefetch_cache_max = 2
+        self._prefetch_generation = 0
 
     # Dataset navigation -------------------------------------------------
 
     def set_dataset(self, dataset_path: str, images: List[str], class_labels: List[str]):
+        with self._prefetch_lock:
+            self._prefetch_generation += 1
+            self._prefetch_cache.clear()
         self.state.reset(dataset_path, images, class_labels)
         if self.state.images and len(self.state.images) > 1:
             self._schedule_prefetch(self.state.images[1])
@@ -62,15 +67,7 @@ class AnnotationSession:
     # Image / mask loading -----------------------------------------------
 
     def _resolve_mask_path(self, fname: str) -> str:
-        parts = fname.replace("\\", "/").split("/")
-        if len(parts) > 1 and parts[-2] == "images":
-            parent_dir = os.path.dirname(os.path.dirname(fname))
-            mask_dir = os.path.join(self.state.dataset_path, parent_dir, "masks")
-        else:
-            mask_dir = os.path.join(self.state.dataset_path, "masks")
-
-        mask_file = find_mask_file(os.path.basename(fname), mask_dir)
-        return os.path.join(mask_dir, mask_file) if mask_file else ""
+        return find_image_mask_path(fname, self.state.dataset_path) or ""
 
     def _load_image_and_mask(self, fname: str) -> Tuple[Optional[Image.Image], Optional[Image.Image]]:
         img_path = os.path.join(self.state.dataset_path, fname)
@@ -90,20 +87,33 @@ class AnnotationSession:
     def _prefetch_key(self, fname: str) -> str:
         return fname.replace("\\", "/")
 
-    def _prefetch_image_and_mask(self, fname: str):
+    def _prefetch_image_and_mask(
+        self, fname: str, generation: int, dataset_path: str
+    ):
         key = self._prefetch_key(fname)
         with self._prefetch_lock:
-            if key in self._prefetch_cache:
+            if generation != self._prefetch_generation or key in self._prefetch_cache:
                 return
-        
-        image, mask = self._load_image_and_mask(fname)
+
+        img_path = os.path.join(dataset_path, fname)
+        mask_path = find_image_mask_path(fname, dataset_path) or ""
+        image, mask = load_image_and_mask_cached(img_path, mask_path)
         with self._prefetch_lock:
+            if generation != self._prefetch_generation:
+                return
             self._prefetch_cache[key] = (image, mask)
+            while len(self._prefetch_cache) > self._prefetch_cache_max:
+                self._prefetch_cache.pop(next(iter(self._prefetch_cache)))
 
     def _schedule_prefetch(self, fname: str):
         if not fname:
             return
-        self._prefetch_executor.submit(self._prefetch_image_and_mask, fname)
+        with self._prefetch_lock:
+            generation = self._prefetch_generation
+            dataset_path = str(self.state.dataset_path)
+        self._prefetch_executor.submit(
+            self._prefetch_image_and_mask, fname, generation, dataset_path
+        )
 
     def _get_prefetched(self, fname: str):
         key = self._prefetch_key(fname)
@@ -184,17 +194,13 @@ class AnnotationSession:
 
         relative_path = self.current_fname() or self.state.images[0]
 
-        normalized_relative = relative_path.replace("\\", "/")
-        parts = normalized_relative.split("/") if normalized_relative else []
-        split_prefix = None
-        if len(parts) > 1 and parts[-2].lower() == "images":
-            split_prefix = os.path.dirname(os.path.dirname(normalized_relative)).replace("\\", "/")
+        split_prefix = image_output_group(relative_path)
 
         if split_prefix:
             image_files = [
                 image_file
                 for image_file in self.state.images
-                if image_file.replace("\\", "/").startswith(f"{split_prefix}/")
+                if image_output_group(image_file) == split_prefix
             ]
 
             filtered_data = {}
@@ -204,7 +210,7 @@ class AnnotationSession:
                     rel = os.path.relpath(str(image_path), dataset_root).replace("\\", "/")
                 except Exception:
                     rel = str(image_path).replace("\\", "/")
-                if rel.startswith(f"{split_prefix}/"):
+                if image_output_group(rel) == split_prefix:
                     filtered_data[image_path] = entry
         else:
             image_files = self.state.images

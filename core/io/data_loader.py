@@ -27,7 +27,12 @@ from functools import lru_cache
 from core.io.image import exif_transpose
 from core.io.dataset_idx import DatasetIndex, load_or_build_index
 from core.services.mask import collapse_mask_channels, normalize_mask_values, load_and_binarize_mask
-from core.io.utils import image_mask_patterns
+from core.io.utils import (
+    image_annotation_dir,
+    image_mask_patterns,
+    image_path_context,
+    resolve_dataset_export_dir,
+)
 
 
 def find_mask_file(image_filename: str, annotations_dir: str) -> Optional[str]:
@@ -54,6 +59,13 @@ def find_mask_file(image_filename: str, annotations_dir: str) -> Optional[str]:
                 return pattern
     
     return None
+
+
+def find_image_mask_path(image_filename: str, dataset_path: str) -> Optional[str]:
+    """Resolve the source mask paired with an image without flattening its path."""
+    mask_dir = image_annotation_dir(dataset_path, image_filename, "masks")
+    mask_file = find_mask_file(os.path.basename(image_filename), mask_dir)
+    return os.path.join(mask_dir, mask_file) if mask_file else None
 
 
 def load_images(
@@ -153,24 +165,18 @@ def load_image_payload(
     orientation_cache_dir: Optional[str] = None,
 ) -> dict:
     path = os.path.join(dataset_path, fname)
-    img_raw = Image.open(path)
-    raw_size = img_raw.size
-    try:
-        from core.io.image import get_exif_orientation
-        orientation = get_exif_orientation(img_raw)
-    except Exception:
-        orientation = 1
+    with Image.open(path) as img_raw:
+        raw_size = img_raw.size
+        image_format = img_raw.format
+        try:
+            from core.io.image import get_exif_orientation
+            orientation = get_exif_orientation(img_raw)
+        except Exception:
+            orientation = 1
+        image = exif_transpose(img_raw).copy()
+        image.format = image_format
 
-    image = exif_transpose(img_raw)
-
-    parts = fname.replace("\\", "/").split("/")
-    if len(parts) > 1 and parts[-2] == "images":
-        parent_dir = os.path.dirname(os.path.dirname(fname))
-        mask_dir = os.path.join(dataset_path, parent_dir, "masks")
-    else:
-        mask_dir = os.path.join(dataset_path, "masks")
-    mask_file = find_mask_file(os.path.basename(fname), mask_dir)
-    mask_path = os.path.join(mask_dir, mask_file) if mask_file else None
+    mask_path = find_image_mask_path(fname, dataset_path)
 
     mask = None
     if mask_path:
@@ -598,20 +604,23 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
     """
     results = {}
     
-    parts = image_filename.replace("\\", "/").split("/")
     base_name = os.path.splitext(os.path.basename(image_filename))[0]
     base_filename = os.path.basename(image_filename)
     image_norm = image_filename.replace("\\", "/")
     lookup_keys = {base_name, base_filename, image_norm}
     
-    parent_dir = "" # Default for flat structure
-    if len(parts) > 1 and parts[-2] == "images":
-        parent_dir = os.path.dirname(os.path.dirname(image_filename))
-    base_dir = os.path.join(dataset_path, parent_dir) if parent_dir else dataset_path
+    dataset_prefix, _ = image_path_context(image_filename)
+    base_dir = os.path.dirname(
+        resolve_dataset_export_dir(dataset_path, image_filename, "output", use_split_dirs=True)
+    )
+    labels_dir = image_annotation_dir(dataset_path, image_filename, "labels")
+    masks_dir = image_annotation_dir(dataset_path, image_filename, "masks")
+    annotations_dir = image_annotation_dir(dataset_path, image_filename, "annotations")
+    annotations_upper_dir = image_annotation_dir(dataset_path, image_filename, "Annotations")
 
     # 1. Check YOLO files in labels/ and app output folders
     yolo_candidates = [
-        (os.path.join(dataset_path, parent_dir, "labels", f"{base_name}.txt"), "labels"),
+        (os.path.join(labels_dir, f"{base_name}.txt"), "labels"),
         (os.path.join(base_dir, "output", "bbox", "yolo", f"{base_name}.txt"), "output/bbox/yolo"),
         (os.path.join(base_dir, "output", "mask", "yolo", f"{base_name}.txt"), "output/mask/yolo"),
     ]
@@ -628,8 +637,8 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
             
     # 2. Check Pascal VOC in standard and app output directories
     voc_sources = [
-        ("Annotations", os.path.join(dataset_path, parent_dir, "Annotations", f"{base_name}.xml")),
-        ("annotations", os.path.join(dataset_path, parent_dir, "annotations", f"{base_name}.xml")),
+        ("Annotations", os.path.join(annotations_upper_dir, f"{base_name}.xml")),
+        ("annotations", os.path.join(annotations_dir, f"{base_name}.xml")),
         ("output/bbox/voc", os.path.join(base_dir, "output", "bbox", "voc", f"{base_name}.xml")),
     ]
     for voc_dir_name, voc_path in voc_sources:
@@ -641,9 +650,9 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
                 segmented_elem = root.find('segmented')
                 if segmented_elem is not None and segmented_elem.text == '1':
                     seg_candidates = [
-                        ("SegmentationObject", os.path.join(dataset_path, parent_dir, "SegmentationObject")),
-                        ("SegmentationClass", os.path.join(dataset_path, parent_dir, "SegmentationClass")),
-                        ("masks", os.path.join(dataset_path, parent_dir, "masks")),
+                        ("SegmentationObject", image_annotation_dir(dataset_path, image_filename, "SegmentationObject")),
+                        ("SegmentationClass", image_annotation_dir(dataset_path, image_filename, "SegmentationClass")),
+                        ("masks", masks_dir),
                         ("output/mask/voc/SegmentationObject", os.path.join(base_dir, "output", "mask", "voc", "SegmentationObject")),
                         ("output/mask/voc/SegmentationClass", os.path.join(base_dir, "output", "mask", "voc", "SegmentationClass")),
                     ]
@@ -664,8 +673,11 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
         ("output/bbox/coco", os.path.join(base_dir, "output", "bbox", "coco")),
         ("output/instance/coco", os.path.join(base_dir, "output", "instance", "coco")),
     ]
+    dataset_prefix_dir = os.path.join(dataset_path, dataset_prefix) if dataset_prefix else dataset_path
     if os.path.normpath(base_dir) != os.path.normpath(dataset_path):
         coco_sources.extend([
+            ("annotations", os.path.join(dataset_prefix_dir, "annotations")),
+            ("Annotations", os.path.join(dataset_prefix_dir, "Annotations")),
             ("annotations", os.path.join(dataset_path, "annotations")),
             ("Annotations", os.path.join(dataset_path, "Annotations")),
             ("root", dataset_path),
@@ -700,7 +712,7 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
     
     # 4. Check image masks in standard and app output mask folders
     mask_sources = [
-        ("masks", os.path.join(dataset_path, parent_dir, "masks")),
+        ("masks", masks_dir),
         ("output/mask/binary_mask", os.path.join(base_dir, "output", "mask", "binary_mask")),
         ("output/mask/multiclass_mask", os.path.join(base_dir, "output", "mask", "multiclass_mask")),
         ("output/mask/instance_mask", os.path.join(base_dir, "output", "mask", "instance_mask")),
@@ -726,16 +738,14 @@ def find_output_annotation_files(image_filename: str, dataset_path: str) -> Dict
     """
     results: Dict[str, Tuple[str, str]] = {}
 
-    parts = image_filename.replace("\\", "/").split("/")
     image_norm = image_filename.replace("\\", "/")
     base_name = os.path.splitext(os.path.basename(image_filename))[0]
     base_filename = os.path.basename(image_filename)
     lookup_keys = {base_name, base_filename, image_norm}
 
-    parent_dir = ""
-    if len(parts) > 1 and parts[-2] == "images":
-        parent_dir = os.path.dirname(os.path.dirname(image_filename))
-    base_dir = os.path.join(dataset_path, parent_dir) if parent_dir else dataset_path
+    base_dir = os.path.dirname(
+        resolve_dataset_export_dir(dataset_path, image_filename, "output", use_split_dirs=True)
+    )
 
     # 1) YOLO output files
     yolo_output_candidates = [

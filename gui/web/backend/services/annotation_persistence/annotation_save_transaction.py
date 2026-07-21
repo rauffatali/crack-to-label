@@ -12,6 +12,8 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Set, Tuple
 
+from core.io.utils import resolve_dataset_export_dir
+
 
 class AnnotationValidationError(ValueError):
     """The annotation payload cannot be serialized safely."""
@@ -70,12 +72,11 @@ def validate_annotation_geometry(annotation: object) -> None:
 
 
 def _output_base(dataset_root: Path, rel_path: str) -> Path:
-    parts = rel_path.replace("\\", "/").split("/")
-    if len(parts) > 1 and parts[-2].lower() == "images":
-        parent = os.path.dirname(os.path.dirname(rel_path))
-        if parent:
-            return dataset_root / parent / "output"
-    return dataset_root / "output"
+    return Path(
+        resolve_dataset_export_dir(
+            str(dataset_root), rel_path, "output", use_split_dirs=True
+        )
+    )
 
 
 _PER_IMAGE_DIRS = {

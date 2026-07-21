@@ -22,7 +22,7 @@ from core.controllers import AnnotationController, MaskOverlayController
 from core.editors import BoxEditor, PolygonEditor
 from core.io.data_loader import (
     find_annotation_files,
-    find_mask_file,
+    find_image_mask_path,
     find_output_annotation_files,
     load_coco_annotations,
     load_image_and_mask_cached,
@@ -306,6 +306,7 @@ class SegmentationAnnotator:
         self._image_cache = {}
         self._image_cache_order = []
         self._image_cache_max = 3
+        self._image_cache_generation = 0
         self._prefetch_in_progress = set()
         self._disk_hydrated_images: set[str] = set()
 
@@ -1939,6 +1940,10 @@ class SegmentationAnnotator:
             self._on_box_modified()
 
     def _reset_after_dataset_load(self, dataset_path, class_labels, image_files):
+        self._image_cache_generation += 1
+        self._image_cache.clear()
+        self._image_cache_order.clear()
+        self._prefetch_in_progress.clear()
         self.session.set_dataset(dataset_path, image_files, class_labels)
         self._invalidate_file_caches()
         self._reset_export_format_selection(force=True)
@@ -2404,15 +2409,19 @@ class SegmentationAnnotator:
             return
 
         self._prefetch_in_progress.add(fname)
+        generation = self._image_cache_generation
+        dataset_path = self.dataset_path
 
         def _worker():
             payload = None
             try:
-                payload = load_image_payload(self.dataset_path, fname)
+                payload = load_image_payload(dataset_path, fname)
             except Exception:
                 payload = None
 
             def _finish():
+                if generation != self._image_cache_generation:
+                    return
                 self._prefetch_in_progress.discard(fname)
                 if payload:
                     self._store_image_cache(fname, payload)
@@ -2841,20 +2850,13 @@ class SegmentationAnnotator:
             )
 
     def _load_current_mask(self, fname):
-        parts = fname.replace("\\", "/").split("/")
-        if len(parts) > 1 and parts[-2] == "images":
-            parent_dir = os.path.dirname(os.path.dirname(fname))
-            d = os.path.join(self.dataset_path, parent_dir, "masks")
-        else:
-            d = os.path.join(self.dataset_path, "masks")
-
-        f = find_mask_file(os.path.basename(fname), d)
-        self.mask_available = bool(f)
+        mask_path = find_image_mask_path(fname, self.dataset_path)
+        self.mask_available = bool(mask_path)
         self._ensure_mask_overlay_controller()
-        if f:
+        if mask_path:
             orientation = getattr(self, "original_orientation", 1) or 1
             m = load_and_binarize_mask(
-                os.path.join(d, f),
+                mask_path,
                 orientation,
                 target_size=self.original_image.size if self.original_image else None,
                 raw_size=getattr(self, "original_image_raw_size", None),
@@ -3002,16 +3004,9 @@ class SegmentationAnnotator:
         )
 
         # Check for mask
-        parts = fname.replace("\\", "/").split("/")
-        if len(parts) > 1 and parts[-2] == "images":
-            parent_dir = os.path.dirname(os.path.dirname(fname))
-            mask_dir = os.path.join(self.dataset_path, parent_dir, "masks")
-        else:
-            mask_dir = os.path.join(self.dataset_path, "masks")
-
         mask_file = self._mask_file_cache.get(fname)
         if mask_file is None and fname not in self._mask_file_cache:
-            mask_file = find_mask_file(os.path.basename(fname), mask_dir)
+            mask_file = find_image_mask_path(fname, self.dataset_path)
             self._mask_file_cache[fname] = mask_file
         self.btn_gen_mask.configure(state="normal" if mask_file else "disabled")
         self.mask_available = mask_file
@@ -3090,22 +3085,14 @@ class SegmentationAnnotator:
         fname = self.image_files[self.current_image_idx]
         path = os.path.join(self.dataset_path, fname)
 
-        # Resolve mask directory based on image path structure
-        parts = fname.replace("\\", "/").split("/")
-        if len(parts) > 1 and parts[-2] == "images":
-            parent_dir = os.path.dirname(os.path.dirname(fname))
-            mask_dir = os.path.join(self.dataset_path, parent_dir, "masks")
-        else:
-            mask_dir = os.path.join(self.dataset_path, "masks")
-
-        mask_file = find_mask_file(os.path.basename(fname), mask_dir)
-        if not mask_file:
+        mask_path = find_image_mask_path(fname, self.dataset_path)
+        if not mask_path:
             messagebox.showinfo("Info", "No mask found")
             return
 
         try:
             _, mask = load_image_and_mask_cached(
-                path, os.path.join(mask_dir, mask_file)
+                path, mask_path
             )
             if mask is None:
                 return

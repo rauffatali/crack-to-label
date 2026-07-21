@@ -8,11 +8,11 @@ import json
 
 from core.io.utils import image_mask_patterns
 
-INDEX_VERSION = 7
+INDEX_VERSION = 8
 CACHE_FILENAME = ".crack_to_label_index.json"
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".pgm"}
-SPLITS = ["train", "val", "valid", "test"]
+SPLITS = ["train", "val", "valid", "validation", "test"]
 
 
 @dataclass
@@ -117,8 +117,11 @@ def _existing_dirs(dataset_path: str) -> List[str]:
     dirs: List[str] = []
 
     def add(p: str):
-        if os.path.isdir(p):
-            dirs.append(p)
+        if not os.path.isdir(p):
+            return
+        for current, subdirs, _ in os.walk(p):
+            dirs.append(current)
+            subdirs.sort()
 
     add(os.path.join(dataset_path, "images"))
     add(os.path.join(dataset_path, "masks"))
@@ -411,9 +414,12 @@ def build_index(
     voc_files: Dict[str, List[str]] = {}
 
     def add_files(dir_path: str, target: Dict[str, List[str]]):
-        if os.path.isdir(dir_path):
-            rel = _norm_rel(dir_path, dataset_path)
-            target[rel] = _list_files(dir_path)
+        if not os.path.isdir(dir_path):
+            return
+        for current, subdirs, _ in os.walk(dir_path):
+            rel = _norm_rel(current, dataset_path)
+            target[rel] = _list_files(current)
+            subdirs.sort()
     
     add_files(os.path.join(dataset_path, "masks"), mask_files)
     add_files(os.path.join(dataset_path, "labels"), label_files)

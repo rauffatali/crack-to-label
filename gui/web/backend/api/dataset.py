@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from fastapi import APIRouter, HTTPException
 from fastapi import WebSocket, WebSocketDisconnect
 from core.labels import CORE_TARGET_LABELS
+from core.io.utils import image_path_context
 
 from ..schemas import (
     DatasetLoadRequest,
@@ -771,7 +772,8 @@ def _require_core():
 
 def _infer_split(rel_path: str) -> str:
     """Infer split name from relative image path."""
-    parts = rel_path.replace("\\", "/").split("/")
+    dataset_prefix, below_images = image_path_context(rel_path)
+    parts = (dataset_prefix or below_images).replace("\\", "/").split("/")
     if not parts:
         return "other"
     head = parts[0].strip().lower()
@@ -1554,12 +1556,7 @@ def _run_label_rename_autosave_job(
     def _update(**kwargs) -> bool:
         # The route creates the job entry before starting this worker.  If a
         # dataset reset removes it, do not let stale work recreate the entry.
-        with session._lock:
-            entry = (session.dataset_jobs or {}).get(job_id)
-            if entry is None:
-                return False
-            entry.update(kwargs)
-            return True
+        return session.update_dataset_job(job_id, **kwargs)
 
     if not _update(
         progress=0.01,
@@ -1684,7 +1681,7 @@ def validate_dataset_async(body: DatasetLoadRequest) -> JobResponse:
     dataset_path = str(Path(raw_path))
     job_id = uuid.uuid4().hex
     session = get_session()
-    session.update_dataset_job(
+    session.create_dataset_job(
         job_id,
         progress=0.0,
         message="Queued…",
@@ -1708,7 +1705,7 @@ def validate_dataset_async(body: DatasetLoadRequest) -> JobResponse:
 @router.get("/validate-status/{job_id}", response_model=DatasetValidateJobStatus)
 def validate_dataset_status(job_id: str) -> DatasetValidateJobStatus:
     session = get_session()
-    job = (session.dataset_jobs or {}).get(job_id)
+    job = session.get_dataset_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Unknown job_id.")
     return DatasetValidateJobStatus(
@@ -1724,7 +1721,7 @@ def validate_dataset_status(job_id: str) -> DatasetValidateJobStatus:
 def label_rename_status(job_id: str) -> DatasetValidateJobStatus:
     """Poll background label-rename autosave progress."""
     session = get_session()
-    job = (session.dataset_jobs or {}).get(job_id)
+    job = session.get_dataset_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Unknown job_id.")
     if str(job.get("job_type", "")) != "label_rename_autosave":
@@ -1744,7 +1741,7 @@ async def ws_dataset_validate(websocket: WebSocket, job_id: str) -> None:
     await websocket.accept()
     try:
         while True:
-            job = (session.dataset_jobs or {}).get(job_id)
+            job = session.get_dataset_job(job_id)
             if not job:
                 await websocket.send_json({"progress": 1.0, "message": "Unknown job_id.", "done": True, "error": "not_found"})
                 await websocket.close()
@@ -2788,7 +2785,7 @@ def update_labels(body: dict) -> SuccessResponse:
     if rename_log:
         try:
             autosave_job_id = uuid.uuid4().hex
-            session.update_dataset_job(
+            session.create_dataset_job(
                 autosave_job_id,
                 progress=0.0,
                 message="Queued label-rename autosave…",

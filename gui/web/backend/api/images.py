@@ -381,11 +381,13 @@ def image_mask(
                 ann_files,
                 rel_path,
                 class_labels,
+                dataset_path=str(session.dataset_path),
                 image_width=image_width,
                 image_height=image_height,
                 image_orientation=int(payload.get("orientation", 1) or 1),
                 image_raw_size=raw_size,
                 mask_only=False,
+                corrected_image=source_img,
             )
             if polygons and image_width > 0 and image_height > 0:
                 mask_img = polygons_to_overlay_mask_image(

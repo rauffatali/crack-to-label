@@ -37,6 +37,10 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(tags=["annotations"])
 
+
+class _MaskPolygonInputError(ValueError):
+    """A discovered mask could not be decoded into conversion input."""
+
 # ---------------------------------------------------------------------------
 # Core imports (wrapped so missing optional deps don't crash the server)
 # ---------------------------------------------------------------------------
@@ -1141,6 +1145,7 @@ def _load_polygons_from_annotation_files(
     rel_path: str,
     class_labels: List[str],
     *,
+    dataset_path: str,
     source_labels: Optional[List[str]] = None,
     assignment_labels: Optional[List[str]] = None,
     image_width: int,
@@ -1150,6 +1155,8 @@ def _load_polygons_from_annotation_files(
     mask_only: bool = False,
     min_area: int = 0,
     simplify_factor: float = 0.0007,
+    corrected_image=None,
+    strict_mask_errors: bool = False,
 ) -> Tuple[List, List[str]]:
     """Load polygons with CTk-equivalent priority and optional mask-only mode."""
     polygons_raw: List = []
@@ -1201,14 +1208,19 @@ def _load_polygons_from_annotation_files(
             from core.services.polygon import normalize_polygons
 
             mask_path = ann_files["IMAGE_MASK"][0]
+            if not dataset_path:
+                raise RuntimeError("Dataset root is required for mask orientation.")
             mask_img = load_and_binarize_mask(
                 mask_path,
                 orientation=image_orientation,
                 target_size=(image_width, image_height),
                 raw_size=image_raw_size,
-                image_path=os.path.join(dataset_path, rel_path),
+                corrected_image=corrected_image,
+                image_path=str(Path(dataset_path) / rel_path),
                 dataset_root=dataset_path,
             )
+            if mask_img is None:
+                raise _MaskPolygonInputError("Mask could not be decoded or oriented.")
             if mask_img:
                 if isinstance(mask_img, Image.Image) and mask_img.size != (image_width, image_height):
                     mask_img = mask_img.resize((image_width, image_height), Image.Resampling.NEAREST)
@@ -1222,6 +1234,8 @@ def _load_polygons_from_annotation_files(
                     polygons_raw = normalize_polygons(polys)
                     polygon_labels = ["" for _ in polygons_raw]
         except Exception as exc:
+            if strict_mask_errors:
+                raise
             logger.warning("mask→polygons failed: %s", exc)
 
     try:
@@ -1284,6 +1298,7 @@ def _refine_annotation_polygons_from_mask(
     rel_path: str,
     class_labels: List[str],
     *,
+    dataset_path: str,
     source_labels: Optional[List[str]],
     assignment_labels: Optional[List[str]],
     image_width: int,
@@ -1309,6 +1324,7 @@ def _refine_annotation_polygons_from_mask(
             ann_files,
             rel_path,
             class_labels,
+            dataset_path=dataset_path,
             source_labels=source_labels,
             assignment_labels=assignment_labels,
             image_width=image_width,
@@ -1466,6 +1482,7 @@ def _load_from_disk(
         ann_files,
         rel_path,
         class_labels,
+        dataset_path=dataset_path,
         source_labels=source_labels,
         assignment_labels=assignment_labels,
         image_width=image_width,
@@ -1483,6 +1500,7 @@ def _load_from_disk(
             ann_files,
             rel_path,
             class_labels,
+            dataset_path=dataset_path,
             source_labels=source_labels,
             assignment_labels=assignment_labels,
             image_width=image_width,
@@ -2795,25 +2813,64 @@ def load_polygons_from_file(image_id: int) -> AnnotationData:
     dataset_path = str(session.dataset_path)
     abs_path = _abs_path(session, rel_path)
 
-    iw, ih, orientation, raw_size = _image_payload_geometry(dataset_path, rel_path)
-    ann_files = find_annotation_files(rel_path, dataset_path)
+    image_path = Path(dataset_path) / rel_path
+    if not image_path.is_file():
+        raise HTTPException(status_code=404, detail="Requested image does not exist.")
+    try:
+        payload = load_image_payload(dataset_path, rel_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Requested image does not exist.") from exc
+    except Exception as exc:
+        logger.warning("Could not decode image id %d for polygon loading", image_id)
+        raise HTTPException(status_code=422, detail="The requested image could not be decoded.") from exc
+
+    source_image = payload.get("image")
+    if source_image is None:
+        raise HTTPException(status_code=422, detail="The requested image could not be decoded.")
+    iw, ih = source_image.size
+    orientation = int(payload.get("orientation", 1) or 1)
+    raw = payload.get("raw_size")
+    raw_size = tuple(raw) if isinstance(raw, (list, tuple)) and len(raw) >= 2 else None
+    try:
+        ann_files = find_annotation_files(rel_path, dataset_path)
+    except Exception as exc:
+        logger.exception("Annotation discovery failed for image id %d", image_id)
+        raise HTTPException(status_code=500, detail="Could not inspect annotation sources.") from exc
 
     mask_settings = session.get_mask_settings()
     min_area = int(mask_settings.get("polygon_min_area", 0))
     polygon_detail = float(mask_settings.get("polygon_detail", 0.1))
     simplify_factor = max(0.0, polygon_detail / 1000.0)
 
-    polygons_raw, polygon_labels = _load_polygons_from_annotation_files(
-        ann_files,
-        rel_path,
-        _source_label_map(session),
-        image_width=iw,
-        image_height=ih,
-        image_orientation=orientation,
-        image_raw_size=raw_size,
-        min_area=min_area,
-        simplify_factor=simplify_factor,
-    )
+    try:
+        polygons_raw, polygon_labels = _load_polygons_from_annotation_files(
+            ann_files,
+            rel_path,
+            _source_label_map(session),
+            dataset_path=dataset_path,
+            image_width=iw,
+            image_height=ih,
+            image_orientation=orientation,
+            image_raw_size=raw_size,
+            min_area=min_area,
+            simplify_factor=simplify_factor,
+            corrected_image=source_image,
+            strict_mask_errors=True,
+        )
+    except _MaskPolygonInputError as exc:
+        logger.warning("Invalid mask input for polygon loading (image id %d)", image_id)
+        raise HTTPException(
+            status_code=422,
+            detail="The mask could not be decoded or oriented for polygon conversion.",
+        ) from exc
+    except Exception as exc:
+        logger.exception("Unexpected polygon loading failure for image id %d", image_id)
+        raise HTTPException(status_code=500, detail="Failed to convert mask to polygons.") from exc
+    finally:
+        try:
+            source_image.close()
+        except Exception:
+            pass
     polygons = _polygons_tuples_to_lists(polygons_raw)
     if not polygons:
         raise HTTPException(status_code=404, detail="No polygons found in annotation or mask files.")

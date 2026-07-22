@@ -82,18 +82,18 @@ update_repo() {
 
 find_system_python() {
 	local candidate
-	for candidate in python3 python; do
+	for candidate in python3.12 python3 python; do
 		if command_exists "$candidate" && python_is_supported "$candidate"; then
 			echo "$candidate"
 			return 0
 		fi
 	done
-	die "Python 3.12 or newer is required but was not found on PATH."
+	die "Python 3.12.x is required but was not found on PATH."
 }
 
 python_is_supported() {
 	local python_cmd="$1"
-	"$python_cmd" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)' >/dev/null 2>&1
+	"$python_cmd" -c 'import sys; raise SystemExit(0 if (3, 12) <= sys.version_info < (3, 13) else 1)' >/dev/null 2>&1
 }
 
 check_python_modules() {
@@ -162,7 +162,7 @@ ensure_python_setup() {
 		python_cmd="$VENV_DIR/bin/python"
 		venv_exists="yes"
 	elif [[ -x "$VENV_DIR/bin/python" ]]; then
-		die "The existing .venv uses an unsupported Python version. Recreate it with Python 3.12 or newer."
+		die "The existing .venv uses an unsupported Python version. Recreate it with Python 3.12.x."
 	else
 		python_cmd="$(find_system_python)"
 	fi
@@ -215,8 +215,8 @@ ensure_frontend_dependencies() {
 		die "npm is required for the web UI but was not found on PATH."
 	fi
 
-	echo "Frontend dependencies are missing. Running npm install..."
-	(cd "$FRONTEND_DIR" && npm install)
+	echo "Frontend dependencies are missing. Running npm ci..."
+	(cd "$FRONTEND_DIR" && npm ci)
 }
 
 run_ctk() {

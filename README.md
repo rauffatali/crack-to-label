@@ -62,7 +62,9 @@ Notes:
 
 ## Requirements
 
-- Python 3.12+ is required for the desktop app and the Python backend.
+- Python 3.12.x is required for the desktop app and the Python backend. The
+  currently pinned ONNX Runtime does not provide wheels for newer Python
+  versions.
 - Node.js and npm are required for the web frontend.
 - Supported desktop targets are Windows and Apple Silicon macOS. The current SAM 3/PyTorch stack does not publish the required wheels for Intel macOS.
 - The desktop app, shared AI backends, and web backend Python stack are included in `pyproject.toml` (`uv sync` installs all of these).
@@ -78,7 +80,7 @@ Tip: the desktop UI needs torch, torchvision, opencv, Pillow, numpy, and customt
 Use `uv` for the main installation path.
 
 ```
-uv sync
+uv sync --python 3.12
 ```
 
 This installs the desktop app, shared AI backends, and the web backend Python dependencies from `pyproject.toml`.
@@ -111,7 +113,7 @@ pip install -r gui/web/backend/requirements.txt
 
 ```
 cd gui/web/frontend
-npm install
+npm ci
 ```
 
 ## Running
@@ -169,6 +171,27 @@ npm run desktop
 If you prefer the launcher, use `./run.sh --web` or `run.bat --web`.
 
 The backend can also serve the compiled frontend bundle when `gui/web/frontend/dist/` exists.
+
+## Environment variables
+
+No environment variables are required for dataset-free or model-free startup.
+Optional local configuration includes:
+
+- `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, or `HUGGINGFACE_HUB_TOKEN`: access to
+  gated Hugging Face models.
+- `GOOGLE_MAPS_API_KEY` and `MAPILLARY_ACCESS_TOKEN`: collector integrations.
+- `CTL_CUSTOM_UPLOAD_MAX_FILE_BYTES`: managed custom-upload per-file limit;
+  defaults to 2 GiB. Invalid or non-positive values fall back to the default.
+- `CTL_CUSTOM_UPLOAD_MAX_MANAGED_BYTES`: total managed-upload quota; defaults
+  to 8 GiB. Invalid or non-positive values fall back to the default, and a
+  value below the per-file limit is raised to that limit.
+- `CTL_BACKEND_HOST` and `CTL_BACKEND_PORT`: Electron-managed backend bind;
+  default to `127.0.0.1:7878`. Non-loopback binding changes the trusted-local
+  security assumptions described in this project.
+- `CTL_PYTHON`: Python executable used by the Electron launcher.
+- `CTL_DESKTOP_URL`, `CTL_API_BASE`, `CTL_SKIP_BACKEND`, and
+  `CTL_SKIP_FRONTEND`: advanced Electron/development overrides.
+- `VITE_API_BASE`: web frontend API-base override.
 
 ## Dataset structure
 The app supports flat datasets or split datasets.

@@ -104,7 +104,7 @@ set "PYTHON_CMD="
 set "PYTHON_ARGS="
 where py >nul 2>nul
 if not errorlevel 1 (
-	py -3.12 -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" >nul 2>nul
+	py -3.12 -c "import sys; raise SystemExit(0 if (3, 12) <= sys.version_info < (3, 13) else 1)" >nul 2>nul
 	if not errorlevel 1 (
 		set "PYTHON_CMD=py"
 		set "PYTHON_ARGS=-3.12"
@@ -113,14 +113,14 @@ if not errorlevel 1 (
 )
 where python >nul 2>nul
 if not errorlevel 1 (
-	python -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" >nul 2>nul
+	python -c "import sys; raise SystemExit(0 if (3, 12) <= sys.version_info < (3, 13) else 1)" >nul 2>nul
 	if not errorlevel 1 (
 		set "PYTHON_CMD=python"
 		set "PYTHON_ARGS="
 		exit /b 0
 	)
 )
-echo Error: Python 3.12 or newer is required but was not found on PATH.
+echo Error: Python 3.12.x is required but was not found on PATH.
 popd
 exit /b 1
 exit /b 0
@@ -165,9 +165,9 @@ call :find_python || exit /b 1
 set "SYSTEM_PYTHON_CMD=%PYTHON_CMD%"
 set "SYSTEM_PYTHON_ARGS=%PYTHON_ARGS%"
 if exist "%VENV_DIR%\Scripts\python.exe" (
-	"%VENV_DIR%\Scripts\python.exe" -c "import sys; raise SystemExit(0 if sys.version_info >= (3, 12) else 1)" >nul 2>nul
+	"%VENV_DIR%\Scripts\python.exe" -c "import sys; raise SystemExit(0 if (3, 12) <= sys.version_info < (3, 13) else 1)" >nul 2>nul
 	if errorlevel 1 (
-		echo Error: The existing .venv uses an unsupported Python version. Recreate it with Python 3.12 or newer.
+		echo Error: The existing .venv uses an unsupported Python version. Recreate it with Python 3.12.x.
 		exit /b 1
 	)
 	set "PYTHON_CMD=%VENV_DIR%\Scripts\python.exe"
@@ -217,9 +217,9 @@ where npm >nul 2>nul || (
 	echo Error: npm is required for the web UI but was not found on PATH.
 	exit /b 1
 )
-echo Frontend dependencies are missing. Running npm install...
+echo Frontend dependencies are missing. Running npm ci...
 pushd "%FRONTEND_DIR%" >nul || exit /b 1
-call npm install
+call npm ci
 set "NPM_STATUS=%ERRORLEVEL%"
 popd >nul
 exit /b %NPM_STATUS%

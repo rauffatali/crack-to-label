@@ -215,6 +215,21 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         else:
             self._load_sam1(weights_source, custom_path)
 
+    def dispose(self) -> None:
+        """Release model, predictor, processor, and prompt-cache references."""
+        self._sam1_mask_generator = None
+        self._sam1_predictor = None
+        self._sam2_mask_generator = None
+        self._sam2_predictor = None
+        self._sam3_processor = None
+        self._sam3_state = None
+        self._sam3_state_image_id = None
+        self._last_set_image_key = None
+        self._pending_prompt_image_key = None
+        self._last_interactive_logit = None
+        self._last_low_res_logits = []
+        super().dispose()
+
     def predict(self, image: Image.Image) -> ModelPrediction:
         if self._sam_version == 3:
             return self._predict_with_sam3(image)

@@ -142,3 +142,27 @@ class BaseModelRunner(ABC):
     def prompt_predict(self, image: Image.Image, prompt: Any) -> ModelPrediction:
         """Run inference using prompt data (if supported)."""
         raise NotImplementedError("Prompt-based inference is not available for this runner.")
+
+    def dispose(self) -> None:
+        """Release model-owned references when this runner is retired.
+
+        Framework allocators may retain reusable CPU/GPU arenas after the live
+        tensors are released.  Disposal deliberately clears references only;
+        it does not force garbage collection or empty a global device cache.
+        """
+        self._model = None
+
+
+def dispose_model_runner(runner: Any, *, logger: Any = None) -> None:
+    """Invoke the first cleanup hook exposed by a retired runner."""
+    if runner is None:
+        return
+    for name in ("close", "shutdown", "unload", "dispose"):
+        hook = getattr(runner, name, None)
+        if callable(hook):
+            try:
+                hook()
+            except Exception:
+                if logger is not None:
+                    logger.exception("AI runner cleanup hook '%s' failed", name)
+            return

@@ -4,12 +4,16 @@ Server-side singleton session state for the crack-to-label web backend.
 
 from __future__ import annotations
 
+import logging
 import threading
 import uuid
 import weakref
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+
+logger = logging.getLogger(__name__)
 
 
 # Keep enough terminal history for normal HTTP/WebSocket polling while
@@ -404,8 +408,17 @@ class SessionState:
 
     def reset(self) -> None:
         """Clear all session state (called when a new dataset is loaded)."""
+        retired_runner = None
+        retired_runner_lock = None
         with self._lock:
             previous_dataset = self.dataset_path
+            retired_runner = self.ai_runner
+            if retired_runner is not None:
+                entry = self._ai_prediction_locks.get(id(retired_runner))
+                if entry is not None and entry[0]() is retired_runner:
+                    retired_runner_lock = entry[1]
+                else:
+                    retired_runner_lock = threading.Lock()
             self.dataset_path = None
             self.images = []
             self.labels = []
@@ -432,6 +445,14 @@ class SessionState:
             self.analytics_cache = {}
             self.annotation_mutation_ts = 0
             # settings intentionally preserved across dataset loads
+        if retired_runner is not None and retired_runner_lock is not None:
+            # Inference holds the same runner-scoped lock.  Invalidating the
+            # attempt above prevents new work from starting; waiting here lets
+            # already-running work finish before model references are cleared.
+            with retired_runner_lock:
+                from models.base import dispose_model_runner
+
+                dispose_model_runner(retired_runner, logger=logger)
         if previous_dataset is not None:
             try:
                 from .services.annotation_persistence.save_coordination import (

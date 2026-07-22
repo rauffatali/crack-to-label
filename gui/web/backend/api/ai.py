@@ -563,16 +563,9 @@ def _set_safe_load_error(
 
 def _dispose_runner(runner: Any) -> None:
     """Best-effort cleanup for a runner no longer usable."""
-    if runner is None:
-        return
-    for name in ("close", "shutdown", "unload", "dispose"):
-        hook = getattr(runner, name, None)
-        if callable(hook):
-            try:
-                hook()
-            except Exception:
-                logger.exception("AI runner cleanup hook '%s' failed", name)
-            return
+    from models.base import dispose_model_runner
+
+    dispose_model_runner(runner, logger=logger)
 
 
 def _stale_prediction_error(message: str) -> HTTPException:

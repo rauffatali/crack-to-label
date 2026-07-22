@@ -312,11 +312,16 @@ class SegmentationAnnotator:
 
         # Debounce flags
         self._box_list_update_scheduled: bool = False
+        self._box_list_after_id = None
         self._box_list_refresh_ui_pending: bool = True
         self._poly_list_update_scheduled: bool = False
+        self._poly_list_after_id = None
         self._poly_list_refresh_ui_pending: bool = True
         self._ui_refresh_scheduled: bool = False
+        self._ui_refresh_after_id = None
         self._tool_btn_update_scheduled: bool = False
+        self._tool_btn_after_id = None
+        self._canvas_render_after_id = None
         # Per-image caches
         self._ann_files_cache: Dict[str, dict] = {}
         self._mask_file_cache: Dict[str, Optional[str]] = {}
@@ -470,6 +475,23 @@ class SegmentationAnnotator:
 
     def _on_app_close(self):
         self._save_session_state()
+        # Cancel only callbacks owned by this window. CustomTkinter keeps its
+        # own timers and expects to dispose of them during widget destruction.
+        for attr in (
+            "_render_after_id",
+            "_box_list_after_id",
+            "_poly_list_after_id",
+            "_ui_refresh_after_id",
+            "_tool_btn_after_id",
+            "_canvas_render_after_id",
+        ):
+            callback_id = getattr(self, attr, None)
+            if callback_id:
+                try:
+                    self.root.after_cancel(callback_id)
+                except Exception:
+                    pass
+                setattr(self, attr, None)
         self.root.destroy()
 
     def __del__(self):
@@ -2246,10 +2268,11 @@ class SegmentationAnnotator:
             self._box_list_refresh_ui_pending = True
         if not self._box_list_update_scheduled:
             self._box_list_update_scheduled = True
-            self.root.after_idle(self._flush_box_list_update)
+            self._box_list_after_id = self.root.after_idle(self._flush_box_list_update)
 
     def _flush_box_list_update(self) -> None:
         self._box_list_update_scheduled = False
+        self._box_list_after_id = None
         refresh = self._box_list_refresh_ui_pending
         self._box_list_refresh_ui_pending = True
         self._update_box_list(refresh_ui=refresh)
@@ -2260,10 +2283,11 @@ class SegmentationAnnotator:
             self._poly_list_refresh_ui_pending = True
         if not self._poly_list_update_scheduled:
             self._poly_list_update_scheduled = True
-            self.root.after_idle(self._flush_poly_list_update)
+            self._poly_list_after_id = self.root.after_idle(self._flush_poly_list_update)
 
     def _flush_poly_list_update(self) -> None:
         self._poly_list_update_scheduled = False
+        self._poly_list_after_id = None
         refresh = self._poly_list_refresh_ui_pending
         self._poly_list_refresh_ui_pending = True
         self._update_polygon_list(refresh_ui=refresh)
@@ -2272,20 +2296,22 @@ class SegmentationAnnotator:
         """Coalesce rapid _refresh_ui_state calls into one per idle tick."""
         if not self._ui_refresh_scheduled:
             self._ui_refresh_scheduled = True
-            self.root.after_idle(self._flush_ui_refresh)
+            self._ui_refresh_after_id = self.root.after_idle(self._flush_ui_refresh)
 
     def _flush_ui_refresh(self) -> None:
         self._ui_refresh_scheduled = False
+        self._ui_refresh_after_id = None
         self._refresh_ui_state()
 
     def _schedule_tool_btn_update(self) -> None:
         """Coalesce rapid _update_tool_buttons_state calls into one per idle tick."""
         if not self._tool_btn_update_scheduled:
             self._tool_btn_update_scheduled = True
-            self.root.after_idle(self._flush_tool_btn_update)
+            self._tool_btn_after_id = self.root.after_idle(self._flush_tool_btn_update)
 
     def _flush_tool_btn_update(self) -> None:
         self._tool_btn_update_scheduled = False
+        self._tool_btn_after_id = None
         self._update_tool_buttons_state()
 
     def _get_ann_files_cached(self, fname: str) -> dict:
@@ -5197,10 +5223,11 @@ class SegmentationAnnotator:
         if self._render_scheduled:
             return
         self._render_scheduled = True
-        self.root.after_idle(self._flush_canvas_render)
+        self._canvas_render_after_id = self.root.after_idle(self._flush_canvas_render)
 
     def _flush_canvas_render(self):
         self._render_scheduled = False
+        self._canvas_render_after_id = None
         self.display_image()
         if self._pending_annotation_reload:
             self._load_existing_annotations()

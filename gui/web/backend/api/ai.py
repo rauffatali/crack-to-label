@@ -57,6 +57,13 @@ from core.services.huggingface_auth import (
     resolve_token,
     validate_token_for_descriptor,
 )
+from ..services.custom_model_uploads import (
+    UploadPolicyError,
+    managed_upload_reference,
+    managed_weights_root,
+    resolve_managed_upload_reference,
+    store_custom_weights,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -81,36 +88,27 @@ def _repo_root():
 
 @router.post("/weights/upload")
 async def upload_custom_weights(file: UploadFile = File(...)) -> dict:
-    """Upload weights to a managed local folder and return the saved absolute path."""
-    from pathlib import Path
-    import uuid
-
-    fn = (file.filename or "").strip()
-    if not fn.lower().endswith((".pt", ".pth")):
-        raise HTTPException(status_code=415, detail="Weights must be a .pt or .pth file.")
-
-    root = _repo_root()
-    out_dir = root / ".crack_to_label_uploads" / "weights"
-    out_dir.mkdir(parents=True, exist_ok=True)
-    out_path = out_dir / f"{uuid.uuid4().hex}_{Path(fn).name}"
-
+    """Store custom weights transactionally in the browser-managed folder."""
     try:
-        # Stream to disk (avoid buffering large files)
-        with out_path.open("wb") as f:
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
-                f.write(chunk)
+        stored = await store_custom_weights(
+            file, managed_weights_root(_repo_root())
+        )
+    except UploadPolicyError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed to save weights: {exc}") from exc
+        logger.exception("Failed to store custom weights")
+        raise HTTPException(
+            status_code=500,
+            detail="Failed to store the uploaded weights safely.",
+        ) from exc
     finally:
         try:
             await file.close()
         except Exception:
             pass
 
-    return {"ok": True, "path": str(out_path)}
+    root = managed_weights_root(_repo_root())
+    return {"ok": True, "path": managed_upload_reference(stored.path, root)}
 
 # ---------------------------------------------------------------------------
 # Core imports (wrapped so missing optional deps don't crash the server)
@@ -897,7 +895,15 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
     # Determine weights_source/custom_path for load_weights
     if body.weights == "custom" and body.custom_path:
         weights_source = "custom"
-        custom_path = body.custom_path
+        try:
+            managed_path = resolve_managed_upload_reference(
+                body.custom_path, managed_weights_root(_repo_root())
+            )
+        except UploadPolicyError as exc:
+            raise HTTPException(
+                status_code=exc.status_code, detail=exc.message
+            ) from exc
+        custom_path = str(managed_path) if managed_path is not None else body.custom_path
     else:
         weights_source = body.size
         custom_path = ""

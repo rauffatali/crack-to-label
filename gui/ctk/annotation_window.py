@@ -4432,6 +4432,37 @@ class SegmentationAnnotator:
         )
 
     def _on_ai_model_configured(self, config, window):
+        from core.services.checkpoint_trust import (
+            CHECKPOINT_TRUST_WARNING,
+            checkpoint_requires_trust_acknowledgement,
+            classify_checkpoint_loader_policy,
+            classify_checkpoint_source,
+        )
+
+        descriptor = find_model_descriptor(
+            config.get("category", ""), config.get("model", "")
+        )
+        custom_path = str(config.get("custom_weights_path", "") or "")
+        source_type = classify_checkpoint_source(
+            weights=str(config.get("weights", "pretrained") or "pretrained"),
+            custom_path=custom_path,
+            descriptor=descriptor,
+        )
+        if (
+            checkpoint_requires_trust_acknowledgement(source_type, custom_path)
+            and not bool(config.get("trust_acknowledged", False))
+        ):
+            messagebox.showwarning(
+                "Checkpoint trust acknowledgement required",
+                CHECKPOINT_TRUST_WARNING,
+                parent=self.root,
+            )
+            return
+        config["source_type"] = source_type.value
+        config["checkpoint_load_policy"] = classify_checkpoint_loader_policy(
+            descriptor
+        ).value
+
         ui_window = None
         if window is not None:
             if hasattr(window, "window"):
@@ -4445,6 +4476,10 @@ class SegmentationAnnotator:
         def _worker():
             runner = None
             error = None
+            previous_config = dict(self.ai_config)
+            previous_runner = self._ai_runner
+            previous_cache_key = self._ai_runner_cache_key
+            previous_ready = self._ai_runner_ready
             try:
                 prev_model = self.ai_config.get("model", "")
                 self.ai_config.update(config)
@@ -4457,9 +4492,14 @@ class SegmentationAnnotator:
                 runner = self._ensure_ai_runner()
             except Exception as exc:
                 error = exc
+                self.ai_config.clear()
+                self.ai_config.update(previous_config)
+                self._ai_runner = previous_runner
+                self._ai_runner_cache_key = previous_cache_key
+                self._ai_runner_ready = previous_ready
 
             def _finish():
-                self._ai_runner_ready = runner is not None
+                self._ai_runner_ready = previous_ready if error else runner is not None
 
                 if error:
                     messagebox.showerror(

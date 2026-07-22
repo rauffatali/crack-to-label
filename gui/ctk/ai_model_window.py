@@ -17,6 +17,12 @@ from core.models.config import (
     is_category_available,
     normalize_model_backend_filter,
 )
+from core.services.checkpoint_trust import (
+    CHECKPOINT_TRUST_WARNING,
+    checkpoint_requires_trust_acknowledgement,
+    classify_checkpoint_loader_policy,
+    classify_checkpoint_source,
+)
 
 from gui.ctk.utils import center_window_on_parent
 
@@ -388,6 +394,28 @@ class AIModelConfigPanel(ctk.CTkFrame):
             return
 
         descriptor = find_model_descriptor(category, model)
+        custom_path = (
+            self.custom_path_var.get().strip()
+            if self.weights_var.get() == "custom"
+            else ""
+        )
+        source_type = classify_checkpoint_source(
+            weights=self.weights_var.get(),
+            custom_path=custom_path,
+            descriptor=descriptor,
+        )
+        trust_acknowledged = False
+        if checkpoint_requires_trust_acknowledgement(source_type, custom_path):
+            trust_acknowledged = messagebox.askyesno(
+                "Security warning",
+                f"{CHECKPOINT_TRUST_WARNING}\n\n"
+                "Select Yes only if you trust the source of this checkpoint.",
+                parent=self.winfo_toplevel(),
+            )
+            if not trust_acknowledged:
+                self.set_status("Checkpoint loading cancelled; trust was not acknowledged.", "orange")
+                return
+
         config: Dict[str, object] = {
             "category": category,
             "model": descriptor.name if descriptor else model,
@@ -395,7 +423,10 @@ class AIModelConfigPanel(ctk.CTkFrame):
             "backend": descriptor.backend if descriptor else "native",
             "model_backend_filter": self._selected_backend_filter,
             "weights": self.weights_var.get(),
-            "custom_weights_path": self.custom_path_var.get().strip() if self.weights_var.get() == "custom" else "",
+            "custom_weights_path": custom_path,
+            "source_type": source_type.value,
+            "trust_acknowledged": trust_acknowledged,
+            "checkpoint_load_policy": classify_checkpoint_loader_policy(descriptor).value,
             "size": self.size_var.get().strip(),
         }
 

@@ -179,6 +179,8 @@ class AIConfigRequest(BaseModel):
     size: str
     weights: str = "pretrained"
     custom_path: Optional[str] = None
+    source_type: Optional[str] = None
+    trust_acknowledged: bool = False
     load_attempt_id: Optional[str] = None
 
 

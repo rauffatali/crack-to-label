@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback } from 'react'
 import ModalShell from './ModalShell'
 import { useStore } from '../../store'
-import { api } from '../../api/client'
+import { api, isCheckpointTrustAckError } from '../../api/client'
 import type { AICategory, AIModelInfo, AIConfig } from '../../types'
 
 function formatDevices(devices: string[]): string {
@@ -63,6 +63,7 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
   const [size, setSize] = useState('')
   const [weights, setWeights] = useState<'pretrained' | 'custom'>('pretrained')
   const [customPath, setCustomPath] = useState('')
+  const [trustAcknowledged, setTrustAcknowledged] = useState(false)
   const canBrowseWeights = typeof window !== 'undefined' && typeof window.ctl?.browseWeightsPath === 'function'
   const canUploadWeights = typeof window !== 'undefined' && !canBrowseWeights
   const [uploadingWeights, setUploadingWeights] = useState(false)
@@ -143,7 +144,11 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
   const canApply =
     Boolean(category && modelName && size) &&
     categoryOk &&
-    (weights !== 'custom' || customPath.trim().length > 0)
+    (weights !== 'custom' || (customPath.trim().length > 0 && trustAcknowledged))
+
+  useEffect(() => {
+    setTrustAcknowledged(false)
+  }, [category, modelName, size, weights, customPath])
 
   useEffect(() => {
     if (!selectedModel) return
@@ -178,7 +183,12 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
           setAuthOpen(true)
           return
         }
+        if (s.error_code) {
+          addToast(s.message || 'Model loading failed.', 'error', 10_000)
+          return
+        }
         if (s.loaded) {
+          setAIConfigStore(body)
           addToast(`Model loaded: ${s.model ?? body.model}`, 'success', 4000)
           onClose()
         } else {
@@ -212,17 +222,21 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
       size,
       weights,
       custom_path: weights === 'custom' ? customPath.trim() : undefined,
+      source_type:
+        weights === 'custom'
+          ? (customPath.trim().toLowerCase().startsWith('managed:') ? 'managed_upload' : 'external_local')
+          : (selectedModel?.backend === 'hf' || selectedModel?.repository_id ? 'repository' : 'built_in'),
+      trust_acknowledged: weights === 'custom' ? trustAcknowledged : false,
     }
 
     setApplying(true)
     try {
       await api.setAIConfig(body)
-      setAIConfigStore(body)
       await waitForModelLoad(body)
       return
     } catch (err: unknown) {
       const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to apply AI config'
-      addToast(msg, 'error')
+      addToast(msg, isCheckpointTrustAckError(err) ? 'warning' : 'error', 10_000)
     } finally {
       setApplying(false)
     }
@@ -256,7 +270,6 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
       setAuthOpen(false)
       setApplying(true)
       await api.setAIConfig({ ...pendingBody, load_attempt_id: authAttemptId ?? undefined })
-      setAIConfigStore(pendingBody)
       if (!result.persistence_confirmed) {
         addToast(result.message, 'warning', 10_000)
       }
@@ -527,6 +540,23 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
                 </div>
               )}
               <p className="text-xs text-gray-500 mt-1">Path must be readable by the backend on this machine.</p>
+              <div className="mt-3 rounded-md border border-amber-700/70 bg-amber-950/40 px-3 py-2.5">
+                <p className="text-xs font-semibold text-amber-200">Security warning</p>
+                <p className="mt-1 text-xs leading-snug text-amber-100/90">
+                  PyTorch .pt and .pth checkpoint files may contain serialized Python objects that can execute code
+                  when loaded. Only continue if this checkpoint came from a source you trust. Crack to Label has not
+                  verified the checkpoint&apos;s contents.
+                </p>
+                <label className="mt-2 flex cursor-pointer items-start gap-2 text-xs text-gray-200">
+                  <input
+                    type="checkbox"
+                    checked={trustAcknowledged}
+                    onChange={(event) => setTrustAcknowledged(event.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>I trust the source of this checkpoint.</span>
+                </label>
+              </div>
             </div>
           )}
         </div>

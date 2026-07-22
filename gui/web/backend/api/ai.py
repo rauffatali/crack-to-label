@@ -57,6 +57,14 @@ from core.services.huggingface_auth import (
     resolve_token,
     validate_token_for_descriptor,
 )
+from core.services.checkpoint_trust import (
+    CHECKPOINT_TRUST_WARNING,
+    TRUST_ACK_REQUIRED_CODE,
+    checkpoint_requires_trust_acknowledgement,
+    classify_checkpoint_loader_policy,
+    classify_checkpoint_source,
+)
+from core.services.restricted_checkpoint import RestrictedCheckpointError
 from ..services.custom_model_uploads import (
     UploadPolicyError,
     managed_upload_reference,
@@ -529,15 +537,28 @@ def _local_weights_complete(descriptor, size: str, weights_source: str, custom_p
     return False
 
 
-def _set_safe_load_error(session, attempt_id: str, exc: BaseException) -> None:
-    classified = classify_hf_exception(exc)
+def _set_safe_load_error(
+    session,
+    attempt_id: str,
+    exc: BaseException,
+    previous_config: Optional[Dict] = None,
+) -> None:
+    if isinstance(exc, RestrictedCheckpointError):
+        error_code = exc.code
+        safe_message = exc.safe_message
+    else:
+        classified = classify_hf_exception(exc)
+        error_code = classified.code.value
+        safe_message = classified.safe_message
     with session._lock:
         if session.ai_attempt_id != attempt_id:
             return
         session.ai_loading = False
         session.ai_loading_progress = 0.0
-        session.ai_error_code = classified.code.value
-        session.ai_loading_message = classified.safe_message
+        session.ai_error_code = error_code
+        session.ai_loading_message = safe_message
+        if isinstance(exc, RestrictedCheckpointError):
+            session.ai_config = previous_config
 
 
 def _dispose_runner(runner: Any) -> None:
@@ -562,6 +583,17 @@ def _stale_prediction_error(message: str) -> HTTPException:
     )
 
 
+def _checkpoint_trust_error() -> HTTPException:
+    """Return the stable structured error for missing checkpoint consent."""
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": TRUST_ACK_REQUIRED_CODE,
+            "message": CHECKPOINT_TRUST_WARNING,
+        },
+    )
+
+
 def _load_model_thread(
     session,
     descriptor,
@@ -570,6 +602,7 @@ def _load_model_thread(
     config: Dict,
     model_params: Dict,
     attempt_id: str,
+    previous_config: Optional[Dict] = None,
 ) -> None:
     """Load a model runner in a background thread and report progress to session."""
     runner = None
@@ -620,13 +653,16 @@ def _load_model_thread(
         )
     except Exception as exc:
         _dispose_runner(runner)
-        classified = classify_hf_exception(exc)
+        if isinstance(exc, RestrictedCheckpointError):
+            error_code = exc.code
+        else:
+            error_code = classify_hf_exception(exc).code.value
         logger.error(
             "AI model loading failed code=%s type=%s",
-            classified.code.value,
+            error_code,
             type(exc).__name__,
         )
-        _set_safe_load_error(session, attempt_id, exc)
+        _set_safe_load_error(session, attempt_id, exc, previous_config)
 
 
 # ---------------------------------------------------------------------------
@@ -854,6 +890,13 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
             detail="custom_path is required when weights='custom'.",
         )
 
+    source_type = classify_checkpoint_source(
+        weights=body.weights,
+        custom_path=body.custom_path,
+        descriptor=descriptor,
+    )
+    loader_policy = classify_checkpoint_loader_policy(descriptor)
+
     model_params: Dict[str, Any] = {}
     if _HYPES_OK:
         try:
@@ -908,6 +951,16 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
         weights_source = body.size
         custom_path = ""
 
+    # Source classification is authoritative on the server.  A descriptive
+    # client value may be supplied, but it cannot weaken or bypass policy.
+    if body.source_type and body.source_type != source_type.value:
+        logger.info("Ignoring mismatched client checkpoint source classification")
+    if (
+        checkpoint_requires_trust_acknowledgement(source_type, body.custom_path)
+        and not body.trust_acknowledged
+    ):
+        raise _checkpoint_trust_error()
+
     config: Dict = {
         "category": body.category,
         "model": body.model,
@@ -917,6 +970,9 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
         "size": body.size,
         "weights": body.weights,
         "custom_path": body.custom_path,
+        "source_type": source_type.value,
+        "trust_acknowledged": bool(body.trust_acknowledged),
+        "checkpoint_load_policy": loader_policy.value,
         "gated": bool(getattr(descriptor, "gated", False)),
         "repository_id": getattr(_auth_descriptor_for_size(descriptor, body.size), "repository_id", None),
     }
@@ -924,6 +980,10 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
     # Abort any in-progress load and start fresh
     if body.load_attempt_id and not session.is_current_ai_attempt(body.load_attempt_id):
         raise HTTPException(status_code=409, detail="That model-load request is no longer active.")
+    with session._lock:
+        previous_config = session.ai_active_config
+        if previous_config is None and session.ai_runner is not None:
+            previous_config = session.ai_config
     attempt_id = session.begin_ai_attempt(config)
     token_resolution = resolve_token(session)
     if (
@@ -954,7 +1014,16 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
 
     thread = threading.Thread(
         target=_load_model_thread,
-        args=(session, descriptor, weights_source, custom_path, config, model_params, attempt_id),
+        args=(
+            session,
+            descriptor,
+            weights_source,
+            custom_path,
+            config,
+            model_params,
+            attempt_id,
+            previous_config,
+        ),
         daemon=True,
         name=f"ai-loader-{body.model}-{body.size}",
     )

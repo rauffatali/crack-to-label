@@ -72,6 +72,18 @@ export function isStaleAIPredictionError(error: unknown): boolean {
   );
 }
 
+export function isCheckpointTrustAckError(error: unknown): boolean {
+  const err = error as { response?: { status?: number; data?: { detail?: unknown } } };
+  if (err?.response?.status !== 409) return false;
+  const detail = err.response.data?.detail;
+  return Boolean(
+    detail
+      && typeof detail === 'object'
+      && 'code' in detail
+      && (detail as { code?: unknown }).code === 'CHECKPOINT_TRUST_ACK_REQUIRED',
+  );
+}
+
 // Response interceptor for uniform error handling.
 
 http.interceptors.response.use(

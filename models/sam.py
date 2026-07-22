@@ -92,6 +92,10 @@ else:
     Sam3ProcessorType = Any
 
 from core.services.mask import mask_to_list
+from core.services.restricted_checkpoint import (
+    install_state_dict,
+    load_restricted_state_dict,
+)
 from core.services.box import xywh_to_xyxy, normalize_box_cxcywh
 from core.models.sam import (
     CHECKPOINTS,
@@ -246,7 +250,13 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         else:
             checkpoint_path = ensure_checkpoint(info["checkpoint_url"])
 
-        sam = sam_model_registry[model_size](checkpoint=checkpoint_path)
+        # Construct architecture in application-controlled code, then load the
+        # official tensor state dictionary explicitly through restricted mode.
+        sam = sam_model_registry[model_size](checkpoint=None)
+        state_dict = load_restricted_state_dict(
+            checkpoint_path, map_location="cpu"
+        )
+        install_state_dict(sam, state_dict)
         self._model = sam.to(self.device).eval()
         if SamPredictor is None:
             raise ImportError("SAM 1 prompt support requires the segment_anything SamPredictor.")

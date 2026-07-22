@@ -65,7 +65,8 @@ class SessionState:
 
     # AI model runner
     ai_runner: Optional[Any] = None  # BaseModelRunner instance
-    ai_config: Optional[Dict] = None  # {category, model, size, weights, custom_path}
+    ai_config: Optional[Dict] = None  # model selection plus derived checkpoint source
+    ai_active_config: Optional[Dict] = None  # config associated with ai_runner
     ai_loading: bool = False
     ai_loading_progress: float = 0.0
     ai_loading_message: str = ""
@@ -326,6 +327,7 @@ class SessionState:
             self.ai_runner = runner
             if config is not None:
                 self.ai_config = config
+                self.ai_active_config = config
             self.ai_loading = False
             self.ai_loading_progress = 1.0 if runner is not None else 0.0
             if runner is not None:
@@ -414,6 +416,7 @@ class SessionState:
             self.ai_runner = None
             self._ai_prediction_locks = {}
             self.ai_config = None
+            self.ai_active_config = None
             self.ai_loading = False
             self.ai_loading_progress = 0.0
             self.ai_loading_message = ""

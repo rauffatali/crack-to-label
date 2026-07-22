@@ -345,6 +345,8 @@ export interface AIConfig {
   size: string;
   weights: string;
   custom_path?: string;
+  source_type?: 'built_in' | 'repository' | 'managed_upload' | 'external_local';
+  trust_acknowledged?: boolean;
   load_attempt_id?: string;
 }
 

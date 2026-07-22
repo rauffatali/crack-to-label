@@ -20,6 +20,10 @@ from torchvision.models.detection import (
 
 from core.models.weights import ensure_download
 from core.models.torchvision import build_mask_canvas
+from core.services.restricted_checkpoint import (
+    install_state_dict,
+    load_restricted_state_dict,
+)
 from models.base import BaseModelRunner, ModelPrediction
 
 _MODEL_MAP = {
@@ -66,16 +70,20 @@ class TorchvisionRCNNRunner(BaseModelRunner):
             if not custom_path:
                 raise ValueError("Provide a path to the custom Torchvision weights file.")
             self._model = model_fn(weights=None, **model_kwargs)
-            checkpoint = torch.load(custom_path, map_location=self.device)
-            self._model.load_state_dict(checkpoint)
+            checkpoint = load_restricted_state_dict(
+                custom_path, map_location=self.device
+            )
+            install_state_dict(self._model, checkpoint)
             self._preprocess = transforms.Compose([transforms.ToTensor()])
             self._weights = None
             self._categories = []
         else:
             weights_path = ensure_download(weights.url)
             self._model = model_fn(weights=None, **model_kwargs)
-            checkpoint = torch.load(weights_path, map_location=self.device)
-            self._model.load_state_dict(checkpoint)
+            checkpoint = load_restricted_state_dict(
+                weights_path, map_location=self.device
+            )
+            install_state_dict(self._model, checkpoint)
             self._preprocess = weights.transforms()
             self._weights = weights
             self._categories = list(weights.meta.get("categories", []))

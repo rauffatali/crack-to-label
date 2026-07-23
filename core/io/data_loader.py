@@ -31,7 +31,7 @@ from core.io.utils import (
     image_annotation_dir,
     image_mask_patterns,
     image_path_context,
-    resolve_dataset_export_dir,
+    resolve_dataset_export_read_dirs,
 )
 
 
@@ -610,20 +610,37 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
     lookup_keys = {base_name, base_filename, image_norm}
     
     dataset_prefix, _ = image_path_context(image_filename)
-    base_dir = os.path.dirname(
-        resolve_dataset_export_dir(dataset_path, image_filename, "output", use_split_dirs=True)
+    all_output_roots = resolve_dataset_export_read_dirs(
+        dataset_path, image_filename, "output", use_split_dirs=True
     )
+    # The last read root reproduces the pre-centralization sibling base for
+    # standard (non-app-output) COCO directories.
+    standard_base_dir = os.path.dirname(all_output_roots[-1])
+    output_roots = list(all_output_roots)
+    for candidate_root in output_roots:
+        if _find_output_annotation_files_in_root(image_filename, candidate_root):
+            output_roots = [candidate_root]
+            break
     labels_dir = image_annotation_dir(dataset_path, image_filename, "labels")
     masks_dir = image_annotation_dir(dataset_path, image_filename, "masks")
     annotations_dir = image_annotation_dir(dataset_path, image_filename, "annotations")
     annotations_upper_dir = image_annotation_dir(dataset_path, image_filename, "Annotations")
 
     # 1. Check YOLO files in labels/ and app output folders
-    yolo_candidates = [
-        (os.path.join(labels_dir, f"{base_name}.txt"), "labels"),
-        (os.path.join(base_dir, "output", "bbox", "yolo", f"{base_name}.txt"), "output/bbox/yolo"),
-        (os.path.join(base_dir, "output", "mask", "yolo", f"{base_name}.txt"), "output/mask/yolo"),
-    ]
+    yolo_candidates = [(os.path.join(labels_dir, f"{base_name}.txt"), "labels")]
+    for output_root in output_roots:
+        yolo_candidates.extend(
+            [
+                (
+                    os.path.join(output_root, "bbox", "yolo", f"{base_name}.txt"),
+                    "output/bbox/yolo",
+                ),
+                (
+                    os.path.join(output_root, "mask", "yolo", f"{base_name}.txt"),
+                    "output/mask/yolo",
+                ),
+            ]
+        )
     for yolo_path, source in yolo_candidates:
         if not os.path.exists(yolo_path):
             continue
@@ -639,8 +656,14 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
     voc_sources = [
         ("Annotations", os.path.join(annotations_upper_dir, f"{base_name}.xml")),
         ("annotations", os.path.join(annotations_dir, f"{base_name}.xml")),
-        ("output/bbox/voc", os.path.join(base_dir, "output", "bbox", "voc", f"{base_name}.xml")),
     ]
+    voc_sources.extend(
+        (
+            "output/bbox/voc",
+            os.path.join(output_root, "bbox", "voc", f"{base_name}.xml"),
+        )
+        for output_root in output_roots
+    )
     for voc_dir_name, voc_path in voc_sources:
         if os.path.exists(voc_path):
             results["VOC"] = (voc_path, voc_dir_name)
@@ -653,9 +676,24 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
                         ("SegmentationObject", image_annotation_dir(dataset_path, image_filename, "SegmentationObject")),
                         ("SegmentationClass", image_annotation_dir(dataset_path, image_filename, "SegmentationClass")),
                         ("masks", masks_dir),
-                        ("output/mask/voc/SegmentationObject", os.path.join(base_dir, "output", "mask", "voc", "SegmentationObject")),
-                        ("output/mask/voc/SegmentationClass", os.path.join(base_dir, "output", "mask", "voc", "SegmentationClass")),
                     ]
+                    for output_root in output_roots:
+                        seg_candidates.extend(
+                            [
+                                (
+                                    "output/mask/voc/SegmentationObject",
+                                    os.path.join(
+                                        output_root, "mask", "voc", "SegmentationObject"
+                                    ),
+                                ),
+                                (
+                                    "output/mask/voc/SegmentationClass",
+                                    os.path.join(
+                                        output_root, "mask", "voc", "SegmentationClass"
+                                    ),
+                                ),
+                            ]
+                        )
                     for mask_folder, seg_dir in seg_candidates:
                         mask_file = find_mask_file(os.path.basename(image_filename), seg_dir)
                         if mask_file:
@@ -668,13 +706,18 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
 
     # 3. Check COCO files in standard and app output directories
     coco_sources = [
-        ("annotations", os.path.join(base_dir, "annotations")),
-        ("Annotations", os.path.join(base_dir, "Annotations")),
-        ("output/bbox/coco", os.path.join(base_dir, "output", "bbox", "coco")),
-        ("output/instance/coco", os.path.join(base_dir, "output", "instance", "coco")),
+        ("annotations", os.path.join(standard_base_dir, "annotations")),
+        ("Annotations", os.path.join(standard_base_dir, "Annotations")),
     ]
+    for output_root in output_roots:
+        coco_sources.extend(
+            [
+                ("output/bbox/coco", os.path.join(output_root, "bbox", "coco")),
+                ("output/instance/coco", os.path.join(output_root, "instance", "coco")),
+            ]
+        )
     dataset_prefix_dir = os.path.join(dataset_path, dataset_prefix) if dataset_prefix else dataset_path
-    if os.path.normpath(base_dir) != os.path.normpath(dataset_path):
+    if os.path.normpath(standard_base_dir) != os.path.normpath(dataset_path):
         coco_sources.extend([
             ("annotations", os.path.join(dataset_prefix_dir, "annotations")),
             ("Annotations", os.path.join(dataset_prefix_dir, "Annotations")),
@@ -700,9 +743,9 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
             has_bbox = any(key in bbox_keys for key in lookup_keys)
             has_seg = any(key in seg_keys for key in lookup_keys)
 
-            if has_bbox:
+            if has_bbox and "COCO" not in results:
                 results["COCO"] = (coco_path, coco_dir_name)
-            if has_seg:
+            if has_seg and "COCO_SEG" not in results:
                 results["COCO_SEG"] = (coco_path, coco_dir_name)
 
             if "COCO" in results and "COCO_SEG" in results:
@@ -711,15 +754,36 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
             break
     
     # 4. Check image masks in standard and app output mask folders
-    mask_sources = [
-        ("masks", masks_dir),
-        ("output/mask/binary_mask", os.path.join(base_dir, "output", "mask", "binary_mask")),
-        ("output/mask/multiclass_mask", os.path.join(base_dir, "output", "mask", "multiclass_mask")),
-        ("output/mask/instance_mask", os.path.join(base_dir, "output", "mask", "instance_mask")),
-        ("output/mask/instance_rgb_mask", os.path.join(base_dir, "output", "mask", "instance_rgb_mask")),
-        ("output/mask/voc/SegmentationClass", os.path.join(base_dir, "output", "mask", "voc", "SegmentationClass")),
-        ("output/mask/voc/SegmentationObject", os.path.join(base_dir, "output", "mask", "voc", "SegmentationObject")),
-    ]
+    mask_sources = [("masks", masks_dir)]
+    for output_root in output_roots:
+        mask_sources.extend(
+            [
+                (
+                    "output/mask/binary_mask",
+                    os.path.join(output_root, "mask", "binary_mask"),
+                ),
+                (
+                    "output/mask/multiclass_mask",
+                    os.path.join(output_root, "mask", "multiclass_mask"),
+                ),
+                (
+                    "output/mask/instance_mask",
+                    os.path.join(output_root, "mask", "instance_mask"),
+                ),
+                (
+                    "output/mask/instance_rgb_mask",
+                    os.path.join(output_root, "mask", "instance_rgb_mask"),
+                ),
+                (
+                    "output/mask/voc/SegmentationClass",
+                    os.path.join(output_root, "mask", "voc", "SegmentationClass"),
+                ),
+                (
+                    "output/mask/voc/SegmentationObject",
+                    os.path.join(output_root, "mask", "voc", "SegmentationObject"),
+                ),
+            ]
+        )
     for source_name, mask_dir in mask_sources:
         mask_file = find_mask_file(os.path.basename(image_filename), mask_dir)
         if mask_file:
@@ -729,28 +793,27 @@ def find_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, T
     return results
 
 
-def find_output_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, Tuple[str, str]]:
-    """
-    Find annotation files for an image from app output folders only.
-
-    This is used for resume/continue workflows where only app-produced annotations
-    should be auto-restored.
-    """
+def _find_output_annotation_files_in_root(
+    image_filename: str,
+    output_root: str,
+) -> Dict[str, Tuple[str, str]]:
+    """Find one image's app outputs beneath exactly one resolved output root."""
     results: Dict[str, Tuple[str, str]] = {}
-
     image_norm = image_filename.replace("\\", "/")
     base_name = os.path.splitext(os.path.basename(image_filename))[0]
     base_filename = os.path.basename(image_filename)
     lookup_keys = {base_name, base_filename, image_norm}
 
-    base_dir = os.path.dirname(
-        resolve_dataset_export_dir(dataset_path, image_filename, "output", use_split_dirs=True)
-    )
-
     # 1) YOLO output files
     yolo_output_candidates = [
-        (os.path.join(base_dir, "output", "bbox", "yolo", f"{base_name}.txt"), "output/bbox/yolo"),
-        (os.path.join(base_dir, "output", "mask", "yolo", f"{base_name}.txt"), "output/mask/yolo"),
+        (
+            os.path.join(output_root, "bbox", "yolo", f"{base_name}.txt"),
+            "output/bbox/yolo",
+        ),
+        (
+            os.path.join(output_root, "mask", "yolo", f"{base_name}.txt"),
+            "output/mask/yolo",
+        ),
     ]
     for yolo_path, source in yolo_output_candidates:
         if not os.path.exists(yolo_path):
@@ -762,13 +825,21 @@ def find_output_annotation_files(image_filename: str, dataset_path: str) -> Dict
             results["YOLO_SEG"] = (yolo_path, source)
 
     # 2) VOC output files
-    voc_output_path = os.path.join(base_dir, "output", "bbox", "voc", f"{base_name}.xml")
+    voc_output_path = os.path.join(
+        output_root, "bbox", "voc", f"{base_name}.xml"
+    )
     if os.path.exists(voc_output_path):
         results["VOC"] = (voc_output_path, "output/bbox/voc")
 
     voc_seg_candidates = [
-        ("output/mask/voc/SegmentationObject", os.path.join(base_dir, "output", "mask", "voc", "SegmentationObject")),
-        ("output/mask/voc/SegmentationClass", os.path.join(base_dir, "output", "mask", "voc", "SegmentationClass")),
+        (
+            "output/mask/voc/SegmentationObject",
+            os.path.join(output_root, "mask", "voc", "SegmentationObject"),
+        ),
+        (
+            "output/mask/voc/SegmentationClass",
+            os.path.join(output_root, "mask", "voc", "SegmentationClass"),
+        ),
     ]
     for source_name, seg_dir in voc_seg_candidates:
         mask_file = find_mask_file(os.path.basename(image_filename), seg_dir)
@@ -778,8 +849,11 @@ def find_output_annotation_files(image_filename: str, dataset_path: str) -> Dict
 
     # 3) COCO output files
     coco_dirs = [
-        ("output/bbox/coco", os.path.join(base_dir, "output", "bbox", "coco")),
-        ("output/instance/coco", os.path.join(base_dir, "output", "instance", "coco")),
+        ("output/bbox/coco", os.path.join(output_root, "bbox", "coco")),
+        (
+            "output/instance/coco",
+            os.path.join(output_root, "instance", "coco"),
+        ),
     ]
     coco_filenames = ["_annotations.coco.json", "annotations.json", "instances.json", "coco.json"]
     for coco_dir_name, coco_dir in coco_dirs:
@@ -797,9 +871,9 @@ def find_output_annotation_files(image_filename: str, dataset_path: str) -> Dict
             has_bbox = any(key in bbox_keys for key in lookup_keys)
             has_seg = any(key in seg_keys for key in lookup_keys)
 
-            if has_bbox:
+            if has_bbox and "COCO" not in results:
                 results["COCO"] = (coco_path, coco_dir_name)
-            if has_seg:
+            if has_seg and "COCO_SEG" not in results:
                 results["COCO_SEG"] = (coco_path, coco_dir_name)
 
             if "COCO" in results and "COCO_SEG" in results:
@@ -809,12 +883,30 @@ def find_output_annotation_files(image_filename: str, dataset_path: str) -> Dict
 
     # 4) Image masks from output folders only
     mask_sources = [
-        ("output/mask/binary_mask", os.path.join(base_dir, "output", "mask", "binary_mask")),
-        ("output/mask/multiclass_mask", os.path.join(base_dir, "output", "mask", "multiclass_mask")),
-        ("output/mask/instance_mask", os.path.join(base_dir, "output", "mask", "instance_mask")),
-        ("output/mask/instance_rgb_mask", os.path.join(base_dir, "output", "mask", "instance_rgb_mask")),
-        ("output/mask/voc/SegmentationClass", os.path.join(base_dir, "output", "mask", "voc", "SegmentationClass")),
-        ("output/mask/voc/SegmentationObject", os.path.join(base_dir, "output", "mask", "voc", "SegmentationObject")),
+        (
+            "output/mask/binary_mask",
+            os.path.join(output_root, "mask", "binary_mask"),
+        ),
+        (
+            "output/mask/multiclass_mask",
+            os.path.join(output_root, "mask", "multiclass_mask"),
+        ),
+        (
+            "output/mask/instance_mask",
+            os.path.join(output_root, "mask", "instance_mask"),
+        ),
+        (
+            "output/mask/instance_rgb_mask",
+            os.path.join(output_root, "mask", "instance_rgb_mask"),
+        ),
+        (
+            "output/mask/voc/SegmentationClass",
+            os.path.join(output_root, "mask", "voc", "SegmentationClass"),
+        ),
+        (
+            "output/mask/voc/SegmentationObject",
+            os.path.join(output_root, "mask", "voc", "SegmentationObject"),
+        ),
     ]
     for source_name, mask_dir in mask_sources:
         mask_file = find_mask_file(os.path.basename(image_filename), mask_dir)
@@ -823,6 +915,23 @@ def find_output_annotation_files(image_filename: str, dataset_path: str) -> Dict
             break
 
     return results
+
+
+def find_output_annotation_files(image_filename: str, dataset_path: str) -> Dict[str, Tuple[str, str]]:
+    """
+    Find annotation files for an image from app output folders only.
+
+    Canonical output is treated as one coherent annotation version. The legacy
+    image-first location is consulted only when no canonical artifact exists,
+    preventing canonical and legacy files from being merged silently.
+    """
+    for output_root in resolve_dataset_export_read_dirs(
+        dataset_path, image_filename, "output", use_split_dirs=True
+    ):
+        results = _find_output_annotation_files_in_root(image_filename, output_root)
+        if results:
+            return results
+    return {}
 
 
 def load_yolo_annotations(

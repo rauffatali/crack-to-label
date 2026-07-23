@@ -59,7 +59,11 @@ try:
         load_voc_annotations,
         load_yolo_annotations,
     )
-    from core.io.utils import polygon_to_bbox, resolve_dataset_export_dir
+    from core.io.utils import (
+        polygon_to_bbox,
+        resolve_dataset_export_dir,
+        resolve_dataset_export_read_dirs,
+    )
 
     _LOADER_OK = True
 except ImportError as _e:
@@ -178,12 +182,13 @@ def _labels_for_annotation_source(
     return source_labels or assignment_labels or fallback_labels
 
 
-def _output_base_dir(dataset_path: str, rel_path: str) -> Path:
-    """Resolve split-aware base output directory (e.g. dataset/train/output)."""
-    output_dir = resolve_dataset_export_dir(
-        dataset_path, rel_path, "output", use_split_dirs=True
+def _output_root(dataset_path: str, rel_path: str) -> Path:
+    """Resolve the canonical app-output root for one image."""
+    return Path(
+        resolve_dataset_export_dir(
+            dataset_path, rel_path, "output", use_split_dirs=True
+        )
     )
-    return Path(output_dir).parent
 
 
 def _unlink_if_exists(path: Path) -> bool:
@@ -202,7 +207,7 @@ def _remove_output_annotations_for_image(dataset_path: str, rel_path: str) -> in
 
     This makes "save empty" persistent across app restarts.
     """
-    base_dir = _output_base_dir(dataset_path, rel_path)
+    output_root = _output_root(dataset_path, rel_path)
     base_name = Path(rel_path).stem
     rel_norm = rel_path.replace("\\", "/")
     filename = os.path.basename(rel_norm)
@@ -213,12 +218,12 @@ def _remove_output_annotations_for_image(dataset_path: str, rel_path: str) -> in
 
     # Direct per-image files
     direct_files = [
-        base_dir / "output" / "bbox" / "yolo" / f"{base_name}.txt",
-        base_dir / "output" / "mask" / "yolo" / f"{base_name}.txt",
-        base_dir / "output" / "bbox" / "voc" / f"{base_name}.xml",
-        base_dir / "output" / "severity" / "yolo" / "bbox" / f"{base_name}.txt",
-        base_dir / "output" / "severity" / "yolo" / "seg" / f"{base_name}.txt",
-        base_dir / "output" / "severity" / "voc" / "bbox" / "voc" / f"{base_name}.xml",
+        output_root / "bbox" / "yolo" / f"{base_name}.txt",
+        output_root / "mask" / "yolo" / f"{base_name}.txt",
+        output_root / "bbox" / "voc" / f"{base_name}.xml",
+        output_root / "severity" / "yolo" / "bbox" / f"{base_name}.txt",
+        output_root / "severity" / "yolo" / "seg" / f"{base_name}.txt",
+        output_root / "severity" / "voc" / "bbox" / "voc" / f"{base_name}.xml",
     ]
     for path in direct_files:
         if _unlink_if_exists(path):
@@ -226,15 +231,15 @@ def _remove_output_annotations_for_image(dataset_path: str, rel_path: str) -> in
 
     # Per-image masks
     mask_dirs = [
-        base_dir / "output" / "mask" / "binary_mask",
-        base_dir / "output" / "mask" / "multiclass_mask",
-        base_dir / "output" / "mask" / "instance_mask",
-        base_dir / "output" / "mask" / "instance_rgb_mask",
-        base_dir / "output" / "mask" / "voc" / "SegmentationClass",
-        base_dir / "output" / "mask" / "voc" / "SegmentationObject",
-        base_dir / "output" / "severity" / "mask" / "multiclass_mask",
-        base_dir / "output" / "severity" / "voc" / "mask" / "voc" / "SegmentationClass",
-        base_dir / "output" / "severity" / "voc" / "mask" / "voc" / "SegmentationObject",
+        output_root / "mask" / "binary_mask",
+        output_root / "mask" / "multiclass_mask",
+        output_root / "mask" / "instance_mask",
+        output_root / "mask" / "instance_rgb_mask",
+        output_root / "mask" / "voc" / "SegmentationClass",
+        output_root / "mask" / "voc" / "SegmentationObject",
+        output_root / "severity" / "mask" / "multiclass_mask",
+        output_root / "severity" / "voc" / "mask" / "voc" / "SegmentationClass",
+        output_root / "severity" / "voc" / "mask" / "voc" / "SegmentationObject",
     ]
     for mask_dir in mask_dirs:
         if not mask_dir.exists():
@@ -245,10 +250,10 @@ def _remove_output_annotations_for_image(dataset_path: str, rel_path: str) -> in
 
     # COCO output files keep many images; remove only this image's records.
     coco_dirs = [
-        base_dir / "output" / "bbox" / "coco",
-        base_dir / "output" / "instance" / "coco",
-        base_dir / "output" / "severity" / "coco" / "bbox",
-        base_dir / "output" / "severity" / "coco" / "instance",
+        output_root / "bbox" / "coco",
+        output_root / "instance" / "coco",
+        output_root / "severity" / "coco" / "bbox",
+        output_root / "severity" / "coco" / "instance",
     ]
     coco_names = ["_annotations.coco.json", "annotations.json", "instances.json", "coco.json"]
     for coco_dir in coco_dirs:
@@ -1541,13 +1546,13 @@ def _normalize_candidate_class_list(raw: object) -> List[str]:
 
 
 def _candidate_metadata_paths_for_image(dataset_path: str, rel_path: str) -> List[str]:
-    """Return metadata paths to try for one image (split-first, then legacy root)."""
+    """Return canonical-first metadata paths, then compatible legacy locations."""
     paths: List[str] = []
     if str(rel_path or "").strip():
-        output_dir = resolve_dataset_export_dir(
+        for output_dir in resolve_dataset_export_read_dirs(
             dataset_path, rel_path, "output", use_split_dirs=True
-        )
-        paths.append(os.path.join(output_dir, "METADATA.json"))
+        ):
+            paths.append(os.path.join(output_dir, "METADATA.json"))
     paths.append(os.path.join(dataset_path, "output", "METADATA.json"))
     dedup: List[str] = []
     seen = set()
@@ -1561,11 +1566,21 @@ def _candidate_metadata_paths_for_image(dataset_path: str, rel_path: str) -> Lis
 
 
 def _all_metadata_paths(dataset_path: str) -> List[str]:
-    """Return all known metadata files (split outputs + legacy root)."""
+    """Return known metadata files with centralized output roots first."""
     dataset_root = Path(dataset_path)
     candidates: List[str] = [str(dataset_root / "output" / "METADATA.json")]
     try:
-        candidates.extend(str(path) for path in dataset_root.rglob("METADATA.json"))
+        discovered = list(dataset_root.rglob("METADATA.json"))
+        discovered.sort(
+            key=lambda path: (
+                0
+                if path.relative_to(dataset_root).parts
+                and path.relative_to(dataset_root).parts[0].lower() == "output"
+                else 1,
+                path.relative_to(dataset_root).as_posix().lower(),
+            )
+        )
+        candidates.extend(str(path) for path in discovered)
     except Exception:
         pass
     out: List[str] = []
@@ -1591,6 +1606,7 @@ def _apply_review_metadata_overlay(
     (YOLO/COCO/VOC/masks) do not carry review attributes.
     """
     annotations: List[dict] = []
+    image_key = rel_path.replace("\\", "/")
     for metadata_path in _candidate_metadata_paths_for_image(dataset_path, rel_path):
         if not os.path.exists(metadata_path):
             continue
@@ -1600,10 +1616,16 @@ def _apply_review_metadata_overlay(
         except Exception as exc:
             logger.warning("Failed to read metadata overlay '%s': %s", metadata_path, exc)
             continue
-        annotations.extend(list(payload.get("annotations", []) or []))
+        matching = [
+            record
+            for record in list(payload.get("annotations", []) or [])
+            if str(record.get("image_id", "")).replace("\\", "/") == image_key
+        ]
+        if matching:
+            annotations.extend(matching)
+            break
     if not annotations:
         return
-    image_key = rel_path.replace("\\", "/")
     box_records: List[dict] = []
     polygon_records: List[dict] = []
     for record in annotations:
@@ -1743,6 +1765,7 @@ def _summarize_review_for_entry(ann: "ImageAnnotation") -> dict:
 
 def _load_metadata_review_index(dataset_path: str) -> Dict[str, dict]:
     summaries: Dict[str, dict] = {}
+    selected_sources: Dict[str, str] = {}
     for metadata_path in _all_metadata_paths(dataset_path):
         try:
             with open(metadata_path, "r", encoding="utf-8") as f:
@@ -1754,6 +1777,9 @@ def _load_metadata_review_index(dataset_path: str) -> Dict[str, dict]:
         for record in list(payload.get("annotations", []) or []):
             image_id = str(record.get("image_id", "")).replace("\\", "/").strip()
             if not image_id:
+                continue
+            selected_source = selected_sources.setdefault(image_id, metadata_path)
+            if selected_source != metadata_path:
                 continue
             item = summaries.setdefault(
                 image_id,

@@ -1,9 +1,70 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+from enum import Enum
 from typing import List, Tuple, Optional
 
 import os
 import numpy as np
+
+
+class DatasetImageLayout(str, Enum):
+    """Supported positions of the ``images`` directory relative to a split."""
+
+    IMAGE_FIRST_SPLIT = "image_first_split"
+    SPLIT_FIRST = "split_first"
+    UNSPLIT = "unsplit"
+
+
+_SPLIT_DIR_NAMES = frozenset({"train", "val", "validation", "test"})
+
+
+@dataclass(frozen=True)
+class DatasetPathContext:
+    """Layout-aware identity for one dataset-relative image path."""
+
+    layout: DatasetImageLayout
+    split: str
+    relative_below_split: str
+
+    @property
+    def relative_parent(self) -> str:
+        return os.path.dirname(self.relative_below_split.replace("/", os.sep))
+
+
+def dataset_path_context(relative_image_path: str) -> DatasetPathContext:
+    """Classify an image path without relying on a split name appearing anywhere."""
+    norm = str(relative_image_path or "").replace("\\", "/").strip("/")
+    parts = [part for part in norm.split("/") if part not in {"", "."}]
+
+    if (
+        len(parts) >= 3
+        and parts[0].lower() == "images"
+        and parts[1].lower() in _SPLIT_DIR_NAMES
+    ):
+        return DatasetPathContext(
+            DatasetImageLayout.IMAGE_FIRST_SPLIT,
+            parts[1],
+            "/".join(parts[2:]),
+        )
+
+    if (
+        len(parts) >= 3
+        and parts[0].lower() in _SPLIT_DIR_NAMES
+        and parts[1].lower() == "images"
+    ):
+        return DatasetPathContext(
+            DatasetImageLayout.SPLIT_FIRST,
+            parts[0],
+            "/".join(parts[2:]),
+        )
+
+    dataset_prefix, below_images = image_path_context(relative_image_path)
+    return DatasetPathContext(
+        DatasetImageLayout.UNSPLIT,
+        dataset_prefix,
+        below_images,
+    )
 
 
 def image_path_context(relative_image_path: str) -> Tuple[str, str]:
@@ -103,25 +164,88 @@ def resolve_dataset_export_dir(
     Returns:
         str: Full path to the directory where exports should be saved (created if missing).
     """
-    base_dir = dataset_root
-
-    if use_split_dirs:
-        output_group = image_output_group(relative_image_path)
-        if output_group:
-            base_dir = os.path.join(dataset_root, output_group)
-    base_dir = os.path.normpath(base_dir)
-
     candidates = list(preferred_variants) if preferred_variants else []
     if target_dir not in candidates:
         candidates.append(target_dir)
 
     for variant in candidates:
-        candidate_path = os.path.join(base_dir, variant)
+        candidate_path = _dataset_export_dir_for_variant(
+            dataset_root,
+            relative_image_path,
+            variant,
+            use_split_dirs=use_split_dirs,
+        )
         if os.path.isdir(candidate_path):
             return candidate_path
 
-    output_path = os.path.join(base_dir, target_dir)
-    return output_path
+    return _dataset_export_dir_for_variant(
+        dataset_root,
+        relative_image_path,
+        target_dir,
+        use_split_dirs=use_split_dirs,
+    )
+
+
+def _dataset_export_dir_for_variant(
+    dataset_root: str,
+    relative_image_path: str,
+    target_dir: str,
+    *,
+    use_split_dirs: bool,
+) -> str:
+    """Return one canonical export directory without creating it."""
+    if not use_split_dirs:
+        return os.path.normpath(os.path.join(dataset_root, target_dir))
+
+    context = dataset_path_context(relative_image_path)
+    if context.layout == DatasetImageLayout.IMAGE_FIRST_SPLIT:
+        return os.path.normpath(
+            os.path.join(
+                dataset_root,
+                target_dir,
+                context.split,
+                context.relative_parent,
+            )
+        )
+
+    output_group = image_output_group(relative_image_path)
+    base_dir = os.path.join(dataset_root, output_group) if output_group else dataset_root
+    return os.path.normpath(os.path.join(base_dir, target_dir))
+
+
+def resolve_dataset_export_read_dirs(
+    dataset_root: str,
+    relative_image_path: str,
+    target_dir: str = "output",
+    *,
+    use_split_dirs: bool = True,
+) -> List[str]:
+    """Return canonical-first output roots, followed by safe legacy fallbacks.
+
+    Only the image-first split layout has a legacy application-output location:
+    ``<dataset>/<split>/<nested>/output``. Other layouts retain their existing
+    single read/write location.
+    """
+    canonical = resolve_dataset_export_dir(
+        dataset_root,
+        relative_image_path,
+        target_dir,
+        use_split_dirs=use_split_dirs,
+    )
+    candidates = [os.path.normpath(canonical)]
+    context = dataset_path_context(relative_image_path)
+    if use_split_dirs and context.layout == DatasetImageLayout.IMAGE_FIRST_SPLIT:
+        legacy = os.path.normpath(
+            os.path.join(
+                dataset_root,
+                context.split,
+                context.relative_parent,
+                target_dir,
+            )
+        )
+        if legacy not in candidates:
+            candidates.append(legacy)
+    return candidates
 
 
 def polygon_to_bbox(polygon: List[Tuple[float, float]]) -> List[float]:

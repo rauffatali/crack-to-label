@@ -116,6 +116,28 @@ from core.models.utils import scores_to_list, low_res_to_list, ensure_checkpoint
 from models.base import BaseModelRunner, ModelPrediction
 
 
+class SAM3PhaseOutOfMemoryError(RuntimeError):
+    """Safe phase-specific SAM 3 CUDA OOM surfaced to API callers."""
+
+    def __init__(self, phase: str):
+        self.phase = phase
+        self.code = (
+            "SAM_IMAGE_ENCODING_OOM"
+            if phase == "image_encoding"
+            else "SAM_PROMPT_GROUNDING_OOM"
+        )
+        action = (
+            "The image could not be encoded within available GPU memory."
+            if phase == "image_encoding"
+            else "The prompt could not be evaluated within available GPU memory."
+        )
+        super().__init__(f"{action} No incomplete SAM 3 result was published.")
+
+
+class _SAM3RetryPromptAfterEncode(RuntimeError):
+    """Internal signal: retry only after the failed prompt frame has unwound."""
+
+
 class SegmentAnythingModelRunner(BaseModelRunner):
     """Runner that switches between SAM, SAM 2.1, SAM 3, and future Segment Anything releases."""
 
@@ -242,7 +264,17 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         if prompt is None or not prompt.has_inputs():
             return self.predict(image)
         if self._sam_version == 3:
-            return self._predict_with_sam3_prompt(image, prompt)
+            prediction, retry_prompt = self._attempt_sam3_prompt(image, prompt)
+            if retry_prompt:
+                logger.warning(
+                    "SAM 3 prompt grounding exhausted CUDA memory after a "
+                    "successful image encode; retrying grounding once with the "
+                    "committed image state."
+                )
+                # _attempt_sam3_prompt has returned, so the failed forward
+                # frame and its prompt-only tensors are no longer live.
+                return self._predict_with_sam3_prompt(image, prompt)
+            return prediction
         if self._sam_version == 2:
             return self._predict_with_sam2_prompt(image, prompt)
         return self._predict_with_sam1_prompt(image, prompt)
@@ -519,33 +551,39 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         # Prefer caller-supplied cache key to reuse encoding across identical images.
         cache_key = self._pending_prompt_image_key if self._pending_prompt_image_key is not None else id(image)
         img_w, img_h = image.size
+        box_labels = normalize_box_prompt_labels(prompt)
 
         with torch.inference_mode(), self._sam3_autocast_context():
-            if self._sam3_state is None or self._sam3_state_image_id != cache_key:
-                base_state = self._sam3_processor.set_image(image)
+            encode_image = (
+                self._sam3_state is None or self._sam3_state_image_id != cache_key
+            )
+            if encode_image:
+                try:
+                    base_state = self._sam3_processor.set_image(image)
+                except torch.OutOfMemoryError:
+                    # set_image did not return, so no complete reusable state
+                    # exists and nothing may be published.
+                    raise SAM3PhaseOutOfMemoryError("image_encoding") from None
+
+                # set_image is the image-encoding transaction boundary in the
+                # SAM 3 API: after it returns, dimensions and backbone_out are
+                # complete and can be reused independently of prompt success.
                 self._sam3_state = base_state
                 self._sam3_state_image_id = cache_key
             else:
                 base_state = self._sam3_state
 
-            state = dict(base_state)
-            if isinstance(base_state.get("backbone_out"), dict):
-                state["backbone_out"] = dict(base_state["backbone_out"])
-
-            if prompt.text_prompt:
-                state = self._sam3_processor.set_text_prompt(state=state, prompt=prompt.text_prompt)
-
-            box_labels = normalize_box_prompt_labels(prompt)
-            box_prompts = []
-            for box, label in zip(prompt.boxes, box_labels):
-                normalized = normalize_box_cxcywh(box, img_w, img_h)
-                if normalized is not None:
-                    box_prompts.append((normalized, bool(label)))
-
-            # Emulate point prompts for SAM 3 via geometric_prompt.append_points.
-            point_prompts = prepare_sam3_points(prompt, img_w, img_h)
-            if box_prompts or point_prompts:
-                state = self._append_sam3_geometric_prompts(state, box_prompts, point_prompts)
+            try:
+                state = self._ground_sam3_prompt(
+                    base_state, prompt, box_labels, img_w, img_h
+                )
+            except torch.OutOfMemoryError:
+                if encode_image:
+                    # The encoded state is valid. Signal the public prompt path
+                    # to retry only after this entire failed frame unwinds.
+                    raise _SAM3RetryPromptAfterEncode() from None
+                else:
+                    raise SAM3PhaseOutOfMemoryError("prompt_grounding") from None
 
         # SAM 3 does not support mask prompts; warn if a caller provides one.
         if prompt.mask is not None and np.asarray(prompt.mask).any():
@@ -602,6 +640,68 @@ class SegmentAnythingModelRunner(BaseModelRunner):
                 score_list = [score_list[best_idx]] if best_idx < len(score_list) else score_list
 
         return self._prediction_from_masks(mask_list, (img_h, img_w), score_list)
+
+    def _attempt_sam3_prompt(self, image: Image.Image, prompt: SAMPrompt):
+        """Contain the failed first grounding frame before bounded continuation."""
+        try:
+            return self._predict_with_sam3_prompt(image, prompt), False
+        except _SAM3RetryPromptAfterEncode:
+            return None, True
+
+    def _ground_sam3_prompt(
+        self,
+        base_state,
+        prompt: SAMPrompt,
+        box_labels,
+        img_w: int,
+        img_h: int,
+    ):
+        """Ground one prompt against a complete, reusable image state."""
+        box_prompts = []
+        for box, label in zip(prompt.boxes, box_labels):
+            normalized = normalize_box_cxcywh(box, img_w, img_h)
+            if normalized is not None:
+                box_prompts.append((normalized, bool(label)))
+
+        point_prompts = prepare_sam3_points(prompt, img_w, img_h)
+
+        # Geometric-only grounding uses the same synthetic language condition
+        # for every click.  Cache that complete, model-owned feature set with
+        # the encoded image instead of rebuilding a large transient text
+        # forward on every prompt.  User text remains prompt-local.
+        if (box_prompts or point_prompts) and not prompt.text_prompt:
+            self._ensure_sam3_visual_features(base_state)
+
+        state = dict(base_state)
+        if isinstance(base_state.get("backbone_out"), dict):
+            state["backbone_out"] = dict(base_state["backbone_out"])
+
+        if prompt.text_prompt:
+            state = self._sam3_processor.set_text_prompt(
+                state=state, prompt=prompt.text_prompt
+            )
+
+        if box_prompts or point_prompts:
+            state = self._append_sam3_geometric_prompts(
+                state, box_prompts, point_prompts
+            )
+        return state
+
+    @torch.inference_mode()
+    def _ensure_sam3_visual_features(self, base_state) -> None:
+        """Publish the reusable geometric-only language condition once."""
+        backbone_out = base_state.get("backbone_out")
+        if not isinstance(backbone_out, dict) or "language_features" in backbone_out:
+            return
+
+        processor = self._sam3_processor
+        model = processor.model
+        dummy_text = model.backbone.forward_text(
+            ["visual"], device=processor.device
+        )
+        # ``forward_text`` completed successfully, so all referenced tensors
+        # are valid and may be reused with this image/model generation.
+        backbone_out.update(dummy_text)
 
     def _sam3_autocast_context(self):
         processor = self._sam3_processor

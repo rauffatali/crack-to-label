@@ -474,6 +474,8 @@ export interface ExportStatus {
 export interface HealthResponse {
   status: 'ok' | string;
   version: string;
+  /** Process-lifetime identity; changes whenever the backend process restarts. */
+  backend_instance_id: string;
 }
 
 // ─── Collector ───────────────────────────────────────────────────────────────

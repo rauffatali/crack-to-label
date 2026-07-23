@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import uuid
 from pathlib import Path
 
 # Ensure project root is on sys.path so `core.*` imports work regardless of CWD.
@@ -46,6 +47,7 @@ logging.basicConfig(
     datefmt="%H:%M:%S",
 )
 logger = logging.getLogger(__name__)
+BACKEND_INSTANCE_ID = uuid.uuid4().hex
 
 # ---------------------------------------------------------------------------
 # FastAPI application
@@ -111,7 +113,11 @@ app.include_router(collector.ws_router)
 @app.get("/api/health", tags=["meta"])
 def health() -> dict:
     """Lightweight liveness probe."""
-    return {"status": "ok", "version": "1.0.0"}
+    return {
+        "status": "ok",
+        "version": "1.0.0",
+        "backend_instance_id": BACKEND_INSTANCE_ID,
+    }
 
 
 # ---------------------------------------------------------------------------

@@ -266,6 +266,7 @@ export default function AnnotatorPage() {
 
       const primary = isPrimaryModifierActive(e)
       const shift = e.shiftKey
+      const key = e.key.toLowerCase()
 
       switch (true) {
         case e.key === 'ArrowLeft' || (e.key === 'a' && !primary):
@@ -288,8 +289,9 @@ export default function AnnotatorPage() {
           })()
           break
 
-        case primary && e.key === 'z' && !shift:
+        case primary && key === 'z' && !shift:
           e.preventDefault()
+          if (e.repeat) break
           {
             const req = { handled: false }
             window.dispatchEvent(new CustomEvent('polygon-draft-undo-request', { detail: req }))
@@ -297,8 +299,9 @@ export default function AnnotatorPage() {
           }
           if (canUndo) undo()
           break
-        case (primary && e.key === 'y') || (primary && shift && e.key === 'z'):
+        case (primary && key === 'y') || (primary && shift && key === 'z'):
           e.preventDefault()
+          if (e.repeat) break
           {
             const req = { handled: false }
             window.dispatchEvent(new CustomEvent('polygon-draft-redo-request', { detail: req }))

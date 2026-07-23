@@ -22,6 +22,7 @@ import type {
   AnnotationProvenance,
 } from '../types';
 import { persistCurrentImage, persistDatasetLoaded } from '../lib/sessionPersistence';
+import { orderSamPreviewPolygons } from '../lib/samPreviewGeometry';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -1698,7 +1699,7 @@ export const useStore = create<AppStore>()(
         if (!instance_id) {
           if (s.instanceDrawMode === 'new') instance_id = forcedId;
           else if (s.instanceDrawMode === 'selected') instance_id = inheritedId ?? forcedId;
-          else instance_id = forcedId ?? inheritedId;
+          else instance_id = nextId;
         }
         if (!instance_id) instance_id = nextId;
         const newBox: BoxAnnotation = {
@@ -1773,7 +1774,7 @@ export const useStore = create<AppStore>()(
         if (!instance_id) {
           if (s.instanceDrawMode === 'new') instance_id = forcedId;
           else if (s.instanceDrawMode === 'selected') instance_id = inheritedId ?? forcedId;
-          else instance_id = forcedId ?? inheritedId;
+          else instance_id = nextId;
         }
         if (!instance_id) instance_id = nextId;
         const newPoly: PolygonAnnotation = {
@@ -2532,19 +2533,10 @@ export const useStore = create<AppStore>()(
           return;
         }
 
-        // Prefer the largest-area polygon as the primary preview (SAM1/2
-        // prompt-predict typically returns a single mask; SAM3 may return many).
-        const polygonArea = (pts: [number, number][]): number => {
-          if (pts.length < 3) return 0;
-          let a = 0;
-          for (let i = 0; i < pts.length; i++) {
-            const [x1, y1] = pts[i];
-            const [x2, y2] = pts[(i + 1) % pts.length];
-            a += x1 * y2 - x2 * y1;
-          }
-          return Math.abs(a) * 0.5;
-        };
-        const sorted = [...rawPolygons].sort((a, b) => polygonArea(b) - polygonArea(a));
+        // A prediction mask can rasterize into disconnected polygons. Prefer
+        // the component containing the user's positive prompt rather than an
+        // unrelated larger component.
+        const sorted = orderSamPreviewPolygons(rawPolygons, positivePromptPoints);
         const primary = sorted[0];
         const extras = sorted.slice(1);
         const scores = result.scores || [];

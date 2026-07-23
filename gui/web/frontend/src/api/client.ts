@@ -84,6 +84,29 @@ export function isCheckpointTrustAckError(error: unknown): boolean {
   );
 }
 
+export function isDatasetValidationJobNotFoundError(error: unknown): boolean {
+  const err = error as {
+    response?: { status?: number; data?: { detail?: unknown } };
+    friendlyMessage?: unknown;
+  };
+  if (err?.response?.status !== 404) return false;
+  const detail = err.response.data?.detail;
+  if (detail && typeof detail === 'object' && 'code' in detail) {
+    return (detail as { code?: unknown }).code === 'JOB_NOT_FOUND';
+  }
+  // Compatibility with a backend process that predates the structured code.
+  return typeof detail === 'string' && /unknown job_id/i.test(detail);
+}
+
+export function isTransientBackendConnectionError(error: unknown): boolean {
+  const err = error as { response?: unknown; code?: unknown; message?: unknown };
+  if (err?.response) return false;
+  const code = String(err?.code ?? '').toUpperCase();
+  if (['ECONNABORTED', 'ECONNREFUSED', 'ERR_NETWORK', 'ETIMEDOUT'].includes(code)) return true;
+  const message = String(err?.message ?? '').toLowerCase();
+  return message.includes('network error') || message.includes('timeout');
+}
+
 // Response interceptor for uniform error handling.
 
 http.interceptors.response.use(

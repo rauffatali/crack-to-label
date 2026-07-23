@@ -1707,7 +1707,13 @@ def validate_dataset_status(job_id: str) -> DatasetValidateJobStatus:
     session = get_session()
     job = session.get_dataset_job(job_id)
     if not job:
-        raise HTTPException(status_code=404, detail="Unknown job_id.")
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "JOB_NOT_FOUND",
+                "message": "The dataset validation job is no longer available.",
+            },
+        )
     return DatasetValidateJobStatus(
         progress=float(job.get("progress", 0.0)),
         message=str(job.get("message", "")),
@@ -1743,7 +1749,14 @@ async def ws_dataset_validate(websocket: WebSocket, job_id: str) -> None:
         while True:
             job = session.get_dataset_job(job_id)
             if not job:
-                await websocket.send_json({"progress": 1.0, "message": "Unknown job_id.", "done": True, "error": "not_found"})
+                await websocket.send_json(
+                    {
+                        "progress": 1.0,
+                        "message": "The dataset validation job is no longer available.",
+                        "done": True,
+                        "error": "JOB_NOT_FOUND",
+                    }
+                )
                 await websocket.close()
                 return
             payload = {

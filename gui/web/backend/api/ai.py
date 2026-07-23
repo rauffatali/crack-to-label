@@ -1488,6 +1488,18 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         raise
     except Exception as exc:
         logger.exception("Inference raised an exception")
+        sam3_oom_code = getattr(exc, "code", None)
+        if sam3_oom_code in {
+            "SAM_IMAGE_ENCODING_OOM",
+            "SAM_PROMPT_GROUNDING_OOM",
+        }:
+            raise HTTPException(
+                status_code=507,
+                detail={
+                    "code": sam3_oom_code,
+                    "message": str(exc),
+                },
+            ) from exc
         raise HTTPException(status_code=500, detail=f"Inference failed: {exc}") from exc
 
     if not session.is_current_runner(runner, attempt_id):

@@ -4,12 +4,22 @@ import { loadWebSession } from './sessionPersistence'
 
 /**
  * Reload the last dataset from disk into the backend session and client store.
- * No-op if nothing persisted or dataset load fails.
+ * A forced restore is used only after the backend process identity changes:
+ * the browser store may still contain images, but the new backend has no
+ * corresponding in-memory dataset session.
  */
-export async function tryRestoreWebSession(): Promise<void> {
+export type SessionRestoreResult =
+  | { status: 'restored' }
+  | { status: 'no-session' | 'already-loaded' | 'failed' }
+
+export async function tryRestoreWebSession(
+  options: { force?: boolean } = {},
+): Promise<SessionRestoreResult> {
   const snap = loadWebSession()
-  if (!snap) return
-  if (useStore.getState().images.length > 0) return
+  if (!snap) return { status: 'no-session' }
+  if (!options.force && useStore.getState().images.length > 0) {
+    return { status: 'already-loaded' }
+  }
 
   try {
     const r = await api.loadDataset(snap.datasetPath, {
@@ -17,7 +27,7 @@ export async function tryRestoreWebSession(): Promise<void> {
       timeoutMs: 30 * 60 * 1000,
       labels: snap.labels,
     })
-    if (!r.success) return
+    if (!r.success || r.images.length === 0) return { status: 'failed' }
     let initialSourceLabels = r.source_labels ?? []
     try {
       const counts = await api.getClassCounts()
@@ -52,7 +62,9 @@ export async function tryRestoreWebSession(): Promise<void> {
     const valid = id != null && r.images.some((i) => i.id === id)
     const targetId = valid ? id! : r.images[0].id
     await useStore.getState().navigateTo(targetId)
+    return { status: 'restored' }
   } catch {
     /* path moved, backend down, etc. */
+    return { status: 'failed' }
   }
 }

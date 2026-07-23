@@ -14,6 +14,9 @@ import shortcutsData from './shortcuts.json'
 // ─── Connection status indicator ─────────────────────────────────────────────
 
 type ConnectionState = 'connected' | 'disconnected' | 'checking'
+const STARTUP_READINESS_DEADLINE_MS = 90_000
+const STARTUP_HEALTH_POLL_MS = 500
+const STEADY_HEALTH_POLL_MS = 5_000
 
 function ConnectionBadge({ state }: { state: ConnectionState }) {
   if (state === 'connected') return null
@@ -189,6 +192,8 @@ function RootRedirect() {
 export default function App() {
   const [connection, setConnection] = useState<ConnectionState>('checking')
   const [sessionReady, setSessionReady] = useState(false)
+  const [startupTimedOut, setStartupTimedOut] = useState(false)
+  const [backendInstanceId, setBackendInstanceId] = useState<string | null>(null)
   const [fatalErr, setFatalErr] = useState<string | null>(null)
   const addToast = useStore((s) => s.addToast)
   const setSettings = useStore((s) => s.setSettings)
@@ -209,42 +214,80 @@ export default function App() {
     }
   }, [setSettings])
 
-  // Health polling + one-shot session restore (dataset path + last image)
+  // Health polling + process-aware session restore (dataset path + last image).
+  // User intent persists, while backend job/session state is process-local.
   useEffect(() => {
-    let prevConnected = false
-    let firstCheck = true
+    let stopped = false
+    let timer: ReturnType<typeof setTimeout> | null = null
+    let checking = false
+    let routesExposed = false
+    let wasConnected = false
+    let observedInstanceId: string | null = null
+    let outageStartedAt = Date.now()
 
     const check = async () => {
+      if (stopped || checking) return
+      checking = true
+      let nextDelay = routesExposed ? STEADY_HEALTH_POLL_MS : STARTUP_HEALTH_POLL_MS
       try {
-        await api.health()
+        const health = await api.health()
+        if (stopped) return
+        // Production always supplies the process ID. The fallback keeps local
+        // frontend mocks compatible without weakening production detection.
+        const instanceId = health.backend_instance_id || `legacy:${health.version}`
+        const firstReady = observedInstanceId === null
+        const processChanged = !firstReady && observedInstanceId !== instanceId
+
         setConnection('connected')
-        if (firstCheck) {
-          void loadSettings()
-          // Complete one restore attempt before exposing routes so startup
-          // doesn't race with manual loading from Setup.
-          await tryRestoreWebSession()
-        } else if (!prevConnected) {
+        setStartupTimedOut(false)
+        setBackendInstanceId(instanceId)
+        outageStartedAt = 0
+
+        if (firstReady || processChanged) {
+          observedInstanceId = instanceId
+          await loadSettings()
+          const restore = await tryRestoreWebSession({ force: processChanged })
+          if (restore.status === 'failed') {
+            addToast(
+              'The previous dataset could not be restored. Validate the saved dataset path.',
+              'error',
+              0,
+            )
+          }
+          if (!stopped && !routesExposed) {
+            routesExposed = true
+            setSessionReady(true)
+          }
+        } else if (!wasConnected) {
           addToast('Backend reconnected', 'success', 2500)
           void loadSettings()
         }
-        prevConnected = true
+        wasConnected = true
+        nextDelay = STEADY_HEALTH_POLL_MS
       } catch {
-        setConnection('disconnected')
-        if (prevConnected) {
+        if (stopped) return
+        if (!outageStartedAt) outageStartedAt = Date.now()
+        const timedOut = Date.now() - outageStartedAt >= STARTUP_READINESS_DEADLINE_MS
+        setConnection(timedOut ? 'disconnected' : 'checking')
+        setStartupTimedOut(timedOut)
+        if (wasConnected) {
           addToast('Lost connection to backend', 'warning', 0)
         }
-        prevConnected = false
+        wasConnected = false
+        nextDelay = timedOut ? STEADY_HEALTH_POLL_MS : STARTUP_HEALTH_POLL_MS
       } finally {
-        if (firstCheck) {
-          firstCheck = false
-          setSessionReady(true)
+        checking = false
+        if (!stopped) {
+          timer = setTimeout(() => void check(), nextDelay)
         }
       }
     }
 
     void check()
-    const timer = setInterval(check, 5_000)
-    return () => clearInterval(timer)
+    return () => {
+      stopped = true
+      if (timer) clearTimeout(timer)
+    }
   }, [addToast, loadSettings])
 
   // Surface renderer crashes as an on-screen overlay (helps debug "blue screen").
@@ -268,10 +311,10 @@ export default function App() {
   // Suppress unused settings warning – settings is read by child components via store
   void settings
 
-  if (!sessionReady) {
+  if (!sessionReady || startupTimedOut) {
     return (
       <div className="min-h-screen bg-gray-900 flex items-center justify-center text-gray-400 text-sm">
-        Connecting…
+        {startupTimedOut ? 'Backend startup failed. Retrying…' : 'Connecting…'}
       </div>
     )
   }
@@ -301,7 +344,15 @@ export default function App() {
 
       <Routes>
         <Route path="/" element={<RootRedirect />} />
-        <Route path="/setup" element={<SetupPage />} />
+        <Route
+          path="/setup"
+          element={
+            <SetupPage
+              backendReady={connection === 'connected'}
+              backendInstanceId={backendInstanceId}
+            />
+          }
+        />
         <Route path="/annotate" element={<AnnotatorPage />} />
         <Route path="/collector" element={<CollectorPage />} />
         <Route path="/analytics" element={<AnalyticsPage />} />

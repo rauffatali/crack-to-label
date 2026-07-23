@@ -1,6 +1,10 @@
-import React, { useState, useCallback, useMemo } from 'react'
+import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
-import { api } from '../api/client'
+import {
+  api,
+  isDatasetValidationJobNotFoundError,
+  isTransientBackendConnectionError,
+} from '../api/client'
 import { useStore } from '../store'
 import type { DatasetStats } from '../types'
 import { loadWebSession } from '../lib/sessionPersistence'
@@ -223,7 +227,13 @@ function DatasetStatsPanel({ stats }: { stats: DatasetStats }) {
 
 type BusyOp = 'validate' | 'load' | 'extract' | 'defaults' | null
 
-export default function SetupPage() {
+export default function SetupPage({
+  backendReady = true,
+  backendInstanceId = null,
+}: {
+  backendReady?: boolean
+  backendInstanceId?: string | null
+}) {
   const navigate = useNavigate()
   const setDataset = useStore((s) => s.setDataset)
 
@@ -237,8 +247,22 @@ export default function SetupPage() {
   const [validationPassed, setValidationPassed] = useState(false)
   const [validateProgress, setValidateProgress] = useState<number | null>(null)
   const [validateJobId, setValidateJobId] = useState<string | null>(null)
+  const validationRunRef = useRef(0)
 
   const busy = busyOp !== null
+
+  // Dataset validation jobs are process-local. A backend restart preserves the
+  // user's dataset path but invalidates any job ID held by this mounted page.
+  useEffect(() => {
+    validationRunRef.current += 1
+    setValidateJobId(null)
+    setValidateProgress(null)
+    if (!backendReady) {
+      setBusyOp((current) => current === 'validate' ? null : current)
+      setStatusType('idle')
+      setStatusMessage('')
+    }
+  }, [backendInstanceId, backendReady])
 
   // Desktop wrapper (Electron) integration: detect native browse capability.
   const browseDatasetPath = useMemo(
@@ -263,6 +287,10 @@ export default function SetupPage() {
   // ── Actions ──
 
   const handleValidate = useCallback(async () => {
+    if (!backendReady) {
+      setStatus('warning', 'Wait for the backend to finish starting.')
+      return
+    }
     if (!datasetPath.trim()) {
       setStatus('warning', 'Please enter a dataset path first.')
       return
@@ -272,6 +300,7 @@ export default function SetupPage() {
     setValidationPassed(false)
     setValidateProgress(0)
     setStatus('idle', '')
+    const validationRun = ++validationRunRef.current
     try {
       // Async validate (shows progress for large datasets)
       let jobId = validateJobId
@@ -283,8 +312,36 @@ export default function SetupPage() {
       const startedAt = Date.now()
       const deadline = startedAt + 30 * 60 * 1000
       let completed = false
-      while (Date.now() < deadline) {
-        const st = await api.getValidateDatasetStatus(jobId)
+      let staleJobRecoveries = 0
+      let transientPollErrors = 0
+      while (
+        validationRunRef.current === validationRun &&
+        Date.now() < deadline
+      ) {
+        let st
+        try {
+          st = await api.getValidateDatasetStatus(jobId)
+          transientPollErrors = 0
+        } catch (err: unknown) {
+          if (isDatasetValidationJobNotFoundError(err) && staleJobRecoveries < 1) {
+            staleJobRecoveries += 1
+            setValidateJobId(null)
+            setStatus('idle', 'Backend restarted; restarting dataset validation…')
+            const { job_id } = await api.startValidateDataset(datasetPath.trim())
+            jobId = job_id
+            setValidateJobId(job_id)
+            continue
+          }
+          if (isTransientBackendConnectionError(err) && transientPollErrors < 6) {
+            transientPollErrors += 1
+            setStatus('idle', 'Waiting for the backend to reconnect…')
+            await new Promise((r) =>
+              setTimeout(r, Math.min(5_000, 500 * 2 ** (transientPollErrors - 1))),
+            )
+            continue
+          }
+          throw err
+        }
         setValidateProgress(Math.round((st.progress ?? 0) * 100))
         if (st.message) setStatus('idle', st.message)
         if (st.done) {
@@ -303,6 +360,7 @@ export default function SetupPage() {
         }
         await new Promise((r) => setTimeout(r, 500))
       }
+      if (validationRunRef.current !== validationRun) return
       if (!completed) {
         setStatus(
           'warning',
@@ -314,13 +372,13 @@ export default function SetupPage() {
       const msg =
         (err as { friendlyMessage?: string })?.friendlyMessage ??
         'Failed to validate dataset.'
-      if (/unknown job_id|404/i.test(msg)) setValidateJobId(null)
+      if (isDatasetValidationJobNotFoundError(err)) setValidateJobId(null)
       setStatus('error', msg)
       setValidateProgress(null)
     } finally {
-      setBusyOp(null)
+      if (validationRunRef.current === validationRun) setBusyOp(null)
     }
-  }, [datasetPath, validateJobId])
+  }, [backendReady, datasetPath, validateJobId])
 
   const handleExtractLabels = useCallback(async () => {
     if (!datasetPath.trim()) {
@@ -538,7 +596,7 @@ export default function SetupPage() {
               <button
                 className="btn-primary flex-1"
                 onClick={handleValidate}
-                disabled={busy || !datasetPath.trim()}
+                disabled={busy || !backendReady || !datasetPath.trim()}
               >
                 {busyOp === 'validate' ? (
                   <>

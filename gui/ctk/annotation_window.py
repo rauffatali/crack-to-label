@@ -4,6 +4,7 @@ Main annotation window with image canvas, box tools, and annotation controls usi
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import threading
@@ -99,6 +100,7 @@ from gui.ctk.utils import (
     position_window_near_button,
 )
 from core.ui.platform import IS_MACOS, UI_FONT_FAMILY, shortcut_event
+from models.base import dispose_model_runner
 
 
 SHORTCUT_LABEL_PREFIX = "Cmd" if IS_MACOS else "Ctrl"
@@ -205,6 +207,7 @@ class SegmentationAnnotator:
         self._ai_runner = None
         self._ai_runner_cache_key = None
         self._ai_runner_ready = False
+        self._ai_runner_config = None
         self._ai_inference_in_progress = False
 
         # Image display state
@@ -475,6 +478,7 @@ class SegmentationAnnotator:
 
     def _on_app_close(self):
         self._save_session_state()
+        self._reset_ai_runner_cache()
         # Cancel only callbacks owned by this window. CustomTkinter keeps its
         # own timers and expects to dispose of them during widget destruction.
         for attr in (
@@ -2067,9 +2071,12 @@ class SegmentationAnnotator:
         )
 
     def _reset_ai_runner_cache(self):
+        runner = getattr(self, "_ai_runner", None)
         self._ai_runner = None
         self._ai_runner_cache_key = None
         self._ai_runner_ready = False
+        self._ai_runner_config = None
+        dispose_model_runner(runner)
 
     def _ensure_ai_runner(self):
         """Load or reuse a runner for the currently selected configuration."""
@@ -2087,23 +2094,38 @@ class SegmentationAnnotator:
         if self._ai_runner and self._ai_runner_cache_key == key:
             return self._ai_runner
 
+        previous_runner = self._ai_runner
+        previous_cache_key = self._ai_runner_cache_key
+        previous_ready = bool(previous_runner and previous_cache_key)
+        previous_config = getattr(self, "_ai_runner_config", None)
         model_params = self.ai_config.get("model_params", {})
         runner = create_model_runner(
             descriptor,
             model_params=model_params,
         )
         if runner is None:
-            self._ai_runner_ready = False
             return None
 
-        runner.load_weights(
-            self.ai_config.get("weights", "pretrained"),
-            self.ai_config.get("custom_weights_path", ""),
-        )
-        runner.ensure_model_device()
+        try:
+            runner.load_weights(
+                self.ai_config.get("weights", "pretrained"),
+                self.ai_config.get("custom_weights_path", ""),
+            )
+            runner.ensure_model_device()
+        except Exception:
+            dispose_model_runner(runner)
+            self._ai_runner = previous_runner
+            self._ai_runner_cache_key = previous_cache_key
+            self._ai_runner_ready = previous_ready
+            self._ai_runner_config = previous_config
+            raise
+
         self._ai_runner = runner
         self._ai_runner_cache_key = key
         self._ai_runner_ready = True
+        self._ai_runner_config = copy.deepcopy(self.ai_config)
+        if previous_runner is not None and previous_runner is not runner:
+            dispose_model_runner(previous_runner)
         return runner
 
     def _compute_ui_state(self) -> UIState:
@@ -3497,6 +3519,10 @@ class SegmentationAnnotator:
 
     def _on_settings_applied(self, _config: dict | None = None):
         """Reload the AI runner after settings are applied."""
+        previous_config = copy.deepcopy(
+            getattr(self, "_ai_runner_config", None) or self.ai_config
+        )
+        previous_ready = self._ai_runner_ready
         self.status_var.set("Reloading AI model with new parameters...")
         self._ai_runner_ready = False
         self._update_tool_buttons_state()
@@ -3505,13 +3531,14 @@ class SegmentationAnnotator:
             runner = None
             error = None
             try:
-                self._reset_ai_runner_cache()
                 runner = self._ensure_ai_runner()
             except Exception as exc:
                 error = exc
+                self.ai_config.clear()
+                self.ai_config.update(previous_config)
 
             def _finish():
-                self._ai_runner_ready = runner is not None
+                self._ai_runner_ready = previous_ready if error else runner is not None
                 if error:
                     messagebox.showerror(
                         "Model Reload Error", f"Failed to reload model: {error}"
@@ -4506,6 +4533,7 @@ class SegmentationAnnotator:
             previous_runner = self._ai_runner
             previous_cache_key = self._ai_runner_cache_key
             previous_ready = self._ai_runner_ready
+            previous_runner_config = getattr(self, "_ai_runner_config", None)
             try:
                 prev_model = self.ai_config.get("model", "")
                 self.ai_config.update(config)
@@ -4514,7 +4542,6 @@ class SegmentationAnnotator:
                     self.ai_config["model_params"] = default_model_params(new_model)
                 elif new_model and not self.ai_config.get("model_params"):
                     self.ai_config["model_params"] = default_model_params(new_model)
-                self._reset_ai_runner_cache()
                 runner = self._ensure_ai_runner()
             except Exception as exc:
                 error = exc
@@ -4523,6 +4550,7 @@ class SegmentationAnnotator:
                 self._ai_runner = previous_runner
                 self._ai_runner_cache_key = previous_cache_key
                 self._ai_runner_ready = previous_ready
+                self._ai_runner_config = previous_runner_config
 
             def _finish():
                 self._ai_runner_ready = previous_ready if error else runner is not None

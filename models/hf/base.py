@@ -107,3 +107,10 @@ class HuggingFaceModelRunner(BaseModelRunner):
         id_to_label = getattr(getattr(self._model, "config", None), "id2label", None) or {}
         label = id_to_label.get(int(class_id))
         return str(label) if label is not None else f"class_{int(class_id)}"
+
+    def dispose(self) -> None:
+        """Release model, processor, checkpoint, and credential references."""
+        self._processor = None
+        self._checkpoint_id = ""
+        self.hf_token = None
+        super().dispose()

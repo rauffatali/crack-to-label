@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
 import torch
+import torch.nn.functional as F
 import numpy as np
 from PIL import Image
 
@@ -121,16 +122,22 @@ class SAM3PhaseOutOfMemoryError(RuntimeError):
 
     def __init__(self, phase: str):
         self.phase = phase
-        self.code = (
-            "SAM_IMAGE_ENCODING_OOM"
-            if phase == "image_encoding"
-            else "SAM_PROMPT_GROUNDING_OOM"
-        )
-        action = (
-            "The image could not be encoded within available GPU memory."
-            if phase == "image_encoding"
-            else "The prompt could not be evaluated within available GPU memory."
-        )
+        codes = {
+            "image_encoding": "SAM_IMAGE_ENCODING_OOM",
+            "forward_grounding": "SAM_FORWARD_GROUNDING_OOM",
+            "mask_resize": "SAM_MASK_RESIZE_OOM",
+            "result_transfer": "SAM_RESULT_TRANSFER_OOM",
+            # Retained for compatibility with callers/tests that characterize
+            # an OOM outside the narrower adapter-owned phases.
+            "prompt_grounding": "SAM_PROMPT_GROUNDING_OOM",
+        }
+        self.code = codes.get(phase, "SAM_PROMPT_GROUNDING_OOM")
+        action = {
+            "image_encoding": "The image could not be encoded within available GPU memory.",
+            "forward_grounding": "The prompt could not be evaluated within available GPU memory.",
+            "mask_resize": "The prompt masks could not be resized within available GPU memory.",
+            "result_transfer": "The prompt result could not be transferred within available GPU memory.",
+        }.get(phase, "The prompt could not be evaluated within available GPU memory.")
         super().__init__(f"{action} No incomplete SAM 3 result was published.")
 
 
@@ -577,6 +584,12 @@ class SegmentAnythingModelRunner(BaseModelRunner):
                 state = self._ground_sam3_prompt(
                     base_state, prompt, box_labels, img_w, img_h
                 )
+            except SAM3PhaseOutOfMemoryError:
+                if encode_image:
+                    # Preserve the completed image encoding and allow exactly
+                    # one continuation after this failed frame unwinds.
+                    raise _SAM3RetryPromptAfterEncode() from None
+                raise
             except torch.OutOfMemoryError:
                 if encode_image:
                     # The encoded state is valid. Signal the public prompt path
@@ -596,7 +609,10 @@ class SegmentAnythingModelRunner(BaseModelRunner):
         if masks_tensor is None or masks_tensor.numel() == 0:
             return ModelPrediction(boxes=[], labels=[])
 
-        masks_tensor = masks_tensor.squeeze(1).cpu()
+        # Adapter-owned grounding returns CPU boolean masks.  Keep this
+        # defensive conversion for framework compatibility without retaining
+        # prompt-local CUDA outputs.
+        masks_tensor = masks_tensor.squeeze(1).to(device="cpu", dtype=torch.bool)
         mask_list = [mask.numpy() for mask in masks_tensor]
         scores = state.get("scores")
         score_list = scores_to_list(scores)
@@ -677,14 +693,20 @@ class SegmentAnythingModelRunner(BaseModelRunner):
             state["backbone_out"] = dict(base_state["backbone_out"])
 
         if prompt.text_prompt:
-            state = self._sam3_processor.set_text_prompt(
-                state=state, prompt=prompt.text_prompt
+            processor = self._sam3_processor
+            text_outputs = processor.model.backbone.forward_text(
+                [prompt.text_prompt], device=processor.device
             )
+            state["backbone_out"].update(text_outputs)
 
         if box_prompts or point_prompts:
             state = self._append_sam3_geometric_prompts(
                 state, box_prompts, point_prompts
             )
+        elif prompt.text_prompt:
+            if "geometric_prompt" not in state:
+                state["geometric_prompt"] = processor.model._get_dummy_prompt()
+            state = self._forward_sam3_grounding_streamed(state)
         return state
 
     @torch.inference_mode()
@@ -748,7 +770,150 @@ class SegmentAnythingModelRunner(BaseModelRunner):
             labels_tensor = torch.tensor(labels, device=device, dtype=torch.long).view(len(labels), 1)
             state["geometric_prompt"].append_points(pts_tensor, labels_tensor)
 
-        return processor._forward_grounding(state)
+        return self._forward_sam3_grounding_streamed(state)
+
+    @torch.inference_mode()
+    def _forward_sam3_grounding_streamed(self, state):
+        """Ground once and resize retained masks one-at-a-time on CUDA.
+
+        The upstream processor resizes every confidence-retained mask to the
+        source image at once and retains both float logits and boolean masks.
+        For large images that creates roughly 46.5 MiB of extra CUDA storage
+        per 4032x3024 float mask.  This adapter preserves candidate ordering,
+        scores, boxes, thresholds, and interpolation while ensuring only one
+        full-resolution float mask is live at a time.  Returned state owns
+        CPU-canonical masks only; raw model outputs never enter reusable image
+        state.
+        """
+        processor = self._sam3_processor
+        model = processor.model
+
+        try:
+            outputs = model.forward_grounding(
+                backbone_out=state["backbone_out"],
+                find_input=processor.find_stage,
+                geometric_prompt=state["geometric_prompt"],
+                find_target=None,
+            )
+            out_bbox = outputs["pred_boxes"]
+            out_logits = outputs["pred_logits"]
+            out_masks = outputs["pred_masks"]
+            out_probs = out_logits.sigmoid()
+            presence_score = outputs["presence_logit_dec"].sigmoid().unsqueeze(1)
+            out_probs = (out_probs * presence_score).squeeze(-1)
+
+            keep = out_probs > processor.confidence_threshold
+            out_probs = out_probs[keep]
+            out_masks = out_masks[keep]
+            out_bbox = out_bbox[keep]
+        except torch.OutOfMemoryError:
+            self._log_sam3_oom_phase("forward_grounding")
+            raise SAM3PhaseOutOfMemoryError("forward_grounding") from None
+
+        cx, cy, width, height = out_bbox.unbind(-1)
+        boxes = torch.stack(
+            (
+                cx - 0.5 * width,
+                cy - 0.5 * height,
+                cx + 0.5 * width,
+                cy + 0.5 * height,
+            ),
+            dim=-1,
+        )
+        img_h = int(state["original_height"])
+        img_w = int(state["original_width"])
+        scale = boxes.new_tensor([img_w, img_h, img_w, img_h])
+        boxes = boxes * scale
+
+        cpu_masks: list[torch.Tensor] = []
+        candidate_count = int(out_masks.shape[0])
+        for candidate in out_masks:
+            try:
+                full_res = F.interpolate(
+                    candidate.unsqueeze(0).unsqueeze(0),
+                    (img_h, img_w),
+                    mode="bilinear",
+                    align_corners=False,
+                ).sigmoid()
+            except torch.OutOfMemoryError:
+                self._log_sam3_oom_phase(
+                    "mask_resize",
+                    candidate_count=candidate_count,
+                    image_size=(img_w, img_h),
+                )
+                raise SAM3PhaseOutOfMemoryError("mask_resize") from None
+            try:
+                cpu_masks.append(
+                    self._sam3_result_to_cpu(full_res > 0.5).squeeze(0)
+                )
+            except torch.OutOfMemoryError:
+                self._log_sam3_oom_phase(
+                    "result_transfer",
+                    candidate_count=candidate_count,
+                    image_size=(img_w, img_h),
+                )
+                raise SAM3PhaseOutOfMemoryError("result_transfer") from None
+            finally:
+                del full_res
+
+        try:
+            cpu_boxes = self._sam3_result_to_cpu(boxes)
+            cpu_scores = self._sam3_result_to_cpu(out_probs)
+        except torch.OutOfMemoryError:
+            self._log_sam3_oom_phase(
+                "result_transfer",
+                candidate_count=candidate_count,
+                image_size=(img_w, img_h),
+            )
+            raise SAM3PhaseOutOfMemoryError("result_transfer") from None
+
+        if cpu_masks:
+            masks = torch.stack(cpu_masks, dim=0)
+        else:
+            masks = torch.empty((0, 1, img_h, img_w), dtype=torch.bool)
+
+        # Publish only compact CPU-canonical prompt results into the temporary
+        # state copy.  In particular, do not retain ``outputs``, CUDA logits,
+        # or the upstream ``masks_logits`` field.
+        state["masks"] = masks
+        state["boxes"] = cpu_boxes
+        state["scores"] = cpu_scores
+        state.pop("masks_logits", None)
+        return state
+
+    @staticmethod
+    def _sam3_result_to_cpu(value: torch.Tensor) -> torch.Tensor:
+        return value.to(device="cpu")
+
+    def _log_sam3_oom_phase(
+        self,
+        phase: str,
+        *,
+        candidate_count: int | None = None,
+        image_size: tuple[int, int] | None = None,
+    ) -> None:
+        """Log bounded path-free CUDA diagnostics for a genuine OOM."""
+        details: dict[str, object] = {"phase": phase}
+        if candidate_count is not None:
+            details["candidates"] = candidate_count
+        if image_size is not None:
+            details["image_size"] = f"{image_size[0]}x{image_size[1]}"
+        try:
+            device_type = torch.device(self.device).type
+        except (TypeError, RuntimeError):
+            device_type = str(self.device).split(":", 1)[0]
+        if torch.cuda.is_available() and device_type == "cuda":
+            try:
+                free_bytes, total_bytes = torch.cuda.mem_get_info(self.device)
+                details.update(
+                    allocated_bytes=int(torch.cuda.memory_allocated(self.device)),
+                    reserved_bytes=int(torch.cuda.memory_reserved(self.device)),
+                    free_bytes=int(free_bytes),
+                    total_bytes=int(total_bytes),
+                )
+            except (RuntimeError, TypeError):
+                pass
+        logger.warning("SAM 3 CUDA OOM diagnostics: %s", details)
 
     @staticmethod
     def _point_in_xyxy_box(x: float, y: float, box: list[int] | tuple[int, ...]) -> bool:

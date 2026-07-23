@@ -1492,6 +1492,9 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         if sam3_oom_code in {
             "SAM_IMAGE_ENCODING_OOM",
             "SAM_PROMPT_GROUNDING_OOM",
+            "SAM_FORWARD_GROUNDING_OOM",
+            "SAM_MASK_RESIZE_OOM",
+            "SAM_RESULT_TRANSFER_OOM",
         }:
             raise HTTPException(
                 status_code=507,

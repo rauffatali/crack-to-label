@@ -832,6 +832,9 @@ export interface SamPreviewState {
   promptCount: number;
   // Optional confidence score, 0..1.
   score?: number;
+  // Explicit polygon edit target captured when this preview request started.
+  // Ambient canvas selection never authorizes replacement.
+  editTargetPolygonId?: string;
 }
 
 export type InstanceDrawMode = 'auto' | 'selected' | 'new';
@@ -910,6 +913,10 @@ export interface AppStore {
    * request/response plumbing to drop stale responses.
    */
   samPreviewSeq: number;
+
+  // Explicit Smart geometry-edit intent, scoped to one polygon on one image.
+  samEditTargetPolygonId: string | null;
+  samEditTargetImageId: number | null;
 
   // ── Settings ──
   settings: Settings;
@@ -1030,6 +1037,7 @@ export interface AppStore {
 
   // ── Actions: Smart tool (magic-wand style AI-assisted segmentation) ──
   clearSamPreview: () => void;
+  beginSamPolygonEdit: (polygonId: string) => boolean;
   /**
    * Fire a SAM predict request using the current prompt stack and install the
    * returned polygon as the `samPreview`. Stale responses are dropped. Safe to
@@ -1112,6 +1120,8 @@ export const useStore = create<AppStore>()(
     samPreview: null,
     samPreviewPending: false,
     samPreviewSeq: 0,
+    samEditTargetPolygonId: null,
+    samEditTargetImageId: null,
 
     settings: DEFAULT_SETTINGS,
     selectedExportFormats: [],
@@ -1149,6 +1159,8 @@ export const useStore = create<AppStore>()(
         samPromptStack: [],
         samPreview: null,
         samPreviewPending: false,
+        samEditTargetPolygonId: null,
+        samEditTargetImageId: null,
         pendingPolygonMerge: null,
         dirtyAnnotations: false,
         instanceDrawMode: 'auto',
@@ -1412,6 +1424,8 @@ export const useStore = create<AppStore>()(
         samPromptStack: [],
         samPreview: null,
         samPreviewPending: false,
+        samEditTargetPolygonId: null,
+        samEditTargetImageId: null,
       });
 
       try {
@@ -1445,6 +1459,8 @@ export const useStore = create<AppStore>()(
           samPromptStack: [],
           samPreview: null,
           samPreviewPending: false,
+          samEditTargetPolygonId: null,
+          samEditTargetImageId: null,
         });
         persistCurrentImage(get().datasetPath, id);
       } catch (err: unknown) {
@@ -1511,6 +1527,8 @@ export const useStore = create<AppStore>()(
         samPromptStack: [],
         samPreview: null,
         samPreviewPending: false,
+        samEditTargetPolygonId: null,
+        samEditTargetImageId: null,
       });
     },
 
@@ -1607,6 +1625,8 @@ export const useStore = create<AppStore>()(
           samPromptStack: [],
           samPreview: null,
           samPreviewPending: false,
+          samEditTargetPolygonId: null,
+          samEditTargetImageId: null,
         });
         get().addToast('Loaded boxes from annotation files.', 'success');
       } catch (err: unknown) {
@@ -1642,6 +1662,8 @@ export const useStore = create<AppStore>()(
           samPromptStack: [],
           samPreview: null,
           samPreviewPending: false,
+          samEditTargetPolygonId: null,
+          samEditTargetImageId: null,
         });
         get().addToast('Loaded polygons from annotation files.', 'success');
       } catch (err: unknown) {
@@ -1821,6 +1843,10 @@ export const useStore = create<AppStore>()(
             : s.pendingPolygonMerge,
         polygonVertexFocus:
           s.polygonVertexFocus?.id === id ? null : s.polygonVertexFocus,
+        samEditTargetPolygonId:
+          s.samEditTargetPolygonId === id ? null : s.samEditTargetPolygonId,
+        samEditTargetImageId:
+          s.samEditTargetPolygonId === id ? null : s.samEditTargetImageId,
       }));
     },
 
@@ -1850,6 +1876,8 @@ export const useStore = create<AppStore>()(
         polygons: [],
         pendingPolygonMerge: null,
         polygonVertexFocus: null,
+        samEditTargetPolygonId: null,
+        samEditTargetImageId: null,
         dirtyAnnotations: true,
       });
     },
@@ -1862,6 +1890,10 @@ export const useStore = create<AppStore>()(
       if (!hasSelected) return;
       get().pushHistory();
       const removedPolyIds = new Set(polygons.filter((p) => p.selected).map((p) => p.id));
+      const editTargetRemoved = Boolean(
+        get().samEditTargetPolygonId
+        && removedPolyIds.has(get().samEditTargetPolygonId!),
+      );
       set({
         boxes: boxes.filter((b) => !b.selected),
         polygons: polygons.filter((p) => !p.selected),
@@ -1871,6 +1903,10 @@ export const useStore = create<AppStore>()(
           polygonVertexFocus && removedPolyIds.has(polygonVertexFocus.id)
             ? null
             : polygonVertexFocus,
+        samEditTargetPolygonId:
+          editTargetRemoved ? null : get().samEditTargetPolygonId,
+        samEditTargetImageId:
+          editTargetRemoved ? null : get().samEditTargetImageId,
       });
     },
 
@@ -2337,7 +2373,17 @@ export const useStore = create<AppStore>()(
     // ── UI ────────────────────────────────────────────────────────────────
 
     setActiveTool: (tool) =>
-      set({ activeTool: tool, persistentTool: null, polygonVertexFocus: null }),
+      set({
+        activeTool: tool,
+        persistentTool: null,
+        polygonVertexFocus: null,
+        ...(tool === 'smart'
+          ? {}
+          : {
+              samEditTargetPolygonId: null,
+              samEditTargetImageId: null,
+            }),
+      }),
 
     enterTemporarySelect: () =>
       set((s) => {
@@ -2403,13 +2449,37 @@ export const useStore = create<AppStore>()(
     loadAIStatus: async () => {
       try {
         const status = await api.getAIStatus();
-        set({ aiStatus: status });
+        set((state) => {
+          const runnerChanged =
+            state.aiStatus?.model !== status.model
+            || (Boolean(state.aiStatus?.loaded) && !status.loaded);
+          return {
+            aiStatus: status,
+            ...(runnerChanged
+              ? {
+                  samEditTargetPolygonId: null,
+                  samEditTargetImageId: null,
+                  samPromptStack: [],
+                  samPreview: null,
+                  samPreviewPending: false,
+                }
+              : {}),
+          };
+        });
       } catch {
         // Silently ignore – status panel will show disconnected state
       }
     },
 
-    setAIConfig: (cfg) => set({ aiConfig: cfg }),
+    setAIConfig: (cfg) =>
+      set({
+        aiConfig: cfg,
+        samEditTargetPolygonId: null,
+        samEditTargetImageId: null,
+        samPromptStack: [],
+        samPreview: null,
+        samPreviewPending: false,
+      }),
 
     addSamPromptPoint: (sign, x, y) =>
       set((s) => ({
@@ -2426,14 +2496,56 @@ export const useStore = create<AppStore>()(
       }),
 
     clearSamPromptPoints: () =>
-      set({ samPromptStack: [], samPreview: null, samPreviewPending: false }),
+      set({
+        samPromptStack: [],
+        samPreview: null,
+        samPreviewPending: false,
+        samEditTargetPolygonId: null,
+        samEditTargetImageId: null,
+      }),
 
     // ── Smart tool (magic-wand) ───────────────────────────────────────────
 
-    clearSamPreview: () => set({ samPreview: null, samPreviewPending: false }),
+    clearSamPreview: () =>
+      set({
+        samPreview: null,
+        samPreviewPending: false,
+        samEditTargetPolygonId: null,
+        samEditTargetImageId: null,
+      }),
+
+    beginSamPolygonEdit: (polygonId) => {
+      const state = get();
+      if (
+        state.currentImageId === null
+        || !state.polygons.some((polygon) => polygon.id === polygonId)
+      ) {
+        return false;
+      }
+      set({
+        activeTool: 'smart',
+        persistentTool: null,
+        samEditTargetPolygonId: polygonId,
+        samEditTargetImageId: state.currentImageId,
+        samPromptStack: [],
+        samPreview: null,
+        samPreviewPending: false,
+        samPreviewSeq: state.samPreviewSeq + 1,
+      });
+      return true;
+    },
 
     runSamPreview: async () => {
-      const { currentImageId, currentImageDetail, samPromptStack, samPreview, aiStatus, activeTool } = get();
+      const {
+        currentImageId,
+        currentImageDetail,
+        samPromptStack,
+        samPreview,
+        aiStatus,
+        activeTool,
+        samEditTargetPolygonId,
+        samEditTargetImageId,
+      } = get();
       if (activeTool !== 'smart') return;
       if (currentImageId === null) return;
       const supportsInteractive =
@@ -2447,8 +2559,22 @@ export const useStore = create<AppStore>()(
       const supportsNativeInteractive = supportsInteractive && !isSam3;
       if (!aiStatus?.loaded || !supportsPoint) return;
       if (samPromptStack.length === 0) {
-        set({ samPreview: null, samPreviewPending: false });
+        set({
+          samPreview: null,
+          samPreviewPending: false,
+          samEditTargetPolygonId: null,
+          samEditTargetImageId: null,
+        });
         return;
+      }
+      const editTargetPolygonId =
+        samEditTargetImageId === currentImageId
+        && samEditTargetPolygonId
+        && get().polygons.some((polygon) => polygon.id === samEditTargetPolygonId)
+          ? samEditTargetPolygonId
+          : undefined;
+      if (samEditTargetPolygonId && !editTargetPolygonId) {
+        set({ samEditTargetPolygonId: null, samEditTargetImageId: null });
       }
 
       const seq = get().samPreviewSeq + 1;
@@ -2524,12 +2650,23 @@ export const useStore = create<AppStore>()(
           || latest.currentImageId !== currentImageId
           || latest.activeTool !== 'smart'
         ) {
+          if (
+            seq === latest.samPreviewSeq
+            && latest.samEditTargetPolygonId === editTargetPolygonId
+          ) {
+            set({ samEditTargetPolygonId: null, samEditTargetImageId: null });
+          }
           return;
         }
 
         const rawPolygons = (result.polygons || []) as [number, number][][];
         if (!rawPolygons.length) {
-          set({ samPreview: null, samPreviewPending: false });
+          set({
+            samPreview: null,
+            samPreviewPending: false,
+            samEditTargetPolygonId: null,
+            samEditTargetImageId: null,
+          });
           return;
         }
 
@@ -2551,13 +2688,18 @@ export const useStore = create<AppStore>()(
             seq,
             promptCount: samPromptStack.length,
             score: primaryScore,
+            editTargetPolygonId,
           },
           samPreviewPending: false,
         });
       } catch (err: unknown) {
         // Drop stale errors; surface fresh ones as a toast.
         if (seq !== get().samPreviewSeq) return;
-        set({ samPreviewPending: false });
+        set({
+          samPreviewPending: false,
+          samEditTargetPolygonId: null,
+          samEditTargetImageId: null,
+        });
         if (isStaleAIPredictionError(err)) return;
         const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Smart prediction failed';
         get().addToast(msg, 'error', 3000);
@@ -2565,22 +2707,39 @@ export const useStore = create<AppStore>()(
     },
 
     commitSamPreview: (label) => {
-      const { samPreview, defaultDrawLabel, aiStatus, polygons } = get();
+      const {
+        samPreview,
+        defaultDrawLabel,
+        aiStatus,
+        polygons,
+        currentImageId,
+        samEditTargetPolygonId,
+        samEditTargetImageId,
+      } = get();
       if (!samPreview || samPreview.points.length < 3) return false;
+      const editTarget =
+        samPreview.editTargetPolygonId
+        && samPreview.editTargetPolygonId === samEditTargetPolygonId
+        && samEditTargetImageId === currentImageId
+        && samPreview.imageId === currentImageId
+          ? polygons.find((polygon) => polygon.id === samEditTargetPolygonId)
+          : undefined;
       get().pushHistory();
       const finalLabel = (label ?? defaultDrawLabel ?? '').toString();
-      const selected = polygons.find((p) => p.selected);
-      const origin = selected?.provenance?.origin ?? 'ai';
+      const origin = editTarget?.provenance?.origin ?? 'ai';
       const provenance: AnnotationProvenance = { origin, ai_assisted: true, model_id: safeModelId(aiStatus?.model), initial_score: samPreview.score ?? null, human_modified: false, human_confirmed: true };
-      if (selected) {
-        set((s) => ({ polygons: s.polygons.map((p) => p.id === selected.id ? { ...p, points: samPreview.points, label: finalLabel || p.label, provenance } : p), dirtyAnnotations: true }));
+      if (editTarget) {
+        set((s) => ({ polygons: s.polygons.map((p) => p.id === editTarget.id ? { ...p, points: samPreview.points, label: finalLabel || p.label, provenance } : p), dirtyAnnotations: true }));
       } else {
-        get().addPolygon({ points: samPreview.points, label: finalLabel, provenance });
+        const instance_id = maxInstanceId(get().boxes, get().polygons) + 1;
+        get().addPolygon({ points: samPreview.points, label: finalLabel, provenance, instance_id });
       }
       set({
         samPreview: null,
         samPreviewPending: false,
         samPromptStack: [],
+        samEditTargetPolygonId: null,
+        samEditTargetImageId: null,
       });
       return true;
     },

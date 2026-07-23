@@ -68,6 +68,8 @@ export default function RightPanel() {
   const removeBoxesByIds = useStore((s) => s.removeBoxesByIds)
   const addPolygon = useStore((s) => s.addPolygon)
   const clearSamPromptPoints = useStore((s) => s.clearSamPromptPoints)
+  const beginSamPolygonEdit = useStore((s) => s.beginSamPolygonEdit)
+  const samEditTargetPolygonId = useStore((s) => s.samEditTargetPolygonId)
   const polygons = useStore((s) => s.polygons)
 
   const selectedBoxes = useMemo(() => boxes.filter((b) => b.selected), [boxes])
@@ -197,6 +199,15 @@ export default function RightPanel() {
   }, [selectedBoxes, selectedPolygons])
   const selectedSingleInstanceId = selectedInstanceIds.size === 1 ? Array.from(selectedInstanceIds)[0] : null
   const selectedAnnotationCount = selectedBoxes.length + selectedPolygons.length
+  const canSmartEditSelectedPolygon =
+    selectedBoxes.length === 0
+    && selectedPolygons.length === 1
+    && Boolean(
+      aiStatus?.loaded
+      && (aiStatus.supports_interactive_prompt
+        || aiStatus.supports_point_prompt
+        || aiStatus.supports_prompt),
+    )
   const allInstanceIds = useMemo(() => {
     const ids = new Set<number>()
     boxes.forEach((b) => {
@@ -769,6 +780,27 @@ export default function RightPanel() {
               </option>
             ))}
           </select>
+          {selectedPolygons.length === 1 && selectedBoxes.length === 0 && (
+            <button
+              type="button"
+              className="btn-secondary mt-2 w-full text-[11px]"
+              disabled={!canSmartEditSelectedPolygon}
+              onClick={() => {
+                if (beginSamPolygonEdit(selectedPolygons[0].id)) {
+                  addToast('Smart edit target set. Add prompt points, then press Enter to replace only this polygon.', 'info', 5000)
+                }
+              }}
+              title={
+                canSmartEditSelectedPolygon
+                  ? 'Explicitly use the Smart tool to replace this polygon geometry. Ordinary selection alone never enables replacement.'
+                  : 'Load a point-prompt model to edit this polygon with Smart.'
+              }
+            >
+              {samEditTargetPolygonId === selectedPolygons[0].id
+                ? 'Smart edit active'
+                : 'Edit selected polygon with Smart'}
+            </button>
+          )}
         </div>
 
         <div className="border-t border-gray-700/60 pt-2 space-y-1">

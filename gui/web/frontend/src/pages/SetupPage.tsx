@@ -129,8 +129,20 @@ function Card({
 
 // ─── Dataset stats display ────────────────────────────────────────────────────
 
-function DatasetStatsPanel({ stats }: { stats: DatasetStats }) {
-  const fmt = stats.formats_breakdown ?? {}
+function FormatSummary({
+  formats,
+  breakdown,
+  maskFiles,
+  detectedLabel,
+  breakdownLabel,
+}: {
+  formats: string[]
+  breakdown: Record<string, Record<string, number>>
+  maskFiles: number
+  detectedLabel: string
+  breakdownLabel: string
+}) {
+  const fmt = breakdown ?? {}
   const safe = (n: unknown) => (Number.isFinite(Number(n)) ? Number(n) : 0)
 
   const rows: { k: string; label: string; count: number; detail?: string }[] = [
@@ -162,45 +174,32 @@ function DatasetStatsPanel({ stats }: { stats: DatasetStats }) {
       k: 'IMAGE_MASK',
       label: 'Masks',
       count: safe(fmt.IMAGE_MASK?.count),
-      detail: `${safe(stats.mask_files)} mask file(s)`,
+      detail: `${safe(maskFiles)} mask file(s)`,
     },
   ]
 
   const hasAnyBreakdown = rows.some((r) => r.count > 0)
 
   return (
-    <div className="space-y-3">
-      <div className="grid grid-cols-2 gap-3">
-        <StatCard label="Total Images" value={stats.total_images} />
-        <StatCard label="Annotated" value={stats.annotated_images} />
-      </div>
-
-      <div className="grid grid-cols-2 gap-3">
-        <StatCard label="Box files" value={stats.bbox_files} />
-        <StatCard label="Polygon files" value={stats.polygon_files} />
-      </div>
-
-      <div className="grid grid-cols-2 gap-3">
-        <StatCard label="Total boxes" value={stats.total_boxes} />
-        <StatCard label="Total polygons" value={stats.total_polygons} />
-      </div>
-
-      {stats.formats.length > 0 && (
-        <div>
-          <p className="mb-1.5 text-xs text-gray-400">Detected formats</p>
+    <>
+      <div>
+        <p className="mb-1.5 text-xs text-gray-400">{detectedLabel}</p>
+        {formats.length > 0 ? (
           <div className="flex flex-wrap gap-1.5">
-            {stats.formats.map((fmt) => (
-              <span key={fmt} className="badge-blue">
-                {fmt}
+            {formats.map((format) => (
+              <span key={format} className="badge-blue">
+                {format}
               </span>
             ))}
           </div>
-        </div>
-      )}
+        ) : (
+          <p className="text-xs text-gray-500">None detected</p>
+        )}
+      </div>
 
       {hasAnyBreakdown && (
         <div className="pt-1">
-          <p className="mb-1.5 text-xs text-gray-400">Format breakdown</p>
+          <p className="mb-1.5 text-xs text-gray-400">{breakdownLabel}</p>
           <div className="space-y-1">
             {rows
               .filter((r) => r.count > 0)
@@ -219,6 +218,185 @@ function DatasetStatsPanel({ stats }: { stats: DatasetStats }) {
           </div>
         </div>
       )}
+    </>
+  )
+}
+
+function SourceDatasetStats({ stats }: { stats: DatasetStats }) {
+  return (
+    <div className="space-y-3">
+      <div className="grid grid-cols-2 gap-3">
+        <StatCard label="Total Images" value={stats.total_images} />
+        <StatCard label="Annotated" value={stats.annotated_images} />
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <StatCard label="Box files" value={stats.bbox_files} />
+        <StatCard label="Polygon files" value={stats.polygon_files} />
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <StatCard label="Total boxes" value={stats.total_boxes} />
+        <StatCard label="Total polygons" value={stats.total_polygons} />
+      </div>
+
+      <FormatSummary
+        formats={stats.formats ?? []}
+        breakdown={stats.formats_breakdown ?? {}}
+        maskFiles={stats.mask_files}
+        detectedLabel="Detected formats"
+        breakdownLabel="Format breakdown"
+      />
+    </div>
+  )
+}
+
+function AppProgressStatsView({ stats }: { stats: DatasetStats }) {
+  const app = stats.app_progress ?? {
+    processed_images: stats.app_annotated_images ?? 0,
+    remaining_images: Math.max(0, stats.total_images - (stats.app_annotated_images ?? 0)),
+    progress_percent:
+      stats.total_images > 0
+        ? ((stats.app_annotated_images ?? 0) / stats.total_images) * 100
+        : 0,
+    formats: [],
+    bbox_files: 0,
+    polygon_files: 0,
+    mask_files: 0,
+    total_boxes: 0,
+    total_polygons: 0,
+    formats_breakdown: {},
+  }
+
+  return (
+    <div className="space-y-3">
+      <div className="grid grid-cols-2 gap-3">
+        <StatCard label="Total Images" value={stats.total_images} />
+        <StatCard label="Processed in App" value={app.processed_images} />
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <StatCard label="Remaining" value={Math.max(0, app.remaining_images)} />
+        <StatCard label="Progress" value={`${Number(app.progress_percent).toFixed(1)}%`} />
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <StatCard label="Box files" value={app.bbox_files} />
+        <StatCard label="Polygon files" value={app.polygon_files} />
+      </div>
+
+      <div className="grid grid-cols-2 gap-3">
+        <StatCard label="Total boxes" value={app.total_boxes} />
+        <StatCard label="Total polygons" value={app.total_polygons} />
+      </div>
+
+      <FormatSummary
+        formats={app.formats ?? []}
+        breakdown={app.formats_breakdown ?? {}}
+        maskFiles={app.mask_files}
+        detectedLabel="Detected output formats"
+        breakdownLabel="Output format breakdown"
+      />
+    </div>
+  )
+}
+
+function DatasetStatsPanel({ stats }: { stats: DatasetStats }) {
+  const [activeTab, setActiveTab] = useState<'source' | 'app'>('source')
+  const sourceTabRef = useRef<HTMLButtonElement>(null)
+  const appTabRef = useRef<HTMLButtonElement>(null)
+  const idPrefix = React.useId()
+
+  useEffect(() => {
+    setActiveTab('source')
+  }, [stats])
+
+  const selectTab = (tab: 'source' | 'app', focus = false) => {
+    setActiveTab(tab)
+    if (focus) {
+      window.requestAnimationFrame(() => {
+        ;(tab === 'source' ? sourceTabRef.current : appTabRef.current)?.focus()
+      })
+    }
+  }
+
+  const handleTabKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      event.preventDefault()
+      selectTab(activeTab === 'source' ? 'app' : 'source', true)
+    } else if (event.key === 'Home') {
+      event.preventDefault()
+      selectTab('source', true)
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      selectTab('app', true)
+    }
+  }
+
+  if (!stats.has_app_output) {
+    return <SourceDatasetStats stats={stats} />
+  }
+
+  const sourceTabId = `${idPrefix}-source-tab`
+  const appTabId = `${idPrefix}-app-tab`
+  const panelId = `${idPrefix}-panel`
+
+  return (
+    <div className="space-y-3">
+      <div
+        role="tablist"
+        aria-label="Dataset information view"
+        className="grid w-full grid-cols-2 gap-1 rounded-md border border-gray-700 bg-gray-900/70 p-1"
+      >
+        <button
+          ref={sourceTabRef}
+          id={sourceTabId}
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'source'}
+          aria-controls={panelId}
+          tabIndex={activeTab === 'source' ? 0 : -1}
+          onClick={() => selectTab('source')}
+          onKeyDown={handleTabKeyDown}
+          className={`min-w-0 rounded px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+            activeTab === 'source'
+              ? 'bg-blue-600 text-white'
+              : 'text-gray-400 hover:bg-gray-800 hover:text-gray-200'
+          }`}
+        >
+          Source Dataset
+        </button>
+        <button
+          ref={appTabRef}
+          id={appTabId}
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'app'}
+          aria-controls={panelId}
+          tabIndex={activeTab === 'app' ? 0 : -1}
+          onClick={() => selectTab('app')}
+          onKeyDown={handleTabKeyDown}
+          className={`min-w-0 rounded px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 ${
+            activeTab === 'app'
+              ? 'bg-blue-600 text-white'
+              : 'text-gray-400 hover:bg-gray-800 hover:text-gray-200'
+          }`}
+        >
+          App Progress
+        </button>
+      </div>
+
+      <div
+        id={panelId}
+        role="tabpanel"
+        aria-labelledby={activeTab === 'source' ? sourceTabId : appTabId}
+      >
+        {activeTab === 'source' ? (
+          <SourceDatasetStats stats={stats} />
+        ) : (
+          <AppProgressStatsView stats={stats} />
+        )}
+      </div>
     </div>
   )
 }
@@ -451,27 +629,9 @@ export default function SetupPage({
       if (result.success) {
         const finalLabels =
           inputLabels.length > 0 ? inputLabels : result.labels
-        let initialSourceLabels = result.source_labels ?? []
-        try {
-          const counts = await api.getClassCounts()
-          const observed = (counts.counts || [])
-            .filter((item) => Number(item.count ?? 0) > 0)
-            .map((item) => String(item.label ?? '').trim())
-            .filter(Boolean)
-          if (observed.length > 0) {
-            const seen = new Set<string>()
-            const merged: string[] = []
-            for (const lbl of [...initialSourceLabels, ...observed]) {
-              const clean = String(lbl ?? '').trim()
-              if (!clean || seen.has(clean)) continue
-              seen.add(clean)
-              merged.push(clean)
-            }
-            initialSourceLabels = merged
-          }
-        } catch {
-          // Best effort: keep loading flow fast even if class-count scan fails.
-        }
+        // Do not block route transition on a second full annotation scan.
+        // LeftPanel refreshes observed class counts after the annotator opens.
+        const initialSourceLabels = result.source_labels ?? []
         const stats = result.stats ?? (validationPassed ? validatedStats : null)
         setDataset(datasetPath.trim(), result.images, finalLabels, initialSourceLabels, stats)
         setStatus('success', result.message || 'Dataset loaded successfully.')

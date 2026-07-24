@@ -42,9 +42,13 @@ function readTinyPng(): Buffer {
  * Intercept `/api/*` so the Vite dev server never forwards to a real backend.
  * Keeps CI deterministic while still exercising the full SPA + canvas image load.
  */
-export async function installMockBackend(page: Page): Promise<void> {
+export async function installMockBackend(
+  page: Page,
+  statsOverride: Record<string, unknown> = {},
+): Promise<void> {
   const tinyPng = readTinyPng()
   const validateJobId = 'e2e-validate-job'
+  const responseStats = { ...stats, ...statsOverride }
 
   await page.route(
     (url) => url.pathname.startsWith('/api/'),
@@ -107,7 +111,7 @@ export async function installMockBackend(page: Page): Promise<void> {
           return json({
             valid: true,
             message: 'Dataset structure is valid (mock).',
-            stats,
+            stats: responseStats,
           })
         }
 
@@ -121,7 +125,7 @@ export async function installMockBackend(page: Page): Promise<void> {
             message: 'Dataset structure is valid (mock).',
             done: true,
             error: null,
-            stats,
+            stats: responseStats,
           })
         }
 
@@ -137,7 +141,7 @@ export async function installMockBackend(page: Page): Promise<void> {
               },
             ],
             labels: ['crack'],
-            stats,
+            stats: responseStats,
           })
         }
 

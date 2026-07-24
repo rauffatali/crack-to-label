@@ -51,7 +51,7 @@ class _MaskPolygonInputError(ValueError):
 
 try:
     from core.io.data_loader import (
-        find_annotation_files,
+        find_source_annotation_files,
         find_output_annotation_files,
         load_coco_annotations,
         load_and_binarize_mask,
@@ -1460,7 +1460,7 @@ def _load_from_disk(
     min_area: int = 0,
     simplify_factor: float = 0.0007,
     refine_mask_polygons: bool = False,
-    ann_finder: Callable[[str, str], dict] = find_annotation_files,
+    ann_finder: Callable[[str, str], dict] = find_source_annotation_files,
 ) -> "ImageAnnotation":
     """
     Discover and load annotations for a single image using the same priority
@@ -2212,7 +2212,7 @@ def _extract_labels_from_disk_for_image(
     polygons: List[str] = []
 
     # Merge sources with output precedence so refined/re-annotated files win.
-    root_files = find_annotation_files(rel_path, dataset_path)
+    root_files = find_source_annotation_files(rel_path, dataset_path)
     output_files = find_output_annotation_files(rel_path, dataset_path)
     ann_files: Dict[str, Tuple[str, str]] = dict(root_files)
     ann_files.update(output_files)
@@ -2775,7 +2775,7 @@ def load_boxes_from_file(image_id: int) -> AnnotationData:
     abs_path = _abs_path(session, rel_path)
 
     iw, ih, orientation, raw_size = _image_payload_geometry(dataset_path, rel_path)
-    ann_files = find_annotation_files(rel_path, dataset_path)
+    ann_files = find_source_annotation_files(rel_path, dataset_path)
     boxes, box_labels = _load_boxes_from_annotation_files(
         ann_files,
         rel_path,
@@ -2855,7 +2855,7 @@ def load_polygons_from_file(image_id: int) -> AnnotationData:
     raw = payload.get("raw_size")
     raw_size = tuple(raw) if isinstance(raw, (list, tuple)) and len(raw) >= 2 else None
     try:
-        ann_files = find_annotation_files(rel_path, dataset_path)
+        ann_files = find_source_annotation_files(rel_path, dataset_path)
     except Exception as exc:
         logger.exception("Annotation discovery failed for image id %d", image_id)
         raise HTTPException(status_code=500, detail="Could not inspect annotation sources.") from exc
@@ -2946,7 +2946,7 @@ def generate_boxes_from_mask(image_id: int) -> AnnotationData:
     abs_path = _abs_path(session, rel_path)
 
     iw, ih, orientation, raw_size = _image_payload_geometry(dataset_path, rel_path)
-    ann_files = find_annotation_files(rel_path, dataset_path)
+    ann_files = find_source_annotation_files(rel_path, dataset_path)
 
     mask_path = ann_files.get("IMAGE_MASK", (None,))[0]
     if not mask_path:

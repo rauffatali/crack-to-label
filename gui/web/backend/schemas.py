@@ -25,9 +25,31 @@ class DatasetLoadRequest(BaseModel):
     reset_annotations: bool = False
 
 
+class AppProgressStats(BaseModel):
+    """Statistics derived only from recognized Crack to Label output roots."""
+
+    processed_images: int = 0
+    remaining_images: int = 0
+    progress_percent: float = 0.0
+    formats: List[str] = Field(default_factory=list)
+    bbox_files: int = 0
+    polygon_files: int = 0
+    mask_files: int = 0
+    total_boxes: int = 0
+    total_polygons: int = 0
+    formats_breakdown: Dict[str, Dict[str, int]] = Field(default_factory=dict)
+
+
 class DatasetStats(BaseModel):
     total_images: int
+    # Unique images represented by dataset-native source/reference annotations.
     annotated_images: int
+    # Unique images with meaningful Crack to Label output (review progress).
+    app_annotated_images: int = 0
+    # Whether a recognized canonical or legacy app-output root exists.
+    has_app_output: bool = False
+    # Output-only statistics. Root fields above remain source-only.
+    app_progress: AppProgressStats = Field(default_factory=AppProgressStats)
     formats: List[str]
     # Optional richer stats for Setup preview (CTk parity)
     bbox_files: int = 0

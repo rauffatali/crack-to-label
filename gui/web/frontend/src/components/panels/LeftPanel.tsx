@@ -207,9 +207,9 @@ function DatasetInfo() {
           </div>
           <div className="rounded bg-gray-900/60 px-2.5 py-2 text-center">
             <p className="text-lg font-bold text-blue-400 leading-none">
-              {stats?.annotated_images ?? 0}
+              {stats?.app_annotated_images ?? 0}
             </p>
-            <p className="text-[10px] text-gray-500 mt-0.5">annotated</p>
+            <p className="text-[10px] text-gray-500 mt-0.5">app output</p>
           </div>
         </div>
 
@@ -219,7 +219,7 @@ function DatasetInfo() {
             <div className="flex justify-between text-[10px] text-gray-500 mb-1">
               <span>Progress</span>
               <span>
-                {Math.round(((stats?.annotated_images ?? 0) / images.length) * 100)}%
+                {Math.round(((stats?.app_annotated_images ?? 0) / images.length) * 100)}%
               </span>
             </div>
             <div className="progress-track">
@@ -227,7 +227,7 @@ function DatasetInfo() {
                 className="progress-fill"
                 style={{
                   width: `${Math.round(
-                    ((stats?.annotated_images ?? 0) / images.length) * 100,
+                    ((stats?.app_annotated_images ?? 0) / images.length) * 100,
                   )}%`,
                 }}
               />

@@ -8,7 +8,7 @@ import json
 
 from core.io.utils import image_mask_patterns
 
-INDEX_VERSION = 8
+INDEX_VERSION = 9
 CACHE_FILENAME = ".crack_to_label_index.json"
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".pgm"}
@@ -125,6 +125,7 @@ def _existing_dirs(dataset_path: str) -> List[str]:
 
     add(os.path.join(dataset_path, "images"))
     add(os.path.join(dataset_path, "masks"))
+    add(os.path.join(dataset_path, "mask"))
     add(os.path.join(dataset_path, "labels"))
     add(os.path.join(dataset_path, "annotations"))
     add(os.path.join(dataset_path, "Annotations"))
@@ -132,6 +133,7 @@ def _existing_dirs(dataset_path: str) -> List[str]:
     for split in SPLITS:
         add(os.path.join(dataset_path, split, "images"))
         add(os.path.join(dataset_path, split, "masks"))
+        add(os.path.join(dataset_path, split, "mask"))
         add(os.path.join(dataset_path, split, "labels"))
         add(os.path.join(dataset_path, split, "annotations"))
         add(os.path.join(dataset_path, split, "Annotations"))
@@ -422,6 +424,7 @@ def build_index(
             subdirs.sort()
     
     add_files(os.path.join(dataset_path, "masks"), mask_files)
+    add_files(os.path.join(dataset_path, "mask"), mask_files)
     add_files(os.path.join(dataset_path, "labels"), label_files)
     annotations_lower = os.path.join(dataset_path, "annotations")
     annotations_upper = os.path.join(dataset_path, "Annotations")
@@ -432,6 +435,7 @@ def build_index(
 
     for split in SPLITS:
         add_files(os.path.join(dataset_path, split, "masks"), mask_files)
+        add_files(os.path.join(dataset_path, split, "mask"), mask_files)
         add_files(os.path.join(dataset_path, split, "labels"), label_files)
         split_ann_lower = os.path.join(dataset_path, split, "annotations")
         split_ann_upper = os.path.join(dataset_path, split, "Annotations")

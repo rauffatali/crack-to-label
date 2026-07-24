@@ -16,7 +16,27 @@ export interface ImageDetail extends ImageInfo {
 
 export interface DatasetStats {
   total_images: number;
+  /** Unique images covered by dataset-native source/reference annotations. */
   annotated_images: number;
+  /** Unique images with meaningful Crack to Label output. */
+  app_annotated_images: number;
+  /** Whether a recognized canonical or legacy app-output root exists. */
+  has_app_output: boolean;
+  /** Statistics derived only from Crack to Label output. */
+  app_progress: AppProgressStats;
+  formats: string[];
+  bbox_files: number;
+  polygon_files: number;
+  mask_files: number;
+  total_boxes: number;
+  total_polygons: number;
+  formats_breakdown: Record<string, Record<string, number>>;
+}
+
+export interface AppProgressStats {
+  processed_images: number;
+  remaining_images: number;
+  progress_percent: number;
   formats: string[];
   bbox_files: number;
   polygon_files: number;

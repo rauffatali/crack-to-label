@@ -19,7 +19,7 @@ from core.services.polygon import normalize_polygon
 from core.services.polygon import normalize_polygons
 from core.services.mask import load_and_binarize_mask, polygons_from_mask
 from core.io.data_loader import (
-    find_annotation_files,
+    find_editable_annotation_files,
     load_voc_annotations,
     load_yolo_annotations,
     load_coco_annotations,
@@ -1840,7 +1840,7 @@ def sync_dataset_exports(
         collected_by_split.setdefault(split, {})
 
     for idx, fname in enumerate(target_images, 1):
-        ann_files = find_annotation_files(fname, dataset_path)
+        ann_files = find_editable_annotation_files(fname, dataset_path)
         boxes: List[List[int]] = []
         labels: List[str] = []
         box_instance_ids: List[int] = []

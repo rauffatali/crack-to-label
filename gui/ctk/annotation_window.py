@@ -22,7 +22,7 @@ from PIL import Image, ImageTk
 from core.controllers import AnnotationController, MaskOverlayController
 from core.editors import BoxEditor, PolygonEditor
 from core.io.data_loader import (
-    find_annotation_files,
+    find_source_annotation_files,
     find_image_mask_path,
     find_output_annotation_files,
     load_coco_annotations,
@@ -2337,9 +2337,9 @@ class SegmentationAnnotator:
         self._update_tool_buttons_state()
 
     def _get_ann_files_cached(self, fname: str) -> dict:
-        """Return cached find_annotation_files; recomputed only on image load."""
+        """Return cached source annotations; recomputed only on image load."""
         if fname not in self._ann_files_cache:
-            self._ann_files_cache[fname] = find_annotation_files(
+            self._ann_files_cache[fname] = find_source_annotation_files(
                 fname, self.dataset_path
             )
         return self._ann_files_cache[fname]
@@ -2769,7 +2769,7 @@ class SegmentationAnnotator:
             return
 
         fname = self.image_files[self.current_image_idx]
-        ann_files = find_annotation_files(fname, self.dataset_path)
+        ann_files = find_source_annotation_files(fname, self.dataset_path)
 
         all_polygons = []
         all_polygon_labels = []
@@ -2966,7 +2966,7 @@ class SegmentationAnnotator:
             return
 
         fname = self.image_files[self.current_image_idx]
-        ann_files = find_annotation_files(fname, self.dataset_path)
+        ann_files = find_source_annotation_files(fname, self.dataset_path)
 
         if not ann_files:
             messagebox.showinfo("Info", "No annotation files found for this image.")

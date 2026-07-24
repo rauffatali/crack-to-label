@@ -14,18 +14,23 @@ import math
 import statistics
 from collections import Counter
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from fastapi import APIRouter, HTTPException
 from fastapi import WebSocket, WebSocketDisconnect
 from core.labels import CORE_TARGET_LABELS
-from core.io.utils import image_path_context
+from core.io.utils import (
+    image_path_context,
+    resolve_dataset_export_read_dirs,
+)
 
 from ..schemas import (
     DatasetLoadRequest,
     DatasetLoadResponse,
     DatasetStats,
+    AppProgressStats,
     DatasetValidateResponse,
     DatasetValidateJobStatus,
     ImageInfo,
@@ -61,8 +66,9 @@ ws_router = APIRouter()
 # Optional core imports (keep server running without optional deps).
 try:
     from core.io.data_loader import (
-        find_annotation_files,
+        find_source_annotation_files,
         find_output_annotation_files,
+        count_yolo_annotations,
         extract_dataset_labels,
         get_dataset_info,
         load_coco_annotations,
@@ -702,32 +708,200 @@ def _resolve_non_stacked_totals(
     return bbox_files, polygon_files, total_boxes, total_polygons
 
 
-def _count_annotated_images(dataset_path: str, images: List[str]) -> int:
-    """
-    Count images that have at least one discoverable annotation.
+_ANNOTATION_KEYS = frozenset(
+    ("YOLO_BBOX", "YOLO_SEG", "VOC", "VOC_SEG", "COCO", "COCO_SEG", "IMAGE_MASK")
+)
 
-    Source priority follows the app runtime:
-    - output folder annotations override root dataset annotations
+
+def _count_annotation_domains(dataset_path: str, images: List[str]) -> Tuple[int, int]:
     """
+    Count source coverage and app-output progress as separate domains.
+
+    A request-local directory inventory prevents thousands of repeated scans
+    without introducing cross-request stale filesystem state.
+    """
+    source_annotated, app_annotated, _output_files, _has_output = (
+        _collect_annotation_domain_inventory(dataset_path, images)
+    )
+    return source_annotated, app_annotated
+
+
+def _collect_annotation_domain_inventory(
+    dataset_path: str,
+    images: List[str],
+) -> Tuple[int, int, Dict[str, set[str]], bool]:
+    """Collect source coverage and output-only files in one cached traversal."""
+    output_paths: Dict[str, set[str]] = {
+        key: set() for key in _ANNOTATION_KEYS
+    }
+    recognized_output_roots = {
+        os.path.normcase(os.path.normpath(os.path.join(dataset_path, "output")))
+    }
     if not images:
-        return 0
+        has_output = any(os.path.isdir(path) for path in recognized_output_roots)
+        return 0, 0, output_paths, has_output
 
-    annotated = 0
+    source_annotated = 0
+    app_annotated = 0
+    directory_cache: Dict[str, frozenset[str]] = {}
     for rel_path in images:
-        try:
-            root_files = find_annotation_files(rel_path, dataset_path)
-            output_files = find_output_annotation_files(rel_path, dataset_path)
-            ann_files: Dict[str, Tuple[str, str]] = dict(root_files)
-            ann_files.update(output_files)
-        except Exception:
-            ann_files = {}
-
-        if any(
-            key in ann_files
-            for key in ("YOLO_BBOX", "YOLO_SEG", "VOC", "VOC_SEG", "COCO", "COCO_SEG", "IMAGE_MASK")
+        for output_root in resolve_dataset_export_read_dirs(
+            dataset_path, rel_path, "output", use_split_dirs=True
         ):
-            annotated += 1
-    return annotated
+            recognized_output_roots.add(
+                os.path.normcase(os.path.normpath(output_root))
+            )
+        try:
+            source_files = find_source_annotation_files(
+                rel_path,
+                dataset_path,
+                directory_cache=directory_cache,
+            )
+        except Exception:
+            source_files = {}
+        try:
+            output_files = find_output_annotation_files(
+                rel_path,
+                dataset_path,
+                directory_cache=directory_cache,
+            )
+        except Exception:
+            output_files = {}
+
+        if _ANNOTATION_KEYS.intersection(source_files):
+            source_annotated += 1
+        if _ANNOTATION_KEYS.intersection(output_files):
+            app_annotated += 1
+        for key, value in output_files.items():
+            if key not in output_paths or not value:
+                continue
+            path = value[0] if isinstance(value, tuple) else value
+            if path:
+                output_paths[key].add(os.path.normcase(os.path.normpath(str(path))))
+
+    has_output = app_annotated > 0 or any(
+        os.path.isdir(path) for path in recognized_output_roots
+    )
+    return source_annotated, app_annotated, output_paths, has_output
+
+
+def _summarize_app_output(
+    *,
+    total_images: int,
+    processed_images: int,
+    output_paths: Dict[str, set[str]],
+) -> AppProgressStats:
+    """Build output-only format statistics from files already discovered."""
+    yolo_bbox_paths = set(output_paths.get("YOLO_BBOX", set()))
+    yolo_seg_paths = set(output_paths.get("YOLO_SEG", set()))
+    voc_paths = set(output_paths.get("VOC", set()))
+    coco_paths = set(output_paths.get("COCO", set())) | set(
+        output_paths.get("COCO_SEG", set())
+    )
+    mask_paths = set(output_paths.get("IMAGE_MASK", set())) | set(
+        output_paths.get("VOC_SEG", set())
+    )
+
+    yolo_counts = {
+        path: count_yolo_annotations(path)
+        for path in yolo_bbox_paths | yolo_seg_paths
+    }
+    yolo_boxes = sum(yolo_counts[path][0] for path in yolo_bbox_paths)
+    yolo_polygons = sum(yolo_counts[path][1] for path in yolo_seg_paths)
+
+    voc_boxes = 0
+    voc_polygons = 0
+    voc_box_files = 0
+    voc_polygon_files = 0
+    for path in voc_paths:
+        try:
+            mtime_ns = os.stat(path).st_mtime_ns
+        except OSError:
+            mtime_ns = -1
+        boxes, polygons = _cached_voc_annotation_counts(path, mtime_ns)
+        voc_boxes += int(boxes)
+        voc_polygons += int(polygons)
+        voc_box_files += int(boxes > 0)
+        voc_polygon_files += int(polygons > 0)
+
+    coco_boxes = 0
+    coco_polygons = 0
+    coco_box_files = 0
+    coco_polygon_files = 0
+    for path in coco_paths:
+        try:
+            mtime_ns = os.stat(path).st_mtime_ns
+        except OSError:
+            mtime_ns = -1
+        parsed = _cached_coco_annotation_stats(path, mtime_ns)
+        boxes = int(parsed.get("total_boxes", 0) or 0)
+        polygons = int(parsed.get("total_polygons", 0) or 0)
+        coco_boxes += boxes
+        coco_polygons += polygons
+        coco_box_files += int(boxes > 0)
+        coco_polygon_files += int(polygons > 0)
+
+    formats_breakdown = {
+        "YOLO_BBOX": {"count": len(yolo_bbox_paths), "boxes": yolo_boxes},
+        "YOLO_SEG": {"count": len(yolo_seg_paths), "polygons": yolo_polygons},
+        "VOC": {
+            "count": len(voc_paths),
+            "boxes": voc_boxes,
+            "polygons": voc_polygons,
+        },
+        "COCO": {
+            "count": len(coco_paths),
+            "boxes": coco_boxes,
+            "polygons": coco_polygons,
+        },
+        "IMAGE_MASK": {"count": len(mask_paths)},
+    }
+    formats = [
+        name
+        for name, values in formats_breakdown.items()
+        if any(int(value or 0) > 0 for value in values.values())
+    ]
+    total = max(0, int(total_images))
+    processed = min(max(0, int(processed_images)), total)
+    remaining = max(0, total - processed)
+    progress = round((processed / total) * 100.0, 1) if total else 0.0
+
+    return AppProgressStats(
+        processed_images=processed,
+        remaining_images=remaining,
+        progress_percent=progress,
+        formats=formats,
+        bbox_files=len(yolo_bbox_paths) + voc_box_files + coco_box_files,
+        polygon_files=(
+            len(yolo_seg_paths) + voc_polygon_files + coco_polygon_files
+        ),
+        mask_files=len(mask_paths),
+        # Multiple export formats can represent the same editable instances.
+        # Match the source-statistics contract by avoiding stacked totals while
+        # retaining per-format counts in ``formats_breakdown``.
+        total_boxes=max(yolo_boxes, voc_boxes, coco_boxes),
+        total_polygons=max(yolo_polygons, voc_polygons, coco_polygons),
+        formats_breakdown=formats_breakdown,
+    )
+
+
+@lru_cache(maxsize=8192)
+def _cached_voc_annotation_counts(path: str, mtime_ns: int) -> Tuple[int, int]:
+    """Cache parsed app-output VOC counts until the file version changes."""
+    del mtime_ns
+    from core.io.dataset_idx import _count_voc_annotations
+
+    boxes, polygons = _count_voc_annotations(path)
+    return int(boxes), int(polygons)
+
+
+@lru_cache(maxsize=64)
+def _cached_coco_annotation_stats(path: str, mtime_ns: int) -> Dict[str, int]:
+    """Cache parsed app-output COCO totals until the file version changes."""
+    del mtime_ns
+    from core.io.dataset_idx import _parse_coco_stats
+
+    return dict(_parse_coco_stats(path))
 
 
 def _apply_precise_annotated_count(
@@ -738,9 +912,17 @@ def _apply_precise_annotated_count(
     if stats is None:
         return None
     try:
-        stats.annotated_images = min(
-            int(_count_annotated_images(str(dataset_path), images)),
-            int(stats.total_images or len(images)),
+        source_count, app_count, output_paths, has_output = (
+            _collect_annotation_domain_inventory(str(dataset_path), images)
+        )
+        total = int(stats.total_images or len(images))
+        stats.annotated_images = min(int(source_count), total)
+        stats.app_annotated_images = min(int(app_count), total)
+        stats.has_app_output = bool(has_output)
+        stats.app_progress = _summarize_app_output(
+            total_images=total,
+            processed_images=app_count,
+            output_paths=output_paths,
         )
     except Exception:
         pass
@@ -750,14 +932,26 @@ def _apply_precise_annotated_count(
 def _minimal_stats_from_images(dataset_path: Path, images: List[str]) -> DatasetStats:
     """Build lightweight stats without full validation scan."""
     total = int(len(images or []))
-    annotated = 0
+    source_annotated = 0
+    app_annotated = 0
     try:
-        annotated = int(_count_annotated_images(str(dataset_path), list(images or [])))
+        source_annotated, app_annotated, output_paths, has_output = (
+            _collect_annotation_domain_inventory(
+                str(dataset_path), list(images or [])
+            )
+        )
     except Exception:
-        annotated = 0
+        pass
     return DatasetStats(
         total_images=total,
-        annotated_images=min(annotated, total),
+        annotated_images=min(source_annotated, total),
+        app_annotated_images=min(app_annotated, total),
+        has_app_output=has_output,
+        app_progress=_summarize_app_output(
+            total_images=total,
+            processed_images=app_annotated,
+            output_paths=output_paths,
+        ),
         formats=[],
     )
 
@@ -861,7 +1055,7 @@ def _load_annotation_for_analytics(
     output_files = find_output_annotation_files(rel_path, str(dataset_path))
     # 2. Merge in root dataset annotation paths for any format the output folder
     #    does not cover; keep the output-folder entry when both exist.
-    root_files = find_annotation_files(rel_path, str(dataset_path))
+    root_files = find_source_annotation_files(rel_path, str(dataset_path))
     ann_files: Dict[str, Tuple[str, str]] = dict(root_files)
     ann_files.update(output_files)
 
@@ -1382,7 +1576,6 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
         stats_cached = _latest_cached_validation_stats(dataset_path)
         if stats_cached is None:
             stats_cached = _minimal_stats_from_images(dataset_path, list(session.images or []))
-        stats_cached = _apply_precise_annotated_count(stats_cached, dataset_path, list(session.images or []))
         return DatasetLoadResponse(
             success=True,
             message=f"Loaded {len(session.images)} image(s) from '{dataset_path.name}'.",
@@ -1458,7 +1651,7 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
                 stats = _build_dataset_stats(info)
             except Exception as exc:
                 logger.warning("get_dataset_info raised: %s", exc)
-    stats = _apply_precise_annotated_count(stats, dataset_path, images)
+        stats = _apply_precise_annotated_count(stats, dataset_path, images)
 
     # ---- initialise session state -------------------------------------------
     session.reset()  # clear any previous dataset
@@ -1655,6 +1848,10 @@ def _run_validate_job(job_id: str, dataset_path: str) -> None:
             return
 
         stats = _build_dataset_stats_from_index(index)
+        _update(
+            progress=0.92,
+            message="Counting source annotations and app output…",
+        )
         stats = _apply_precise_annotated_count(
             stats,
             Path(dataset_path),

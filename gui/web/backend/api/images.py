@@ -24,7 +24,11 @@ router = APIRouter(prefix="/api/images", tags=["images"])
 # ---------------------------------------------------------------------------
 
 try:
-    from core.io.data_loader import find_annotation_files, load_image_payload, load_images
+    from core.io.data_loader import (
+        find_source_annotation_files,
+        load_image_payload,
+        load_images,
+    )
 
     _LOADER_OK = True
 except ImportError as _e:
@@ -128,7 +132,7 @@ def _annotation_sidecar_paths(rel_path: str, dataset_path: str) -> List[Path]:
     """Return sidecar annotation/mask files resolved for the given image rel path."""
     sidecars: List[Path] = []
     try:
-        ann_files = find_annotation_files(rel_path, dataset_path)
+        ann_files = find_source_annotation_files(rel_path, dataset_path)
     except Exception:
         ann_files = {}
 
@@ -190,7 +194,7 @@ def image_metadata(image_id: int) -> ImageMetadata:
 
     img = payload["image"]
     width, height = img.size if img else (0, 0)
-    ann_files = find_annotation_files(rel_path, str(session.dataset_path))
+    ann_files = find_source_annotation_files(rel_path, str(session.dataset_path))
 
     has_mask = payload.get("mask") is not None or "IMAGE_MASK" in ann_files
     has_box_source = any(
@@ -344,7 +348,7 @@ def image_mask(
 
     mask_img = payload.get("mask")
     if mask_img is None:
-        ann_files = find_annotation_files(rel_path, str(session.dataset_path))
+        ann_files = find_source_annotation_files(rel_path, str(session.dataset_path))
         mask_path = ann_files.get("IMAGE_MASK", (None,))[0]
         if mask_path:
             source_img = payload.get("image")
@@ -368,7 +372,7 @@ def image_mask(
         try:
             from .annotations import _load_polygons_from_annotation_files
 
-            ann_files = find_annotation_files(rel_path, str(session.dataset_path))
+            ann_files = find_source_annotation_files(rel_path, str(session.dataset_path))
             class_labels = _source_label_map(session)
             source_img = payload.get("image")
             if source_img is not None:
@@ -488,7 +492,7 @@ def image_boxes(
     try:
         from .annotations import _load_boxes_from_annotation_files, _source_label_map
 
-        ann_files = find_annotation_files(rel_path, str(session.dataset_path))
+        ann_files = find_source_annotation_files(rel_path, str(session.dataset_path))
         boxes, box_labels = _load_boxes_from_annotation_files(
             ann_files,
             rel_path,

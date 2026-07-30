@@ -236,6 +236,8 @@ Mask filename matching is flexible. Common patterns include image.png, image_mas
 3. Edit annotations on the canvas (move, resize, delete, relabel).
 4. Select export formats; moving to the next image saves the selected outputs.
 
+For the current end-user workflow, see the [Crack-to-Label User Guide](docs/user-guide.md).
+
 ## Export outputs
 Exports are saved under an output folder next to your images. For split datasets, output is placed inside each split folder.
 

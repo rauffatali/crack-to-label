@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Set, Tuple
 
 from core.io.utils import resolve_dataset_export_dir
+from core.trainer.readiness import content_record_key
 
 
 class AnnotationValidationError(ValueError):
@@ -106,9 +107,14 @@ _SHARED_FILES = {
 }
 
 
-def _is_managed_file(relative: Path, stem: str) -> bool:
+def _is_managed_file(relative: Path, stem: str, rel_path: str) -> bool:
     rel = relative.as_posix()
     parent = relative.parent.as_posix()
+    if (
+        parent == "trainer/content"
+        and relative.name == f"{content_record_key(rel_path)}.json"
+    ):
+        return True
     if rel in _SHARED_FILES:
         return True
     if relative.name == "classes.txt" and parent in _PER_IMAGE_DIRS:
@@ -126,7 +132,7 @@ def managed_output_files(dataset_root: Path, rel_path: str) -> Dict[str, Path]:
     for path in output.rglob("*"):
         if path.is_file():
             relative = path.relative_to(output)
-            if _is_managed_file(relative, stem):
+            if _is_managed_file(relative, stem, rel_path):
                 result[relative.as_posix()] = path
     return result
 

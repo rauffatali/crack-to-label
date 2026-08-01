@@ -1127,6 +1127,16 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
 
     session = _require_session()
 
+    with session._lock:
+        if session.training_inference_blocked:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "AI_INFERENCE_BLOCKED_BY_TRAINING",
+                    "message": "AI prediction is unavailable while the exclusive GPU training lease is active.",
+                },
+            )
+
     # Check runner is ready
     with session._lock:
         runner = session.ai_runner

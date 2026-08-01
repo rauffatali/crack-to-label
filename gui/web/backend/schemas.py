@@ -82,6 +82,578 @@ class DatasetValidateResponse(BaseModel):
 
 
 # ---------------------------------------------------------------------------
+# Trainer capabilities
+# ---------------------------------------------------------------------------
+
+
+class TrainerFamilyCapability(BaseModel):
+    capability_schema_version: int
+    family_id: str
+    display_name: str
+    framework_id: str
+    inference_supported: bool
+    training_status: Literal[
+        "unsupported", "planned", "planning_available", "experimental", "available"
+    ]
+    training_adapter_id: Optional[str] = None
+    supported_inference_tasks: List[str] = Field(default_factory=list)
+    supported_training_tasks: List[str] = Field(default_factory=list)
+    required_annotation_representations: List[str] = Field(default_factory=list)
+    supported_base_checkpoint_kinds: List[str] = Field(default_factory=list)
+    local_training_supported: bool
+    remote_training_supported: bool
+    experimental: bool
+    unavailable_reason_code: Optional[str] = None
+    unavailable_reason: Optional[str] = None
+
+
+class TrainerCapabilitiesResponse(BaseModel):
+    schema_version: int
+    trainer_status: Literal["foundation_only", "planning_available"]
+    model_families: List[TrainerFamilyCapability] = Field(default_factory=list)
+    registered_training_adapters: List[str] = Field(default_factory=list)
+    registered_executors: List[str] = Field(default_factory=list)
+    dry_run_available: bool = False
+    can_start_training: bool
+    unavailable_reasons: List[str] = Field(default_factory=list)
+
+
+class TrainingReadinessItem(BaseModel):
+    image_id: int
+    stable_id: str
+    rel_path: str
+    source_domain: Literal["app_output", "source_dataset"]
+    state: Literal[
+        "eligible",
+        "ineligible",
+        "invalidated",
+        "selectable",
+        "selectable_with_warning",
+    ]
+    eligible: bool
+    selectable: bool
+    approval_state: Optional[Literal["approved_for_training", "confirmed_empty"]] = None
+    annotation_count: int
+    class_count: int
+    representations: List[
+        Literal["boxes", "polygons", "masks", "confirmed_empty"]
+    ] = Field(default_factory=list)
+    confirmed_empty: bool
+    can_approve: bool
+    can_confirm_empty: bool
+    reason_codes: List[str] = Field(default_factory=list)
+    reasons: List[str] = Field(default_factory=list)
+
+
+class TrainingReadinessResponse(BaseModel):
+    schema_version: int
+    dataset_loaded: bool
+    annotation_source: Literal["app_output", "source_dataset"]
+    class_map_digest: Optional[str] = None
+    total_images: int
+    candidate_images: int
+    annotated_images: int
+    approved_images: int
+    eligible_images: int
+    warning_images: int
+    stale_approval_images: int
+    confirmed_empty_images: int
+    ineligible_images: int
+    representation_counts: Dict[str, int] = Field(default_factory=dict)
+    ordering: Dict[str, Any] = Field(default_factory=dict)
+    page: int
+    page_size: int
+    total_pages: int
+    items: List[TrainingReadinessItem] = Field(default_factory=list)
+
+
+class TrainingSelectionResponse(BaseModel):
+    annotation_source: Literal["app_output", "source_dataset"]
+    mode: Literal["all", "first_n"]
+    requested_count: Optional[int] = None
+    available_selectable: int
+    skipped_ineligible: int
+    stable_ids: List[str] = Field(default_factory=list)
+    ordering: Dict[str, Any] = Field(default_factory=dict)
+    message: Optional[str] = None
+
+
+class TrainingApprovalRequest(BaseModel):
+    state: Literal["approved_for_training", "confirmed_empty"]
+    reviewer: str = Field(default="local_user", max_length=120)
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class TrainingApprovalResponse(BaseModel):
+    success: bool
+    item: TrainingReadinessItem
+
+
+class TrainingPlanningRequest(BaseModel):
+    family_id: str = Field(min_length=1, max_length=120)
+    annotation_source: Literal["app_output", "source_dataset"]
+    selected_candidate_ids: List[str] = Field(default_factory=list, max_length=100000)
+    parameters: Dict[str, Any] = Field(default_factory=dict)
+    result_page: int = Field(default=1, ge=1)
+    result_page_size: int = Field(default=100, ge=1, le=500)
+
+
+class TrainingClassMapItem(BaseModel):
+    class_id: int
+    name: str
+
+
+class TrainingCompatibilityItem(BaseModel):
+    stable_id: str
+    image_id: Optional[int] = None
+    rel_path: Optional[str] = None
+    status: Literal["compatible", "compatible_with_warning", "incompatible"]
+    provenance: Optional[
+        Literal[
+            "EXPLICIT_BOX",
+            "DERIVED_FROM_POLYGON",
+            "DERIVED_FROM_INSTANCE_MASK",
+            "CONFIRMED_EMPTY",
+        ]
+    ] = None
+    proposed_box_count: int
+    explicit_box_count: int
+    derived_box_count: int
+    reason_codes: List[str] = Field(default_factory=list)
+    reasons: List[str] = Field(default_factory=list)
+
+
+class TrainingCompatibilityResponse(BaseModel):
+    schema_version: int
+    family_id: str
+    adapter_id: str
+    annotation_source: Literal["app_output", "source_dataset"]
+    selection_digest_inputs: Dict[str, Any]
+    selected_candidates: int
+    compatible_candidates: int
+    directly_compatible_candidates: int
+    warning_candidates: int
+    incompatible_candidates: int
+    confirmed_empty_images: int
+    class_map: List[TrainingClassMapItem] = Field(default_factory=list)
+    class_map_errors: List[str] = Field(default_factory=list)
+    representation_image_counts: Dict[str, int] = Field(default_factory=dict)
+    instance_counts: Dict[str, int] = Field(default_factory=dict)
+    result_page: int
+    result_page_size: int
+    result_total_pages: int
+    items: List[TrainingCompatibilityItem] = Field(default_factory=list)
+
+
+class TrainingDraftValidationResponse(TrainingCompatibilityResponse):
+    draft_digest: str
+    draft_state: Literal[
+        "empty",
+        "needs_model",
+        "needs_candidates",
+        "validating",
+        "needs_review",
+        "valid",
+        "stale",
+        "error",
+    ]
+    parameters: Dict[str, Any]
+    base_checkpoint_local: bool
+    warnings: List[str] = Field(default_factory=list)
+    errors: List[str] = Field(default_factory=list)
+    can_start_training: Literal[False]
+    execution_available: Literal[False]
+    status_message: str
+    execution_message: str
+
+
+class TrainingAdapterParametersResponse(BaseModel):
+    schema_version: int
+    adapter_id: str
+    fields: Dict[str, Any]
+    additional_properties: Literal[False]
+
+
+class TrainingBaseCheckpointRequest(BaseModel):
+    family_id: str = Field(min_length=1, max_length=120)
+    model_size: Literal["nano", "small", "medium"]
+    pretrained: bool = True
+    registry_id: Optional[str] = Field(default=None, max_length=160)
+
+
+class TrainingBaseCheckpointReference(BaseModel):
+    schema_version: int
+    registry_id: Optional[str] = None
+    display_name: str
+    checkpoint_kind: Optional[str] = None
+    framework: str
+    task: str
+    family_id: str
+    model_size: str
+    file_size_bytes: int
+    sha256: Optional[str] = None
+    trust_category: str
+    availability_status: str
+    compatibility_status: str
+    checksum_status: str
+    from_scratch: bool
+    blocking_reasons: List[str] = Field(default_factory=list)
+    asset_version: Optional[str] = None
+    expected_sha256: Optional[str] = None
+    verification_method: Optional[str] = None
+    provenance_schema_version: Optional[int] = None
+    acquisition_provenance: Optional[Dict[str, Any]] = None
+
+
+class TrainingBaseCheckpointAcquisitionRequest(BaseModel):
+    family_id: Literal["yolo11-detection"]
+    model_size: Literal["nano", "small"]
+
+
+class TrainingBaseCheckpointAcquisition(BaseModel):
+    schema_version: int
+    acquisition_id: Optional[str] = None
+    family_id: Literal["yolo11-detection"]
+    model_size: Literal["nano", "small"]
+    registry_id: str
+    display_name: str
+    status: Literal[
+        "missing", "downloading", "cancelling", "available", "failed", "cancelled"
+    ]
+    progress: Optional[float] = Field(default=None, ge=0.0, le=1.0)
+    downloaded_bytes: int = Field(ge=0)
+    total_bytes: Optional[int] = Field(default=None, ge=0)
+    cancellable: bool
+    retryable: bool
+    error_code: Optional[str] = None
+    safe_error_message: Optional[str] = None
+    checkpoint: Optional[TrainingBaseCheckpointReference] = None
+
+
+class TrainingBaseCheckpointListResponse(BaseModel):
+    schema_version: int
+    family_id: str
+    checkpoints: List[TrainingBaseCheckpointReference] = Field(default_factory=list)
+    download_available: bool
+    acquisitions: List[TrainingBaseCheckpointAcquisition] = Field(default_factory=list)
+
+
+class TrainingSnapshotPlanRequest(TrainingPlanningRequest):
+    adapter_id: str = Field(min_length=1, max_length=120)
+    draft_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    split_policy: Literal["respect_existing", "generated_deterministic"]
+    base_checkpoint_registry_id: Optional[str] = Field(default=None, max_length=160)
+    expected_specification_digest: Optional[str] = Field(
+        default=None, pattern=r"^sha256:[0-9a-f]{64}$"
+    )
+    membership_page: int = Field(default=1, ge=1)
+    membership_page_size: int = Field(default=100, ge=1, le=500)
+
+
+class TrainingSnapshotPlanResponse(BaseModel):
+    schema_version: int
+    specification_state: Literal[
+        "incomplete", "planning", "needs_review", "valid", "stale", "error"
+    ]
+    ready_for_materialization: bool
+    status_message: str
+    recommended_policy: Literal["respect_existing", "generated_deterministic"]
+    available_policies: List[str] = Field(default_factory=list)
+    existing_split_counts: Dict[str, int] = Field(default_factory=dict)
+    split_summary: Dict[str, Any]
+    class_coverage: List[Dict[str, Any]] = Field(default_factory=list)
+    warnings: List[Dict[str, str]] = Field(default_factory=list)
+    blocking_reasons: List[Dict[str, str]] = Field(default_factory=list)
+    membership_page: int
+    membership_page_size: int
+    membership_total: int
+    membership_total_pages: int
+    membership: List[Dict[str, Any]] = Field(default_factory=list)
+    specification: Dict[str, Any]
+    planning_metrics_ms: Dict[str, float] = Field(default_factory=dict)
+    can_start_training: Literal[False]
+    snapshot_created: Literal[False]
+    run_created: Literal[False]
+    process_started: Literal[False]
+
+
+class TrainingSnapshotMaterializeRequest(TrainingSnapshotPlanRequest):
+    specification_id: str = Field(
+        pattern=r"^snapshot-spec-[0-9a-f]{24}$", max_length=64
+    )
+    specification_digest: str = Field(pattern=r"^sha256:[0-9a-f]{64}$")
+    confirmation: Literal[True]
+
+
+class TrainingSnapshotRecord(BaseModel):
+    snapshot_id: str
+    specification_id: str
+    specification_digest: str
+    dataset_id: str
+    model_family_id: str
+    training_adapter_id: str
+    annotation_source: Literal["app_output", "source_dataset"]
+    state: Literal[
+        "QUEUED",
+        "REVALIDATING",
+        "STAGING",
+        "COPYING_IMAGES",
+        "WRITING_ANNOTATIONS",
+        "WRITING_MANIFESTS",
+        "VERIFYING",
+        "PROMOTING",
+        "READY",
+        "CANCELLING",
+        "CANCELLED",
+        "FAILED",
+        "INTERRUPTED",
+        "CORRUPT",
+    ]
+    current_stage: str
+    candidate_count: int
+    train_count: int
+    validation_count: int
+    confirmed_empty_count: int
+    estimated_bytes: int
+    materialized_bytes: int
+    total_files: int
+    completed_files: int
+    total_bytes: int
+    completed_bytes: int
+    current_split: Optional[str] = None
+    current_candidate_display_name: Optional[str] = None
+    created_at: str
+    started_at: str
+    updated_at: str
+    completed_at: Optional[str] = None
+    elapsed_seconds: float = 0.0
+    estimated_remaining_seconds: Optional[float] = None
+    failure_code: Optional[str] = None
+    failure_message: Optional[str] = None
+    manifest_relative_path: Optional[str] = None
+    integrity_status: str
+    content_digest: Optional[str] = None
+    cancellable: bool
+    attempt_id: str
+    residual_staging: bool = False
+    performance_metrics_ms: Dict[str, float] = Field(default_factory=dict)
+    can_start_training: Literal[False]
+    run_created: Literal[False]
+    process_started: Literal[False]
+
+
+class TrainingSnapshotListResponse(BaseModel):
+    schema_version: int
+    snapshots: List[TrainingSnapshotRecord] = Field(default_factory=list)
+    can_start_training: Literal[False]
+
+
+class TrainingSnapshotVerifyResponse(BaseModel):
+    snapshot_id: str
+    verified: bool
+    integrity_status: str
+    content_digest: Optional[str] = None
+    file_count: int = 0
+    total_bytes: int = 0
+    error: Optional[str] = None
+    can_start_training: Literal[False]
+
+
+class TrainingRunCreateRequest(BaseModel):
+    snapshot_id: str = Field(pattern=r"^snapshot-[0-9a-f]{24,64}$", max_length=80)
+    model_family_id: str = Field(min_length=1, max_length=120)
+    training_adapter_id: str = Field(min_length=1, max_length=120)
+    executor_id: Literal["local"]
+    execution_mode: Literal[
+        "structured_dry_run", "ultralytics-detection-training-v1"
+    ]
+    display_name: Optional[str] = Field(default=None, max_length=120)
+    parameters: Optional[Dict[str, Any]] = None
+    checkpoint_reference_id: Optional[str] = Field(default=None, max_length=160)
+
+
+class TrainingRunStartRequest(BaseModel):
+    confirm_inference_unload: bool = False
+    unsaved_annotation_work: bool = False
+    annotation_save_in_progress: bool = False
+    unresolved_preview: bool = False
+
+
+class TrainingRunAttempt(BaseModel):
+    attempt_id: str
+    status: str
+    created_at: str
+    started_at: Optional[str] = None
+    heartbeat_at: Optional[str] = None
+    completed_at: Optional[str] = None
+    exit_code: Optional[int] = None
+    failure_code: Optional[str] = None
+    safe_failure_message: Optional[str] = None
+    execution_bundle_digest: Optional[str] = None
+    artifact_manifest_digest: Optional[str] = None
+    failure_stage: Optional[str] = None
+    diagnostic_id: Optional[str] = None
+    launcher_pid: Optional[int] = None
+    worker_pid: Optional[int] = None
+    worker_parent_pid: Optional[int] = None
+    worker_authenticated: bool = False
+    handshake_at: Optional[str] = None
+
+
+class TrainingRunRecord(BaseModel):
+    run_id: str
+    display_name: str
+    schema_version: int
+    snapshot_id: str
+    snapshot_content_digest: str
+    snapshot_specification_digest: str
+    model_family_id: str
+    training_adapter_id: str
+    executor_id: Literal["local"]
+    execution_mode: Literal[
+        "structured_dry_run", "ultralytics-detection-training-v1"
+    ]
+    status: str
+    created_at: str
+    started_at: Optional[str] = None
+    updated_at: str
+    completed_at: Optional[str] = None
+    current_attempt_id: Optional[str] = None
+    parameter_digest: str
+    checkpoint_reference_id: Optional[str] = None
+    error_code: Optional[str] = None
+    safe_error_message: Optional[str] = None
+    current_stage: str
+    latest_safe_message: Optional[str] = None
+    failure_stage: Optional[str] = None
+    diagnostic_id: Optional[str] = None
+    attempts: List[TrainingRunAttempt] = Field(default_factory=list)
+    heartbeat_health: str
+    cancellable: bool
+    retryable: bool
+    dry_run: bool
+    model_training_performed: bool
+    can_start_training: Literal[False]
+    current_epoch: Optional[int] = None
+    total_epochs: Optional[int] = None
+    latest_metrics: Dict[str, Any] = Field(default_factory=dict)
+    best_metric: Optional[float] = None
+    checkpoint_state: str = "not_applicable"
+    parameters: Dict[str, Any] = Field(default_factory=dict)
+    previous_inference: Optional[Dict[str, Any]] = None
+    model_registered: Literal[False] = False
+    model_activated: Literal[False] = False
+    training_lease: Optional[Dict[str, Any]] = None
+
+
+class TrainingRunListResponse(BaseModel):
+    schema_version: int
+    runs: List[TrainingRunRecord] = Field(default_factory=list)
+    can_start_training: Literal[False]
+
+
+class TrainingExecutorCapabilityResponse(BaseModel):
+    executor_id: str
+    display_name: str
+    local: bool
+    remote: bool
+    dry_run_supported: bool
+    training_supported: bool
+
+
+class TrainingExecutorListResponse(BaseModel):
+    schema_version: int
+    executors: List[TrainingExecutorCapabilityResponse] = Field(default_factory=list)
+    can_start_training: Literal[False]
+
+
+class TrainingRunEvent(BaseModel):
+    sequence_number: int
+    event_type: str
+    timestamp: str
+    stage: str
+    safe_message: str = ""
+    payload: Dict[str, Any] = Field(default_factory=dict)
+
+
+class TrainingRunEventsResponse(BaseModel):
+    schema_version: int
+    run_id: str
+    events: List[TrainingRunEvent] = Field(default_factory=list)
+    next_cursor: int
+
+
+class TrainingRunLogsResponse(BaseModel):
+    run_id: str
+    stream: Literal["stdout", "stderr"]
+    tail: str
+    truncated: bool
+
+
+class TrainingLocalPreflightResponse(BaseModel):
+    schema_version: int
+    state: str
+    reason_codes: List[str] = Field(default_factory=list)
+    warnings: List[Dict[str, str]] = Field(default_factory=list)
+    python: Dict[str, Any]
+    platform: str
+    application_worker_module_available: bool
+    process_launch_supported: bool
+    run_root_writable: bool
+    snapshot_root_readable: bool
+    free_disk_bytes: int
+    total_memory_bytes: Optional[int] = None
+    available_memory_bytes: Optional[int] = None
+    cpu_count: Optional[int] = None
+    cuda: Dict[str, Any]
+    gpu: Dict[str, Any]
+    active_inference: Dict[str, Any]
+    framework_metadata: Dict[str, Any]
+    training_environment_identity: Dict[str, Any]
+    duration_ms: float
+    dry_run_supported: bool
+    training_supported: bool
+    can_start_training: bool
+
+
+class TrainingRealPreflightRequest(BaseModel):
+    snapshot_id: str = Field(pattern=r"^snapshot-[0-9a-f]{24,64}$", max_length=80)
+    parameters: Dict[str, Any]
+    checkpoint_reference_id: str = Field(min_length=1, max_length=160)
+    unsaved_annotation_work: bool = False
+    annotation_save_in_progress: bool = False
+    unresolved_preview: bool = False
+
+
+class TrainingRealPreflightResponse(BaseModel):
+    schema_version: int
+    state: str
+    reason_codes: List[str] = Field(default_factory=list)
+    warnings: List[Dict[str, str]] = Field(default_factory=list)
+    python: Dict[str, Any]
+    platform: str
+    application_worker_module_available: bool
+    process_launch_supported: bool
+    run_root_writable: bool
+    snapshot_root_readable: bool
+    free_disk_bytes: int
+    estimated_required_disk_bytes: int
+    total_memory_bytes: Optional[int] = None
+    available_memory_bytes: Optional[int] = None
+    cpu_count: Optional[int] = None
+    cuda: Dict[str, Any]
+    gpu: Dict[str, Any]
+    active_inference: Dict[str, Any]
+    framework_metadata: Dict[str, Any]
+    checkpoint: Optional[Dict[str, Any]] = None
+    offline_required: bool
+    network_required: Literal[False]
+    training_supported: bool
+    can_start_training: bool
+    inference_unload_required: bool
+
+
+# ---------------------------------------------------------------------------
 # Annotations
 # ---------------------------------------------------------------------------
 

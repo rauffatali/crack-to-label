@@ -33,6 +33,33 @@ import type {
   CollectorTestRequest,
   CollectorJobStatus,
   ReviewIndexResponse,
+  TrainerCapabilitiesResponse,
+  TrainingAdapterParametersResponse,
+  TrainingApprovalResponse,
+  TrainingAnnotationSource,
+  TrainingApprovalState,
+  TrainingReadinessResponse,
+  TrainingSelectionResponse,
+  TrainingCompatibilityResponse,
+  TrainingDraftValidationResponse,
+  TrainingBaseCheckpointListResponse,
+  TrainingBaseCheckpointAcquisition,
+  TrainingBaseCheckpointReference,
+  TrainingSnapshotPlanPayload,
+  TrainingSnapshotPlanResponse,
+  TrainingSnapshotMaterializePayload,
+  TrainingSnapshotRecord,
+  TrainingSnapshotListResponse,
+  TrainingSnapshotVerifyResponse,
+  TrainingRunCreatePayload,
+  TrainingRunRecord,
+  TrainingRunListResponse,
+  TrainingRunEventsResponse,
+  TrainingRunLogsResponse,
+  TrainingLocalPreflightResponse,
+  TrainingRealPreflightPayload,
+  TrainingRealPreflightResponse,
+  TrainingRunStartPayload,
 } from '../types';
 
 function resolveApiBase(): string {
@@ -341,6 +368,314 @@ async function getReviewIndex(): Promise<ReviewIndexResponse> {
   return data;
 }
 
+// ─── Trainer ───────────────────────────────────────────────────────────────
+
+const SUPPORTED_TRAINER_CAPABILITY_SCHEMA_VERSION = 2;
+
+async function getTrainerCapabilities(): Promise<TrainerCapabilitiesResponse> {
+  const { data } = await http.get<TrainerCapabilitiesResponse>('/trainer/capabilities');
+  if (data.schema_version !== SUPPORTED_TRAINER_CAPABILITY_SCHEMA_VERSION) {
+    const error = new Error('Unsupported Trainer capability schema version.');
+    (error as Error & { friendlyMessage: string }).friendlyMessage =
+      'This Trainer capability response is newer than this application supports.';
+    throw error;
+  }
+  return data;
+}
+
+async function getTrainingReadiness(
+  annotationSource: TrainingAnnotationSource = 'app_output',
+  page = 1,
+  pageSize = 25,
+): Promise<TrainingReadinessResponse> {
+  const { data } = await http.get<TrainingReadinessResponse>('/trainer/readiness', {
+    params: { annotation_source: annotationSource, page, page_size: pageSize },
+  });
+  if (data.schema_version !== 2) {
+    const error = new Error('Unsupported Trainer readiness schema version.');
+    (error as Error & { friendlyMessage: string }).friendlyMessage =
+      'This training-readiness response is newer than this application supports.';
+    throw error;
+  }
+  return data;
+}
+
+async function getTrainingSelection(
+  annotationSource: TrainingAnnotationSource,
+  mode: 'all' | 'first_n',
+  count?: number,
+): Promise<TrainingSelectionResponse> {
+  const { data } = await http.get<TrainingSelectionResponse>('/trainer/readiness/selection', {
+    params: {
+      annotation_source: annotationSource,
+      mode,
+      ...(count === undefined ? {} : { count }),
+    },
+  });
+  return data;
+}
+
+async function updateTrainingApproval(
+  imageId: number,
+  state: TrainingApprovalState,
+): Promise<TrainingApprovalResponse> {
+  const { data } = await http.put<TrainingApprovalResponse>(
+    `/trainer/images/${imageId}/approval`,
+    { state, reviewer: 'local_user' },
+  );
+  return data;
+}
+
+async function revokeTrainingApproval(imageId: number): Promise<TrainingApprovalResponse> {
+  const { data } = await http.delete<TrainingApprovalResponse>(
+    `/trainer/images/${imageId}/approval`,
+  );
+  return data;
+}
+
+async function getTrainingAdapterParameters(
+  adapterId: string,
+): Promise<TrainingAdapterParametersResponse> {
+  const { data } = await http.get<TrainingAdapterParametersResponse>(
+    `/trainer/adapters/${encodeURIComponent(adapterId)}/parameters`,
+  );
+  return data;
+}
+
+interface TrainingPlanningPayload {
+  family_id: string;
+  annotation_source: TrainingAnnotationSource;
+  selected_candidate_ids: string[];
+  parameters: Record<string, unknown>;
+  result_page?: number;
+  result_page_size?: number;
+}
+
+async function validateTrainingCompatibility(
+  payload: TrainingPlanningPayload,
+): Promise<TrainingCompatibilityResponse> {
+  const { data } = await http.post<TrainingCompatibilityResponse>(
+    '/trainer/compatibility',
+    payload,
+  );
+  return data;
+}
+
+async function validateTrainingDraft(
+  payload: TrainingPlanningPayload,
+): Promise<TrainingDraftValidationResponse> {
+  const { data } = await http.post<TrainingDraftValidationResponse>(
+    '/trainer/draft/validate',
+    payload,
+  );
+  return data;
+}
+
+async function getTrainingBaseCheckpoints(
+  familyId: string,
+): Promise<TrainingBaseCheckpointListResponse> {
+  const { data } = await http.get<TrainingBaseCheckpointListResponse>(
+    '/trainer/base-checkpoints',
+    { params: { family_id: familyId } },
+  );
+  return data;
+}
+
+async function validateTrainingBaseCheckpoint(payload: {
+  family_id: string;
+  model_size: 'nano' | 'small' | 'medium';
+  pretrained: boolean;
+  registry_id: string | null;
+}): Promise<TrainingBaseCheckpointReference> {
+  const { data } = await http.post<TrainingBaseCheckpointReference>(
+    '/trainer/base-checkpoint/validate',
+    payload,
+  );
+  return data;
+}
+
+async function acquireTrainingBaseCheckpoint(payload: {
+  family_id: 'yolo11-detection';
+  model_size: 'nano' | 'small';
+}): Promise<TrainingBaseCheckpointAcquisition> {
+  const { data } = await http.post<TrainingBaseCheckpointAcquisition>(
+    '/trainer/base-checkpoints/acquire',
+    payload,
+  );
+  return data;
+}
+
+async function cancelTrainingBaseCheckpointAcquisition(
+  modelSize: 'nano' | 'small',
+): Promise<TrainingBaseCheckpointAcquisition> {
+  const { data } = await http.delete<TrainingBaseCheckpointAcquisition>(
+    `/trainer/base-checkpoints/acquire/${modelSize}`,
+  );
+  return data;
+}
+
+async function planTrainingSnapshot(
+  payload: TrainingSnapshotPlanPayload,
+): Promise<TrainingSnapshotPlanResponse> {
+  const { data } = await http.post<TrainingSnapshotPlanResponse>(
+    '/trainer/split/plan',
+    payload,
+  );
+  return data;
+}
+
+async function finalizeTrainingSnapshotSpecification(
+  payload: TrainingSnapshotPlanPayload,
+): Promise<TrainingSnapshotPlanResponse> {
+  const { data } = await http.post<TrainingSnapshotPlanResponse>(
+    '/trainer/snapshot-specification/validate',
+    payload,
+  );
+  return data;
+}
+
+async function materializeTrainingSnapshot(
+  payload: TrainingSnapshotMaterializePayload,
+): Promise<TrainingSnapshotRecord> {
+  const { data } = await http.post<TrainingSnapshotRecord>(
+    '/trainer/snapshots/materialize',
+    payload,
+  );
+  return data;
+}
+
+async function listTrainingSnapshots(): Promise<TrainingSnapshotListResponse> {
+  const { data } = await http.get<TrainingSnapshotListResponse>('/trainer/snapshots');
+  return data;
+}
+
+async function getTrainingSnapshot(snapshotId: string): Promise<TrainingSnapshotRecord> {
+  const { data } = await http.get<TrainingSnapshotRecord>(
+    `/trainer/snapshots/${encodeURIComponent(snapshotId)}`,
+  );
+  return data;
+}
+
+async function cancelTrainingSnapshot(snapshotId: string): Promise<TrainingSnapshotRecord> {
+  const { data } = await http.post<TrainingSnapshotRecord>(
+    `/trainer/snapshots/${encodeURIComponent(snapshotId)}/cancel`,
+    {},
+  );
+  return data;
+}
+
+async function retryTrainingSnapshot(snapshotId: string): Promise<TrainingSnapshotRecord> {
+  const { data } = await http.post<TrainingSnapshotRecord>(
+    `/trainer/snapshots/${encodeURIComponent(snapshotId)}/retry`,
+    {},
+  );
+  return data;
+}
+
+async function verifyTrainingSnapshot(
+  snapshotId: string,
+): Promise<TrainingSnapshotVerifyResponse> {
+  const { data } = await http.get<TrainingSnapshotVerifyResponse>(
+    `/trainer/snapshots/${encodeURIComponent(snapshotId)}/verify`,
+  );
+  return data;
+}
+
+async function getTrainingLocalPreflight(): Promise<TrainingLocalPreflightResponse> {
+  const { data } = await http.get<TrainingLocalPreflightResponse>('/trainer/local-preflight');
+  return data;
+}
+
+async function getTrainingRealPreflight(
+  payload: TrainingRealPreflightPayload,
+): Promise<TrainingRealPreflightResponse> {
+  const { data } = await http.post<TrainingRealPreflightResponse>(
+    '/trainer/local-training-preflight',
+    payload,
+  );
+  return data;
+}
+
+async function createTrainingRun(
+  payload: TrainingRunCreatePayload,
+): Promise<TrainingRunRecord> {
+  const { data } = await http.post<TrainingRunRecord>('/trainer/runs', payload);
+  return data;
+}
+
+async function listTrainingRuns(): Promise<TrainingRunListResponse> {
+  const { data } = await http.get<TrainingRunListResponse>('/trainer/runs');
+  return data;
+}
+
+async function getTrainingRun(runId: string): Promise<TrainingRunRecord> {
+  const { data } = await http.get<TrainingRunRecord>(
+    `/trainer/runs/${encodeURIComponent(runId)}`,
+  );
+  return data;
+}
+
+async function startTrainingDryRun(runId: string): Promise<TrainingRunRecord> {
+  const { data } = await http.post<TrainingRunRecord>(
+    `/trainer/runs/${encodeURIComponent(runId)}/start-dry-run`,
+  );
+  return data;
+}
+
+async function startLocalTraining(
+  runId: string,
+  payload: TrainingRunStartPayload,
+): Promise<TrainingRunRecord> {
+  const { data } = await http.post<TrainingRunRecord>(
+    `/trainer/runs/${encodeURIComponent(runId)}/start-local-training`,
+    payload,
+  );
+  return data;
+}
+
+async function cancelTrainingRun(runId: string): Promise<TrainingRunRecord> {
+  const { data } = await http.post<TrainingRunRecord>(
+    `/trainer/runs/${encodeURIComponent(runId)}/cancel`,
+  );
+  return data;
+}
+
+async function retryTrainingRun(runId: string): Promise<TrainingRunRecord> {
+  const { data } = await http.post<TrainingRunRecord>(
+    `/trainer/runs/${encodeURIComponent(runId)}/retry`,
+  );
+  return data;
+}
+
+async function reconcileTrainingRun(runId: string): Promise<TrainingRunRecord> {
+  const { data } = await http.post<TrainingRunRecord>(
+    `/trainer/runs/${encodeURIComponent(runId)}/reconcile`,
+  );
+  return data;
+}
+
+async function getTrainingRunEvents(
+  runId: string,
+  after = 0,
+): Promise<TrainingRunEventsResponse> {
+  const { data } = await http.get<TrainingRunEventsResponse>(
+    `/trainer/runs/${encodeURIComponent(runId)}/events`,
+    { params: { after } },
+  );
+  return data;
+}
+
+async function getTrainingRunLogs(
+  runId: string,
+  stream: 'stdout' | 'stderr' = 'stderr',
+): Promise<TrainingRunLogsResponse> {
+  const { data } = await http.get<TrainingRunLogsResponse>(
+    `/trainer/runs/${encodeURIComponent(runId)}/logs`,
+    { params: { stream, max_bytes: 8192 } },
+  );
+  return data;
+}
+
 // ─── AI ──────────────────────────────────────────────────────────────────────
 
 async function getAICategories(backendFilter = 'all'): Promise<AICategory[]> {
@@ -575,6 +910,40 @@ export const api = {
   loadPolygonsFromFiles,
   generateBoxesFromMask,
   getReviewIndex,
+
+  // Trainer
+  getTrainerCapabilities,
+  getTrainingReadiness,
+  getTrainingSelection,
+  updateTrainingApproval,
+  revokeTrainingApproval,
+  getTrainingAdapterParameters,
+  validateTrainingCompatibility,
+  validateTrainingDraft,
+  getTrainingBaseCheckpoints,
+  validateTrainingBaseCheckpoint,
+  acquireTrainingBaseCheckpoint,
+  cancelTrainingBaseCheckpointAcquisition,
+  planTrainingSnapshot,
+  finalizeTrainingSnapshotSpecification,
+  materializeTrainingSnapshot,
+  listTrainingSnapshots,
+  getTrainingSnapshot,
+  cancelTrainingSnapshot,
+  retryTrainingSnapshot,
+  verifyTrainingSnapshot,
+  getTrainingLocalPreflight,
+  getTrainingRealPreflight,
+  createTrainingRun,
+  listTrainingRuns,
+  getTrainingRun,
+  startTrainingDryRun,
+  startLocalTraining,
+  cancelTrainingRun,
+  retryTrainingRun,
+  reconcileTrainingRun,
+  getTrainingRunEvents,
+  getTrainingRunLogs,
 
   // AI
   getAICategories,

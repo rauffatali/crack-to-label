@@ -9,6 +9,16 @@ const FRONTEND_URL = process.env.CTL_DESKTOP_URL || 'http://127.0.0.1:5173'
 const BACKEND_HOST = process.env.CTL_BACKEND_HOST || '127.0.0.1'
 const BACKEND_PORT = Number(process.env.CTL_BACKEND_PORT || 7878)
 const BACKEND_HEALTH = `http://${BACKEND_HOST}:${BACKEND_PORT}/api/health`
+const BACKEND_API = process.env.CTL_API_BASE || `http://${BACKEND_HOST}:${BACKEND_PORT}/api`
+const ACTIVE_LOCAL_RUN_STATES = new Set([
+  'VALIDATING',
+  'QUEUED',
+  'STARTING',
+  'RUNNING',
+  'COLLECTING_ARTIFACTS',
+  'VERIFYING',
+  'CANCELLING',
+])
 
 const frontendDir = path.resolve(__dirname, '..')
 // frontendDir = <repo>/gui/web/frontend, so repo root is three levels up.
@@ -17,6 +27,83 @@ const repoRoot = path.resolve(frontendDir, '..', '..', '..')
 let backendProc = null
 let frontendProc = null
 let mainWindow = null
+let allowWindowClose = false
+let checkingWindowClose = false
+
+async function trainerRequest(pathname, options = {}) {
+  const response = await fetch(`${BACKEND_API}${pathname}`, {
+    ...options,
+    signal: AbortSignal.timeout(5000),
+  })
+  if (!response.ok) {
+    throw new Error(`Trainer request failed with status ${response.status}`)
+  }
+  return response.json()
+}
+
+async function activeLocalRuns() {
+  const payload = await trainerRequest('/trainer/runs')
+  const runs = Array.isArray(payload && payload.runs) ? payload.runs : []
+  return runs.filter((run) => ACTIVE_LOCAL_RUN_STATES.has(String(run.status || '')))
+}
+
+async function cancelLocalRunsAndWait(runs) {
+  await Promise.all(
+    runs.map((run) =>
+      trainerRequest(`/trainer/runs/${encodeURIComponent(run.run_id)}/cancel`, {
+        method: 'POST',
+      }),
+    ),
+  )
+  const deadline = Date.now() + 15000
+  while (Date.now() < deadline) {
+    const remaining = await activeLocalRuns()
+    if (!remaining.length) return
+    await new Promise((resolve) => setTimeout(resolve, 200))
+  }
+  throw new Error('Timed out waiting for durable local-run cancellation')
+}
+
+async function confirmWindowClose(win) {
+  if (allowWindowClose || checkingWindowClose) return
+  checkingWindowClose = true
+  try {
+    const runs = await activeLocalRuns()
+    if (!runs.length) {
+      allowWindowClose = true
+      win.close()
+      return
+    }
+    const hasTraining = runs.some((run) => !run.dry_run)
+    const result = await dialog.showMessageBox(win, {
+      type: 'warning',
+      buttons: ['Keep the application open', hasTraining ? 'Cancel training and exit' : 'Cancel the dry run and exit'],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+      title: hasTraining ? 'Local training is active' : 'Execution dry run is active',
+      message: runs.length === 1
+        ? (hasTraining ? 'A real local training run is active.' : 'A local execution dry run is active.')
+        : `${runs.length} local execution runs are active.`,
+      detail: 'The worker cannot continue after the desktop application exits.',
+    })
+    if (result.response !== 1) return
+    await cancelLocalRunsAndWait(runs)
+    allowWindowClose = true
+    win.close()
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err)
+    await dialog.showMessageBox(win, {
+      type: 'error',
+      buttons: ['Keep the application open'],
+      title: 'Unable to close safely',
+      message: 'The active local run could not be cancelled safely.',
+      detail: message,
+    })
+  } finally {
+    checkingWindowClose = false
+  }
+}
 
 function killProcessTree(proc) {
   if (!proc || proc.exitCode !== null || proc.signalCode !== null) return
@@ -163,6 +250,8 @@ function startFrontendDevServer() {
 
 /** Create the main desktop window that hosts the existing web UI. */
 function createWindow() {
+  allowWindowClose = false
+  checkingWindowClose = false
   const win = new BrowserWindow({
     width: 1360,
     height: 800,
@@ -174,6 +263,11 @@ function createWindow() {
   })
 
   win.loadURL(FRONTEND_URL)
+  win.on('close', (event) => {
+    if (allowWindowClose) return
+    event.preventDefault()
+    void confirmWindowClose(win)
+  })
   mainWindow = win
 }
 

@@ -1,5 +1,5 @@
 import React, { useState, useCallback } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { useStore, selectCanUndo, selectCanRedo, selectHasUnsavedChanges } from '../../store'
 import SettingsDialog from '../dialogs/SettingsDialog'
 import AIModelDialog from '../dialogs/AIModelDialog'
@@ -101,6 +101,7 @@ interface TopToolbarProps {
 
 export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarProps) {
   const navigate = useNavigate()
+  const location = useLocation()
   const aiPredictSepRef = React.useRef<HTMLSpanElement | null>(null)
 
   // Store state
@@ -183,9 +184,22 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
           <span className="hidden sm:inline">Collector</span>
         </ToolBtn>
 
-        <ToolBtn label="Analytics" onClick={() => navigate('/analytics')}>
+        <ToolBtn
+          label="Analytics"
+          active={location.pathname === '/analytics'}
+          onClick={() => navigate('/analytics')}
+        >
           <IcoChartBars />
           <span className="hidden sm:inline">Analytics</span>
+        </ToolBtn>
+
+        <ToolBtn
+          label="Trainer"
+          active={location.pathname === '/trainer'}
+          onClick={() => navigate('/trainer')}
+        >
+          <IcoRobot />
+          <span className="hidden sm:inline">Trainer</span>
         </ToolBtn>
 
         <span className="flex-1" />

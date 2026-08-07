@@ -2,9 +2,9 @@
 
 **Status:** Living document - update this file whenever a MIIRAG milestone changes a command, dependency, frozen artifact, evaluation policy, model lifecycle rule, application-integration step, or recovery procedure.
 
-**Last verified milestone:** Crack-to-Label FastAPI backend starts successfully on the original CPU VM after the active registered-checkpoint inference bridge.
+**Last verified milestone:** Crack-to-Label backend + Vite frontend are running on the original CPU VM, EdmCrack600 is loaded, and the MIIRAG active-model resolver has verified the exact registered V0 checkpoint that will be loaded for inference.
 
-**Purpose:** This is the step-by-step source of truth for rebuilding the MIIRAG work completed on the `miirag-human-loop` branch. It records both the intended workflow and the real issues encountered during the first successful V0 run so the experiment can be repeated without reconstructing the process from chat history.
+**Purpose:** This is the step-by-step source of truth for rebuilding the MIIRAG work completed on the `miirag-human-loop` branch. It records the intended workflow, authoritative artifacts, real commands, observed runtime versions, and recovery steps from the first successful V0 experiment so the work can be repeated without reconstructing it from chat history.
 
 ---
 
@@ -25,9 +25,9 @@ The agreed MVP architecture is:
 9. fine-tune from the active checkpoint to create candidate V1;
 10. evaluate V1 against V0;
 11. promote V1 only after a passing evaluation gate; otherwise keep V0;
-12. keep previous checkpoints for rollback.
+12. retain previous checkpoints for rollback.
 
-Important architectural decisions made during planning:
+Important architectural decisions:
 
 - work remains on `miirag-human-loop` until it is ready to merge;
 - the backend is the source of truth;
@@ -127,7 +127,7 @@ If these values change unexpectedly, stop and investigate before training.
 
 ---
 
-## 4. Python, ML and web-backend environment
+## 4. Python, ML, backend and frontend environment
 
 ### 4.1 Project-supported Python
 
@@ -223,25 +223,19 @@ Do not install CUDA wheels merely because a GPU is expected. Confirm the GPU fir
 
 ### 4.5 Web-backend dependencies required on the original CPU VM
 
-The training scripts can work even when the FastAPI web application dependencies are not installed. When the backend was first started with:
-
-```cmd
-python gui/web/backend/main.py
-```
-
-it failed with:
+The training scripts can work even when the FastAPI web application dependencies are not installed. The first backend start failed with:
 
 ```text
 ModuleNotFoundError: No module named 'fastapi'
 ```
 
-The minimal web-server layer was installed separately so the already-working CPU PyTorch/Ultralytics setup would not be unnecessarily replaced:
+Install the minimal web-server layer separately so the already-working CPU PyTorch/Ultralytics setup is not unnecessarily replaced:
 
 ```cmd
 python -m pip install "fastapi>=0.110,<1" "uvicorn[standard]>=0.27" "python-multipart>=0.0.9" "aiofiles>=23.2.1"
 ```
 
-Verification command:
+Verify:
 
 ```cmd
 python -c "import fastapi, uvicorn, aiofiles; print('FastAPI:', fastapi.__version__); print('Uvicorn:', uvicorn.__version__); print('Backend dependencies OK')"
@@ -255,7 +249,7 @@ Uvicorn: 0.52.1
 Backend dependencies OK
 ```
 
-The next backend start reached the application code but exposed another missing runtime dependency:
+The next backend start exposed another missing runtime dependency:
 
 ```text
 ModuleNotFoundError: No module named 'scipy'
@@ -295,6 +289,49 @@ because:
 - the project dependency set includes platform/model packages that are not necessary for this specific CPU MIIRAG path.
 
 For a **new supported Python 3.12 environment**, installing the project normally may be appropriate after validating the machine and dependency plan. The incremental installation above documents the exact recovery procedure used on the historical CPU VM.
+
+### 4.7 Frontend runtime verified on the original VM
+
+Verified runtime:
+
+```text
+Node.js:  v24.19.0
+npm:      11.17.0
+Vite:     5.4.21
+```
+
+The repository contains `gui/web/frontend/package-lock.json`, so use `npm ci` rather than an unconstrained fresh install:
+
+```cmd
+cd C:\Users\CISSTUDENT\Desktop\MIIRAG\crack-to-label_NTT\gui\web\frontend
+npm ci
+npm run dev
+```
+
+The successful run reported:
+
+```text
+VITE v5.4.21 ready
+Local: http://localhost:5173/
+```
+
+The historical `npm ci` also reported:
+
+```text
+241 packages added
+9 vulnerabilities (1 low, 3 moderate, 5 high)
+install-script warnings for electron@33.4.11 and esbuild@0.21.5
+```
+
+These warnings did **not** block the Vite development server used for the MIIRAG runtime test.
+
+Do **not** run this during the experiment merely to silence the audit output:
+
+```cmd
+npm audit fix --force
+```
+
+That command can introduce breaking dependency changes and destroy the reproducibility of the locked frontend environment. Dependency-security remediation should be handled separately and tested deliberately.
 
 ---
 
@@ -680,10 +717,10 @@ python scripts/miirag_evaluate_v0_masks.py "%DATASET%"
 Fixed policy:
 
 ```text
-confidence threshold: 0.25
-mask threshold:       0.50
-image size:           640
-retina masks:         true
+confidence threshold:   0.25
+mask threshold:         0.50
+image size:             640
+retina masks:           true
 device in original run: cpu
 ```
 
@@ -754,7 +791,7 @@ After loading, MIIRAG feedback attribution also checks that the checkpoint actua
 
 ### 13.2 Start the backend
 
-The exact historical VM command is:
+Historical VM command:
 
 ```cmd
 cd C:\Users\CISSTUDENT\Desktop\MIIRAG\crack-to-label_NTT
@@ -791,16 +828,7 @@ Frontend dist not found at '...\gui\web\frontend\dist' - API-only mode active.
 
 This is informational. The backend/API is still healthy.
 
-For development, the frontend can run separately on Vite while the backend remains on port 7878. The repository includes a `package-lock.json`, so a reproducible frontend install should prefer `npm ci`.
-
-Check Node/npm first:
-
-```cmd
-node --version
-npm --version
-```
-
-Then in a **second terminal**:
+For development, run the frontend separately in a second terminal:
 
 ```cmd
 cd C:\Users\CISSTUDENT\Desktop\MIIRAG\crack-to-label_NTT\gui\web\frontend
@@ -808,9 +836,14 @@ npm ci
 npm run dev
 ```
 
-The frontend's `dev` script runs Vite. The backend already allows the common Vite origin on port 5173.
+Verified historical development URLs:
 
-If a single-backend-served frontend is desired instead of the development server:
+```text
+Backend:  http://127.0.0.1:7878
+Frontend: http://localhost:5173
+```
+
+If a single-backend-served frontend is desired instead of the Vite development server:
 
 ```cmd
 cd gui\web\frontend
@@ -824,11 +857,19 @@ This creates `gui/web/frontend/dist`, which the backend can serve on its next st
 
 Use the normal Crack-to-Label dataset workflow and load the same dataset whose MIIRAG workspace contains the V0 registry.
 
+Historical successful dataset load:
+
+```text
+C:\Users\CISSTUDENT\Downloads\dataset-EdmCrack600-final\dataset-EdmCrack600
+```
+
 Registry location:
 
 ```text
 <loaded-dataset>\output\miirag\models\model_registry.json
 ```
+
+Do not load a generic AI model manually before verifying the MIIRAG active-model resolution.
 
 ### 13.5 Inspect what MIIRAG will load
 
@@ -840,17 +881,28 @@ Invoke-RestMethod -Method Get `
   ConvertTo-Json -Depth 6
 ```
 
-For the current baseline, verify:
+The first real runtime inspection succeeded and returned:
 
-```text
-version_id: edmcrack600-yolo11n-seg-v0
-model:      YOLO11 Segmentation
-size:       n
-weights:    custom
-checkpoint: ...\edmcrack600-yolo11n-seg-v0\weights\best.pt
+```json
+{
+  "version_id": "edmcrack600-yolo11n-seg-v0",
+  "model_family": "yolo-segmentation",
+  "adapter_id": "ultralytics-yolo-segmentation",
+  "checkpoint_path": "C:\\Users\\CISSTUDENT\\Downloads\\dataset-EdmCrack600-final\\dataset-EdmCrack600\\output\\miirag\\training\\edmcrack600-yolo11n-seg-v0\\weights\\best.pt",
+  "parent_version": null,
+  "category": "Instance Segmentation",
+  "model": "YOLO11 Segmentation",
+  "size": "n",
+  "weights": "custom",
+  "pretrained_lineage": "yolo11n-seg.pt"
+}
 ```
 
+This is the required safety checkpoint before loading. It confirms that Crack-to-Label intends to use the exact active V0 artifact rather than generic `yolo11n-seg.pt` weights.
+
 ### 13.6 Start loading the active checkpoint
+
+Only after the inspection above matches the expected V0, run:
 
 ```powershell
 $body = @{ model_family = "yolo-segmentation" } | ConvertTo-Json
@@ -1003,8 +1055,6 @@ python -m pip install "Pillow>=10,<12" "numpy>=1.24.4"
 
 ### `ModuleNotFoundError: No module named 'fastapi'`
 
-Install the web backend layer:
-
 ```cmd
 python -m pip install "fastapi>=0.110,<1" "uvicorn[standard]>=0.27" "python-multipart>=0.0.9" "aiofiles>=23.2.1"
 ```
@@ -1024,6 +1074,10 @@ python -c "from scipy.ndimage import label, find_objects; print('SciPy ndimage O
 ### Backend says `Frontend dist not found ... API-only mode active`
 
 This is **not an error**. Either run the Vite frontend separately with `npm ci` + `npm run dev`, or build the frontend with `npm run build` and restart the backend.
+
+### `npm ci` reports audit vulnerabilities or install-script warnings
+
+If `npm run dev` still starts correctly, do not mutate the dependency tree during the MIIRAG experiment just to silence the warnings. In particular, do not run `npm audit fix --force` without a separate tested dependency-maintenance change.
 
 ### Training appears frozen until Enter/Esc is pressed
 
@@ -1079,8 +1133,10 @@ The active-model inference bridge rejects it. An active checkpoint must resolve 
 | 26 | `ea7be4b` | load active registered checkpoint through normal app inference |
 | 27 | `1202387` | add living rebuild runbook and refresh status |
 | 28 | `301a983` | restore direct backend development entry point after integration review |
+| 29 | `faf00b5` | record backend runtime dependency recovery |
+| 30 | `pending current commit` | record verified frontend runtime and V0 resolver output |
 
-The branch history may later be rebased/merged; the functional milestone names are more important than relying forever on short SHAs.
+The branch history may later be rebased/merged; the functional milestone names are more important than relying forever on short SHAs. After a documentation commit is created, replace any `pending current commit` marker with its actual short SHA during the next maintenance pass.
 
 ---
 

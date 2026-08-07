@@ -1,8 +1,8 @@
 """MIIRAG human-feedback learning components.
 
 The package exposes framework-independent domain objects, local persistence,
-training-adapter contracts, model lifecycle primitives, reproducible dataset and
-feedback splits, and a dataset-scoped orchestration service.
+training-adapter contracts, model lifecycle primitives, reproducible data
+splits, candidate evaluation, and a dataset-scoped orchestration service.
 """
 
 from .adapters import (
@@ -13,6 +13,15 @@ from .adapters import (
     YOLOSegmentationAdapter,
 )
 from .domain import FeedbackOutcome, FeedbackRecord, HumanLoopConfig
+from .evaluation import (
+    CandidateEvaluationReport,
+    MetricDirection,
+    MetricEvaluation,
+    MetricRule,
+    evaluate_candidate,
+    load_evaluation_report,
+    save_evaluation_report,
+)
 from .feedback_split import (
     FeedbackSplitConfig,
     FeedbackSplitManifest,
@@ -37,6 +46,7 @@ from .splits import (
 from .store import FeedbackPoolStatus, FeedbackStore, FrozenFeedbackBatch
 
 __all__ = [
+    "CandidateEvaluationReport",
     "DEFAULT_TRAINING_MODEL_FAMILY",
     "DatasetSplitConfig",
     "DatasetSplitManifest",
@@ -49,6 +59,9 @@ __all__ = [
     "FrozenFeedbackBatch",
     "HumanLoopConfig",
     "HumanLoopService",
+    "MetricDirection",
+    "MetricEvaluation",
+    "MetricRule",
     "ModelLifecycleEvent",
     "ModelVersionEntry",
     "ModelVersionRegistry",
@@ -60,8 +73,11 @@ __all__ = [
     "YOLOSegmentationAdapter",
     "build_feedback_split_manifest",
     "build_split_manifest",
+    "evaluate_candidate",
+    "load_evaluation_report",
     "load_feedback_split_manifest",
     "load_split_manifest",
+    "save_evaluation_report",
     "save_feedback_split_manifest",
     "save_split_manifest",
 ]

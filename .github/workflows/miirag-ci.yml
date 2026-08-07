@@ -1,0 +1,35 @@
+name: MIIRAG foundation checks
+
+on:
+  push:
+    branches:
+      - miirag-human-loop
+    paths:
+      - "core/miirag/**"
+      - "tests/miirag/**"
+      - "docs/miirag/**"
+      - ".github/workflows/miirag-ci.yml"
+  pull_request:
+    paths:
+      - "core/miirag/**"
+      - "tests/miirag/**"
+      - "docs/miirag/**"
+      - ".github/workflows/miirag-ci.yml"
+
+jobs:
+  foundation:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run MIIRAG unit tests
+        run: python -m unittest discover -s tests/miirag -p "test_*.py" -v
+
+      - name: Compile MIIRAG sources
+        run: python -m compileall -q core/miirag tests/miirag

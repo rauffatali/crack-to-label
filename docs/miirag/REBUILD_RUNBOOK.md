@@ -1,8 +1,8 @@
 # MIIRAG reproducible rebuild and recovery runbook
 
-**Status:** Living document - update this file whenever a MIIRAG milestone changes a command, frozen artifact, evaluation policy, model lifecycle rule, or recovery procedure.
+**Status:** Living document - update this file whenever a MIIRAG milestone changes a command, dependency, frozen artifact, evaluation policy, model lifecycle rule, application-integration step, or recovery procedure.
 
-**Last verified milestone:** active registered-checkpoint inference bridge (`ea7be4b`, Commit 26).
+**Last verified milestone:** Crack-to-Label FastAPI backend starts successfully on the original CPU VM after the active registered-checkpoint inference bridge.
 
 **Purpose:** This is the step-by-step source of truth for rebuilding the MIIRAG work completed on the `miirag-human-loop` branch. It records both the intended workflow and the real issues encountered during the first successful V0 run so the experiment can be repeated without reconstructing the process from chat history.
 
@@ -42,13 +42,13 @@ Important architectural decisions made during planning:
 
 ## 2. Repository and branch setup
 
-The working repository is:
+Repository:
 
 ```text
 NTinkicht/crack-to-label_NTT
 ```
 
-The MIIRAG development branch is:
+Development branch:
 
 ```text
 miirag-human-loop
@@ -63,7 +63,7 @@ git checkout miirag-human-loop
 git pull
 ```
 
-On the original VM, the repository was located at:
+Original VM repository location:
 
 ```text
 C:\Users\CISSTUDENT\Desktop\MIIRAG\crack-to-label_NTT
@@ -77,7 +77,7 @@ Do not run the real experiment from `main` unless the MIIRAG branch has already 
 
 Proposal-stage planning considered multiple road-damage datasets. The **actual frozen V0 experiment implemented in this branch uses EdmCrack600**.
 
-The local extracted dataset used for the first successful run was:
+Original local dataset location:
 
 ```text
 C:\Users\CISSTUDENT\Downloads\dataset-EdmCrack600-final\dataset-EdmCrack600
@@ -99,7 +99,7 @@ Expected source layout:
 
 The repository was updated so `annotations/` is accepted as a mask directory without renaming the source dataset.
 
-The verified local copy contains:
+Verified local dataset facts:
 
 - 600 source images;
 - 600 matching masks;
@@ -111,8 +111,6 @@ The verified local copy contains:
 The dataset itself is **not committed to Git**. Keep licensing/redistribution restrictions in mind when copying or publishing it.
 
 ### Frozen identity values
-
-These values are useful for checking that a supposedly rebuilt experiment is using the same source and split:
 
 ```text
 Dataset inventory digest:
@@ -129,13 +127,19 @@ If these values change unexpectedly, stop and investigate before training.
 
 ---
 
-## 4. Python and ML environment
+## 4. Python, ML and web-backend environment
 
-### Project-supported Python
+### 4.1 Project-supported Python
 
-The repository configuration targets Python 3.12. For a clean rebuild, **Python 3.12 is the preferred environment** because that is also what MIIRAG CI uses.
+The repository declares:
 
-The first successful V0 run on the provided VM happened to use:
+```text
+Python >=3.12,<3.13
+```
+
+For a clean rebuild, **Python 3.12 is preferred** because that is also what MIIRAG CI uses.
+
+The first successful V0 training/evaluation run on the provided VM happened to use:
 
 ```text
 Python:      3.13.3
@@ -146,16 +150,16 @@ Platform:    Windows 10 (10.0.19045)
 Device:      CPU
 ```
 
-That historical 3.13 run proves the executed scripts worked in that environment, but it does not change the repository's declared Python 3.12 target.
+That historical Python 3.13 run proves the executed MIIRAG scripts worked in that environment, but it does **not** change the repository's declared Python 3.12 target.
 
-### Check Python
+Check the interpreter actually being used:
 
 ```cmd
 python --version
 python -m pip --version
 ```
 
-### Determine whether NVIDIA CUDA is available
+### 4.2 Determine whether NVIDIA CUDA is available
 
 First try:
 
@@ -163,13 +167,13 @@ First try:
 nvidia-smi
 ```
 
-If that command is unavailable, inspect the Windows adapters:
+If unavailable, inspect Windows adapters:
 
 ```cmd
 powershell -Command "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name"
 ```
 
-The original VM returned only:
+The original VM exposed only:
 
 ```text
 Microsoft Hyper-V Video
@@ -178,7 +182,7 @@ Microsoft Remote Display Adapter
 
 Therefore the original V0 was treated as CPU-only.
 
-### CPU PyTorch installation used successfully
+### 4.3 CPU PyTorch and Ultralytics installation used successfully
 
 ```cmd
 python -m pip install torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu
@@ -191,25 +195,15 @@ Dataset utilities also require Pillow, NumPy and OpenCV. If they are missing:
 python -m pip install "Pillow>=10,<12" "numpy>=1.24.4" "opencv-python>=4.10,<5"
 ```
 
-The newer OpenCV range is intentional for modern Python environments. The old project pin can be problematic on Python 3.12+.
+The newer OpenCV range is intentional for modern Python environments. The older project pin can be problematic on newer Python versions.
 
-### CUDA PyTorch alternative
-
-If the machine actually exposes a compatible NVIDIA GPU/driver, the project-compatible PyTorch CUDA 12.6 wheels can be installed with:
-
-```cmd
-python -m pip install torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu126
-```
-
-Do not install the CUDA wheel merely because a GPU is expected. Confirm that Windows exposes the NVIDIA GPU first.
-
-### Verify the runtime
+Verify the ML runtime:
 
 ```cmd
 python -c "import torch; import ultralytics; print('Torch:', torch.__version__); print('CUDA:', torch.cuda.is_available()); print('Ultralytics:', ultralytics.__version__)"
 ```
 
-The successful CPU VM reported:
+The original CPU VM reported:
 
 ```text
 Torch: 2.8.0+cpu
@@ -217,11 +211,96 @@ CUDA: False
 Ultralytics: 8.4.116
 ```
 
+### 4.4 CUDA PyTorch alternative
+
+Only if Windows actually exposes a compatible NVIDIA GPU/driver:
+
+```cmd
+python -m pip install torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu126
+```
+
+Do not install CUDA wheels merely because a GPU is expected. Confirm the GPU first.
+
+### 4.5 Web-backend dependencies required on the original CPU VM
+
+The training scripts can work even when the FastAPI web application dependencies are not installed. When the backend was first started with:
+
+```cmd
+python gui/web/backend/main.py
+```
+
+it failed with:
+
+```text
+ModuleNotFoundError: No module named 'fastapi'
+```
+
+The minimal web-server layer was installed separately so the already-working CPU PyTorch/Ultralytics setup would not be unnecessarily replaced:
+
+```cmd
+python -m pip install "fastapi>=0.110,<1" "uvicorn[standard]>=0.27" "python-multipart>=0.0.9" "aiofiles>=23.2.1"
+```
+
+Verification command:
+
+```cmd
+python -c "import fastapi, uvicorn, aiofiles; print('FastAPI:', fastapi.__version__); print('Uvicorn:', uvicorn.__version__); print('Backend dependencies OK')"
+```
+
+Verified on the original VM:
+
+```text
+FastAPI: 0.141.1
+Uvicorn: 0.52.1
+Backend dependencies OK
+```
+
+The next backend start reached the application code but exposed another missing runtime dependency:
+
+```text
+ModuleNotFoundError: No module named 'scipy'
+```
+
+Install SciPy separately:
+
+```cmd
+python -m pip install "scipy>=1.12,<2"
+```
+
+Verify the exact SciPy functionality used by Crack-to-Label:
+
+```cmd
+python -c "import scipy; from scipy.ndimage import label, find_objects; print('SciPy:', scipy.__version__); print('SciPy ndimage OK')"
+```
+
+After these installations, the backend started successfully and reached:
+
+```text
+Uvicorn running on http://127.0.0.1:7878
+Application startup complete.
+```
+
+### 4.6 Why the original Python 3.13 VM did not use `pip install .`
+
+On the historical VM, avoid blindly running:
+
+```cmd
+pip install .
+```
+
+because:
+
+- the repository currently declares Python `<3.13`, while that VM happened to be running Python 3.13.3;
+- the full dependency graph can replace the already-working CPU PyTorch/Ultralytics environment;
+- the project dependency set includes platform/model packages that are not necessary for this specific CPU MIIRAG path.
+
+For a **new supported Python 3.12 environment**, installing the project normally may be appropriate after validating the machine and dependency plan. The incremental installation above documents the exact recovery procedure used on the historical CPU VM.
+
 ---
 
 ## 5. Protect a long Windows/VM training run
 
-### Prevent Windows sleep
+### 5.1 Prevent Windows sleep
 
 Create `StayAwake.ps1` inside the VM:
 
@@ -285,7 +364,7 @@ powershell -ExecutionPolicy Bypass -File C:\path\to\StayAwake.ps1
 
 This prevents Windows inactivity sleep. It cannot override a cloud/hypervisor policy that forcibly deallocates a VM.
 
-### Disable Command Prompt QuickEdit during long training
+### 5.2 Disable Command Prompt QuickEdit during long training
 
 The first CPU training run appeared to freeze intermittently. The cause was Windows Command Prompt entering QuickEdit/selection mode after mouse clicks, which pauses the process until selection is cancelled.
 
@@ -316,7 +395,7 @@ python scripts/miirag_audit_dataset.py "%DATASET%" --verify-files --strict
 
 The audit is read-only. It does not rename or modify source files.
 
-Expected first-run results for the verified dataset:
+Expected results for the verified dataset:
 
 ```text
 Images:               600
@@ -362,14 +441,14 @@ Expected report:
 Verified first-run facts:
 
 ```text
-Masks:               600
-Unreadable:          0
-High-color masks:    0
+Masks:                600
+Unreadable:             0
+High-color masks:       0
 Ready for conversion: True
-Mode:                RGB for all 600 masks
-Unique colors:       exactly 2 for all 600 masks
-Background:          [0,0,0]
-Foreground:          [255,255,255]
+Mode:                 RGB for all 600 masks
+Unique colors:        exactly 2 for all 600 masks
+Background:           [0,0,0]
+Foreground:           [255,255,255]
 ```
 
 Foreground coverage was very sparse, as expected for thin cracks:
@@ -391,16 +470,16 @@ a3c3dd3600896676247c8220f316e0838f256d53256239e2d689dd4fa9ed0f24
 
 ## 8. Frozen baseline split
 
-The authoritative split is already committed at:
+Authoritative manifest:
 
 ```text
 docs/miirag/datasets/edmcrack600_baseline_split_v1.json
 ```
 
-It uses:
+Configuration:
 
 ```text
-seed:       42
+seed:        42
 training:   420 images (70%)
 validation:  90 images (15%)
 test:        90 images (15%)
@@ -414,17 +493,15 @@ Frozen split source digest:
 
 ### Normal rebuild rule
 
-**Reuse the committed split manifest. Do not make a new split just because the experiment is being rerun.**
+**Reuse the committed split manifest. Do not make a new split merely because the experiment is being rerun.**
 
-### If the split itself must be reconstructed for verification
-
-Write it to a temporary/new path rather than overwriting the committed manifest:
+If the split itself must be reconstructed for verification, write to a temporary/new path:
 
 ```cmd
 python scripts/miirag_freeze_baseline_split.py "%DATASET%\output\miirag\dataset_audit.json" "%DATASET%\output\miirag\reconstructed_split.json" --train 0.70 --validation 0.15 --test 0.15 --seed 42
 ```
 
-Then verify that the memberships and source digest match the committed manifest before using it.
+Verify membership and digest against the committed manifest before using it.
 
 ### Untouched-test rule
 
@@ -451,7 +528,7 @@ Run:
 python scripts/miirag_prepare_yolo_v0_dataset.py "%DATASET%" --overwrite
 ```
 
-The prepared view is created under:
+Prepared view:
 
 ```text
 <dataset>\output\miirag\v0_yolo_seg\
@@ -467,7 +544,7 @@ The prepared view is created under:
 
 The source images are hard-linked where possible rather than duplicated.
 
-Verified successful preparation results:
+Verified preparation results:
 
 ```text
 train images:       420
@@ -482,7 +559,7 @@ mean polygon IoU: 0.994647
 min polygon IoU:  0.566231
 ```
 
-Role-specific conversion QA from the first run:
+Role-specific QA:
 
 ```text
 Training:   1145 segments, 9 dropped, mean IoU 0.994095, min 0.566231
@@ -490,13 +567,13 @@ Validation:  234 segments, 3 dropped, mean IoU 0.994879, min 0.890796
 Test:        252 segments, 4 dropped, mean IoU 0.996990, min 0.849121
 ```
 
-The 16 dropped tiny contours are a known representation limitation. They did not block V0 because overall reconstruction quality was very high and the lowest reconstruction IoU occurred in training rather than the protected validation/test roles.
+The 16 dropped tiny contours are a known representation limitation. They did not block V0 because overall reconstruction quality was high and the lowest reconstruction IoU occurred in training rather than the protected validation/test roles.
 
 ---
 
 ## 10. Run a disposable training smoke test first
 
-Before spending hours on a real baseline, verify the entire chain with one small CPU epoch.
+Before spending hours on a real baseline, verify the chain with one small CPU epoch.
 
 Use a **separate registry** so the smoke model can never become the authoritative V0:
 
@@ -516,9 +593,9 @@ prepared data
   -> isolated registry write
 ```
 
-Do **not** judge model quality from this smoke experiment.
+Do **not** judge model quality from the smoke experiment.
 
-The smoke registry is disposable:
+Smoke registry:
 
 ```text
 <dataset>\output\miirag\smoke_models\
@@ -528,17 +605,17 @@ The smoke registry is disposable:
 
 ## 11. Train the real V0 baseline
 
-The authoritative V0 configuration used was:
+Authoritative configuration:
 
 ```text
-version: edmcrack600-yolo11n-seg-v0
+version:             edmcrack600-yolo11n-seg-v0
 starting checkpoint: yolo11n-seg.pt
-epochs: 50
-image size: 640
-batch: 2
-device: cpu
-seed: 42
-workers: 0
+epochs:              50
+image size:           640
+batch:                  2
+device:               cpu
+seed:                  42
+workers:                0
 ```
 
 Run:
@@ -549,7 +626,7 @@ python scripts/miirag_train_v0.py "%DATASET%" --epochs 50 --device cpu --imgsz 6
 
 On the original CPU VM, the 50 epochs took about **5.5 hours**. Keep the StayAwake window running and disable QuickEdit first.
 
-A successful run creates:
+Successful output artifacts:
 
 ```text
 <dataset>\output\miirag\training\edmcrack600-yolo11n-seg-v0\weights\best.pt
@@ -557,16 +634,14 @@ A successful run creates:
 <dataset>\output\miirag\models\model_registry.json
 ```
 
-The baseline is registered as **ACTIVE only after** training, best-checkpoint discovery, validation, untouched-test evaluation and report writing all succeed.
+The baseline is registered **ACTIVE only after** training, best-checkpoint discovery, validation, untouched-test evaluation and report writing all succeed.
 
-If the command is accidentally run again after V0 is active, an error similar to this is expected and desirable:
+If the command is accidentally run again after V0 is active, this type of failure is expected and desirable:
 
 ```text
 Model family 'yolo-segmentation' already has an active version;
 a baseline run must not overwrite it.
 ```
-
-Do not delete that protection.
 
 ### Authoritative V0 Ultralytics metrics
 
@@ -580,7 +655,7 @@ mask mAP@0.50:95: 0.052134
 box mAP@0.50:     0.233527
 ```
 
-Untouched test (reporting only):
+Untouched test - reporting only:
 
 ```text
 mask precision:   0.310216
@@ -602,7 +677,7 @@ Run with the frozen prediction policy:
 python scripts/miirag_evaluate_v0_masks.py "%DATASET%"
 ```
 
-The fixed policy is:
+Fixed policy:
 
 ```text
 confidence threshold: 0.25
@@ -622,27 +697,27 @@ Output:
 
 ### Authoritative V0 raster metrics
 
-Validation (90 images):
+Validation - 90 images:
 
 ```text
-Mean IoU:        0.335582
-Global IoU:      0.397983
-Mean Dice:       0.475091
-Global Dice:     0.569368
-Mean precision:  0.491651
-Mean recall:     0.504065
-Zero predictions: 9
+Mean IoU:          0.335582
+Global IoU:        0.397983
+Mean Dice:         0.475091
+Global Dice:       0.569368
+Mean precision:    0.491651
+Mean recall:       0.504065
+Zero predictions:  9
 ```
 
-Untouched test (90 images, reporting only):
+Untouched test - 90 images, reporting only:
 
 ```text
-Mean IoU:        0.299309
-Global IoU:      0.361973
-Mean Dice:       0.428791
-Global Dice:     0.531542
-Mean precision:  0.445456
-Mean recall:     0.443116
+Mean IoU:          0.299309
+Global IoU:        0.361973
+Mean Dice:         0.428791
+Global Dice:       0.531542
+Mean precision:    0.445456
+Mean recall:       0.443116
 Zero predictions: 14
 ```
 
@@ -660,11 +735,11 @@ These hashes tie the evaluation report to the exact checkpoint and baseline reco
 
 ---
 
-## 13. Load the active registered V0 into Crack-to-Label
+## 13. Start Crack-to-Label and load the active registered V0
 
-As of Commit 26, the backend can load the dataset's active MIIRAG model through the application's normal AI runner without hard-coding the local checkpoint path in source code.
+The backend can load the dataset's active MIIRAG model through the application's normal AI runner without hard-coding the local checkpoint path in source code.
 
-### Safety guarantees
+### 13.1 Safety guarantees
 
 The bridge refuses to load when:
 
@@ -677,31 +752,85 @@ The bridge refuses to load when:
 
 After loading, MIIRAG feedback attribution also checks that the checkpoint actually loaded by Crack-to-Label is the same checkpoint registered as active. Loading a generic pretrained YOLO model is **not** allowed to masquerade as V0.
 
-### Start the backend
+### 13.2 Start the backend
 
-From the repository root:
+The exact historical VM command is:
+
+```cmd
+cd C:\Users\CISSTUDENT\Desktop\MIIRAG\crack-to-label_NTT
+python gui/web/backend/main.py
+```
+
+Equivalent Uvicorn command:
 
 ```cmd
 python -m uvicorn gui.web.backend.main:app --host 127.0.0.1 --port 7878
 ```
 
-The API documentation is available at:
+Successful startup was verified with:
+
+```text
+Starting Crack-to-Label web server on http://127.0.0.1:7878
+Uvicorn running on http://127.0.0.1:7878
+Application startup complete.
+```
+
+API documentation:
 
 ```text
 http://127.0.0.1:7878/api/docs
 ```
 
-### Load the dataset first
+### 13.3 `Frontend dist not found` is not a backend failure
+
+When the React frontend has not been built, the backend reports:
+
+```text
+Frontend dist not found at '...\gui\web\frontend\dist' - API-only mode active.
+```
+
+This is informational. The backend/API is still healthy.
+
+For development, the frontend can run separately on Vite while the backend remains on port 7878. The repository includes a `package-lock.json`, so a reproducible frontend install should prefer `npm ci`.
+
+Check Node/npm first:
+
+```cmd
+node --version
+npm --version
+```
+
+Then in a **second terminal**:
+
+```cmd
+cd C:\Users\CISSTUDENT\Desktop\MIIRAG\crack-to-label_NTT\gui\web\frontend
+npm ci
+npm run dev
+```
+
+The frontend's `dev` script runs Vite. The backend already allows the common Vite origin on port 5173.
+
+If a single-backend-served frontend is desired instead of the development server:
+
+```cmd
+cd gui\web\frontend
+npm ci
+npm run build
+```
+
+This creates `gui/web/frontend/dist`, which the backend can serve on its next start.
+
+### 13.4 Load the dataset first
 
 Use the normal Crack-to-Label dataset workflow and load the same dataset whose MIIRAG workspace contains the V0 registry.
 
-The model registry is dataset-scoped:
+Registry location:
 
 ```text
 <loaded-dataset>\output\miirag\models\model_registry.json
 ```
 
-### Inspect what MIIRAG will load
+### 13.5 Inspect what MIIRAG will load
 
 In PowerShell:
 
@@ -711,7 +840,7 @@ Invoke-RestMethod -Method Get `
   ConvertTo-Json -Depth 6
 ```
 
-For the current baseline, verify that the result identifies:
+For the current baseline, verify:
 
 ```text
 version_id: edmcrack600-yolo11n-seg-v0
@@ -721,7 +850,7 @@ weights:    custom
 checkpoint: ...\edmcrack600-yolo11n-seg-v0\weights\best.pt
 ```
 
-### Start loading the active checkpoint
+### 13.6 Start loading the active checkpoint
 
 ```powershell
 $body = @{ model_family = "yolo-segmentation" } | ConvertTo-Json
@@ -734,7 +863,7 @@ Invoke-RestMethod -Method Post `
 
 The endpoint delegates to the existing asynchronous Crack-to-Label model loader.
 
-### Poll loading status
+### 13.7 Poll loading status
 
 ```powershell
 Invoke-RestMethod -Method Get `
@@ -742,7 +871,7 @@ Invoke-RestMethod -Method Get `
   ConvertTo-Json -Depth 6
 ```
 
-When `loaded` becomes true, also inspect:
+When `loaded` becomes true, inspect:
 
 ```powershell
 Invoke-RestMethod -Method Get `
@@ -750,9 +879,9 @@ Invoke-RestMethod -Method Get `
   ConvertTo-Json -Depth 6
 ```
 
-Confirm that the loaded configuration is custom YOLO11 segmentation and points to the active registered `best.pt`.
+Confirm that the configuration is custom YOLO11 segmentation and points to the active registered `best.pt`.
 
-### Runtime test before feedback collection
+### 13.8 Runtime test before feedback collection
 
 Before enabling the Human Loop, run at least one normal Crack-to-Label prediction on a road image and verify that:
 
@@ -761,15 +890,13 @@ Before enabling the Human Loop, run at least one normal Crack-to-Label predictio
 - saving an annotation still works normally;
 - the backend remains stable.
 
-This runtime verification is the next operational milestone after this runbook was written.
-
 ---
 
 ## 14. Human Loop feedback collection - next phase
 
-**This phase was not yet executed when this version of the runbook was written. Update this section as soon as the first real feedback batch is collected.**
+**This phase has not yet been executed in the real workflow. Update this section as soon as the first real feedback batch is collected.**
 
-The intended first configuration is approximately:
+Intended first configuration is approximately:
 
 ```json
 {
@@ -781,15 +908,15 @@ The intended first configuration is approximately:
 }
 ```
 
-`rejected` records are still preserved for audit/possible future negative-learning experiments, but they are not supervised targets by default.
+`rejected` records are preserved for audit/possible future negative-learning experiments but are not supervised targets by default.
 
-Once V0 runtime integration is verified, configuration can be applied through:
+Configuration endpoint:
 
 ```text
 PUT /api/miirag/config
 ```
 
-Feedback status is available at:
+Feedback status:
 
 ```text
 GET /api/miirag/feedback/{model_version}/status
@@ -801,9 +928,9 @@ Do not freeze a batch before the threshold gate is satisfied.
 
 ## 15. V1 adaptation - planned workflow
 
-**Commands for the real V1 dataset/training run are intentionally not frozen here yet. They must be added only after the first real feedback batch has been collected and the end-to-end feedback artifacts have been inspected.**
+**Commands for the real V1 dataset/training run are intentionally not frozen here yet. Add them only after the first real feedback batch has been collected and inspected.**
 
-The already-implemented lifecycle is:
+Implemented lifecycle:
 
 ```text
 V0 active
@@ -840,7 +967,7 @@ For a completed V0 experiment, preserve at least:
 <dataset>\output\miirag\training\edmcrack600-yolo11n-seg-v0\weights\best.pt
 ```
 
-Repository-frozen artifacts to preserve in Git include:
+Repository-frozen artifacts:
 
 ```text
 docs/miirag/datasets/edmcrack600_baseline_split_v1.json
@@ -864,8 +991,6 @@ Do not assume CUDA. Inspect `Win32_VideoController`; if only virtual/remote adap
 
 ### `ModuleNotFoundError: No module named 'cv2'`
 
-Install modern OpenCV:
-
 ```cmd
 python -m pip install "opencv-python>=4.10,<5"
 ```
@@ -876,13 +1001,37 @@ python -m pip install "opencv-python>=4.10,<5"
 python -m pip install "Pillow>=10,<12" "numpy>=1.24.4"
 ```
 
+### `ModuleNotFoundError: No module named 'fastapi'`
+
+Install the web backend layer:
+
+```cmd
+python -m pip install "fastapi>=0.110,<1" "uvicorn[standard]>=0.27" "python-multipart>=0.0.9" "aiofiles>=23.2.1"
+```
+
+### `ModuleNotFoundError: No module named 'scipy'`
+
+```cmd
+python -m pip install "scipy>=1.12,<2"
+```
+
+Verify:
+
+```cmd
+python -c "from scipy.ndimage import label, find_objects; print('SciPy ndimage OK')"
+```
+
+### Backend says `Frontend dist not found ... API-only mode active`
+
+This is **not an error**. Either run the Vite frontend separately with `npm ci` + `npm run dev`, or build the frontend with `npm run build` and restart the backend.
+
 ### Training appears frozen until Enter/Esc is pressed
 
 Disable Windows CMD QuickEdit mode. The Python process can pause while console text is selected.
 
 ### V0 training command refuses to run because an active family already exists
 
-This is expected after successful registration. Do not overwrite V0. Use a new candidate workflow for V1 or an isolated registry for disposable smoke runs.
+Expected after successful registration. Do not overwrite V0. Use the candidate workflow for V1 or an isolated registry for smoke runs.
 
 ### Smoke run blocks the real baseline
 
@@ -890,17 +1039,15 @@ A smoke run must use an isolated `--registry-dir`. Never register a disposable s
 
 ### A generic YOLO model is loaded while V0 is active
 
-MIIRAG must not attribute that model's predictions to V0. Commit 25 added checkpoint-identity gating specifically to prevent this contamination.
+MIIRAG must not attribute that model's predictions to V0. Checkpoint-identity gating prevents this contamination.
 
-### The active registry points to a checkpoint on another disk/dataset
+### Active registry points to a checkpoint on another disk/dataset
 
-The Commit 26 inference bridge rejects it. An active checkpoint must resolve inside the current loaded dataset's `output/miirag` workspace.
+The active-model inference bridge rejects it. An active checkpoint must resolve inside the current loaded dataset's `output/miirag` workspace.
 
 ---
 
 ## 18. Development milestone map
-
-This is a compact history of the MIIRAG implementation so a future maintainer can identify where each capability entered the branch.
 
 | Commit | Short SHA | Milestone |
 | ---: | --- | --- |
@@ -930,6 +1077,8 @@ This is a compact history of the MIIRAG implementation so a future maintainer ca
 | 24 | `b1b8e99` | native V0 raster IoU/Dice evaluation |
 | 25 | `ee560c1` | bind feedback attribution to the actual active checkpoint |
 | 26 | `ea7be4b` | load active registered checkpoint through normal app inference |
+| 27 | `1202387` | add living rebuild runbook and refresh status |
+| 28 | `301a983` | restore direct backend development entry point after integration review |
 
 The branch history may later be rebased/merged; the functional milestone names are more important than relying forever on short SHAs.
 

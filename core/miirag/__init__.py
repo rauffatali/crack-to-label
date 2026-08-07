@@ -2,8 +2,8 @@
 
 The package exposes framework-independent domain objects, local persistence,
 training-adapter contracts, model lifecycle primitives, reproducible data
-splits, candidate training/evaluation, and a dataset-scoped orchestration
-service.
+splits, backend proposal tracking, candidate training/evaluation, and a
+dataset-scoped orchestration service.
 """
 
 from .adapters import (
@@ -36,6 +36,13 @@ from .lifecycle import (
     ModelVersionRegistry,
     ModelVersionStatus,
 )
+from .proposals import (
+    AnnotationSnapshot,
+    OutcomeInference,
+    PendingProposal,
+    PendingProposalStore,
+    infer_feedback_outcome,
+)
 from .service import DEFAULT_TRAINING_MODEL_FAMILY, HumanLoopService
 from .splits import (
     DatasetSplitConfig,
@@ -48,6 +55,7 @@ from .store import FeedbackPoolStatus, FeedbackStore, FrozenFeedbackBatch
 from .training import CandidateTrainingCoordinator, CandidateTrainingOutcome, CandidateTrainingSpec
 
 __all__ = [
+    "AnnotationSnapshot",
     "CandidateEvaluationReport",
     "CandidateTrainingCoordinator",
     "CandidateTrainingOutcome",
@@ -71,6 +79,9 @@ __all__ = [
     "ModelVersionEntry",
     "ModelVersionRegistry",
     "ModelVersionStatus",
+    "OutcomeInference",
+    "PendingProposal",
+    "PendingProposalStore",
     "TrainingAdapter",
     "TrainingAdapterRegistry",
     "TrainingRequest",
@@ -79,6 +90,7 @@ __all__ = [
     "build_feedback_split_manifest",
     "build_split_manifest",
     "evaluate_candidate",
+    "infer_feedback_outcome",
     "load_evaluation_report",
     "load_feedback_split_manifest",
     "load_split_manifest",

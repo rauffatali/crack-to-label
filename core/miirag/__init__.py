@@ -1,9 +1,14 @@
 """MIIRAG human-feedback learning components.
 
-This package contains the backend-only building blocks used to add a controlled
-human-in-the-loop learning lifecycle to Crack-to-Label.  The package is kept
-independent from the existing inference runners so MIIRAG can evolve without
-changing inference behaviour for unsupported model families.
+The package exposes framework-independent domain objects first.  Persistence,
+API integration, training adapters, and model lifecycle services build on these
+contracts in later commits.
 """
 
-__all__ = []
+from .domain import FeedbackOutcome, FeedbackRecord, HumanLoopConfig
+
+__all__ = [
+    "FeedbackOutcome",
+    "FeedbackRecord",
+    "HumanLoopConfig",
+]

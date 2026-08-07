@@ -9,7 +9,7 @@ on:
       - "core/io/dataset_layout.py"
       - "core/io/dataset_idx.py"
       - "core/io/data_loader.py"
-      - "scripts/miirag_audit_dataset.py"
+      - "scripts/miirag_*.py"
       - "tests/miirag/**"
       - "docs/miirag/**"
       - "gui/web/backend/api/miirag.py"
@@ -22,7 +22,7 @@ on:
       - "core/io/dataset_layout.py"
       - "core/io/dataset_idx.py"
       - "core/io/data_loader.py"
-      - "scripts/miirag_audit_dataset.py"
+      - "scripts/miirag_*.py"
       - "tests/miirag/**"
       - "docs/miirag/**"
       - "gui/web/backend/api/miirag.py"
@@ -56,6 +56,7 @@ jobs:
           core/io/dataset_idx.py
           core/io/data_loader.py
           scripts/miirag_audit_dataset.py
+          scripts/miirag_freeze_baseline_split.py
           tests/miirag
           gui/web/backend/api/miirag.py
           gui/web/backend/miirag_capture.py

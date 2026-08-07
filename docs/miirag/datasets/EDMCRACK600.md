@@ -10,7 +10,7 @@ The upstream license is Creative Commons Attribution-NonCommercial-NoDerivatives
 
 ## Downloaded archive layout
 
-The project copy of the archive has been observed with the following source structure:
+The verified local dataset uses the following source structure:
 
 ```text
 EdmCrack600/
@@ -52,41 +52,68 @@ The regression suite covers:
 
 ## Local full-dataset audit
 
-The Google Drive archive is approximately 1.67 GiB. The connected Drive download interface available to this development session has a 100 MB raw-file limit, so the full archive cannot be byte-level audited here directly.
-
 After extracting the dataset locally, run:
 
 ```bash
 python scripts/miirag_audit_dataset.py /path/to/EdmCrack600
 ```
 
-On Windows, for example:
-
-```powershell
-python scripts/miirag_audit_dataset.py "D:\datasets\EdmCrack600"
-```
-
-The default report is written to:
-
-```text
-<dataset>/output/miirag/dataset_audit.json
-```
-
-The audit does not rename, move or modify source images/masks. It records:
-
-- image and mask counts;
-- resolved image-mask pairs and which source folder was used;
-- missing masks and orphan mask files;
-- duplicate image stems that could create ambiguous pairings or leakage risk;
-- image and mask dimensions and any pairwise mismatch;
-- unreadable files;
-- image/mask extension statistics;
-- a SHA-256 inventory fingerprint based on relative paths and file sizes.
-
 For a stronger integrity pass, add `--verify-files`. To make the command return a non-zero status whenever the dataset is not ready for a frozen split, add `--strict`:
 
-```bash
+```powershell
 python scripts/miirag_audit_dataset.py "D:\datasets\EdmCrack600" --verify-files --strict
 ```
 
-The generated JSON report is the reviewable artifact for the next step. Once the report is clean, MIIRAG can freeze the real baseline train/validation/untouched-test manifest without committing the 1.7 GiB dataset itself.
+The audit does not rename, move or modify source images/masks. It records image/mask counts, pairing errors, dimensions, unreadable files, filename ambiguity and a reproducible inventory fingerprint.
+
+## Verified audit - 7 August 2026
+
+The full local audit completed successfully with file verification enabled. The private absolute dataset path is intentionally not committed; only the portable verification summary is stored in `EDMCRACK600_VERIFIED_AUDIT.json`.
+
+Verified results:
+
+- 600 source images;
+- 600 mask images;
+- 600 valid image-mask pairs;
+- 0 missing masks;
+- 0 orphan masks;
+- 0 duplicate image stems;
+- 0 dimension mismatches;
+- 0 unreadable files;
+- all images and masks are PNG;
+- every image and mask is 1920 × 1080;
+- source masks resolve from `annotations/`;
+- audit inventory digest: `10d8cade50c2c767725f3038a627854a1b2c63ad17dff664af213aa74144ab1b`.
+
+The dataset is therefore approved for the baseline split stage.
+
+## Frozen baseline split v1
+
+The baseline split is frozen in `edmcrack600_baseline_split_v1.json` using the existing MIIRAG split implementation with:
+
+```text
+training fraction:   0.70
+validation fraction: 0.15
+untouched test:       0.15
+seed:                 42
+```
+
+For 600 audited images this produces:
+
+```text
+Training:       420 images
+Validation:      90 images
+Untouched test:  90 images
+```
+
+The split source digest is `10e2cae747d97d8d55fbce95f95951201c5eebd9a6041e4f62d73ac01e1e5e57`. This digest is calculated from the exact sorted relative image IDs and prevents the manifest from being reused against a changed image inventory.
+
+The untouched test IDs must never be used for V0 training, V1 fine-tuning, feedback collection, threshold calibration or hyperparameter selection. V0 and all later candidates are evaluated against this same protected set.
+
+To create another versioned split from a clean audit report, use:
+
+```powershell
+python scripts/miirag_freeze_baseline_split.py dataset_audit.json baseline_split_v2.json --seed 42
+```
+
+Existing split manifests are not overwritten by default. A changed dataset or intentional experimental split must use a new versioned manifest path.

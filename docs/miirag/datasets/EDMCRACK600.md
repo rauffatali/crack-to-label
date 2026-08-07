@@ -50,8 +50,43 @@ The regression suite covers:
 - canonical priority of `masks/` and `mask/` before the `annotations/` fallback;
 - the data loader using the shared source-mask directory policy.
 
-## Full dataset audit status
+## Local full-dataset audit
 
 The Google Drive archive is approximately 1.67 GiB. The connected Drive download interface available to this development session has a 100 MB raw-file limit, so the full archive cannot be byte-level audited here directly.
 
-The next implementation step is to add a local dataset-audit command that can be run where the archive is extracted. It will produce a small, shareable JSON report containing the image/mask inventory, pairing errors, dimensions, filename checks and source digest without committing the dataset itself.
+After extracting the dataset locally, run:
+
+```bash
+python scripts/miirag_audit_dataset.py /path/to/EdmCrack600
+```
+
+On Windows, for example:
+
+```powershell
+python scripts/miirag_audit_dataset.py "D:\datasets\EdmCrack600"
+```
+
+The default report is written to:
+
+```text
+<dataset>/output/miirag/dataset_audit.json
+```
+
+The audit does not rename, move or modify source images/masks. It records:
+
+- image and mask counts;
+- resolved image-mask pairs and which source folder was used;
+- missing masks and orphan mask files;
+- duplicate image stems that could create ambiguous pairings or leakage risk;
+- image and mask dimensions and any pairwise mismatch;
+- unreadable files;
+- image/mask extension statistics;
+- a SHA-256 inventory fingerprint based on relative paths and file sizes.
+
+For a stronger integrity pass, add `--verify-files`. To make the command return a non-zero status whenever the dataset is not ready for a frozen split, add `--strict`:
+
+```bash
+python scripts/miirag_audit_dataset.py "D:\datasets\EdmCrack600" --verify-files --strict
+```
+
+The generated JSON report is the reviewable artifact for the next step. Once the report is clean, MIIRAG can freeze the real baseline train/validation/untouched-test manifest without committing the 1.7 GiB dataset itself.

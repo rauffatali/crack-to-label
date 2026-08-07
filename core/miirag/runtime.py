@@ -35,6 +35,18 @@ def _slug(value: str) -> str:
     return _SLUG_RE.sub("-", str(value or "").strip().lower()).strip("-")
 
 
+def _checkpoint_identity(value: str | Path | None) -> str | None:
+    """Return a stable local identity for comparing loaded/registered checkpoints."""
+
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        return str(Path(raw).expanduser().resolve(strict=False)).casefold()
+    except (OSError, RuntimeError, ValueError):
+        return raw.replace("\\", "/").casefold()
+
+
 def resolve_runtime_model_context(
     ai_config: Mapping[str, Any] | None,
     adapter_registry: TrainingAdapterRegistry,
@@ -45,6 +57,11 @@ def resolve_runtime_model_context(
     The first supported family is ordinary Ultralytics YOLO segmentation.  The
     explicit category/backend/name checks prevent a YOLO detector or YOLO-E
     prompt model from entering a segmentation fine-tuning pool accidentally.
+
+    Once MIIRAG has an active registered version, predictions are attributed to
+    that version only when Crack-to-Label is actually running the same custom
+    checkpoint. This prevents feedback from being mislabeled as V0/V1 merely
+    because another YOLO segmentation model happens to be loaded.
     """
 
     config = dict(ai_config or {})
@@ -68,6 +85,13 @@ def resolve_runtime_model_context(
 
     active = model_registry.active(family)
     if active is not None:
+        weights = str(config.get("weights", "") or "").strip().lower()
+        loaded_checkpoint = _checkpoint_identity(config.get("custom_path"))
+        active_checkpoint = _checkpoint_identity(active.checkpoint_path)
+        if weights != "custom" or loaded_checkpoint is None:
+            return None
+        if active_checkpoint is None or loaded_checkpoint != active_checkpoint:
+            return None
         version = active.version_id
     else:
         size = str(config.get("size", "default") or "default")

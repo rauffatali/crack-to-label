@@ -36,26 +36,47 @@ class RuntimeModelContextTests(unittest.TestCase):
     def tearDown(self) -> None:
         self.tempdir.cleanup()
 
+    def _register_active(self, checkpoint: Path, version_id: str = "v1") -> None:
+        self.models.register(
+            ModelVersionEntry(
+                version_id=version_id,
+                model_family="yolo-segmentation",
+                adapter_id="ultralytics-yolo-segmentation",
+                checkpoint_path=str(checkpoint),
+                parent_version="v0",
+                created_at=datetime(2026, 8, 7, 8, 0, tzinfo=timezone.utc),
+                status=ModelVersionStatus.ACTIVE,
+            )
+        )
+
     def test_yolo11_segmentation_resolves_first_training_family(self) -> None:
         context = resolve_runtime_model_context(self.config, self.registry, self.models)
         self.assertIsNotNone(context)
         self.assertEqual(context.model_family, "yolo-segmentation")
         self.assertEqual(context.model_version, "yolo11-segmentation-n-v0")
 
-    def test_active_registry_version_overrides_fallback_name(self) -> None:
-        self.models.register(
-            ModelVersionEntry(
-                version_id="v1",
-                model_family="yolo-segmentation",
-                adapter_id="ultralytics-yolo-segmentation",
-                checkpoint_path="models/v1.pt",
-                parent_version="v0",
-                created_at=datetime(2026, 8, 7, 8, 0, tzinfo=timezone.utc),
-                status=ModelVersionStatus.ACTIVE,
-            )
-        )
-        context = resolve_runtime_model_context(self.config, self.registry, self.models)
+    def test_active_registry_version_requires_same_loaded_custom_checkpoint(self) -> None:
+        checkpoint = Path(self.tempdir.name) / "models" / "v1.pt"
+        self._register_active(checkpoint)
+        loaded = dict(self.config, weights="custom", custom_path=str(checkpoint))
+        context = resolve_runtime_model_context(loaded, self.registry, self.models)
+        self.assertIsNotNone(context)
         self.assertEqual(context.model_version, "v1")
+
+    def test_active_registry_does_not_label_pretrained_weights_as_active_version(self) -> None:
+        checkpoint = Path(self.tempdir.name) / "models" / "v1.pt"
+        self._register_active(checkpoint)
+        self.assertIsNone(resolve_runtime_model_context(self.config, self.registry, self.models))
+
+    def test_active_registry_rejects_different_custom_checkpoint(self) -> None:
+        checkpoint = Path(self.tempdir.name) / "models" / "v1.pt"
+        self._register_active(checkpoint)
+        loaded = dict(
+            self.config,
+            weights="custom",
+            custom_path=str(Path(self.tempdir.name) / "models" / "other.pt"),
+        )
+        self.assertIsNone(resolve_runtime_model_context(loaded, self.registry, self.models))
 
     def test_yolo_object_detection_is_not_trainable_segmentation_feedback(self) -> None:
         detection = dict(self.config, category="Object Detection", model="YOLO11")

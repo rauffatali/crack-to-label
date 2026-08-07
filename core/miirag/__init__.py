@@ -1,8 +1,9 @@
 """MIIRAG human-feedback learning components.
 
 The package exposes framework-independent domain objects, local persistence,
-training-adapter contracts, and model lifecycle primitives. API integration and
-application orchestration build on these contracts in later commits.
+training-adapter contracts, model lifecycle primitives, and a dataset-scoped
+orchestration service. API integration and application jobs build on these
+contracts in later commits.
 """
 
 from .adapters import (
@@ -19,15 +20,18 @@ from .lifecycle import (
     ModelVersionRegistry,
     ModelVersionStatus,
 )
+from .service import DEFAULT_TRAINING_MODEL_FAMILY, HumanLoopService
 from .store import FeedbackPoolStatus, FeedbackStore, FrozenFeedbackBatch
 
 __all__ = [
+    "DEFAULT_TRAINING_MODEL_FAMILY",
     "FeedbackOutcome",
     "FeedbackPoolStatus",
     "FeedbackRecord",
     "FeedbackStore",
     "FrozenFeedbackBatch",
     "HumanLoopConfig",
+    "HumanLoopService",
     "ModelLifecycleEvent",
     "ModelVersionEntry",
     "ModelVersionRegistry",

@@ -1,0 +1,84 @@
+"""Unit tests for the MIIRAG application-facing service layer."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import tempfile
+import unittest
+
+from core.miirag import FeedbackOutcome, FeedbackRecord, HumanLoopConfig
+from core.miirag.service import DEFAULT_TRAINING_MODEL_FAMILY, HumanLoopService
+
+
+class HumanLoopServiceTests(unittest.TestCase):
+    """Verify configuration, capability gating, and feedback orchestration."""
+
+    def setUp(self) -> None:
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tempdir.name)
+        self.service = HumanLoopService(self.root)
+        self.started = datetime(2026, 8, 7, 8, 0, tzinfo=timezone.utc)
+
+    def tearDown(self) -> None:
+        self.tempdir.cleanup()
+
+    def _record(self, index: int, outcome: FeedbackOutcome) -> FeedbackRecord:
+        final = None if outcome is FeedbackOutcome.REJECTED else {"polygons": [[[0, 0], [1, 2], [2, 0]]]}
+        return FeedbackRecord(
+            feedback_session_id=f"session-{index}",
+            proposal_id=f"proposal-{index}",
+            image_id=f"images/{index}.jpg",
+            model_version="yolo11-seg-v0",
+            outcome=outcome,
+            initial_proposal={"polygons": [[[0, 0], [1, 1], [2, 0]]]},
+            final_annotation=final,
+            started_at=self.started + timedelta(minutes=index),
+            completed_at=self.started + timedelta(minutes=index, seconds=10),
+        )
+
+    def test_defaults_are_loaded_without_creating_config_file(self) -> None:
+        config = self.service.load_config()
+        self.assertEqual(config, HumanLoopConfig())
+        self.assertFalse(self.service.config_path.exists())
+
+    def test_saved_config_round_trip(self) -> None:
+        source = HumanLoopConfig(
+            enabled=True,
+            threshold=3,
+            minimum_corrected=1,
+            manual_promotion=True,
+        )
+        self.service.save_config(source)
+        restored = HumanLoopService(self.root).load_config()
+        self.assertEqual(restored, source)
+
+    def test_default_capabilities_register_only_first_training_family(self) -> None:
+        payload = self.service.capabilities()
+        self.assertTrue(payload["human_loop_available"])
+        self.assertEqual(payload["supported_training_families"], [DEFAULT_TRAINING_MODEL_FAMILY])
+        self.assertEqual(
+            payload["adapters"][DEFAULT_TRAINING_MODEL_FAMILY],
+            "ultralytics-yolo-segmentation",
+        )
+
+    def test_append_feedback_returns_updated_threshold_status(self) -> None:
+        self.service.save_config(HumanLoopConfig(enabled=True, threshold=2, minimum_corrected=1))
+        first = self.service.append_feedback(self._record(1, FeedbackOutcome.ACCEPTED))
+        self.assertFalse(first.ready)
+        second = self.service.append_feedback(self._record(2, FeedbackOutcome.CORRECTED))
+        self.assertTrue(second.ready)
+        self.assertEqual(second.eligible_records, 2)
+
+    def test_freeze_uses_persisted_configuration(self) -> None:
+        self.service.save_config(HumanLoopConfig(enabled=True, threshold=2, minimum_corrected=1))
+        self.service.append_feedback(self._record(1, FeedbackOutcome.ACCEPTED))
+        self.service.append_feedback(self._record(2, FeedbackOutcome.CORRECTED))
+
+        batch = self.service.freeze_feedback_batch("yolo11-seg-v0", batch_id="batch-001")
+        self.assertEqual(len(batch.feedback_session_ids), 2)
+        self.assertFalse(self.service.feedback_status("yolo11-seg-v0").ready)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    unittest.main()

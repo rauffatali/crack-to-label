@@ -117,3 +117,31 @@ python scripts/miirag_freeze_baseline_split.py dataset_audit.json baseline_split
 ```
 
 Existing split manifests are not overwritten by default. A changed dataset or intentional experimental split must use a new versioned manifest path.
+
+## Mask semantics check before YOLO conversion
+
+The upstream dataset description confirms pixel-level crack annotations but does not document the mask pixel encoding. The V0 preparation pipeline therefore does not assume that foreground is always `255` or that every mask is single-channel.
+
+Before converting masks into YOLO segmentation polygons, run:
+
+```powershell
+python scripts/miirag_inspect_mask_semantics.py "D:\datasets\EdmCrack600"
+```
+
+The command reads the already-generated `output/miirag/dataset_audit.json` by default and writes:
+
+```text
+<dataset>/output/miirag/mask_semantics.json
+```
+
+It records:
+
+- Pillow mode (`L`, `RGB`, etc.);
+- number of discrete colors per mask;
+- dominant/background color per mask;
+- foreground pixel ratio per mask;
+- aggregate foreground coverage statistics;
+- masks with more than the configured discrete-color limit;
+- unreadable masks.
+
+The check is read-only. The later conversion stage will use this evidence to choose a safe normalization rule instead of hard-coding an undocumented mask value convention.

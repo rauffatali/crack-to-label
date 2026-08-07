@@ -25,6 +25,19 @@ The baseline labelled dataset is split once into:
 
 Operational images annotated in Crack-to-Label are separate. Their validated results accumulate in a versioned feedback buffer. When the configured threshold is reached, the buffer is frozen and split into feedback-training and feedback-validation subsets for candidate training.
 
+### Frozen baseline split manifests
+
+`core.miirag.splits` creates a deterministic manifest from relative image IDs, a split ratio, and a random seed. The manifest stores the exact train, validation, and untouched-test assignments plus a digest of the source image set.
+
+Important rules:
+
+- the same image can appear in only one baseline role;
+- changing the source image set invalidates the manifest;
+- overwrite is disabled by default, so a changed split must be saved under a new versioned file;
+- the untouched test assignment must never be reused for training, fine-tuning, threshold calibration, or feedback collection.
+
+The selected road-damage dataset is not stored in this repository, so the real project split cannot be frozen until that dataset is available locally. The splitter is ready to create and verify that manifest once the dataset is selected.
+
 ## Feedback states
 
 The MVP uses four explicit outcomes:
@@ -48,6 +61,16 @@ The intended lifecycle is:
 8. Promote V1 only if the configured evaluation gate passes; otherwise keep V0.
 9. Keep all checkpoints versioned so rollback remains possible.
 
+## Local backend workspace
+
+When a dataset is loaded, the MIIRAG FastAPI endpoints use a local workspace under:
+
+```text
+<dataset>/output/miirag/
+```
+
+This workspace contains the Human Loop configuration, versioned feedback records/batches, and model lifecycle registry. No cloud service is required.
+
 ## Development rules
 
 - Backend functionality is the source of truth.
@@ -58,11 +81,11 @@ The intended lifecycle is:
 
 ## Lightweight test command
 
-The MIIRAG package deliberately starts with standard-library-only tests so foundational commits can be verified without installing the repository's full GPU stack:
+The MIIRAG test suite is designed so core/domain tests do not require model weights or a GPU:
 
 ```bash
-python -m unittest discover -s tests/miirag -p "test_*.py"
-python -m compileall -q core/miirag tests/miirag
+python -m unittest discover -s tests/miirag -p "test_*.py" -v
+python -m compileall -q core/miirag tests/miirag gui/web/backend/api/miirag.py gui/web/backend/main.py
 ```
 
-Model-training integration tests will be added separately and will be marked so they can run only in environments with the required ML dependencies and test data.
+The CI workflow installs only the lightweight API-test dependencies. Real model-training integration tests will be added separately and run only in environments with the required ML stack and project datasets.

@@ -1,0 +1,36 @@
+{
+  "background_value_histogram": {
+    "[0, 0, 0]": 600
+  },
+  "foreground_ratio": {
+    "max": 0.05051505,
+    "mean": 0.00744037,
+    "median": 0.0055054,
+    "min": 0.00082272
+  },
+  "foreground_value_histogram": {
+    "[255, 255, 255]": 600
+  },
+  "generated_at": "2026-08-07T10:30:24.957759+00:00",
+  "issues": {
+    "high_color_masks": [],
+    "unreadable_masks": []
+  },
+  "mode_counts": {
+    "RGB": 600
+  },
+  "schema_version": 1,
+  "semantics_digest": "a3c3dd3600896676247c8220f316e0838f256d53256239e2d689dd4fa9ed0f24",
+  "semantics_digest_basis": "sha256(sorted per-mask path, mode, size, background value and exact color pixel counts; generated_at excluded)",
+  "summary": {
+    "high_color_mask_count": 0,
+    "mask_count": 600,
+    "profiled_count": 600,
+    "ready_for_conversion": true,
+    "unreadable_count": 0
+  },
+  "unique_color_count_histogram": {
+    "2": 600
+  },
+  "uploaded_report_sha256": "7dc8cfa69ea3709420eee60876cfd1c0b17305db2f1e3a336b347384490f514e"
+}

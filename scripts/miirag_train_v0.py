@@ -63,6 +63,15 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="Training project directory (default: <dataset>/output/miirag/training)",
     )
+    parser.add_argument(
+        "--registry-dir",
+        type=Path,
+        default=None,
+        help=(
+            "Model registry directory. Default: <dataset>/output/miirag/models. "
+            "Use an isolated directory for disposable smoke tests."
+        ),
+    )
     return parser
 
 
@@ -79,6 +88,11 @@ def main() -> int:
         if args.output_dir is not None
         else dataset / "output" / "miirag" / "training"
     )
+    registry_dir = (
+        args.registry_dir.expanduser().resolve()
+        if args.registry_dir is not None
+        else dataset / "output" / "miirag" / "models"
+    )
 
     spec = BaselineTrainingSpec(
         version_id=args.version,
@@ -93,10 +107,11 @@ def main() -> int:
         seed=args.seed,
         workers=args.workers,
     )
-    registry = ModelVersionRegistry(dataset / "output" / "miirag" / "models")
+    registry = ModelVersionRegistry(registry_dir)
     outcome = train_and_register_baseline(spec, registry)
 
     print(f"V0 registered:       {outcome.registry_entry.version_id}")
+    print(f"Registry:            {registry_dir / 'model_registry.json'}")
     print(f"Checkpoint:          {outcome.checkpoint_path}")
     print(f"Baseline report:     {outcome.report_path}")
     print("Validation metrics:")

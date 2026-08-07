@@ -52,6 +52,18 @@ python scripts/miirag_train_v0.py "C:\path\to\dataset-EdmCrack600" --device cpu 
 
 Do not reuse the same version ID after a failed/partial experiment directory. Use a new versioned run or remove an explicitly disposable failed local run after reviewing why it failed. MIIRAG never overwrites a registered active model in place.
 
+## CPU smoke test
+
+Before a long CPU-only baseline run, use a one-epoch smoke experiment to verify the complete path from prepared data to `best.pt`, validation, untouched-test evaluation and registry persistence.
+
+The smoke run must use both a disposable version ID and an isolated registry so it cannot occupy the real MIIRAG active-model slot:
+
+```powershell
+python scripts/miirag_train_v0.py "C:\path\to\dataset-EdmCrack600" --epochs 1 --device cpu --imgsz 320 --batch 2 --version edmcrack600-yolo11n-seg-v0-smoke --registry-dir "C:\path\to\dataset-EdmCrack600\output\miirag\smoke_models"
+```
+
+The smoke checkpoint and report remain useful for debugging, but `smoke_models/model_registry.json` is deliberately separate from the authoritative `models/model_registry.json`. A successful smoke run therefore does not register or block the real V0.
+
 ## Outputs
 
 A successful default run creates:
@@ -91,7 +103,7 @@ The baseline is registered as `active` only after all of the following succeed:
 5. explicit untouched-test evaluation of `best.pt`;
 6. baseline report persistence.
 
-If any earlier step fails, the model registry remains unchanged.
+If any earlier step fails, the selected model registry remains unchanged.
 
 ## What this does not do yet
 

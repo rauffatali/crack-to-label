@@ -37,6 +37,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     miirag,
     settings,
 )
+from gui.web.backend.miirag_capture import MIIRAGCaptureMiddleware  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Logging configuration
@@ -68,9 +69,16 @@ app = FastAPI(
 )
 
 # ---------------------------------------------------------------------------
-# CORS – allow the Vite dev server and common localhost origins
+# Middleware
 # ---------------------------------------------------------------------------
 
+# MIIRAG observes the existing prediction/save routes without changing their
+# request/response contracts. Capture is opt-in through the Human Loop config
+# and is best-effort, so annotation work never fails because feedback logging
+# fails.
+app.add_middleware(MIIRAGCaptureMiddleware)
+
+# CORS – allow the Vite dev server and common localhost origins
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[

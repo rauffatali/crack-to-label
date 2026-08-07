@@ -2,8 +2,8 @@
 
 The package exposes framework-independent domain objects, local persistence,
 training-adapter contracts, model lifecycle primitives, reproducible data
-splits, backend proposal tracking, candidate training/evaluation, and a
-dataset-scoped orchestration service.
+splits, backend proposal tracking/runtime gating, candidate training/evaluation,
+and a dataset-scoped orchestration service.
 """
 
 from .adapters import (
@@ -42,6 +42,12 @@ from .proposals import (
     PendingProposal,
     PendingProposalStore,
     infer_feedback_outcome,
+)
+from .runtime import (
+    RuntimeModelContext,
+    annotation_snapshot_from_payload,
+    annotation_snapshot_from_state,
+    resolve_runtime_model_context,
 )
 from .service import DEFAULT_TRAINING_MODEL_FAMILY, HumanLoopService
 from .splits import (
@@ -82,11 +88,14 @@ __all__ = [
     "OutcomeInference",
     "PendingProposal",
     "PendingProposalStore",
+    "RuntimeModelContext",
     "TrainingAdapter",
     "TrainingAdapterRegistry",
     "TrainingRequest",
     "TrainingResult",
     "YOLOSegmentationAdapter",
+    "annotation_snapshot_from_payload",
+    "annotation_snapshot_from_state",
     "build_feedback_split_manifest",
     "build_split_manifest",
     "evaluate_candidate",
@@ -94,6 +103,7 @@ __all__ = [
     "load_evaluation_report",
     "load_feedback_split_manifest",
     "load_split_manifest",
+    "resolve_runtime_model_context",
     "save_evaluation_report",
     "save_feedback_split_manifest",
     "save_split_manifest",

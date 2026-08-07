@@ -180,3 +180,23 @@ else:
         "Run 'npm run build' inside gui/web/frontend/ to enable SPA serving.",
         FRONTEND_DIST,
     )
+
+# ---------------------------------------------------------------------------
+# Development entry-point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    import uvicorn
+
+    logger.info("Starting Crack-to-Label web server on http://127.0.0.1:7878")
+    logger.info("Project root: %s", PROJECT_ROOT)
+    logger.info("API docs:     http://127.0.0.1:7878/api/docs")
+
+    uvicorn.run(
+        "gui.web.backend.main:app",
+        host="127.0.0.1",
+        port=7878,
+        reload=True,
+        reload_dirs=[str(PROJECT_ROOT)],
+        log_level="info",
+    )

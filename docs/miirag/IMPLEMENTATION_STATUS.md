@@ -2,125 +2,171 @@
 
 This document describes the MIIRAG Human Feedback Loop currently implemented on the `miirag-human-loop` branch.
 
+For complete reproduction commands and the exact first-run artifacts, use [`REBUILD_RUNBOOK.md`](REBUILD_RUNBOOK.md).
+
 ## 1. Objective
 
 MIIRAG extends Crack-to-Label with a local, versioned learning loop:
 
 1. build and evaluate a baseline segmentation model V0;
 2. use V0 in the existing annotation workflow;
-3. preserve the initial model proposal and the final human-validated annotation;
+3. preserve the initial model proposal and final human-validated annotation;
 4. accumulate eligible feedback until a configured threshold X is reached;
 5. freeze and split the feedback batch;
-6. fine-tune V0 to create candidate V1;
-7. evaluate V1 against V0 using agreed model-quality and human-efficiency metrics;
+6. fine-tune the active model to create candidate V1;
+7. evaluate V1 against the active baseline using agreed model-quality and human-efficiency metrics;
 8. promote V1 only after it passes the evaluation gate;
 9. retain previous checkpoints for rollback.
 
 All existing Crack-to-Label model families remain available for inference. The first registered MIIRAG training family is standard Ultralytics YOLO segmentation.
 
-## 2. Implemented modules
+## 2. Current milestone
+
+The first real V0 baseline is now complete.
+
+### Verified data
+
+- dataset: EdmCrack600;
+- 600 image/mask pairs;
+- 420 training images;
+- 90 validation images;
+- 90 untouched-test images;
+- split seed 42;
+- all verified source/mask dimensions: 1920 x 1080;
+- binary RGB masks with black background and white crack foreground.
+
+### V0 training configuration
+
+- version: `edmcrack600-yolo11n-seg-v0`;
+- starting checkpoint: `yolo11n-seg.pt`;
+- epochs: 50;
+- image size: 640;
+- batch size in the original run: 2;
+- seed: 42;
+- original run device: CPU.
+
+### V0 project-native raster results
+
+| Metric | Validation | Untouched test |
+| --- | ---: | ---: |
+| Mean IoU | 0.335582 | 0.299309 |
+| Global IoU | 0.397983 | 0.361973 |
+| Mean Dice | 0.475091 | 0.428791 |
+| Global Dice | 0.569368 | 0.531542 |
+| Mean pixel precision | 0.491651 | 0.445456 |
+| Mean pixel recall | 0.504065 | 0.443116 |
+| Zero predictions | 9 / 90 | 14 / 90 |
+
+The untouched test metrics are reporting-only and cannot be used to tune thresholds, image size, training settings or V1.
+
+### Artifact identity
+
+```text
+V0 best.pt SHA256:
+e44ee0358f246c7c3b69c1e06ca53067b0d998f9ff4c1de1ec7dd8f72bb5f403
+
+Baseline report SHA256:
+4bea289916e42f357bf035a95afd1b81867b5d7e1817ee7e8d4e9ac5ff052da6
+```
+
+## 3. Implemented modules
 
 | Module | Responsibility |
 | --- | --- |
 | `core/miirag/domain.py` | Feedback outcomes, Human Loop settings, immutable feedback records. |
-| `core/miirag/store.py` | Versioned JSONL feedback persistence, threshold status, frozen batches. |
-| `core/miirag/adapters.py` | Training-adapter contract, capability registry, YOLO segmentation adapter. |
+| `core/miirag/store.py` | Versioned JSONL feedback persistence, threshold status and frozen batches. |
+| `core/miirag/adapters.py` | Training-adapter contract, capability registry and YOLO segmentation adapter. |
 | `core/miirag/lifecycle.py` | Candidate/active/superseded/rejected model states, promotion and rollback. |
 | `core/miirag/service.py` | Dataset-scoped orchestration and persistent Human Loop settings. |
 | `core/miirag/splits.py` | Reproducible baseline train/validation/untouched-test manifests. |
 | `core/miirag/feedback_split.py` | Reproducible feedback-train/feedback-validation manifests. |
-| `core/miirag/evaluation.py` | Configurable V0-versus-candidate promotion gate. |
+| `core/miirag/evaluation.py` | Configurable baseline-versus-candidate promotion gate. |
 | `core/miirag/training.py` | Safe candidate training orchestration without auto-promotion. |
 | `core/miirag/proposals.py` | Stable pending proposal IDs and conservative feedback-state inference. |
-| `core/miirag/runtime.py` | Runtime model-family gating and annotation snapshot conversion. |
+| `core/miirag/runtime.py` | Runtime model-family gating, checkpoint-identity gating and annotation snapshots. |
+| `core/miirag/dataset_audit.py` | Read-only dataset integrity and inventory report. |
+| `core/miirag/baseline_split.py` | Build/verify a baseline split only from a clean dataset audit. |
+| `core/miirag/mask_semantics.py` | Verify source-mask color/background/foreground semantics. |
+| `core/miirag/yolo_dataset.py` | Prepare the frozen EdmCrack600 YOLO segmentation view and polygon QA. |
+| `core/miirag/baseline_training.py` | Reproducible V0 train/validation/test runner and baseline registration. |
+| `core/miirag/mask_metrics.py` | Fixed-policy raster IoU/Dice evaluation tied to checkpoint/report hashes. |
 | `gui/web/backend/miirag_capture.py` | Transparent observation of existing Predict and Save routes. |
 | `gui/web/backend/api/miirag.py` | Human Loop, feedback, evaluation and model-lifecycle API. |
+| `gui/web/backend/api/miirag_active_model.py` | Resolve and load the active registered checkpoint through the normal AI runner. |
 
-## 3. Data roles
-
-The baseline labelled dataset and the operational annotation stream are deliberately separate.
+## 4. Data roles
 
 ### Baseline labelled dataset
 
-- **Training split** - trains V0 and can supply replay samples during later fine-tuning.
-- **Validation split** - selects checkpoints and checks overfitting.
-- **Untouched test split** - never used for training, tuning, threshold calibration or feedback collection; it is reserved for fair V0-versus-V1 comparison.
+- **Training** - trains V0 and may later supply approved replay samples.
+- **Validation** - selects checkpoints and supports development/evaluation decisions.
+- **Untouched test** - reporting-only; never used for training, fine-tuning, threshold calibration, feedback collection or model-selection decisions.
 
-`core.miirag.splits` freezes the exact image IDs and a digest of the source image set. If the source image set changes, the manifest is rejected instead of silently reusing a stale test assignment.
+The exact V0 membership is committed in:
+
+```text
+docs/miirag/datasets/edmcrack600_baseline_split_v1.json
+```
 
 ### Live feedback buffer
 
-Operational images are annotated through Crack-to-Label. Each completed Human Loop session is stored against the model version that generated its proposal.
+Operational images are annotated through Crack-to-Label. Each completed Human Loop session is stored against the exact model version that generated its proposal.
 
-Default eligible outcomes are:
+Feedback outcomes are:
 
-- `accepted`
-- `corrected`
-- `redrawn`
+- `accepted`;
+- `corrected`;
+- `rejected`;
+- `redrawn`.
 
-`rejected` proposals are retained for audit and later hard-negative experiments but do not count as supervised targets by default.
+Default supervised eligibility is Accepted, Corrected and Redrawn. Rejected proposals remain stored for audit/future negative-learning experiments but do not count as supervised targets by default.
 
-Once X eligible records and the configured minimum number of corrections are available, the current batch can be frozen. A frozen batch cannot reuse feedback already assigned to an earlier adaptation cycle.
+Once X eligible records and the configured minimum number of corrections are available, the next batch can be frozen. Frozen records cannot be reused in a later adaptation batch.
 
-The frozen feedback batch is then split separately, by default 80% feedback-training and 20% feedback-validation.
+## 5. Feedback capture and checkpoint identity
 
-## 4. Automatic feedback capture without frontend IDs
+`MIIRAGCaptureMiddleware` observes the existing routes:
 
-The existing React prediction and annotation-save contracts are unchanged.
+- `POST /api/ai/predict`;
+- `PUT /api/images/{image_id}/annotations`.
 
-`MIIRAGCaptureMiddleware` observes:
-
-- `POST /api/ai/predict`
-- `PUT /api/images/{image_id}/annotations`
-
-Capture occurs only when:
+Capture is enabled only when:
 
 1. a dataset is loaded;
-2. the Human Loop is enabled for that dataset;
-3. the current model is an explicitly trainable MIIRAG family;
-4. the first implementation identifies the model as standard Ultralytics YOLO instance segmentation.
+2. the Human Loop is enabled;
+3. the loaded AI model belongs to a registered trainable family;
+4. the actual loaded checkpoint matches the active registered MIIRAG checkpoint when an active version exists.
 
-YOLO object-detection models, non-Ultralytics segmentation models and YOLO-E/open-vocabulary variants continue to work for inference but are not admitted to the first training adapter.
+The final condition is important. A generic pretrained YOLO segmentation model must not generate feedback labeled as the active V0/V1 merely because both belong to the same model family.
 
-### Prediction stage
+After an eligible prediction the backend retains a stable pending proposal containing the proposal/session IDs, image ID, model identity, pre-prediction annotation state, initial proposal geometry and timestamp. A feedback record is finalized only after the normal transactional annotation save succeeds.
 
-After a successful eligible prediction, the backend stores:
+The backend conservatively infers:
 
-- generated `feedback_session_id`;
-- generated `proposal_id`;
-- image ID;
-- model version and family;
-- annotation state that existed before prediction;
-- exact initial proposal geometry;
-- model metadata and prediction timestamp.
+- **Accepted** - proposal retained unchanged within tolerance;
+- **Rejected** - final state returns to the pre-prediction annotation state;
+- **Corrected** - proposal remains meaningfully related but geometry changed;
+- **Redrawn** - proposal removed and replaced by substantially different geometry.
 
-Only the latest unresolved proposal for an image is kept for the no-frontend-change MVP.
+Feedback capture remains best-effort and must not turn a successful annotation action into an HTTP failure.
 
-### Save stage
+## 6. Local workspace
 
-A feedback record is finalised only after the existing transactional annotation Save endpoint succeeds. A failed Save leaves the pending proposal unresolved and does not create training feedback.
-
-The backend compares the final saved annotation with the pre-prediction state and initial proposal:
-
-- **Accepted** - proposal is kept unchanged, allowing a small coordinate tolerance.
-- **Rejected** - final state returns to the pre-prediction annotation state.
-- **Corrected** - final geometry differs but still meaningfully overlaps the proposal.
-- **Redrawn** - proposal is removed and replaced by substantially different geometry.
-
-The inference is conservative. Feedback capture is best-effort and must never turn a successful annotation action into an HTTP failure.
-
-## 5. Local workspace
-
-All MIIRAG state remains local under the loaded dataset:
+All data-dependent MIIRAG state remains under the loaded dataset:
 
 ```text
 <dataset>/output/miirag/
+├── dataset_audit.json
+├── mask_semantics.json
+├── v0_yolo_seg/
+│   ├── data.yaml
+│   └── preparation_report.json
+├── training/
+│   └── <model-version>/
 ├── human_loop_config.json
 ├── feedback/
 │   ├── records/
-│   │   └── <model-version>.jsonl
 │   └── batches/
-│       └── <model-version>/
 ├── proposals/
 │   └── pending_proposals.json
 ├── models/
@@ -129,18 +175,16 @@ All MIIRAG state remains local under the loaded dataset:
     └── <candidate-version>.json
 ```
 
-Baseline and feedback split manifests are versioned experiment artifacts and should also be stored under the project dataset/experiment workspace when the real dataset is prepared.
+No cloud service is required for the MIIRAG loop.
 
-## 6. Human Loop API
-
-The MIIRAG router is mounted in the existing FastAPI backend.
+## 7. Human Loop API
 
 ### Configuration and capabilities
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/miirag/config` | Read dataset-scoped Human Loop settings. |
-| `PUT` | `/api/miirag/config` | Enable/disable the loop and configure threshold, eligible outcomes, correction minimum and promotion mode. |
+| `PUT` | `/api/miirag/config` | Enable/disable the loop and configure threshold/outcome policy. |
 | `GET` | `/api/miirag/capabilities` | List model families with registered training adapters. |
 
 ### Feedback
@@ -148,92 +192,103 @@ The MIIRAG router is mounted in the existing FastAPI backend.
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
 | `POST` | `/api/miirag/feedback` | Persist an explicit completed feedback record. |
-| `GET` | `/api/miirag/feedback/{model_version}/status` | Read eligible count, correction count and threshold readiness. |
+| `GET` | `/api/miirag/feedback/{model_version}/status` | Read threshold progress. |
 | `POST` | `/api/miirag/feedback/{model_version}/freeze` | Freeze the next ready feedback batch. |
-
-The explicit feedback endpoint remains useful for future UI controls or external annotation studies even though normal Predict/Save sessions can now be captured automatically.
 
 ### Model lifecycle
 
 | Method | Endpoint | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/miirag/models` | List all model versions and lifecycle history. |
-| `POST` | `/api/miirag/models/baseline` | Register an already-trained V0 checkpoint as the active baseline. |
-| `POST` | `/api/miirag/models/{candidate}/evaluate` | Persist a configurable V0-versus-candidate evaluation report. |
-| `POST` | `/api/miirag/models/{candidate}/promote` | Promote only a candidate with a current passing evaluation report. |
-| `POST` | `/api/miirag/models/{candidate}/reject` | Mark a candidate as rejected without changing the active model. |
+| `GET` | `/api/miirag/models` | List model versions and lifecycle history. |
+| `POST` | `/api/miirag/models/baseline` | Register an already-trained baseline when no active family model exists. |
+| `POST` | `/api/miirag/models/{candidate}/evaluate` | Persist a configurable baseline-versus-candidate evaluation report. |
+| `POST` | `/api/miirag/models/{candidate}/promote` | Promote only a candidate with a current passing report. |
+| `POST` | `/api/miirag/models/{candidate}/reject` | Reject a candidate without changing the active version. |
 | `POST` | `/api/miirag/models/{family}/rollback` | Reactivate a superseded checkpoint. |
 
-Promotion protection includes a stale-baseline check: if the active baseline changes after a report is created, that old report cannot authorize promotion.
+### Active inference bridge
 
-## 7. Candidate training
+| Method | Endpoint | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/miirag/models/active/inference` | Validate and show the active checkpoint/model mapping that would be loaded. |
+| `POST` | `/api/miirag/models/active/load` | Start loading the active registered checkpoint through the existing AI loader. |
 
-`CandidateTrainingCoordinator` validates all identities before invoking a training adapter:
+The active bridge is dataset-scoped and refuses missing, unsupported or out-of-workspace checkpoint paths.
 
-- the feedback split must belong to the frozen batch;
-- the batch model version must match the requested parent version;
-- the parent must currently be active;
-- the model family must match;
-- the candidate version must not already exist;
-- the model family must have a registered training adapter.
+## 8. Candidate training and promotion protection
 
-The YOLO segmentation adapter starts from the parent checkpoint, calls the Ultralytics training API and expects `weights/best.pt`. The result is registered as **candidate**, never active.
+`CandidateTrainingCoordinator` validates identities before invoking a training adapter:
 
-Candidate activation remains a separate evaluation/promotion step.
+- the feedback split belongs to the frozen batch;
+- the batch model version matches the requested parent;
+- the parent is currently active;
+- the model family matches;
+- the candidate version does not already exist;
+- the family has a registered training adapter.
 
-## 8. Candidate evaluation
+The YOLO segmentation adapter starts from the parent checkpoint and expects a versioned `weights/best.pt`. The result is registered as **candidate**, never active.
 
-The implementation does not invent project thresholds. Evaluation rules are explicit and versionable.
+Promotion remains a separate action. A candidate requires a persisted passing evaluation report, and that report becomes stale if the active baseline changes before promotion.
 
-Each rule specifies:
+## 9. Tests and CI
 
-- metric name;
-- whether the metric should be maximised or minimised;
-- minimum required improvement, which may include an agreed regression tolerance;
-- whether the metric is required.
-
-This supports model-quality measures such as IoU, Dice, precision and recall, and human-efficiency measures such as correction time, acceptance rate and redraw rate.
-
-Missing required metrics fail safely. Optional missing metrics are skipped.
-
-## 9. Tests
-
-Run the lightweight suite with:
+Run locally with:
 
 ```bash
 python -m unittest discover -s tests/miirag -p "test_*.py" -v
-python -m compileall -q core/miirag tests/miirag gui/web/backend/api/miirag.py gui/web/backend/miirag_capture.py gui/web/backend/main.py
+python -m compileall -q core/miirag tests/miirag gui/web/backend/api/miirag.py gui/web/backend/api/miirag_active_model.py gui/web/backend/miirag_capture.py gui/web/backend/main.py
 ```
 
-The GitHub Actions workflow uses Python 3.12 and runs after every MIIRAG commit on the development branch.
+GitHub Actions uses Python 3.12 and lightweight dependencies. Real dataset conversion/training/evaluation remains a local compute operation.
 
-The current suite covers domain validation, persistence, thresholding, dataset splitting, feedback splitting, training adapters, training orchestration, candidate evaluation, model lifecycle, runtime capability gating, API contracts and transparent Predict/Save integration.
+The current test suite covers domain validation, persistence, thresholding, baseline/feedback splitting, adapters, baseline/candidate training orchestration, evaluation, lifecycle transitions, runtime gating, dataset audit/layout integration, mask semantics, YOLO conversion QA, raster metrics, API contracts, transparent Predict/Save capture and active-checkpoint loading safety.
 
-## 10. Current implementation status
+## 10. Completed versus next work
 
-Implemented and tested:
+### Completed and verified
 
-- isolated MIIRAG backend package and CI;
-- four feedback outcomes and threshold configuration;
-- versioned feedback store and frozen batches;
-- YOLO segmentation training-adapter contract;
-- model registry, promotion, rejection and rollback;
-- reproducible baseline and feedback split manifests;
-- candidate training orchestration;
-- configurable candidate evaluation gate;
-- dataset-scoped FastAPI endpoints;
-- automatic backend-only proposal capture and feedback finalisation through existing Predict/Save routes;
-- promotion protection requiring a current passing evaluation report.
+- MIIRAG backend package and dedicated CI;
+- feedback domain/store/freeze lifecycle;
+- trainable YOLO segmentation adapter;
+- candidate lifecycle/promotion/rollback;
+- dataset-scoped FastAPI integration;
+- automatic backend-only proposal capture;
+- EdmCrack600 `annotations/` mask-layout support;
+- clean real dataset audit (600/600 pairs);
+- verified binary mask semantics;
+- frozen 420/90/90 baseline split;
+- YOLO segmentation dataset preparation and reconstruction QA;
+- isolated 1-epoch smoke training;
+- real 50-epoch V0 training;
+- V0 registration as active;
+- Ultralytics validation/test metrics;
+- project-native IoU/Dice validation/test metrics;
+- checkpoint/report hash provenance;
+- checkpoint-identity protection for feedback attribution;
+- active registered-checkpoint loading bridge.
 
-Still data-dependent:
+### Next operational milestone
 
-- inspect and clean the selected road-damage dataset;
-- freeze the **real** train/validation/untouched-test manifest;
-- create the final YOLO segmentation dataset configuration;
-- train and evaluate the real V0 checkpoint;
-- register that V0 checkpoint;
-- collect the first real Human Loop batch (target approximately 50-100 images, subject to mentor confirmation);
-- fine-tune and evaluate V1 with real data;
-- measure real annotation-efficiency metrics.
+1. pull the latest branch on the VM;
+2. start Crack-to-Label backend/application;
+3. load the EdmCrack600 dataset containing the current registry;
+4. inspect `GET /api/miirag/models/active/inference`;
+5. call `POST /api/miirag/models/active/load`;
+6. confirm `/api/ai/status` reports the model loaded;
+7. run at least one real V0 prediction and normal annotation save;
+8. only after that validation, enable the Human Loop and begin real feedback collection.
 
-The repository does not currently contain the selected training dataset, so these steps must wait for the dataset to be supplied or mounted locally. The code deliberately does not fabricate split membership, training results or evaluation numbers.
+### Still pending after active-load validation
+
+- collect the first real Human Loop batch (target approximately 50-100 validated sessions unless the agreed policy changes);
+- inspect actual feedback records and outcome distribution;
+- freeze the first feedback batch;
+- finalize/verify the V1 replay/data configuration;
+- train candidate V1;
+- evaluate V1 against V0 without tuning on the untouched test set;
+- measure real annotation-efficiency metrics such as acceptance/correction/redraw counts and correction time where captured;
+- promote V1 only after the agreed gate passes;
+- execute a real rollback test;
+- finalize reporting/demonstration documentation.
+
+No unexecuted training or V1 result should be presented as completed until real artifacts exist.

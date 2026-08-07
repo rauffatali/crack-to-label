@@ -13,6 +13,7 @@ on:
       - "tests/miirag/**"
       - "docs/miirag/**"
       - "gui/web/backend/api/miirag.py"
+      - "gui/web/backend/api/miirag_active_model.py"
       - "gui/web/backend/miirag_capture.py"
       - "gui/web/backend/main.py"
       - ".github/workflows/miirag-ci.yml"
@@ -26,6 +27,7 @@ on:
       - "tests/miirag/**"
       - "docs/miirag/**"
       - "gui/web/backend/api/miirag.py"
+      - "gui/web/backend/api/miirag_active_model.py"
       - "gui/web/backend/miirag_capture.py"
       - "gui/web/backend/main.py"
       - ".github/workflows/miirag-ci.yml"
@@ -58,5 +60,6 @@ jobs:
           scripts/miirag_*.py
           tests/miirag
           gui/web/backend/api/miirag.py
+          gui/web/backend/api/miirag_active_model.py
           gui/web/backend/miirag_capture.py
           gui/web/backend/main.py

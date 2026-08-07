@@ -1,46 +1,50 @@
 # MIIRAG reproducible rebuild and recovery runbook
 
-**Status:** Living document - update this file whenever a MIIRAG milestone changes a command, dependency, frozen artifact, evaluation policy, model lifecycle rule, application-integration step, or recovery procedure.
+**Status:** Living document. Update this file whenever a MIIRAG milestone changes a command, dependency, frozen artifact, evaluation policy, model lifecycle rule, application-integration step, feedback procedure, or recovery procedure.
 
-**Last verified milestone:** Crack-to-Label backend + Vite frontend are running on the original CPU VM, EdmCrack600 is loaded, and the MIIRAG active-model resolver has verified the exact registered V0 checkpoint that will be loaded for inference.
+**Last verified milestone:** EdmCrack600 V0 is trained and evaluated, the exact registered V0 checkpoint loads successfully through the live Crack-to-Label backend, V0 inference renders correctly in the React annotator, Human Loop capture has been enabled with a clean zero-record start, and the first controlled `accepted` feedback record has completed successfully.
 
-**Purpose:** This is the step-by-step source of truth for rebuilding the MIIRAG work completed on the `miirag-human-loop` branch. It records the intended workflow, authoritative artifacts, real commands, observed runtime versions, and recovery steps from the first successful V0 experiment so the work can be repeated without reconstructing it from chat history.
+**Purpose:** This is the operational source of truth for rebuilding the MIIRAG work on the `miirag-human-loop` branch. It records the actual commands, frozen identities, runtime versions, artifacts, metrics, policies, troubleshooting steps, and verified application workflow so the experiment can be repeated without reconstructing it from chat history.
 
 ---
 
-## 1. What MIIRAG is implementing
+## 1. MIIRAG objective and agreed architecture
 
-MIIRAG extends the existing Crack-to-Label application with a local human-in-the-loop learning cycle. It does **not** replace the application, and it does not require an LLM/VLM or a new annotation UI.
+MIIRAG extends the existing Crack-to-Label application with a local human-in-the-loop learning cycle. It does not replace the application and does not require an LLM, VLM, cloud service, or new annotation UI.
 
-The agreed MVP architecture is:
+The MVP lifecycle is:
 
-1. keep all existing Crack-to-Label models available for inference;
-2. register training support only for model families with an explicit MIIRAG training adapter;
+1. keep the existing Crack-to-Label inference application;
+2. support training only for explicitly registered MIIRAG model families;
 3. use standard Ultralytics YOLO segmentation as the first trainable family;
-4. train a reproducible baseline V0;
-5. run V0 in the normal Crack-to-Label annotation workflow;
-6. preserve the initial AI proposal and the final human-validated annotation;
-7. accumulate Accepted / Corrected / Rejected / Redrawn outcomes locally;
-8. freeze a feedback batch only after the configured threshold is reached;
-9. fine-tune from the active checkpoint to create candidate V1;
-10. evaluate V1 against V0;
-11. promote V1 only after a passing evaluation gate; otherwise keep V0;
-12. retain previous checkpoints for rollback.
+4. train and evaluate a reproducible V0 baseline;
+5. load the active registered V0 into the normal Crack-to-Label AI runner;
+6. capture the model proposal before human review;
+7. capture the final saved annotation after review;
+8. infer `accepted`, `corrected`, `rejected`, or `redrawn`;
+9. accumulate versioned feedback locally;
+10. freeze a feedback batch only after the threshold gate is satisfied;
+11. split feedback deterministically into training/validation roles;
+12. fine-tune from the active checkpoint to create V1 candidate;
+13. compare V1 with active V0 using fixed evaluation rules;
+14. promote only after a passing evaluation and manual approval;
+15. retain previous checkpoints for rollback.
 
-Important architectural decisions:
+Core rules:
 
-- work remains on `miirag-human-loop` until it is ready to merge;
-- the backend is the source of truth;
-- the Human Loop is optional and dataset-scoped;
-- model/data artifacts remain local rather than being sent to a cloud service;
-- no training occurs after every click;
-- advanced preference learning, reward models, bandits, RL, LLMs and VLMs are outside the MVP;
-- the first meaningful adaptation demonstration should be possible from a relatively small high-quality feedback set, initially targeting roughly 50-100 validated annotation sessions;
-- the untouched test set is reporting-only and must never influence training or tuning.
+- development stays on `miirag-human-loop` until merge-ready;
+- backend state is authoritative;
+- Human Loop is optional and dataset-scoped;
+- no training after every click;
+- model/data artifacts remain local;
+- the protected 90-image baseline test set is reporting-only;
+- do not tune confidence, mask threshold, image size, training settings, V1 settings, or promotion rules using protected-test results;
+- do not commit heavyweight `.pt` files unless repository policy changes explicitly;
+- feedback must be attributed to the checkpoint that actually produced the proposal.
 
 ---
 
-## 2. Repository and branch setup
+## 2. Repository and branch
 
 Repository:
 
@@ -54,7 +58,7 @@ Development branch:
 miirag-human-loop
 ```
 
-On a clean machine:
+Clone/rebuild:
 
 ```cmd
 git clone https://github.com/NTinkicht/crack-to-label_NTT.git
@@ -63,21 +67,21 @@ git checkout miirag-human-loop
 git pull
 ```
 
-Original VM repository location:
+Historical VM repository path:
 
 ```text
 C:\Users\CISSTUDENT\Desktop\MIIRAG\crack-to-label_NTT
 ```
 
-Do not run the real experiment from `main` unless the MIIRAG branch has already been merged.
+Do not run the MIIRAG experiment from `main` unless the branch has already been merged.
 
 ---
 
-## 3. Dataset used by the executable V0 baseline
+## 3. Dataset used for the real V0 experiment
 
-Proposal-stage planning considered multiple road-damage datasets. The **actual frozen V0 experiment implemented in this branch uses EdmCrack600**.
+The executable baseline uses **EdmCrack600**.
 
-Original local dataset location:
+Historical dataset path:
 
 ```text
 C:\Users\CISSTUDENT\Downloads\dataset-EdmCrack600-final\dataset-EdmCrack600
@@ -97,20 +101,25 @@ Expected source layout:
     └── ...
 ```
 
-The repository was updated so `annotations/` is accepted as a mask directory without renaming the source dataset.
+The MIIRAG branch accepts `annotations/` as the raster-mask directory without renaming the original dataset.
 
-Verified local dataset facts:
+Verified source facts:
 
-- 600 source images;
-- 600 matching masks;
-- all source images at 1920 x 1080;
-- all masks at 1920 x 1080;
-- PNG images and PNG masks;
-- RGB masks with exactly black background `[0,0,0]` and white crack foreground `[255,255,255]`.
+```text
+images:             600
+masks:              600
+paired:             600
+image dimensions:   1920 x 1080
+mask dimensions:    1920 x 1080
+image format:       PNG
+mask format:        PNG
+mask background:    RGB [0,0,0]
+mask foreground:    RGB [255,255,255]
+```
 
-The dataset itself is **not committed to Git**. Keep licensing/redistribution restrictions in mind when copying or publishing it.
+The dataset is not committed to Git. Respect its licensing/redistribution restrictions.
 
-### Frozen identity values
+### Frozen identities
 
 ```text
 Dataset inventory digest:
@@ -123,13 +132,13 @@ Verified mask-semantics digest:
 a3c3dd3600896676247c8220f316e0838f256d53256239e2d689dd4fa9ed0f24
 ```
 
-If these values change unexpectedly, stop and investigate before training.
+If these change unexpectedly, stop before training and investigate the dataset copy.
 
 ---
 
-## 4. Python, ML, backend and frontend environment
+## 4. Environment setup
 
-### 4.1 Project-supported Python
+### 4.1 Preferred project environment
 
 The repository declares:
 
@@ -137,73 +146,67 @@ The repository declares:
 Python >=3.12,<3.13
 ```
 
-For a clean rebuild, **Python 3.12 is preferred** because that is also what MIIRAG CI uses.
+Use Python 3.12 for a clean supported rebuild when possible.
 
-The first successful V0 training/evaluation run on the provided VM happened to use:
+The historical VM that produced the first real V0 used:
 
 ```text
 Python:      3.13.3
 PyTorch:     2.8.0+cpu
+Torchvision: 0.23.0+cpu
 Ultralytics: 8.4.116
 NumPy:       2.5.1
-Platform:    Windows 10 (10.0.19045)
+OpenCV:      4.14.0.94
+Pillow:      11.3.0
 Device:      CPU
+CPU:         Intel Xeon Platinum 8272CL @ 2.60 GHz
 ```
 
-That historical Python 3.13 run proves the executed MIIRAG scripts worked in that environment, but it does **not** change the repository's declared Python 3.12 target.
+This proves the executed path worked on that VM; it does not change the repository's declared Python target.
 
-Check the interpreter actually being used:
+Check the active interpreter:
 
 ```cmd
 python --version
 python -m pip --version
 ```
 
-### 4.2 Determine whether NVIDIA CUDA is available
-
-First try:
+### 4.2 Check whether CUDA is actually available
 
 ```cmd
 nvidia-smi
 ```
 
-If unavailable, inspect Windows adapters:
+If unavailable:
 
 ```cmd
 powershell -Command "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name"
 ```
 
-The original VM exposed only:
+Historical VM result:
 
 ```text
 Microsoft Hyper-V Video
 Microsoft Remote Display Adapter
 ```
 
-Therefore the original V0 was treated as CPU-only.
+Therefore the real V0 was CPU-only.
 
-### 4.3 CPU PyTorch and Ultralytics installation used successfully
+### 4.3 CPU ML dependencies used successfully
 
 ```cmd
 python -m pip install torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu
 python -m pip install "ultralytics>=8.2.0"
-```
-
-Dataset utilities also require Pillow, NumPy and OpenCV. If they are missing:
-
-```cmd
 python -m pip install "Pillow>=10,<12" "numpy>=1.24.4" "opencv-python>=4.10,<5"
 ```
 
-The newer OpenCV range is intentional for modern Python environments. The older project pin can be problematic on newer Python versions.
-
-Verify the ML runtime:
+Verify:
 
 ```cmd
-python -c "import torch; import ultralytics; print('Torch:', torch.__version__); print('CUDA:', torch.cuda.is_available()); print('Ultralytics:', ultralytics.__version__)"
+python -c "import torch, ultralytics; print('Torch:', torch.__version__); print('CUDA:', torch.cuda.is_available()); print('Ultralytics:', ultralytics.__version__)"
 ```
 
-The original CPU VM reported:
+Historical result:
 
 ```text
 Torch: 2.8.0+cpu
@@ -211,25 +214,27 @@ CUDA: False
 Ultralytics: 8.4.116
 ```
 
-### 4.4 CUDA PyTorch alternative
+### 4.4 CUDA alternative
 
-Only if Windows actually exposes a compatible NVIDIA GPU/driver:
+Only when a compatible NVIDIA GPU/driver is genuinely visible:
 
 ```cmd
 python -m pip install torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cu126
 ```
 
-Do not install CUDA wheels merely because a GPU is expected. Confirm the GPU first.
+Do not install CUDA wheels merely because a GPU was expected.
 
-### 4.5 Web-backend dependencies required on the original CPU VM
+### 4.5 Backend dependencies discovered during the real app startup
 
-The training scripts can work even when the FastAPI web application dependencies are not installed. The first backend start failed with:
+The training environment did not initially contain the web application stack.
+
+First failure:
 
 ```text
 ModuleNotFoundError: No module named 'fastapi'
 ```
 
-Install the minimal web-server layer separately so the already-working CPU PyTorch/Ultralytics setup is not unnecessarily replaced:
+Install:
 
 ```cmd
 python -m pip install "fastapi>=0.110,<1" "uvicorn[standard]>=0.27" "python-multipart>=0.0.9" "aiofiles>=23.2.1"
@@ -241,7 +246,7 @@ Verify:
 python -c "import fastapi, uvicorn, aiofiles; print('FastAPI:', fastapi.__version__); print('Uvicorn:', uvicorn.__version__); print('Backend dependencies OK')"
 ```
 
-Verified on the original VM:
+Verified historical versions:
 
 ```text
 FastAPI: 0.141.1
@@ -249,58 +254,51 @@ Uvicorn: 0.52.1
 Backend dependencies OK
 ```
 
-The next backend start exposed another missing runtime dependency:
+Second failure:
 
 ```text
 ModuleNotFoundError: No module named 'scipy'
 ```
 
-Install SciPy separately:
+Install:
 
 ```cmd
 python -m pip install "scipy>=1.12,<2"
 ```
 
-Verify the exact SciPy functionality used by Crack-to-Label:
+Verify the exact imported functionality:
 
 ```cmd
 python -c "import scipy; from scipy.ndimage import label, find_objects; print('SciPy:', scipy.__version__); print('SciPy ndimage OK')"
 ```
 
-After these installations, the backend started successfully and reached:
+### 4.6 Why `pip install .` was avoided on the historical VM
 
-```text
-Uvicorn running on http://127.0.0.1:7878
-Application startup complete.
-```
-
-### 4.6 Why the original Python 3.13 VM did not use `pip install .`
-
-On the historical VM, avoid blindly running:
+Do not blindly run this in the historical Python 3.13 VM:
 
 ```cmd
 pip install .
 ```
 
-because:
+Reasons:
 
-- the repository currently declares Python `<3.13`, while that VM happened to be running Python 3.13.3;
-- the full dependency graph can replace the already-working CPU PyTorch/Ultralytics environment;
-- the project dependency set includes platform/model packages that are not necessary for this specific CPU MIIRAG path.
+- repository Python policy is `<3.13`;
+- the already-working CPU Torch/Ultralytics stack could be replaced;
+- the full application dependency graph contains packages unnecessary for the tested MIIRAG CPU path.
 
-For a **new supported Python 3.12 environment**, installing the project normally may be appropriate after validating the machine and dependency plan. The incremental installation above documents the exact recovery procedure used on the historical CPU VM.
+For a clean Python 3.12 environment, a normal project install may be appropriate after validating the dependency plan.
 
-### 4.7 Frontend runtime verified on the original VM
+### 4.7 Frontend dependencies/runtime
 
-Verified runtime:
+Verified historical runtime:
 
 ```text
-Node.js:  v24.19.0
-npm:      11.17.0
-Vite:     5.4.21
+Node.js: v24.19.0
+npm:     11.17.0
+Vite:    5.4.21
 ```
 
-The repository contains `gui/web/frontend/package-lock.json`, so use `npm ci` rather than an unconstrained fresh install:
+Install exactly from the lockfile:
 
 ```cmd
 cd C:\Users\CISSTUDENT\Desktop\MIIRAG\crack-to-label_NTT\gui\web\frontend
@@ -308,14 +306,14 @@ npm ci
 npm run dev
 ```
 
-The successful run reported:
+Verified startup:
 
 ```text
 VITE v5.4.21 ready
 Local: http://localhost:5173/
 ```
 
-The historical `npm ci` also reported:
+Historical `npm ci` warnings:
 
 ```text
 241 packages added
@@ -323,23 +321,23 @@ The historical `npm ci` also reported:
 install-script warnings for electron@33.4.11 and esbuild@0.21.5
 ```
 
-These warnings did **not** block the Vite development server used for the MIIRAG runtime test.
+These did not block the development server.
 
-Do **not** run this during the experiment merely to silence the audit output:
+Do not run this during the experiment merely to silence the audit:
 
 ```cmd
 npm audit fix --force
 ```
 
-That command can introduce breaking dependency changes and destroy the reproducibility of the locked frontend environment. Dependency-security remediation should be handled separately and tested deliberately.
+It can make breaking dependency changes and destroy reproducibility.
 
 ---
 
-## 5. Protect a long Windows/VM training run
+## 5. Protect long Windows/VM runs
 
-### 5.1 Prevent Windows sleep
+### 5.1 Keep Windows awake
 
-Create `StayAwake.ps1` inside the VM:
+Use this PowerShell script inside the VM:
 
 ```powershell
 Add-Type @"
@@ -393,46 +391,35 @@ finally {
 }
 ```
 
-Run it **inside the VM**, not on the physical host computer:
+This prevents Windows inactivity sleep but cannot override a cloud/provider policy that forcibly deallocates the VM.
 
-```cmd
-powershell -ExecutionPolicy Bypass -File C:\path\to\StayAwake.ps1
-```
+### 5.2 Disable CMD QuickEdit during long training
 
-This prevents Windows inactivity sleep. It cannot override a cloud/hypervisor policy that forcibly deallocates a VM.
+The real training run appeared frozen at times because Command Prompt entered text-selection/QuickEdit mode. Python resumes when selection is cancelled.
 
-### 5.2 Disable Command Prompt QuickEdit during long training
-
-The first CPU training run appeared to freeze intermittently. The cause was Windows Command Prompt entering QuickEdit/selection mode after mouse clicks, which pauses the process until selection is cancelled.
-
-Before a long run:
+Before training:
 
 1. right-click the CMD title bar;
-2. open **Properties**;
-3. under **Options**, disable **QuickEdit Mode**;
+2. choose **Properties**;
+3. disable **QuickEdit Mode**;
 4. press **OK**.
 
-If selection mode happens during a run, press **Esc** to resume without restarting training.
+If it happens during training, press **Esc** rather than restarting the job.
 
 ---
 
-## 6. Dataset audit - never skip this on a new copy
+## 6. Audit the dataset
 
-From the repository root, define the dataset path if convenient:
+From the repository root:
 
 ```cmd
 set "DATASET=C:\Users\CISSTUDENT\Downloads\dataset-EdmCrack600-final\dataset-EdmCrack600"
-```
-
-Run the strongest audit:
-
-```cmd
 python scripts/miirag_audit_dataset.py "%DATASET%" --verify-files --strict
 ```
 
-The audit is read-only. It does not rename or modify source files.
+The audit is read-only.
 
-Expected results for the verified dataset:
+Expected result:
 
 ```text
 Images:               600
@@ -445,7 +432,7 @@ Unreadable files:     0
 Ready for split:      True
 ```
 
-Expected report:
+Report:
 
 ```text
 <dataset>\output\miirag\dataset_audit.json
@@ -457,38 +444,36 @@ Expected inventory digest:
 10d8cade50c2c767725f3038a627854a1b2c63ad17dff664af213aa74144ab1b
 ```
 
-Do not proceed if `ready_for_split` is false.
+Do not proceed when `ready_for_split` is false.
 
 ---
 
 ## 7. Verify mask semantics
 
-Run:
-
 ```cmd
 python scripts/miirag_inspect_mask_semantics.py "%DATASET%"
 ```
 
-Expected report:
+Report:
 
 ```text
 <dataset>\output\miirag\mask_semantics.json
 ```
 
-Verified first-run facts:
+Verified result:
 
 ```text
 Masks:                600
 Unreadable:             0
 High-color masks:       0
 Ready for conversion: True
-Mode:                 RGB for all 600 masks
-Unique colors:        exactly 2 for all 600 masks
+Mode:                 RGB for all masks
+Unique colors:        exactly 2
 Background:           [0,0,0]
 Foreground:           [255,255,255]
 ```
 
-Foreground coverage was very sparse, as expected for thin cracks:
+Foreground coverage:
 
 ```text
 minimum: ~0.000823
@@ -497,7 +482,7 @@ mean:    ~0.007440
 maximum: ~0.050515
 ```
 
-Verified semantics digest:
+Semantics digest:
 
 ```text
 a3c3dd3600896676247c8220f316e0838f256d53256239e2d689dd4fa9ed0f24
@@ -505,7 +490,7 @@ a3c3dd3600896676247c8220f316e0838f256d53256239e2d689dd4fa9ed0f24
 
 ---
 
-## 8. Frozen baseline split
+## 8. Use the frozen baseline split
 
 Authoritative manifest:
 
@@ -517,55 +502,57 @@ Configuration:
 
 ```text
 seed:        42
-training:   420 images (70%)
-validation:  90 images (15%)
-test:        90 images (15%)
+training:   420 (70%)
+validation:  90 (15%)
+test:        90 (15%)
 ```
 
-Frozen split source digest:
+Source digest:
 
 ```text
 10e2cae747d97d8d55fbce95f95951201c5eebd9a6041e4f62d73ac01e1e5e57
 ```
 
-### Normal rebuild rule
+### Rebuild rule
 
-**Reuse the committed split manifest. Do not make a new split merely because the experiment is being rerun.**
+Reuse the committed manifest. Do not create a fresh random split during a rerun.
 
-If the split itself must be reconstructed for verification, write to a temporary/new path:
+If reconstruction is needed for verification, use a temporary/new output:
 
 ```cmd
 python scripts/miirag_freeze_baseline_split.py "%DATASET%\output\miirag\dataset_audit.json" "%DATASET%\output\miirag\reconstructed_split.json" --train 0.70 --validation 0.15 --test 0.15 --seed 42
 ```
 
-Verify membership and digest against the committed manifest before using it.
+Compare membership and digest with the committed manifest before using it.
 
-### Untouched-test rule
+### Protected-test rule
 
-The 90 test images must not be used for:
+The 90 test images must never influence:
 
-- V0/V1 training;
-- hyperparameter selection;
-- confidence-threshold tuning;
-- mask-threshold tuning;
-- image-size tuning;
+- training;
+- fine-tuning;
+- hyperparameters;
+- confidence threshold;
+- raster-mask threshold;
+- image size;
 - feedback collection;
-- early stopping decisions;
-- model-selection decisions.
+- early stopping;
+- candidate selection;
+- V1 design.
 
-They are reporting-only.
+The test role is formal reporting only.
+
+The V0 formal test evaluation has already been run once. The set therefore is no longer literally unseen, but it remains protected from all tuning/decision-making.
 
 ---
 
-## 9. Convert the frozen masks to the YOLO segmentation view
-
-Run:
+## 9. Prepare the frozen YOLO segmentation view
 
 ```cmd
 python scripts/miirag_prepare_yolo_v0_dataset.py "%DATASET%" --overwrite
 ```
 
-Prepared view:
+Output:
 
 ```text
 <dataset>\output\miirag\v0_yolo_seg\
@@ -579,9 +566,7 @@ Prepared view:
 └── preparation_report.json
 ```
 
-The source images are hard-linked where possible rather than duplicated.
-
-Verified preparation results:
+Verified preparation:
 
 ```text
 train images:       420
@@ -596,7 +581,7 @@ mean polygon IoU: 0.994647
 min polygon IoU:  0.566231
 ```
 
-Role-specific QA:
+Role QA:
 
 ```text
 Training:   1145 segments, 9 dropped, mean IoU 0.994095, min 0.566231
@@ -604,45 +589,39 @@ Validation:  234 segments, 3 dropped, mean IoU 0.994879, min 0.890796
 Test:        252 segments, 4 dropped, mean IoU 0.996990, min 0.849121
 ```
 
-The 16 dropped tiny contours are a known representation limitation. They did not block V0 because overall reconstruction quality was high and the lowest reconstruction IoU occurred in training rather than the protected validation/test roles.
+The dropped tiny contours are a known representation limitation and did not block V0.
 
 ---
 
-## 10. Run a disposable training smoke test first
+## 10. Run a disposable smoke test
 
-Before spending hours on a real baseline, verify the chain with one small CPU epoch.
-
-Use a **separate registry** so the smoke model can never become the authoritative V0:
+Before a long real run:
 
 ```cmd
 python scripts/miirag_train_v0.py "%DATASET%" --epochs 1 --device cpu --imgsz 320 --batch 2 --version edmcrack600-yolo11n-seg-v0-smoke --registry-dir "%DATASET%\output\miirag\smoke_models"
 ```
 
-The smoke test validates:
+The isolated smoke registry is essential. A disposable smoke model must never become the authoritative active baseline.
+
+Smoke validates:
 
 ```text
 prepared data
-  -> training
-  -> best.pt
-  -> validation
-  -> untouched-test reporting
-  -> baseline report
-  -> isolated registry write
+ -> train
+ -> best.pt
+ -> validation
+ -> test reporting
+ -> baseline report
+ -> isolated registry
 ```
 
-Do **not** judge model quality from the smoke experiment.
-
-Smoke registry:
-
-```text
-<dataset>\output\miirag\smoke_models\
-```
+Do not interpret smoke metrics as quality results.
 
 ---
 
-## 11. Train the real V0 baseline
+## 11. Train real V0
 
-Authoritative configuration:
+Frozen V0 configuration:
 
 ```text
 version:             edmcrack600-yolo11n-seg-v0
@@ -661,9 +640,9 @@ Run:
 python scripts/miirag_train_v0.py "%DATASET%" --epochs 50 --device cpu --imgsz 640 --batch 2 --version edmcrack600-yolo11n-seg-v0
 ```
 
-On the original CPU VM, the 50 epochs took about **5.5 hours**. Keep the StayAwake window running and disable QuickEdit first.
+Historical duration was about 5.5 hours on CPU.
 
-Successful output artifacts:
+Authoritative outputs:
 
 ```text
 <dataset>\output\miirag\training\edmcrack600-yolo11n-seg-v0\weights\best.pt
@@ -671,16 +650,16 @@ Successful output artifacts:
 <dataset>\output\miirag\models\model_registry.json
 ```
 
-The baseline is registered **ACTIVE only after** training, best-checkpoint discovery, validation, untouched-test evaluation and report writing all succeed.
+V0 becomes ACTIVE only after training, checkpoint discovery, validation, protected-test reporting, and report writing succeed.
 
-If the command is accidentally run again after V0 is active, this type of failure is expected and desirable:
+If the same baseline command is accidentally run after V0 is active, this is expected protection:
 
 ```text
 Model family 'yolo-segmentation' already has an active version;
 a baseline run must not overwrite it.
 ```
 
-### Authoritative V0 Ultralytics metrics
+### V0 Ultralytics metrics
 
 Validation:
 
@@ -692,7 +671,7 @@ mask mAP@0.50:95: 0.052134
 box mAP@0.50:     0.233527
 ```
 
-Untouched test - reporting only:
+Protected test - reporting only:
 
 ```text
 mask precision:   0.310216
@@ -702,37 +681,37 @@ mask mAP@0.50:95: 0.027415
 box mAP@0.50:     0.163354
 ```
 
+Ultralytics mask precision/mAP are instance/detection metrics, not pixel-level semantic crack accuracy.
+
 ---
 
-## 12. Run project-native raster IoU/Dice evaluation
+## 12. Compute project-native raster IoU/Dice
 
-Ultralytics mAP is not enough for the project proposal, so V0 is also evaluated directly against the original binary masks.
-
-Run with the frozen prediction policy:
+Run:
 
 ```cmd
 python scripts/miirag_evaluate_v0_masks.py "%DATASET%"
 ```
 
-Fixed policy:
+Frozen V0 prediction policy:
 
 ```text
-confidence threshold:   0.25
-mask threshold:         0.50
-image size:             640
-retina masks:           true
-device in original run: cpu
+confidence threshold: 0.25
+mask threshold:       0.50
+image size:           640
+retina_masks:         true
+device:               cpu in historical run
 ```
 
-Do not change these values after seeing test results.
+Do not modify these using protected-test results.
 
-Output:
+Report:
 
 ```text
 <dataset>\output\miirag\training\edmcrack600-yolo11n-seg-v0\miirag_mask_metrics.json
 ```
 
-### Authoritative V0 raster metrics
+### V0 raster metrics
 
 Validation - 90 images:
 
@@ -746,7 +725,7 @@ Mean recall:       0.504065
 Zero predictions:  9
 ```
 
-Untouched test - 90 images, reporting only:
+Protected test - 90 images, reporting only:
 
 ```text
 Mean IoU:          0.299309
@@ -758,7 +737,7 @@ Mean recall:       0.443116
 Zero predictions: 14
 ```
 
-### V0 artifact hashes
+### V0 hashes
 
 ```text
 Baseline report SHA256:
@@ -768,43 +747,21 @@ V0 best.pt SHA256:
 e44ee0358f246c7c3b69c1e06ca53067b0d998f9ff4c1de1ec7dd8f72bb5f403
 ```
 
-These hashes tie the evaluation report to the exact checkpoint and baseline record.
+These hashes bind the evaluation to the exact V0 checkpoint/report.
 
 ---
 
-## 13. Start Crack-to-Label and load the active registered V0
+## 13. Start Crack-to-Label in development mode
 
-The backend can load the dataset's active MIIRAG model through the application's normal AI runner without hard-coding the local checkpoint path in source code.
+### 13.1 Backend
 
-### 13.1 Safety guarantees
-
-The bridge refuses to load when:
-
-- no dataset is loaded;
-- no active model exists for the requested family;
-- the checkpoint is outside the current dataset's `output/miirag` workspace;
-- the checkpoint file is missing;
-- the checkpoint extension is not supported;
-- model lineage cannot be mapped to a supported Crack-to-Label descriptor.
-
-After loading, MIIRAG feedback attribution also checks that the checkpoint actually loaded by Crack-to-Label is the same checkpoint registered as active. Loading a generic pretrained YOLO model is **not** allowed to masquerade as V0.
-
-### 13.2 Start the backend
-
-Historical VM command:
+From repository root:
 
 ```cmd
-cd C:\Users\CISSTUDENT\Desktop\MIIRAG\crack-to-label_NTT
 python gui/web/backend/main.py
 ```
 
-Equivalent Uvicorn command:
-
-```cmd
-python -m uvicorn gui.web.backend.main:app --host 127.0.0.1 --port 7878
-```
-
-Successful startup was verified with:
+Successful historical startup:
 
 ```text
 Starting Crack-to-Label web server on http://127.0.0.1:7878
@@ -812,23 +769,23 @@ Uvicorn running on http://127.0.0.1:7878
 Application startup complete.
 ```
 
-API documentation:
+API docs:
 
 ```text
 http://127.0.0.1:7878/api/docs
 ```
 
-### 13.3 `Frontend dist not found` is not a backend failure
-
-When the React frontend has not been built, the backend reports:
+If the backend reports:
 
 ```text
-Frontend dist not found at '...\gui\web\frontend\dist' - API-only mode active.
+Frontend dist not found ... API-only mode active
 ```
 
-This is informational. The backend/API is still healthy.
+this is informational, not an error.
 
-For development, run the frontend separately in a second terminal:
+### 13.2 Frontend
+
+In a second terminal:
 
 ```cmd
 cd C:\Users\CISSTUDENT\Desktop\MIIRAG\crack-to-label_NTT\gui\web\frontend
@@ -836,123 +793,169 @@ npm ci
 npm run dev
 ```
 
-Verified historical development URLs:
+Open:
 
 ```text
-Backend:  http://127.0.0.1:7878
-Frontend: http://localhost:5173
+http://localhost:5173
 ```
 
-If a single-backend-served frontend is desired instead of the Vite development server:
+Keep backend and frontend terminals open during the experiment.
 
-```cmd
-cd gui\web\frontend
-npm ci
-npm run build
-```
+### 13.3 Load EdmCrack600 normally
 
-This creates `gui/web/frontend/dist`, which the backend can serve on its next start.
-
-### 13.4 Load the dataset first
-
-Use the normal Crack-to-Label dataset workflow and load the same dataset whose MIIRAG workspace contains the V0 registry.
-
-Historical successful dataset load:
+In the Setup screen load:
 
 ```text
 C:\Users\CISSTUDENT\Downloads\dataset-EdmCrack600-final\dataset-EdmCrack600
 ```
 
-Registry location:
+The MIIRAG registry is dataset-scoped:
 
 ```text
-<loaded-dataset>\output\miirag\models\model_registry.json
+<dataset>\output\miirag\models\model_registry.json
 ```
-
-Do not load a generic AI model manually before verifying the MIIRAG active-model resolution.
-
-### 13.5 Inspect what MIIRAG will load
-
-In PowerShell:
-
-```powershell
-Invoke-RestMethod -Method Get `
-  -Uri "http://127.0.0.1:7878/api/miirag/models/active/inference" |
-  ConvertTo-Json -Depth 6
-```
-
-The first real runtime inspection succeeded and returned:
-
-```json
-{
-  "version_id": "edmcrack600-yolo11n-seg-v0",
-  "model_family": "yolo-segmentation",
-  "adapter_id": "ultralytics-yolo-segmentation",
-  "checkpoint_path": "C:\\Users\\CISSTUDENT\\Downloads\\dataset-EdmCrack600-final\\dataset-EdmCrack600\\output\\miirag\\training\\edmcrack600-yolo11n-seg-v0\\weights\\best.pt",
-  "parent_version": null,
-  "category": "Instance Segmentation",
-  "model": "YOLO11 Segmentation",
-  "size": "n",
-  "weights": "custom",
-  "pretrained_lineage": "yolo11n-seg.pt"
-}
-```
-
-This is the required safety checkpoint before loading. It confirms that Crack-to-Label intends to use the exact active V0 artifact rather than generic `yolo11n-seg.pt` weights.
-
-### 13.6 Start loading the active checkpoint
-
-Only after the inspection above matches the expected V0, run:
-
-```powershell
-$body = @{ model_family = "yolo-segmentation" } | ConvertTo-Json
-Invoke-RestMethod -Method Post `
-  -Uri "http://127.0.0.1:7878/api/miirag/models/active/load" `
-  -ContentType "application/json" `
-  -Body $body |
-  ConvertTo-Json -Depth 6
-```
-
-The endpoint delegates to the existing asynchronous Crack-to-Label model loader.
-
-### 13.7 Poll loading status
-
-```powershell
-Invoke-RestMethod -Method Get `
-  -Uri "http://127.0.0.1:7878/api/ai/status" |
-  ConvertTo-Json -Depth 6
-```
-
-When `loaded` becomes true, inspect:
-
-```powershell
-Invoke-RestMethod -Method Get `
-  -Uri "http://127.0.0.1:7878/api/ai/config" |
-  ConvertTo-Json -Depth 6
-```
-
-Confirm that the configuration is custom YOLO11 segmentation and points to the active registered `best.pt`.
-
-### 13.8 Runtime test before feedback collection
-
-Before enabling the Human Loop, run at least one normal Crack-to-Label prediction on a road image and verify that:
-
-- the model loads without falling back to pretrained weights;
-- the predicted crack polygons appear in the normal annotation workflow;
-- saving an annotation still works normally;
-- the backend remains stable.
 
 ---
 
-## 14. Human Loop feedback collection - next phase
+## 14. Resolve and load the exact active V0
 
-**This phase has not yet been executed in the real workflow. Update this section as soon as the first real feedback batch is collected.**
+Do not manually select generic pretrained weights for feedback collection.
 
-Intended first configuration is approximately:
+### 14.1 Inspect the active checkpoint first
+
+Single-line PowerShell is preferred on this VM because copied multiline backtick commands were observed to paste in the wrong order.
+
+```powershell
+Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:7878/api/miirag/models/active/inference" | ConvertTo-Json -Depth 6
+```
+
+Verified response identified:
+
+```text
+version_id:          edmcrack600-yolo11n-seg-v0
+model_family:        yolo-segmentation
+adapter_id:          ultralytics-yolo-segmentation
+model:               YOLO11 Segmentation
+size:                n
+weights:             custom
+pretrained_lineage:  yolo11n-seg.pt
+checkpoint_path:     ...\edmcrack600-yolo11n-seg-v0\weights\best.pt
+```
+
+The bridge refuses missing/unsupported/out-of-workspace checkpoints.
+
+### 14.2 Load active V0
+
+```powershell
+$body = @{ model_family = "yolo-segmentation" } | ConvertTo-Json
+```
+
+Then:
+
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:7878/api/miirag/models/active/load" -ContentType "application/json" -Body $body | ConvertTo-Json -Depth 6
+```
+
+Verified load response:
+
+```text
+success: true
+message: Loading 'YOLO11 Segmentation' (n) in background...
+```
+
+### 14.3 Confirm loader state
+
+```powershell
+Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:7878/api/ai/status" | ConvertTo-Json -Depth 6
+```
+
+Verified state:
+
+```text
+loaded:               true
+loading:              false
+model:                YOLO11 Segmentation (n)
+prompt_family:        none
+supports_prompt:      false
+supports_box_prompt:  false
+supports_text_prompt: false
+supports_point_prompt:false
+supports_mask_prompt: false
+```
+
+`Finalisingâ¦` observed in the console/status output is only a text-encoding display glitch.
+
+### 14.4 Confirm live AI config
+
+```powershell
+Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:7878/api/ai/config" | ConvertTo-Json -Depth 6
+```
+
+Verified fields:
+
+```text
+category:       Instance Segmentation
+model:          YOLO11 Segmentation
+provider:       Ultralytics
+backend:        ultralytics
+size:           n
+weights:        custom
+source_type:    external_local
+custom_path:    ...\edmcrack600-yolo11n-seg-v0\weights\best.pt
+```
+
+Feedback attribution is allowed only when this loaded `custom_path` resolves to the same checkpoint registered as active.
+
+---
+
+## 15. First live V0 inference - verified
+
+Before Human Loop activation, the first controlled runtime prediction used:
+
+```text
+images/582.png
+```
+
+This image is in the frozen **training** role, not validation/test.
+
+Procedure:
+
+1. navigate to `582.png`;
+2. keep prompt empty;
+3. click **Detect**;
+4. do not save during the pre-feedback test.
+
+Verified result:
+
+```text
+AI model shown in UI: YOLO11 Segmentation (n)
+predicted boxes:      1
+predicted polygons:   1
+visible prediction:   follows the pavement crack
+reported confidence:  approximately 38%
+UI state:             responsive
+annotation state:     unsaved
+```
+
+This proved the registered V0 can pass through the normal app inference/rendering path.
+
+---
+
+## 16. Human Loop configuration and first feedback - verified
+
+### 16.1 Verify a clean starting point
+
+Before enabling Human Loop:
+
+```powershell
+Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:7878/api/miirag/config" | ConvertTo-Json -Depth 6
+```
+
+Verified initial config:
 
 ```json
 {
-  "enabled": true,
+  "enabled": false,
   "threshold": 50,
   "eligible_outcomes": ["accepted", "corrected", "redrawn"],
   "minimum_corrected": 1,
@@ -960,53 +963,279 @@ Intended first configuration is approximately:
 }
 ```
 
-`rejected` records are preserved for audit/possible future negative-learning experiments but are not supervised targets by default.
+Verify V0 feedback status:
 
-Configuration endpoint:
-
-```text
-PUT /api/miirag/config
+```powershell
+Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:7878/api/miirag/feedback/edmcrack600-yolo11n-seg-v0/status" | ConvertTo-Json -Depth 6
 ```
 
-Feedback status:
+Verified pre-enable state:
 
 ```text
-GET /api/miirag/feedback/{model_version}/status
+total_records:     0
+available_records: 0
+eligible_records:  0
+corrected_records: 0
+threshold:         50
+minimum_corrected: 1
+enabled:           false
+ready:             false
 ```
 
-Do not freeze a batch before the threshold gate is satisfied.
+This proves the earlier runtime prediction did not contaminate the feedback pool while Human Loop was disabled.
+
+### 16.2 Enable Human Loop
+
+Use one-line PowerShell commands:
+
+```powershell
+$body = @{ enabled=$true; threshold=50; eligible_outcomes=@("accepted","corrected","redrawn"); minimum_corrected=1; manual_promotion=$true } | ConvertTo-Json
+```
+
+Then:
+
+```powershell
+Invoke-RestMethod -Method Put -Uri "http://127.0.0.1:7878/api/miirag/config" -ContentType "application/json" -Body $body | ConvertTo-Json -Depth 6
+```
+
+Expected/verified configuration:
+
+```text
+enabled:           true
+threshold:         50
+eligible_outcomes: accepted, corrected, redrawn
+minimum_corrected: 1
+manual_promotion:  true
+```
+
+### 16.3 Save requirement
+
+Crack-to-Label requires at least one annotation export format for the transactional save path.
+
+For segmentation Human Loop work, select:
+
+```text
+YOLO Seg
+```
+
+before Save.
+
+### 16.4 First controlled `accepted` record
+
+The verified sequence was:
+
+1. remove/undo the unsaved pre-feedback prediction on `582.png`;
+2. Human Loop enabled;
+3. keep `582.png` selected;
+4. leave prompt empty;
+5. click **Detect** again;
+6. do not modify the returned box/polygon;
+7. select `YOLO Seg` export;
+8. click **Save**.
+
+The backend capture middleware observes the existing routes:
+
+```text
+POST /api/ai/predict
+PUT  /api/images/{image_id}/annotations
+```
+
+No MIIRAG-specific frontend identifiers are required.
+
+An unchanged saved proposal is inferred as:
+
+```text
+accepted
+```
+
+The first controlled feedback record completed successfully and the feedback status advanced exactly as designed:
+
+```text
+total_records:     1
+available_records: 1
+eligible_records:  1
+corrected_records: 0
+threshold:         50
+minimum_corrected: 1
+enabled:           true
+ready:             false
+```
+
+`ready` must remain false until both conditions are true:
+
+```text
+eligible_records >= 50
+corrected_records >= 1
+```
+
+### 16.5 Outcome meanings
+
+```text
+accepted  = saved proposal matches the AI proposal after pre-existing geometry is removed
+corrected = saved geometry differs from proposal but still overlaps it sufficiently
+rejected  = final annotation contains no proposal-related geometry
+redrawn   = proposal was replaced with substantially different geometry
+```
+
+Default supervised eligibility is:
+
+```text
+accepted
+corrected
+redrawn
+```
+
+`rejected` remains stored for audit/future negative-learning work but is not a supervised positive target by default.
 
 ---
 
-## 15. V1 adaptation - planned workflow
+## 17. Controlled feedback validation before bulk collection
 
-**Commands for the real V1 dataset/training run are intentionally not frozen here yet. Add them only after the first real feedback batch has been collected and inspected.**
+Do not immediately collect 50 records without first proving the remaining inference paths.
 
-Implemented lifecycle:
+### 17.1 Corrected path - next required controlled test
+
+Use a training-role image. `images/581.png` is confirmed in the frozen training split and is appropriate for the controlled corrected-path test.
+
+Recommended sequence:
+
+1. navigate to `581.png`;
+2. click **Detect** with Human Loop enabled;
+3. deliberately make a modest geometry correction while preserving overlap with the predicted crack;
+4. save with `YOLO Seg` selected;
+5. verify backend classification is `corrected`;
+6. verify feedback status becomes at least:
 
 ```text
-V0 active
-  -> collect validated feedback
+total_records:     2
+eligible_records:  2
+corrected_records: 1
+ready:             false
+```
+
+Do not use a validation/test image for this test.
+
+### 17.2 Redrawn path
+
+After corrected-path verification, use another training-role image:
+
+1. Detect;
+2. remove the proposal;
+3. draw a substantially different valid crack annotation manually;
+4. Save;
+5. verify `redrawn`.
+
+### 17.3 Rejected path
+
+Rejected is useful to verify logging but is not eligible for the supervised threshold by default:
+
+1. Detect;
+2. remove the proposal and leave no replacement geometry related to it;
+3. Save;
+4. verify `rejected` is stored but does not increase `eligible_records`.
+
+Only perform this controlled test on a training-role image.
+
+---
+
+## 18. Bulk feedback collection policy
+
+After all controlled outcome tests pass, collect validated interactions toward the initial threshold:
+
+```text
+50 eligible records
+minimum 1 corrected record
+```
+
+Rules:
+
+- use appropriate operational/training-safe images, never the protected test role;
+- do not deliberately bias the real batch toward a desired outcome distribution;
+- preserve genuine accepted/corrected/redrawn/rejected outcomes;
+- every proposal must come from the exact active registered V0 checkpoint;
+- save only human-validated final annotations;
+- do not change V0 prediction thresholds during collection;
+- if the active model changes, feedback must be attributed to the new version, not V0.
+
+Status command:
+
+```powershell
+Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:7878/api/miirag/feedback/edmcrack600-yolo11n-seg-v0/status" | ConvertTo-Json -Depth 6
+```
+
+Do not freeze a batch before `ready: true`.
+
+---
+
+## 19. Freeze the first feedback batch - only after threshold readiness
+
+Endpoint:
+
+```text
+POST /api/miirag/feedback/{model_version}/freeze
+```
+
+The batch becomes immutable/versioned input for candidate training.
+
+Do not freeze merely because total records reached 50; use the status gate. Eligible outcome count and minimum corrected count must both pass.
+
+When this is executed for the first real batch, record in this runbook:
+
+- batch ID;
+- record count;
+- outcome counts;
+- source version;
+- timestamp;
+- feedback split manifest;
+- any excluded/ambiguous records.
+
+---
+
+## 20. V1 adaptation - planned, not yet executed
+
+The implementation supports the lifecycle, but exact real V1 training commands must not be invented before the first feedback batch is frozen and inspected.
+
+Planned lifecycle:
+
+```text
+V0 ACTIVE
+  -> collect validated Human Loop feedback
   -> threshold ready
-  -> freeze feedback batch
+  -> freeze immutable feedback batch
   -> deterministic feedback train/validation split
-  -> fine-tune from V0 + approved replay policy
-  -> register V1 as CANDIDATE
-  -> evaluate V1 vs active V0
-  -> passing gate + manual approval
+  -> train from V0 checkpoint using approved feedback/replay policy
+  -> V1 registered CANDIDATE
+  -> evaluate on fixed baseline validation + feedback validation
+  -> lock candidate
+  -> protected-test reporting only after candidate is locked
+  -> evaluation gate
+  -> manual approval
        -> promote V1
-     otherwise
-       -> keep V0 / reject candidate
-  -> rollback available if needed
+     or
+       -> reject/retain V0
+  -> rollback remains available
 ```
 
-Never allow candidate training to overwrite the active checkpoint.
+Candidate training must never overwrite the active V0 checkpoint.
+
+Project comparison ultimately needs both segmentation and Human Loop efficacy metrics:
+
+```text
+IoU
+Dice
+acceptance rate
+correction time
+edit count
+redraw rate
+```
+
+The current backend automatically records proposal/final geometry and outcome. Exact interaction-time/edit-count instrumentation should be verified before claiming those efficacy metrics in the final report.
 
 ---
 
-## 16. Files worth backing up
+## 21. Files to back up
 
-For a completed V0 experiment, preserve at least:
+At minimum preserve:
 
 ```text
 <dataset>\output\miirag\dataset_audit.json
@@ -1017,6 +1246,8 @@ For a completed V0 experiment, preserve at least:
 <dataset>\output\miirag\training\edmcrack600-yolo11n-seg-v0\miirag_baseline_report.json
 <dataset>\output\miirag\training\edmcrack600-yolo11n-seg-v0\miirag_mask_metrics.json
 <dataset>\output\miirag\training\edmcrack600-yolo11n-seg-v0\weights\best.pt
+<dataset>\output\miirag\feedback\...
+<dataset>\output\miirag\proposals\...
 ```
 
 Repository-frozen artifacts:
@@ -1027,81 +1258,80 @@ docs/miirag/datasets/EDMCRACK600_VERIFIED_AUDIT.json
 docs/miirag/datasets/EDMCRACK600_VERIFIED_MASK_SEMANTICS.json
 ```
 
-Do not commit heavyweight `.pt` checkpoints unless repository policy explicitly changes to support them.
+Do not commit the heavyweight checkpoint unless policy changes.
 
 ---
 
-## 17. Common problems encountered and fixes
+## 22. Troubleshooting and recovery
 
-### `ModuleNotFoundError: No module named 'torch'`
-
-Install the correct CPU or CUDA PyTorch wheel, then verify with `torch.cuda.is_available()`.
-
-### `nvidia-smi` is not recognized
-
-Do not assume CUDA. Inspect `Win32_VideoController`; if only virtual/remote adapters appear, use CPU PyTorch.
-
-### `ModuleNotFoundError: No module named 'cv2'`
-
-```cmd
-python -m pip install "opencv-python>=4.10,<5"
-```
-
-### Missing Pillow / NumPy
-
-```cmd
-python -m pip install "Pillow>=10,<12" "numpy>=1.24.4"
-```
-
-### `ModuleNotFoundError: No module named 'fastapi'`
+### FastAPI missing
 
 ```cmd
 python -m pip install "fastapi>=0.110,<1" "uvicorn[standard]>=0.27" "python-multipart>=0.0.9" "aiofiles>=23.2.1"
 ```
 
-### `ModuleNotFoundError: No module named 'scipy'`
+### SciPy missing
 
 ```cmd
 python -m pip install "scipy>=1.12,<2"
-```
-
-Verify:
-
-```cmd
 python -c "from scipy.ndimage import label, find_objects; print('SciPy ndimage OK')"
 ```
 
-### Backend says `Frontend dist not found ... API-only mode active`
+### OpenCV missing
 
-This is **not an error**. Either run the Vite frontend separately with `npm ci` + `npm run dev`, or build the frontend with `npm run build` and restart the backend.
+```cmd
+python -m pip install "opencv-python>=4.10,<5"
+```
 
-### `npm ci` reports audit vulnerabilities or install-script warnings
+### Pillow/NumPy missing
 
-If `npm run dev` still starts correctly, do not mutate the dependency tree during the MIIRAG experiment just to silence the warnings. In particular, do not run `npm audit fix --force` without a separate tested dependency-maintenance change.
+```cmd
+python -m pip install "Pillow>=10,<12" "numpy>=1.24.4"
+```
 
-### Training appears frozen until Enter/Esc is pressed
+### `nvidia-smi` missing
 
-Disable Windows CMD QuickEdit mode. The Python process can pause while console text is selected.
+Do not assume CUDA. Inspect Windows video adapters and use CPU wheels when only virtual/remote devices are visible.
 
-### V0 training command refuses to run because an active family already exists
+### Backend says `Frontend dist not found`
 
-Expected after successful registration. Do not overwrite V0. Use the candidate workflow for V1 or an isolated registry for smoke runs.
+Not an error. Run Vite separately with `npm ci` and `npm run dev`, or build the frontend using `npm run build`.
 
-### Smoke run blocks the real baseline
+### `npm ci` security/install-script warnings
 
-A smoke run must use an isolated `--registry-dir`. Never register a disposable smoke version in the authoritative `<dataset>/output/miirag/models` registry.
+If Vite starts correctly, do not run `npm audit fix --force` during the experiment. Treat dependency-security remediation as a separate tested change.
 
-### A generic YOLO model is loaded while V0 is active
+### PowerShell `ConvertTo-Json` asks for `InputObject`
 
-MIIRAG must not attribute that model's predictions to V0. Checkpoint-identity gating prevents this contamination.
+A multiline command was likely pasted in the wrong order. Press `Ctrl+C`, then use the single-line commands documented in this runbook.
 
-### Active registry points to a checkpoint on another disk/dataset
+### Training pauses until Enter/Esc
 
-The active-model inference bridge rejects it. An active checkpoint must resolve inside the current loaded dataset's `output/miirag` workspace.
+Disable CMD QuickEdit. Press Esc to leave selection mode without restarting training.
+
+### V0 training refuses because active family exists
+
+Expected lifecycle protection. Do not rerun/overwrite V0. Use candidate V1 workflow.
+
+### Smoke model blocks real V0
+
+Smoke runs must use an isolated `--registry-dir`.
+
+### Generic YOLO loaded while V0 is active
+
+Do not collect feedback. Runtime checkpoint identity must match the active registered V0 checkpoint.
+
+### Active registry points outside current dataset
+
+The inference bridge must reject it. Keep model checkpoints under the loaded dataset's `output/miirag` workspace.
+
+### Raster evaluator reports mask shape mismatch
+
+Do not naively resize predicted masks and distort geometry. Debug on validation only. Prefer native-coordinate polygon rasterisation or another geometry-preserving path. Run the protected test only after the evaluator implementation is frozen.
 
 ---
 
-## 18. Development milestone map
+## 23. Development milestone map
 
 | Commit | Short SHA | Milestone |
 | ---: | --- | --- |
@@ -1121,7 +1351,7 @@ The active-model inference bridge rejects it. An active checkpoint must resolve 
 | 14 | `36065d2` | clean skip for disabled/unsupported models |
 | 15 | `716e118` | evaluation-gated lifecycle API |
 | 16 | `a94ef880` | implementation status documentation |
-| 17 | `91c16f2` | EdmCrack600 `annotations/` mask-layout support |
+| 17 | `91c16f2` | EdmCrack600 annotations-mask layout support |
 | 18 | `a803c09` | local dataset audit report |
 | 19 | `097f594` | verified EdmCrack600 baseline split |
 | 20 | `0d599e5` | mask-semantics inspection |
@@ -1129,33 +1359,34 @@ The active-model inference bridge rejects it. An active checkpoint must resolve 
 | 22 | `5c91534` | reproducible V0 baseline runner |
 | 23 | `1570ce5` | isolated disposable smoke registry |
 | 24 | `b1b8e99` | native V0 raster IoU/Dice evaluation |
-| 25 | `ee560c1` | bind feedback attribution to the actual active checkpoint |
-| 26 | `ea7be4b` | load active registered checkpoint through normal app inference |
-| 27 | `1202387` | add living rebuild runbook and refresh status |
-| 28 | `301a983` | restore direct backend development entry point after integration review |
-| 29 | `faf00b5` | record backend runtime dependency recovery |
-| 30 | `pending current commit` | record verified frontend runtime and V0 resolver output |
+| 25 | `ee560c1` | bind feedback attribution to actual active checkpoint |
+| 26 | `ea7be4b` | active registered checkpoint loading bridge |
+| 27 | `1202387` | living rebuild runbook + status refresh |
+| 28 | `301a983` | restore direct backend dev entry point after review |
+| 29 | `faf00b5` | backend dependency recovery documentation |
+| 30 | `525d59c` | verified frontend runtime and active V0 resolver output |
+| 31 | `current documentation commit` | record live V0 inference, Human Loop activation and first accepted feedback |
 
-The branch history may later be rebased/merged; the functional milestone names are more important than relying forever on short SHAs. After a documentation commit is created, replace any `pending current commit` marker with its actual short SHA during the next maintenance pass.
+The branch can later be rebased/merged. Functional milestone descriptions are more durable than short SHAs. Replace the current-commit placeholder with its real SHA during the next guide maintenance pass.
 
 ---
 
-## 19. Maintenance rule for this document
+## 24. Maintenance rule
 
-Whenever a new MIIRAG milestone is completed, update this runbook in the same development cycle if it changes any of the following:
+Update this runbook in the same development cycle whenever a milestone changes:
 
 - commands required to reproduce the experiment;
-- dependency/runtime requirements;
-- dataset identity or preprocessing;
-- split membership or split policy;
-- checkpoint/version identifiers;
-- evaluation metrics or evaluation policy;
-- Human Loop configuration/outcomes;
-- feedback batch rules;
-- V1 training or replay policy;
+- dependencies/runtime versions;
+- dataset identity/preprocessing;
+- split membership/policy;
+- model/checkpoint identifiers;
+- evaluation metrics/policy;
+- Human Loop configuration/outcome behavior;
+- feedback threshold/batch rules;
+- V1 training/replay policy;
 - promotion/rollback rules;
-- application integration steps;
-- troubleshooting/recovery procedures;
-- artifact locations or hashes.
+- application integration;
+- troubleshooting/recovery;
+- artifact locations/hashes.
 
-Do not rewrite historical V0 values when V1 arrives. Add versioned sections so the runbook remains an audit trail as well as a rebuild guide.
+Do not overwrite historical V0 values when V1 arrives. Add versioned V1 sections so this remains both a rebuild guide and an audit trail.

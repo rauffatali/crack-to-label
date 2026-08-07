@@ -35,6 +35,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     export,
     images,
     miirag,
+    miirag_active_model,
     settings,
 )
 from gui.web.backend.miirag_capture import MIIRAGCaptureMiddleware  # noqa: E402
@@ -109,6 +110,7 @@ app.include_router(settings.router)
 app.include_router(export.router)
 app.include_router(collector.router)
 app.include_router(miirag.router)
+app.include_router(miirag_active_model.router, prefix="/api/miirag")
 
 app.include_router(ai.ws_router)
 app.include_router(export.ws_router)
@@ -177,24 +179,4 @@ else:
         "Frontend dist not found at '%s' – API-only mode active. "
         "Run 'npm run build' inside gui/web/frontend/ to enable SPA serving.",
         FRONTEND_DIST,
-    )
-
-# ---------------------------------------------------------------------------
-# Development entry-point
-# ---------------------------------------------------------------------------
-
-if __name__ == "__main__":
-    import uvicorn
-
-    logger.info("Starting Crack-to-Label web server on http://127.0.0.1:7878")
-    logger.info("Project root: %s", PROJECT_ROOT)
-    logger.info("API docs:     http://127.0.0.1:7878/api/docs")
-
-    uvicorn.run(
-        "gui.web.backend.main:app",
-        host="127.0.0.1",
-        port=7878,
-        reload=True,
-        reload_dirs=[str(PROJECT_ROOT)],
-        log_level="info",
     )

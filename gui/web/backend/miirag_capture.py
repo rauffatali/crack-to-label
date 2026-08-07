@@ -64,8 +64,14 @@ class MIIRAGCaptureMiddleware:
         prediction_context: dict[str, Any] | None = None
         if is_prediction and isinstance(request_json, dict):
             try:
-                prediction_context = _prepare_prediction_context(request_json)
-                before_snapshot = prediction_context.pop("before_snapshot", None)
+                prepared = _prepare_prediction_context(request_json)
+                if prepared is not None:
+                    before_snapshot = prepared["before_snapshot"]
+                    prediction_context = {
+                        key: value
+                        for key, value in prepared.items()
+                        if key != "before_snapshot"
+                    }
             except Exception as exc:
                 logger.warning("MIIRAG prediction pre-capture skipped: %s", exc)
                 prediction_context = None

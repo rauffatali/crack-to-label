@@ -124,12 +124,13 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
         records = self.service.feedback_store.records("yolo11-segmentation-n-v0")
         self.assertEqual(records[0].outcome.value, "corrected")
 
-    def test_disabled_human_loop_does_not_capture_prediction(self) -> None:
-        self.assertEqual(self._predict().status_code, 200)
+    def test_disabled_human_loop_skips_cleanly_without_warning(self) -> None:
+        with self.assertNoLogs("gui.web.backend.miirag_capture", level="WARNING"):
+            self.assertEqual(self._predict().status_code, 200)
         pending = PendingProposalStore(self.service.root / "proposals").get(self.image_rel)
         self.assertIsNone(pending)
 
-    def test_object_detection_model_is_not_captured(self) -> None:
+    def test_object_detection_model_skips_cleanly_without_warning(self) -> None:
         self._enable()
         self.session.ai_config = {
             "category": "Object Detection",
@@ -138,7 +139,8 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
             "size": "n",
             "weights": "pretrained",
         }
-        self.assertEqual(self._predict().status_code, 200)
+        with self.assertNoLogs("gui.web.backend.miirag_capture", level="WARNING"):
+            self.assertEqual(self._predict().status_code, 200)
         pending = PendingProposalStore(self.service.root / "proposals").get(self.image_rel)
         self.assertIsNone(pending)
 

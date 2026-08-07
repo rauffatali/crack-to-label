@@ -27,6 +27,7 @@ from functools import lru_cache
 
 from core.io.image import exif_transpose
 from core.io.dataset_idx import DatasetIndex, load_or_build_index
+from core.io.dataset_layout import SOURCE_MASK_DIR_NAMES
 from core.services.mask import collapse_mask_channels, normalize_mask_values, load_and_binarize_mask
 from core.io.utils import (
     image_annotation_dir,
@@ -96,8 +97,14 @@ def find_mask_file(
 
 
 def find_image_mask_path(image_filename: str, dataset_path: str) -> Optional[str]:
-    """Resolve the source mask paired with an image without flattening its path."""
-    for source_dir in ("masks", "mask"):
+    """Resolve the source mask paired with an image without flattening its path.
+
+    Canonical ``masks``/``mask`` folders are checked first. ``annotations`` is
+    accepted as a compatibility fallback for pixel-mask datasets such as
+    EdmCrack600. XML/JSON files remain unaffected because mask discovery only
+    matches known image-mask filename patterns.
+    """
+    for source_dir in SOURCE_MASK_DIR_NAMES:
         mask_dir = image_annotation_dir(dataset_path, image_filename, source_dir)
         mask_file = find_mask_file(os.path.basename(image_filename), mask_dir)
         if mask_file:
@@ -677,8 +684,8 @@ def find_source_annotation_files(
     )
     labels_dir = image_annotation_dir(dataset_path, image_filename, "labels")
     mask_dirs = [
-        ("masks", image_annotation_dir(dataset_path, image_filename, "masks")),
-        ("mask", image_annotation_dir(dataset_path, image_filename, "mask")),
+        (source_name, image_annotation_dir(dataset_path, image_filename, source_name))
+        for source_name in SOURCE_MASK_DIR_NAMES
     ]
     annotations_dir = image_annotation_dir(dataset_path, image_filename, "annotations")
     annotations_upper_dir = image_annotation_dir(dataset_path, image_filename, "Annotations")
@@ -767,8 +774,10 @@ def find_source_annotation_files(
         if "COCO" in results and "COCO_SEG" in results:
             break
     
-    # 4. Check source image masks. Both common singular and plural roots are
-    # supported; neither can ever fall through to app output.
+    # 4. Check source image masks. Canonical singular/plural roots are checked
+    # first; ``annotations`` is an image-mask compatibility fallback for
+    # datasets such as EdmCrack600. XML/JSON files in that folder are ignored by
+    # the filename-pattern matcher and continue through their normal paths.
     for source_name, mask_dir in mask_dirs:
         mask_file = find_mask_file(
             os.path.basename(image_filename),

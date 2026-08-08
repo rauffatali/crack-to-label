@@ -14,11 +14,20 @@ from typing import Any
 
 from .adapters import TrainingAdapterRegistry, YOLOSegmentationAdapter
 from .domain import FeedbackRecord, HumanLoopConfig
+from .feedback_guard import FeedbackSplitGuard
 from .lifecycle import ModelVersionRegistry
+from .splits import load_split_manifest
 from .store import FeedbackPoolStatus, FeedbackStore, FrozenFeedbackBatch
 
 
 DEFAULT_TRAINING_MODEL_FAMILY = "yolo-segmentation"
+_DEFAULT_BASELINE_SPLIT = (
+    Path(__file__).resolve().parents[2]
+    / "docs"
+    / "miirag"
+    / "datasets"
+    / "edmcrack600_baseline_split_v1.json"
+)
 
 
 class HumanLoopService:
@@ -29,12 +38,14 @@ class HumanLoopService:
         root: str | Path,
         *,
         adapter_registry: TrainingAdapterRegistry | None = None,
+        feedback_guard: FeedbackSplitGuard | None = None,
     ) -> None:
         self.root = Path(root)
         self.config_path = self.root / "human_loop_config.json"
         self.feedback_store = FeedbackStore(self.root / "feedback")
         self.model_registry = ModelVersionRegistry(self.root / "models")
         self.adapter_registry = adapter_registry or self._default_adapter_registry()
+        self.feedback_guard = feedback_guard or self._discover_feedback_guard()
         self._lock = threading.RLock()
 
     @staticmethod
@@ -42,6 +53,24 @@ class HumanLoopService:
         registry = TrainingAdapterRegistry()
         registry.register(DEFAULT_TRAINING_MODEL_FAMILY, YOLOSegmentationAdapter())
         return registry
+
+    def _discover_feedback_guard(self) -> FeedbackSplitGuard | None:
+        """Enable the frozen train-only guard when this registry belongs to EdmCrack600."""
+
+        if not _DEFAULT_BASELINE_SPLIT.is_file():
+            return None
+        try:
+            manifest = load_split_manifest(_DEFAULT_BASELINE_SPLIT)
+            matches = any(
+                str(entry.metadata.get("source_split_digest", "") or "").strip()
+                == manifest.source_digest
+                for entry in self.model_registry.versions()
+            )
+        except (OSError, ValueError):
+            return None
+        if not matches:
+            return None
+        return FeedbackSplitGuard.from_manifest(manifest)
 
     def load_config(self) -> HumanLoopConfig:
         """Load persisted Human Loop settings or return validated defaults."""
@@ -77,11 +106,29 @@ class HumanLoopService:
                 family: self.adapter_registry.adapter_for(family).adapter_id
                 for family in families
             },
+            "feedback_train_split_guard": self.feedback_guard is not None,
+            "feedback_split_source_digest": (
+                None if self.feedback_guard is None else self.feedback_guard.source_digest
+            ),
         }
+
+    def feedback_image_eligible(self, image_id: str) -> bool:
+        """Return whether an image may contribute Human Loop adaptation feedback."""
+
+        if self.feedback_guard is None:
+            return True
+        return self.feedback_guard.is_train(image_id)
+
+    def require_feedback_image_eligible(self, image_id: str) -> None:
+        """Raise when feedback would violate the configured baseline split guard."""
+
+        if self.feedback_guard is not None:
+            self.feedback_guard.require_train(image_id)
 
     def append_feedback(self, record: FeedbackRecord) -> FeedbackPoolStatus:
         """Persist one completed review and return the updated pool status."""
 
+        self.require_feedback_image_eligible(record.image_id)
         self.feedback_store.append(record)
         return self.feedback_store.status(record.model_version, self.load_config())
 

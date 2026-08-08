@@ -149,6 +149,14 @@ def _prepare_prediction_context(request_json: dict[str, Any]) -> dict[str, Any] 
     if image_index < 0 or image_index >= len(images):
         return None
     image_id = str(images[image_index]).replace("\\", "/")
+    if not service.feedback_image_eligible(image_id):
+        _proposal_store(service).pop(image_id)
+        logger.info(
+            "MIIRAG feedback capture skipped for non-training-split image %s",
+            image_id,
+        )
+        return None
+
     dataset_path = Path(session.dataset_path)
     abs_path = str(dataset_path / images[image_index])
     app_state = getattr(session, "app_state", None)
@@ -220,6 +228,9 @@ def _finalise_annotation_save(image_index: int, request_json: dict[str, Any]) ->
         return
     image_id = str(images[image_index]).replace("\\", "/")
     store = _proposal_store(service)
+    if not service.feedback_image_eligible(image_id):
+        store.pop(image_id)
+        return
     pending = store.get(image_id)
     if pending is None:
         return

@@ -2,7 +2,7 @@
 
 **Status:** Living operational source of truth. Update this file whenever a MIIRAG dependency, command, frozen artifact, model lifecycle rule, feedback procedure, evaluation policy, troubleshooting step, or recovery procedure changes.
 
-**Last verified milestone (2026-08-08):** EdmCrack600 V0 is trained/evaluated and remains the active Crack-to-Label model. The Human Loop has been exercised end-to-end, all four feedback outcomes have been observed, the first 5-record integration batch has been frozen and split deterministically, feedback has been materialized as YOLO segmentation data, and a 3-epoch V1 **integration candidate** has been trained from the exact active V0 checkpoint and registered as `candidate` without promotion. A validation-only V0-vs-candidate comparison CLI is now implemented and is the next execution step.
+**Last verified milestone (2026-08-08):** EdmCrack600 V0 is trained/evaluated and remains the active Crack-to-Label model. The Human Loop has been exercised end-to-end, all four feedback outcomes have been observed, the first threshold-5 integration batch has been frozen and split deterministically, feedback has been materialized as YOLO segmentation data, a 3-epoch V1 integration candidate has been trained from the exact active V0 checkpoint, and V1 has now been compared with V0 on the exact frozen 90-image baseline validation split. The V1 integration candidate shows only tiny mixed deltas and is **not** a scientific improvement claim. The protected baseline test split was not evaluated during this comparison and no promotion decision was made.
 
 ---
 
@@ -22,10 +22,10 @@ Lifecycle:
 8. freeze a threshold-sized feedback batch;
 9. split the frozen batch deterministically;
 10. materialize final human-validated polygons as YOLO segmentation data;
-11. fine-tune from the active checkpoint to a V1 **candidate**;
+11. fine-tune from the active checkpoint to a V1 candidate;
 12. compare V1 with active V0 on frozen validation data;
-13. apply explicit agreed evaluation rules;
-14. promote only after passing evaluation plus manual approval;
+13. apply explicit pre-agreed evaluation rules;
+14. promote only after a passing persisted evaluation plus manual approval;
 15. retain previous checkpoints for rollback.
 
 Mandatory rules:
@@ -37,10 +37,10 @@ Mandatory rules:
 - feedback must be attributed to the checkpoint that actually produced the proposal;
 - only baseline **training-split** images may contribute feedback/adaptation data;
 - the frozen 90-image baseline test set is reporting-only and must not influence thresholds, feedback collection, hyperparameters, V1 design, candidate selection, or promotion rules;
-- the threshold-5 integration experiment is disposable engineering evidence and must remain separate from the later scientific 50-100 record adaptation experiment;
+- the threshold-5 integration experiment is disposable engineering evidence and must remain separate from the later scientific 50-100-record experiment;
 - candidate training never auto-promotes.
 
-Repository and branch:
+Repository/branch:
 
 ```text
 NTinkicht/crack-to-label_NTT
@@ -62,7 +62,7 @@ git pull
 
 Dataset: **EdmCrack600**.
 
-Verified Windows path used on both VMs:
+Verified path:
 
 ```text
 C:\Users\CISSTUDENT\Downloads\dataset-EdmCrack600-final\dataset-EdmCrack600
@@ -101,7 +101,7 @@ Authoritative split manifest:
 docs/miirag/datasets/edmcrack600_baseline_split_v1.json
 ```
 
-Split:
+Frozen split:
 
 ```text
 seed:        42
@@ -122,19 +122,12 @@ Repository policy:
 Python >=3.12,<3.13
 ```
 
-The replacement VM exposed Python 3.12 in the user profile and Python 3.11 under `C:\Python311`; global Python 3.11 installs failed with Windows permission errors. Use a project-local `.venv`.
-
-Create it:
+The replacement VM exposed Python 3.12 in the user profile and Python 3.11 under `C:\Python311`; global Python 3.11 installs failed with Windows permission errors. Use a project-local Python 3.12 virtual environment.
 
 ```powershell
 Set-Location "C:\Users\CISSTUDENT\Desktop\MIIRAG\crack-to-label_NTT"
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
-```
-
-Exact successful installs:
-
-```powershell
 .\.venv\Scripts\python.exe -m pip install torch==2.8.0 torchvision==0.23.0 torchaudio==2.8.0 --index-url https://download.pytorch.org/whl/cpu
 .\.venv\Scripts\python.exe -m pip install numpy==2.5.1 Pillow==11.3.0 opencv-python==4.14.0.94 "scipy>=1.12,<2"
 .\.venv\Scripts\python.exe -m pip install ultralytics==8.4.116
@@ -144,7 +137,7 @@ Exact successful installs:
 Verified runtime/components:
 
 ```text
-Python:               3.12.10 (confirmed by V1 training runtime)
+Python:               3.12.10
 pip:                  26.2.1
 Torch:                2.8.0+cpu
 Torchvision:          0.23.0+cpu
@@ -173,6 +166,13 @@ Verify Python stack:
 .\.venv\Scripts\python.exe -c "import torch, ultralytics, numpy, cv2, scipy, fastapi, uvicorn, aiofiles; print('Python OK'); print('Torch:', torch.__version__); print('CUDA:', torch.cuda.is_available()); print('Ultralytics:', ultralytics.__version__); print('NumPy:', numpy.__version__); print('OpenCV:', cv2.__version__); print('SciPy:', scipy.__version__); print('FastAPI:', fastapi.__version__); print('Uvicorn:', uvicorn.__version__)"
 ```
 
+Backend:
+
+```powershell
+Set-Location "C:\Users\CISSTUDENT\Desktop\MIIRAG\crack-to-label_NTT"
+.\.venv\Scripts\python.exe gui\web\backend\main.py
+```
+
 Frontend:
 
 ```powershell
@@ -183,16 +183,9 @@ npm run dev
 
 Do not use `npm audit fix --force` during the experiment.
 
-Backend:
-
-```powershell
-Set-Location "C:\Users\CISSTUDENT\Desktop\MIIRAG\crack-to-label_NTT"
-.\.venv\Scripts\python.exe gui\web\backend\main.py
-```
-
 ---
 
-## 4. Dataset audit, semantics and V0 preparation
+## 4. Dataset audit, mask semantics and V0 preparation
 
 Audit:
 
@@ -203,17 +196,17 @@ Audit:
 Expected:
 
 ```text
-Images:               600
-Mask images:          600
-Paired:               600
-Missing masks:        0
-Orphan masks:         0
+Images: 600
+Mask images: 600
+Paired: 600
+Missing masks: 0
+Orphan masks: 0
 Dimension mismatches: 0
-Unreadable files:     0
-Ready for split:      True
+Unreadable files: 0
+Ready for split: True
 ```
 
-Inspect mask semantics:
+Mask semantics:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\miirag_inspect_mask_semantics.py "C:\Users\CISSTUDENT\Downloads\dataset-EdmCrack600-final\dataset-EdmCrack600"
@@ -228,20 +221,20 @@ Prepare V0 YOLO view:
 Verified prepared view:
 
 ```text
-train images:          420
-train segments:       1145
-validation images:      90
-validation segments:   234
-test images:            90
-test segments:         252
-total segments:       1631
-dropped contours:       16
+train images:           420
+train segments:        1145
+validation images:       90
+validation segments:    234
+test images:             90
+test segments:          252
+total segments:        1631
+dropped contours:        16
 mean polygon raster IoU: 0.994647
 ```
 
 ---
 
-## 5. V0 training, registry and metrics
+## 5. V0 training and evaluation
 
 Training command:
 
@@ -297,24 +290,24 @@ Test mAP50-95:         0.027415
 Raster metrics:
 
 ```text
-Validation Mean IoU:        0.335582
-Validation Global IoU:      0.397983
-Validation Mean Dice:       0.475091
-Validation Global Dice:     0.569368
-Validation pixel precision: 0.491651
-Validation pixel recall:    0.504065
+Validation Mean IoU:         0.335582
+Validation Global IoU:       0.397983
+Validation Mean Dice:        0.475091
+Validation Global Dice:      0.569368
+Validation pixel precision:  0.491651
+Validation pixel recall:     0.504065
 Validation zero predictions: 9
 
-Test Mean IoU:              0.299309
-Test Global IoU:            0.361973
-Test Mean Dice:             0.428791
-Test Global Dice:           0.531542
-Test pixel precision:       0.445456
-Test pixel recall:          0.443116
-Test zero predictions:      14
+Test Mean IoU:               0.299309
+Test Global IoU:             0.361973
+Test Mean Dice:              0.428791
+Test Global Dice:            0.531542
+Test pixel precision:        0.445456
+Test pixel recall:           0.443116
+Test zero predictions:       14
 ```
 
-The test metrics above are formal reporting only.
+The test metrics are formal reporting only.
 
 ---
 
@@ -327,7 +320,7 @@ GET  /api/miirag/models/active/inference
 POST /api/miirag/models/active/load
 ```
 
-Verified active configuration:
+Verified configuration:
 
 ```text
 version_id:   edmcrack600-yolo11n-seg-v0
@@ -344,7 +337,7 @@ The active resolver attributes feedback only when the actual loaded custom check
 
 ---
 
-## 7. Human Loop configuration and integration policy
+## 7. Human Loop integration configuration
 
 Real/scientific target:
 
@@ -370,21 +363,13 @@ Restore threshold 50 before genuine data collection.
 Outcome semantics:
 
 ```text
-accepted  -> final saved geometry matches proposal
-corrected -> final geometry differs but overlaps proposal
+accepted  -> final geometry matches proposal
+corrected -> final geometry differs but still overlaps proposal
 redrawn   -> proposal substantially replaced
 rejected  -> no final validated proposal geometry
 ```
 
-`corrected_records` counts both `corrected` and `redrawn` because both are correction signals.
-
-Rejected records are retained for analysis but are not eligible supervised examples.
-
-If the model predicts no geometry, pending feedback is cleared; a later manual-only annotation does not create model-feedback data because there was no proposal to compare against.
-
----
-
-## 8. Verified Human Loop records and troubleshooting
+`corrected_records` counts `corrected + redrawn`. Rejected records remain auditable but are not eligible supervised examples. If a model predicts no geometry, the middleware clears the pending proposal; a later manual-only annotation does not create model-feedback data.
 
 Verified live records:
 
@@ -398,7 +383,7 @@ Verified live records:
 495.png  corrected
 ```
 
-Literal Corrected test (`495.png`):
+Literal Corrected test on `495.png`:
 
 ```text
 ProposalPolygons: 1
@@ -419,7 +404,7 @@ minimum_corrected:   1
 ready:               true
 ```
 
-### Zero-area polygon error
+### Zero-area polygon troubleshooting
 
 Observed UI error:
 
@@ -427,11 +412,11 @@ Observed UI error:
 polygon 23 has zero area
 ```
 
-For controlled tests, use a simple prediction with 1-3 clean polygons. Preserve the clean AI polygon and add one simple non-zero-area polygon around a missed crack for a Corrected example. The feedback materializer independently rejects zero-area final polygons, so malformed targets cannot silently enter training.
+Use an image with 1-3 simple predicted polygons. Preserve a clean AI polygon and add a simple non-zero-area polygon for a controlled Corrected case. The feedback materializer independently rejects zero-area final polygons.
 
 ---
 
-## 9. First frozen integration batch
+## 8. First frozen integration batch
 
 Batch ID:
 
@@ -449,7 +434,7 @@ Frozen membership:
 481.png  accepted
 ```
 
-The rejected `98.png` was excluded. The later literal `495.png / corrected` remains outside this first batch.
+`98.png / rejected` was excluded automatically. `495.png / corrected` remains outside the first batch.
 
 Freeze response:
 
@@ -468,7 +453,7 @@ corrected_records:   1
 ready:               false
 ```
 
-Feedback JSONL filename is sanitized and SHA-suffixed, for example:
+Feedback JSONL uses a sanitized version plus SHA-derived suffix, e.g.:
 
 ```text
 edmcrack600-yolo11n-seg-v0-40cc40f131.jsonl
@@ -478,7 +463,7 @@ Frozen batch manifests are immutable; source JSONL stays append-only.
 
 ---
 
-## 10. Deterministic feedback split
+## 9. Deterministic feedback split
 
 Configuration:
 
@@ -524,32 +509,29 @@ Do not overwrite an existing persisted split casually.
 
 ---
 
-## 11. Materialize feedback as YOLO segmentation data
+## 10. Materialize frozen feedback as YOLO segmentation data
 
-Feature commit:
+Feature/fix commits:
 
 ```text
 4599ec0 feat(miirag): materialize frozen feedback for YOLO training
-```
-
-CLI import fix:
-
-```text
 f90947a fix(miirag): make feedback dataset CLI import repo modules
 ```
 
-Focused test command/result:
+Focused test:
 
 ```powershell
 .\.venv\Scripts\python.exe -m unittest discover -s tests\miirag -p "test_feedback_dataset.py" -v
 ```
+
+Verified:
 
 ```text
 Ran 2 tests in 0.237s
 OK
 ```
 
-Materialization command:
+Materialize:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\miirag_prepare_feedback_dataset.py "C:\Users\CISSTUDENT\Downloads\dataset-EdmCrack600-final\dataset-EdmCrack600" --split "C:\Users\CISSTUDENT\Downloads\dataset-EdmCrack600-final\dataset-EdmCrack600\output\miirag\feedback\splits\edmcrack600-v0-integration-test-001-split.json"
@@ -568,7 +550,7 @@ validation outcomes:   accepted=1
 total outcomes:        accepted=3, redrawn=2
 hardlinks:             5
 copies:                0
-image size:            1920 x 1080 for all records
+image size:            1920 x 1080
 feedback split digest: 4349e16347082cbd804c53fa92d125a978f228c3e3f979bad6c88282144ad75f
 ```
 
@@ -576,37 +558,37 @@ Output:
 
 ```text
 <dataset>\output\miirag\feedback_datasets\edmcrack600-v0-integration-test-001\
-├── images\train
-├── images\val
-├── labels\train
-├── labels\val
-├── data.yaml
-└── preparation_report.json
+  images\train
+  images\val
+  labels\train
+  labels\val
+  data.yaml
+  preparation_report.json
 ```
 
 ---
 
-## 12. V1 integration candidate training - verified
+## 11. V1 integration candidate training - verified
 
-Controlled training CLI commit:
+Training CLI commit:
 
 ```text
 2200855 feat(miirag): add controlled V1 candidate training CLI
 ```
 
-Candidate version:
+Candidate:
 
 ```text
 edmcrack600-yolo11n-seg-v1-integration-001
 ```
 
-Command executed:
+Command:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\miirag_train_candidate.py "C:\Users\CISSTUDENT\Downloads\dataset-EdmCrack600-final\dataset-EdmCrack600" --split "C:\Users\CISSTUDENT\Downloads\dataset-EdmCrack600-final\dataset-EdmCrack600\output\miirag\feedback\splits\edmcrack600-v0-integration-test-001-split.json" --candidate-version "edmcrack600-yolo11n-seg-v1-integration-001" --epochs 3 --imgsz 640 --batch 2 --device cpu
 ```
 
-Verified training plan:
+Verified plan:
 
 ```text
 active parent:     edmcrack600-yolo11n-seg-v0
@@ -614,32 +596,24 @@ base checkpoint:   exact registered V0 best.pt
 feedback batch:    edmcrack600-v0-integration-test-001
 feedback train:    4
 feedback val:      1
-candidate version: edmcrack600-yolo11n-seg-v1-integration-001
 epochs:            3
 image size:        640
 batch:             2
 device:            cpu
 workers:           0
 seed:              42
-promotion:         DISABLED - candidate registration only
+promotion:         DISABLED
 ```
 
-Ultralytics runtime confirmed:
+Training completed successfully in approximately 0.003 hours.
 
-```text
-Ultralytics 8.4.116
-Python 3.12.10
-Torch 2.8.0+cpu
-CPU: Intel Xeon Platinum 8272CL @ 2.60GHz
-```
-
-Training completed successfully in approximately 0.003 hours. Candidate checkpoint:
+Candidate checkpoint:
 
 ```text
 <dataset>\output\miirag\training\edmcrack600-yolo11n-seg-v1-integration-001\weights\best.pt
 ```
 
-Registered lifecycle entry:
+Registered entry:
 
 ```text
 version_id:       edmcrack600-yolo11n-seg-v1-integration-001
@@ -652,22 +626,11 @@ feedback train:   4
 feedback val:     1
 ```
 
-The active model remained V0. No promotion occurred.
-
-The candidate's one-image feedback-validation metrics were:
-
-```text
-Mask precision:   0.881437
-Mask recall:      1.000000
-Mask mAP50:       0.995000
-Mask mAP50-95:    0.597000
-```
-
-**Do not interpret these one-image values as evidence that V1 is better than V0.** They only confirm that the training/validation pipeline executed successfully.
+V0 remained active. The candidate's one-image feedback-validation metrics (`mAP50=0.995`) are only a smoke signal and must not be interpreted as evidence of improvement.
 
 ---
 
-## 13. Candidate comparison on frozen V0 validation
+## 12. 90-image V0-vs-V1 validation comparison - verified
 
 Feature commit:
 
@@ -675,52 +638,64 @@ Feature commit:
 9991617 feat(miirag): compare candidate on frozen V0 validation
 ```
 
-Purpose:
-
-- evaluate the registered candidate on the exact frozen 90-image baseline **validation** membership;
-- inherit the fixed V0 raster prediction policy from the saved V0 mask-metrics report (`conf=0.25`, mask threshold `0.5`, `imgsz=640`);
-- compare candidate IoU/Dice/pixel metrics against the saved V0 validation metrics;
-- never evaluate the protected test set in this command;
-- never promote/reject automatically;
-- save an auditable candidate-validation report.
-
-Next command to execute:
+Command executed:
 
 ```powershell
 .\.venv\Scripts\python.exe scripts\miirag_evaluate_candidate_validation.py "C:\Users\CISSTUDENT\Downloads\dataset-EdmCrack600-final\dataset-EdmCrack600" --candidate-version "edmcrack600-yolo11n-seg-v1-integration-001" --device cpu
 ```
 
-Expected report path:
+Policy inherited from the saved V0 mask-metrics report:
+
+```text
+role:               validation only
+images:             90
+confidence:         0.25
+mask threshold:     0.5
+image size:         640
+protected test:     NOT EVALUATED
+promotion decision: NOT EVALUATED
+```
+
+Report:
 
 ```text
 <dataset>\output\miirag\training\edmcrack600-yolo11n-seg-v1-integration-001\miirag_candidate_validation.json
 ```
 
-The command prints V0, V1, and delta for:
+Verified results:
 
 ```text
-Mean IoU
-Global IoU
-Mean Dice
-Global Dice
-Mean pixel precision
-Mean pixel recall
-Zero-prediction count
+Metric             V0        V1        Delta
+Mean IoU           0.335582  0.336072  +0.000490
+Global IoU         0.397983  0.397625  -0.000358
+Mean Dice          0.475091  0.475699  +0.000608
+Global Dice        0.569368  0.569001  -0.000367
+Pixel precision    0.491651  0.492118  +0.000467
+Pixel recall       0.504065  0.504996  +0.000931
+Zero predictions   9         9          0
 ```
 
-It explicitly ends with:
+Interpretation for this integration run:
+
+- Mean IoU, Mean Dice, pixel precision, and pixel recall improved very slightly.
+- Global IoU and Global Dice regressed very slightly.
+- Zero-prediction count was unchanged.
+- The magnitude of every delta is tiny; this V1 is effectively neutral on the 90-image baseline validation set.
+- This is expected and acceptable for an **integration** candidate trained from only four feedback-training images for three epochs.
+- These values prove that the V0 -> feedback -> V1 -> fixed-validation-comparison pipeline works; they do **not** prove Human Loop adaptation improves the scientific model.
+- No protected-test result was consulted and no promotion threshold was derived from this run.
+
+The command correctly ended with:
 
 ```text
 Decision: NOT EVALUATED - integration validation comparison only.
 ```
 
-No scientific promotion thresholds have been invented. The generic evaluation gate remains available for rules agreed by the team/mentor.
-
 ---
 
-## 14. Evaluation and lifecycle policy
+## 13. Evaluation, promotion and rollback policy
 
-The generic engine in `core/miirag/evaluation.py` supports explicit rules with:
+The generic evaluation engine supports explicit rules:
 
 ```text
 metric
@@ -729,17 +704,40 @@ minimum_improvement
 required: true|false
 ```
 
-Do not silently choose promotion thresholds from the protected test set or from the 5-record integration batch.
+Backend lifecycle endpoints include:
 
-Integration sequence after the 90-image candidate validation succeeds:
+```text
+GET  /api/miirag/models
+POST /api/miirag/models/{candidate_version}/evaluate
+POST /api/miirag/models/{candidate_version}/promote
+POST /api/miirag/models/{candidate_version}/reject
+POST /api/miirag/models/{model_family}/rollback
+```
 
-1. inspect V0-vs-V1 validation deltas;
-2. confirm V1 remains `candidate` and V0 remains `active`;
-3. exercise promotion/rollback mechanics only as a clearly labeled integration lifecycle test if needed;
-4. do not treat integration promotion as a scientific result;
-5. restore V0 active afterwards if a temporary lifecycle test is performed.
+Promotion is intentionally protected: a candidate must have a persisted passing evaluation report, must still be a candidate, and the active baseline must still match the baseline used by that report. Rollback can reactivate a superseded checkpoint.
 
-For the real experiment, promotion criteria must be fixed before formal candidate evaluation.
+For the threshold-5 integration candidate, do not invent scientific promotion rules from these tiny mixed deltas. If promotion/rollback is exercised, label it explicitly as a lifecycle integration test and restore V0 active afterwards.
+
+For the real experiment, fix the promotion rules **before** formal candidate evaluation.
+
+---
+
+## 14. Registry verification command
+
+Before any lifecycle transition, inspect the local registry:
+
+```powershell
+$p="C:\Users\CISSTUDENT\Downloads\dataset-EdmCrack600-final\dataset-EdmCrack600\output\miirag\models\model_registry.json"; $j=Get-Content $p -Raw | ConvertFrom-Json; $j.versions | Select-Object version_id,status,parent_version,checkpoint_path | Format-Table -AutoSize
+```
+
+At the current stop point, expected state is:
+
+```text
+edmcrack600-yolo11n-seg-v0                   active
+edmcrack600-yolo11n-seg-v1-integration-001  candidate   parent=edmcrack600-yolo11n-seg-v0
+```
+
+Do not proceed with lifecycle testing if this state is different.
 
 ---
 
@@ -754,13 +752,58 @@ Run 46 - commit f90947a - success
 Run 47 - commit 8d55384 - success
 Run 48 - commit 2200855 - success
 Run 49 - commit 9991617 - success
+Run 50 - commit cdd01e5 - success
 ```
 
 Never claim a newer commit passed CI until its workflow result has been checked.
 
 ---
 
-## 16. Migration/recovery checklist
+## 16. Key implementation commit history
+
+```text
+7eac8a1  foundation/CI
+9d9500d  domain
+1985e94  feedback store/freeze
+d90c880  adapters
+574567b  lifecycle
+806343e  service
+2b76bf5  API
+400d815  baseline split
+7e25c16  feedback split
+924b495  evaluation gate
+13a31e6  candidate coordinator
+09b1706  proposal inference
+78ee8d0  middleware capture
+36065d2  skip disabled/unsupported
+716e118  lifecycle API
+a94ef880  status docs
+91c16f2  annotations layout
+a803c095  dataset audit
+097f594  frozen split
+0d599e5  mask semantics
+acfc5c8  YOLO view
+5c91534  V0 runner
+1570ce5  smoke isolation
+b1b8e99  raster evaluator
+ee560c1  bind feedback attribution to active checkpoint
+ea7be4b  active registered checkpoint loading bridge
+1202387  living runbook
+301a983  restore development entrypoint
+faf00b   backend runtime dependency recovery
+525d59c  verified frontend/V0 resolver docs
+dbaebb6  verified V0 runtime and first feedback
+4599ec0  frozen-feedback -> YOLO materializer
+f90947a  feedback materializer CLI import fix
+8d55384  new-VM and Human Loop runbook consolidation
+2200855  controlled V1 candidate training CLI
+9991617  90-image candidate validation comparator
+cdd01e5  integration V1 training/validation runbook stage
+```
+
+---
+
+## 17. Migration/recovery checklist
 
 When moving to another VM:
 
@@ -771,29 +814,28 @@ When moving to another VM:
 5. run `npm ci` in the frontend;
 6. start backend/frontend;
 7. load the dataset;
-8. verify V0 registry entry and V0 `best.pt` exist;
-9. verify active resolver/load/config points to exact V0 checkpoint;
-10. verify feedback JSONL, batch manifest, split manifest and feedback dataset exist;
-11. verify V1 integration candidate entry/checkpoint if continuing that pipeline;
+8. verify V0 registry entry and V0 `best.pt`;
+9. verify active resolver/load/config points to the exact V0 checkpoint;
+10. verify feedback JSONL, frozen batch, split manifest and feedback dataset;
+11. verify V1 integration candidate entry/checkpoint and validation report if continuing from this stage;
 12. never recreate frozen artifacts merely because the machine changed.
 
 ---
 
-## 17. Current stop point and next work
+## 18. Current stop point and next work
 
-**Current stop point:** V1 integration candidate `edmcrack600-yolo11n-seg-v1-integration-001` is trained and registered as `candidate`; V0 remains `active`. The candidate-validation implementation is committed and CI-clean, but its 90-image validation run has not yet been executed on the replacement VM.
+**Current stop point:** the full threshold-5 Human Loop integration pipeline has reached V1 and a fixed 90-image baseline-validation comparison. The comparison completed successfully with tiny mixed deltas. No scientific decision has been made, V0 is expected to remain `active`, V1 is expected to remain `candidate`, and the protected test set has not been used for this decision path.
 
 Next sequence:
 
-1. pull commit `9991617` plus this runbook update;
-2. run `miirag_evaluate_candidate_validation.py` on the 90 baseline-validation images;
-3. inspect and record V0-vs-V1 raster deltas;
-4. verify registry state remains V0=`active`, V1=`candidate`;
-5. optionally exercise explicit promotion/rollback lifecycle mechanics as an integration-only test;
-6. restore Human Loop threshold from 5 to 50;
-7. implement/enforce a code-level baseline-training-split guard before genuine bulk feedback collection;
-8. isolate the threshold-5 batch/candidate from the scientific experiment artifacts;
-9. collect 50-100 genuine high-quality training-split feedback examples;
-10. train the real V1 candidate from active V0;
-11. evaluate on frozen validation using pre-agreed rules;
-12. use the protected test split only for final reporting after all choices are frozen.
+1. verify the registry state locally: V0=`active`, V1=`candidate`;
+2. exercise explicit evaluation/promotion/rollback mechanics only as an integration lifecycle test if desired, restoring V0 afterwards;
+3. restore Human Loop threshold from 5 to 50;
+4. implement/enforce a code-level baseline-training-split guard before genuine bulk feedback collection;
+5. isolate the threshold-5 integration batch/candidate/reports from scientific experiment artifacts;
+6. collect 50-100 genuine high-quality **training-split** feedback examples;
+7. freeze and split the real feedback batch reproducibly;
+8. train the real V1 candidate from the active V0 checkpoint;
+9. evaluate on the frozen 90-image validation split using promotion rules fixed in advance;
+10. promote manually only if the real candidate passes those rules;
+11. use the protected 90-image test split only for final reporting after all choices are frozen.

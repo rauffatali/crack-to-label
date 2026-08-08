@@ -5,10 +5,15 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import sys
 
-from core.miirag.feedback_dataset import prepare_feedback_yolo_dataset
-from core.miirag.feedback_split import load_feedback_split_manifest
-from core.miirag.store import FeedbackStore
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from core.miirag.feedback_dataset import prepare_feedback_yolo_dataset  # noqa: E402
+from core.miirag.feedback_split import load_feedback_split_manifest  # noqa: E402
+from core.miirag.store import FeedbackStore  # noqa: E402
 
 
 def _find_batch(store: FeedbackStore, model_version: str, batch_id: str):

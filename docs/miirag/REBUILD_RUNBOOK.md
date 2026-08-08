@@ -2,7 +2,7 @@
 
 **Status:** Living operational source of truth. Update this file whenever a MIIRAG dependency, command, frozen artifact, model lifecycle rule, feedback procedure, evaluation policy, troubleshooting step, or recovery procedure changes.
 
-**Last verified milestone (2026-08-08):** EdmCrack600 V0 is trained/evaluated and remains the active Crack-to-Label model. The Human Loop has been exercised end-to-end, all four feedback outcomes have been observed, the first threshold-5 integration batch has been frozen and split deterministically, feedback has been materialized as YOLO segmentation data, a 3-epoch V1 integration candidate has been trained from the exact active V0 checkpoint, and V1 has now been compared with V0 on the exact frozen 90-image baseline validation split. The V1 integration candidate shows only tiny mixed deltas and is **not** a scientific improvement claim. The protected baseline test split was not evaluated during this comparison and no promotion decision was made.
+**Last verified milestone (2026-08-08):** EdmCrack600 V0 is trained/evaluated and is restored as the active Crack-to-Label model after a complete threshold-5 integration lifecycle test. The Human Loop has been exercised end-to-end, all four feedback outcomes were observed, a 5-record integration batch was frozen/split/materialized, a 3-epoch V1 integration candidate was trained from the exact active V0 checkpoint, V1 was compared with V0 on the exact frozen 90-image validation split, then a temporary integration-only evaluation gate was persisted, V1 was promoted and loaded live, and rollback restored V0 and reloaded the original V0 `best.pt`. The protected baseline test split was not used for the V1 decision path. A train-only feedback guard is the next safety milestone before real 50-100-record collection.
 
 ---
 
@@ -620,13 +620,12 @@ version_id:       edmcrack600-yolo11n-seg-v1-integration-001
 model_family:     yolo-segmentation
 adapter_id:       ultralytics-yolo-segmentation
 parent_version:   edmcrack600-yolo11n-seg-v0
-status:           candidate
 feedback batch:   edmcrack600-v0-integration-test-001
 feedback train:   4
 feedback val:     1
 ```
 
-V0 remained active. The candidate's one-image feedback-validation metrics (`mAP50=0.995`) are only a smoke signal and must not be interpreted as evidence of improvement.
+The candidate's one-image feedback-validation metrics (`mAP50=0.995`) are only a smoke signal and must not be interpreted as evidence of improvement.
 
 ---
 
@@ -656,12 +655,6 @@ protected test:     NOT EVALUATED
 promotion decision: NOT EVALUATED
 ```
 
-Report:
-
-```text
-<dataset>\output\miirag\training\edmcrack600-yolo11n-seg-v1-integration-001\miirag_candidate_validation.json
-```
-
 Verified results:
 
 ```text
@@ -675,73 +668,142 @@ Pixel recall       0.504065  0.504996  +0.000931
 Zero predictions   9         9          0
 ```
 
-Interpretation for this integration run:
-
-- Mean IoU, Mean Dice, pixel precision, and pixel recall improved very slightly.
-- Global IoU and Global Dice regressed very slightly.
-- Zero-prediction count was unchanged.
-- The magnitude of every delta is tiny; this V1 is effectively neutral on the 90-image baseline validation set.
-- This is expected and acceptable for an **integration** candidate trained from only four feedback-training images for three epochs.
-- These values prove that the V0 -> feedback -> V1 -> fixed-validation-comparison pipeline works; they do **not** prove Human Loop adaptation improves the scientific model.
-- No protected-test result was consulted and no promotion threshold was derived from this run.
-
-The command correctly ended with:
-
-```text
-Decision: NOT EVALUATED - integration validation comparison only.
-```
+Interpretation: the integration V1 is effectively neutral. This proves the V0 -> feedback -> V1 -> fixed-validation-comparison pipeline works; it does not prove a scientific model improvement.
 
 ---
 
-## 13. Evaluation, promotion and rollback policy
+## 13. Integration-only evaluation, promotion, live load and rollback - verified
 
-The generic evaluation engine supports explicit rules:
-
-```text
-metric
-direction: maximize|minimize
-minimum_improvement
-required: true|false
-```
-
-Backend lifecycle endpoints include:
+A temporary lifecycle gate was used only to test the machinery:
 
 ```text
-GET  /api/miirag/models
-POST /api/miirag/models/{candidate_version}/evaluate
-POST /api/miirag/models/{candidate_version}/promote
-POST /api/miirag/models/{candidate_version}/reject
-POST /api/miirag/models/{model_family}/rollback
+metric:               mean_iou
+direction:            maximize
+minimum_improvement:  0.0
+required:             true
 ```
 
-Promotion is intentionally protected: a candidate must have a persisted passing evaluation report, must still be a candidate, and the active baseline must still match the baseline used by that report. Rollback can reactivate a superseded checkpoint.
+Exact gate values read from the saved 90-image validation report:
 
-For the threshold-5 integration candidate, do not invent scientific promotion rules from these tiny mixed deltas. If promotion/rollback is exercised, label it explicitly as a lifecycle integration test and restore V0 active afterwards.
+```text
+V0 mean_iou: 0.3355817737088051
+V1 mean_iou: 0.33607203637573263
+improvement: +0.0004902626669275323
+passed:      true
+```
 
-For the real experiment, fix the promotion rules **before** formal candidate evaluation.
+Persisted evaluation report:
+
+```text
+<dataset>\output\miirag\evaluations\edmcrack600-yolo11n-seg-v1-integration-001.json
+```
+
+This gate is **not** a scientific promotion criterion. It was chosen only to exercise the lifecycle safely.
+
+Promotion succeeded:
+
+```text
+V0 -> superseded
+V1 -> active
+previous_active -> edmcrack600-yolo11n-seg-v0
+```
+
+The active resolver then returned V1 and the runtime load succeeded:
+
+```text
+version_id:      edmcrack600-yolo11n-seg-v1-integration-001
+checkpoint_path: <dataset>\output\miirag\training\edmcrack600-yolo11n-seg-v1-integration-001\weights\best.pt
+loaded:          true
+loading:         false
+progress:        1.0
+error_code:      null
+custom_path:     exact V1 best.pt
+```
+
+Rollback was then executed explicitly to V0 with reason:
+
+```text
+Integration lifecycle test completed - restore V0 baseline
+```
+
+Verified rollback state/history:
+
+```text
+V0 -> active
+V1 -> superseded
+history promote:  V1, previous_active=V0
+history rollback: V0, previous_active=V1
+```
+
+The active-model loader was run again after rollback and the live runtime was verified:
+
+```text
+version_id:      edmcrack600-yolo11n-seg-v0
+checkpoint_path: <dataset>\output\miirag\training\edmcrack600-yolo11n-seg-v0\weights\best.pt
+loaded:          true
+loading:         false
+progress:        1.0
+error_code:      null
+custom_path:     exact original V0 best.pt
+```
+
+The displayed `Finalisingâ¦` string is only a terminal character-encoding display issue for the ellipsis and did not indicate a loading failure.
 
 ---
 
-## 14. Registry verification command
+## 14. Train-only feedback guard
 
-Before any lifecycle transition, inspect the local registry:
+Before genuine Human Loop collection, feedback must be accepted only for the 420 frozen baseline-training images. Validation/test images must never enter adaptation data.
+
+Implementation milestone:
+
+```text
+90b9960 feat(miirag): enforce train-only Human Loop feedback
+```
+
+The guard:
+
+- derives eligibility from the authoritative frozen baseline split;
+- activates when the dataset registry contains the matching `source_split_digest` recorded by V0;
+- accepts only IDs in `manifest.train`;
+- blocks validation/test/unknown IDs centrally in `HumanLoopService.append_feedback`;
+- skips proposal capture for non-training images so stale pending proposals are not created;
+- exposes guard status through `HumanLoopService.capabilities()`.
+
+After pulling the guard commit, verify with:
 
 ```powershell
-$p="C:\Users\CISSTUDENT\Downloads\dataset-EdmCrack600-final\dataset-EdmCrack600\output\miirag\models\model_registry.json"; $j=Get-Content $p -Raw | ConvertFrom-Json; $j.versions | Select-Object version_id,status,parent_version,checkpoint_path | Format-Table -AutoSize
+.\.venv\Scripts\python.exe -m unittest discover -s tests\miirag -p "test_feedback_guard.py" -v
 ```
 
-At the current stop point, expected state is:
+Then, with backend running and EdmCrack600 loaded:
+
+```powershell
+Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:7878/api/miirag/capabilities" | ConvertTo-Json -Depth 6
+```
+
+Expected guard fields:
 
 ```text
-edmcrack600-yolo11n-seg-v0                   active
-edmcrack600-yolo11n-seg-v1-integration-001  candidate   parent=edmcrack600-yolo11n-seg-v0
+feedback_train_split_guard: true
+feedback_split_source_digest: 10e2cae747d97d8d55fbce95f95951201c5eebd9a6041e4f62d73ac01e1e5e57
 ```
-
-Do not proceed with lifecycle testing if this state is different.
 
 ---
 
-## 15. CI milestones
+## 15. Restore real Human Loop threshold
+
+After the guard is verified, restore the real threshold before genuine collection:
+
+```powershell
+$body=@{enabled=$true; threshold=50; eligible_outcomes=@("accepted","corrected","redrawn"); minimum_corrected=1; manual_promotion=$true} | ConvertTo-Json -Depth 5; Invoke-RestMethod -Method Put -Uri "http://127.0.0.1:7878/api/miirag/config" -ContentType "application/json" -Body $body | ConvertTo-Json -Depth 6
+```
+
+The threshold-5 integration records/batch/candidate remain historical engineering evidence. Do not merge them into the real scientific feedback batch.
+
+---
+
+## 16. CI milestones
 
 Verified GitHub Actions milestones:
 
@@ -753,53 +815,10 @@ Run 47 - commit 8d55384 - success
 Run 48 - commit 2200855 - success
 Run 49 - commit 9991617 - success
 Run 50 - commit cdd01e5 - success
+Run 51 - commit 943f8c1 - success
 ```
 
 Never claim a newer commit passed CI until its workflow result has been checked.
-
----
-
-## 16. Key implementation commit history
-
-```text
-7eac8a1  foundation/CI
-9d9500d  domain
-1985e94  feedback store/freeze
-d90c880  adapters
-574567b  lifecycle
-806343e  service
-2b76bf5  API
-400d815  baseline split
-7e25c16  feedback split
-924b495  evaluation gate
-13a31e6  candidate coordinator
-09b1706  proposal inference
-78ee8d0  middleware capture
-36065d2  skip disabled/unsupported
-716e118  lifecycle API
-a94ef880  status docs
-91c16f2  annotations layout
-a803c095  dataset audit
-097f594  frozen split
-0d599e5  mask semantics
-acfc5c8  YOLO view
-5c91534  V0 runner
-1570ce5  smoke isolation
-b1b8e99  raster evaluator
-ee560c1  bind feedback attribution to active checkpoint
-ea7be4b  active registered checkpoint loading bridge
-1202387  living runbook
-301a983  restore development entrypoint
-faf00b   backend runtime dependency recovery
-525d59c  verified frontend/V0 resolver docs
-dbaebb6  verified V0 runtime and first feedback
-4599ec0  frozen-feedback -> YOLO materializer
-f90947a  feedback materializer CLI import fix
-8d55384  new-VM and Human Loop runbook consolidation
-2200855  controlled V1 candidate training CLI
-9991617  90-image candidate validation comparator
-cdd01e5  integration V1 training/validation runbook stage
-```
 
 ---
 
@@ -817,25 +836,25 @@ When moving to another VM:
 8. verify V0 registry entry and V0 `best.pt`;
 9. verify active resolver/load/config points to the exact V0 checkpoint;
 10. verify feedback JSONL, frozen batch, split manifest and feedback dataset;
-11. verify V1 integration candidate entry/checkpoint and validation report if continuing from this stage;
-12. never recreate frozen artifacts merely because the machine changed.
+11. verify V1 integration candidate/checkpoint, validation report and lifecycle history if continuing from this stage;
+12. verify the train-only feedback guard reports active before real collection;
+13. never recreate frozen artifacts merely because the machine changed.
 
 ---
 
 ## 18. Current stop point and next work
 
-**Current stop point:** the full threshold-5 Human Loop integration pipeline has reached V1 and a fixed 90-image baseline-validation comparison. The comparison completed successfully with tiny mixed deltas. No scientific decision has been made, V0 is expected to remain `active`, V1 is expected to remain `candidate`, and the protected test set has not been used for this decision path.
+**Current stop point:** the threshold-5 Human Loop integration pipeline and lifecycle test are complete. V1 was trained, validated, temporarily promoted and genuinely loaded, then rollback restored and genuinely reloaded V0. V0 is active; V1 is superseded. The protected test set was not used for the V1 decision path.
 
 Next sequence:
 
-1. verify the registry state locally: V0=`active`, V1=`candidate`;
-2. exercise explicit evaluation/promotion/rollback mechanics only as an integration lifecycle test if desired, restoring V0 afterwards;
+1. pull and verify the train-only feedback guard commit;
+2. confirm `/api/miirag/capabilities` reports the guard active for EdmCrack600;
 3. restore Human Loop threshold from 5 to 50;
-4. implement/enforce a code-level baseline-training-split guard before genuine bulk feedback collection;
-5. isolate the threshold-5 integration batch/candidate/reports from scientific experiment artifacts;
-6. collect 50-100 genuine high-quality **training-split** feedback examples;
-7. freeze and split the real feedback batch reproducibly;
-8. train the real V1 candidate from the active V0 checkpoint;
-9. evaluate on the frozen 90-image validation split using promotion rules fixed in advance;
-10. promote manually only if the real candidate passes those rules;
-11. use the protected 90-image test split only for final reporting after all choices are frozen.
+4. isolate the threshold-5 integration batch/candidate/reports from scientific experiment artifacts;
+5. collect 50-100 genuine high-quality **training-split** feedback examples;
+6. freeze and split the real feedback batch reproducibly;
+7. train the real V1 candidate from the active V0 checkpoint;
+8. evaluate on the frozen 90-image validation split using promotion rules fixed in advance;
+9. promote manually only if the real candidate passes those rules;
+10. use the protected 90-image test split only for final reporting after all choices are frozen.

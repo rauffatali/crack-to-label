@@ -758,7 +758,7 @@ Before genuine Human Loop collection, feedback must be accepted only for the 420
 Implementation milestone:
 
 ```text
-90b9960 feat(miirag): enforce train-only Human Loop feedback
+2885130 feat(miirag): enforce train-only Human Loop feedback
 ```
 
 The guard:

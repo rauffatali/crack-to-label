@@ -34,15 +34,24 @@ The **dataset profile** shown in MIIRAG is different from the path. It tells MII
 
 ## 2. Get the branch
 
+Canonical team repository:
+
+```text
+https://github.com/NTinkicht/crack-to-label_Team3
+```
+
+Fresh clone:
+
 ```powershell
-git clone https://github.com/NTinkicht/crack-to-label_NTT.git
-cd crack-to-label_NTT
+git clone https://github.com/NTinkicht/crack-to-label_Team3.git
+cd crack-to-label_Team3
 git checkout miirag-human-loop
 ```
 
-For an existing clone:
+For an existing clone created before the repository was renamed, update `origin` once and then pull normally:
 
 ```powershell
+git remote set-url origin https://github.com/NTinkicht/crack-to-label_Team3.git
 git checkout miirag-human-loop
 git pull
 ```

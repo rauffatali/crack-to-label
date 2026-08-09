@@ -3,7 +3,7 @@ id: my-dataset
 display_name: My binary-mask dataset
 task: binary-mask-segmentation
 class_names:
-  - crack
+  - target
 images:
   directory: images
   extensions:
@@ -20,5 +20,6 @@ masks:
   foreground: [255, 255, 255]
 notes: >-
   MIIRAG currently provides a ready-to-use profile adapter for paired binary
-  segmentation masks. Other annotation formats should use a dedicated dataset
-  adapter rather than changing training code directly.
+  segmentation masks. Replace the placeholder class name and mask semantics for
+  your dataset. Other annotation formats should use a dedicated dataset adapter
+  rather than changing training code directly.

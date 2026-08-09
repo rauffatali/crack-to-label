@@ -36,6 +36,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     images,
     miirag,
     miirag_active_model,
+    miirag_project,
     settings,
 )
 from gui.web.backend.miirag_capture import MIIRAGCaptureMiddleware  # noqa: E402
@@ -110,6 +111,7 @@ app.include_router(settings.router)
 app.include_router(export.router)
 app.include_router(collector.router)
 app.include_router(miirag.router)
+app.include_router(miirag_project.router)
 app.include_router(miirag_active_model.router, prefix="/api/miirag")
 
 app.include_router(ai.ws_router)

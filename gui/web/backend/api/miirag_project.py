@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
 from typing import Any
@@ -24,6 +25,14 @@ from ..session import get_session
 
 router = APIRouter(prefix="/api/miirag", tags=["miirag-project"])
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+_YOLO_SEGMENTATION_PRETRAINED = [
+    "yolo11n-seg.pt",
+    "yolo11s-seg.pt",
+    "yolo11m-seg.pt",
+    "yolo11l-seg.pt",
+    "yolo11x-seg.pt",
+]
 
 
 class ProjectConfigPatch(BaseModel):
@@ -84,6 +93,131 @@ def _raw_local_config() -> dict[str, Any]:
         return {}
     payload = yaml.safe_load(DEFAULT_LOCAL_CONFIG.read_text(encoding="utf-8"))
     return dict(payload) if isinstance(payload, dict) else {}
+
+
+def _normalised_path(value: str | Path | None) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    try:
+        path = Path(raw).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        path = Path(raw).expanduser().absolute()
+    text = str(path)
+    return text.casefold() if os.name == "nt" else text
+
+
+def _hardware_payload() -> dict[str, Any]:
+    """Return lightweight device choices plus safe auto-managed training defaults.
+
+    Torch is imported lazily so the lightweight CI/API tests do not need the ML stack.
+    """
+
+    cpu_count = max(1, int(os.cpu_count() or 1))
+    cpu_workers = 0 if os.name == "nt" else min(4, max(1, cpu_count // 2))
+    devices: list[dict[str, Any]] = [
+        {
+            "value": "cpu",
+            "label": f"CPU ({cpu_count} logical cores)",
+            "kind": "cpu",
+            "memory_gb": None,
+        }
+    ]
+    device_defaults: dict[str, dict[str, int]] = {
+        "cpu": {"image_size": 640, "workers": cpu_workers},
+    }
+    recommended = "cpu"
+
+    try:
+        import torch  # type: ignore
+    except Exception:
+        torch = None
+
+    if torch is not None:
+        try:
+            if bool(torch.cuda.is_available()):
+                for index in range(int(torch.cuda.device_count())):
+                    props = torch.cuda.get_device_properties(index)
+                    memory_gb = float(props.total_memory) / (1024**3)
+                    value = str(index)
+                    image_size = 512 if memory_gb < 4 else 640 if memory_gb < 12 else 768
+                    devices.append(
+                        {
+                            "value": value,
+                            "label": f"GPU {index}: {props.name} ({memory_gb:.1f} GB)",
+                            "kind": "cuda",
+                            "memory_gb": round(memory_gb, 2),
+                        }
+                    )
+                    device_defaults[value] = {
+                        "image_size": image_size,
+                        "workers": 0 if os.name == "nt" else min(4, max(1, cpu_count // 2)),
+                    }
+                recommended = "0"
+            elif bool(getattr(getattr(torch, "backends", None), "mps", None)) and bool(
+                torch.backends.mps.is_available()
+            ):
+                devices.append(
+                    {
+                        "value": "mps",
+                        "label": "Apple GPU (MPS)",
+                        "kind": "mps",
+                        "memory_gb": None,
+                    }
+                )
+                device_defaults["mps"] = {"image_size": 640, "workers": 0}
+                recommended = "mps"
+        except Exception:
+            # Hardware discovery should never prevent the experiment dashboard from loading.
+            pass
+
+    return {
+        "devices": devices,
+        "recommended_device": recommended,
+        "device_defaults": device_defaults,
+        "managed_fields": ["image_size", "workers"],
+    }
+
+
+def _model_options() -> dict[str, Any]:
+    return {
+        "families": [
+            {
+                "value": "yolo-segmentation",
+                "label": "YOLO Segmentation",
+                "pretrained": list(_YOLO_SEGMENTATION_PRETRAINED),
+            }
+        ]
+    }
+
+
+def _workflow_payload(dataset_path: str | Path | None, project: dict[str, Any]) -> dict[str, Any]:
+    resolved = dict(project.get("resolved") or {})
+    configured = str((resolved.get("dataset") or {}).get("path", "") or "").strip()
+    if dataset_path is None:
+        return {
+            "dataset_bound": False,
+            "prepared": False,
+            "configured_path_matches_loaded": False,
+        }
+
+    dataset = Path(dataset_path)
+    workspace = dataset / "output" / "miirag"
+    prepared = all(
+        path.is_file()
+        for path in (
+            workspace / "dataset_audit.json",
+            workspace / "mask_semantics.json",
+            workspace / "v0_yolo_seg" / "data.yaml",
+            workspace / "v0_yolo_seg" / "preparation_report.json",
+        )
+    )
+    return {
+        "dataset_bound": bool(configured),
+        "prepared": prepared,
+        "configured_path_matches_loaded": bool(configured)
+        and _normalised_path(configured) == _normalised_path(dataset),
+    }
 
 
 @router.get("/project-config")
@@ -227,12 +361,17 @@ def get_dashboard() -> dict[str, Any]:
 
     session = get_session()
     project = _project_payload()
+    hardware = _hardware_payload()
+    model_options = _model_options()
     dataset_path = getattr(session, "dataset_path", None)
     if dataset_path is None:
         return {
             "dataset_loaded": False,
             "dataset_path": None,
             "project": project,
+            "hardware": hardware,
+            "model_options": model_options,
+            "workflow": _workflow_payload(None, project),
             "human_loop": None,
             "capabilities": None,
             "models": [],
@@ -256,6 +395,9 @@ def get_dashboard() -> dict[str, Any]:
         "dataset_loaded": True,
         "dataset_path": str(dataset_path),
         "project": project,
+        "hardware": hardware,
+        "model_options": model_options,
+        "workflow": _workflow_payload(dataset_path, project),
         "human_loop": service.load_config().to_dict(),
         "capabilities": service.capabilities(),
         "models": [entry.to_dict() for entry in versions],

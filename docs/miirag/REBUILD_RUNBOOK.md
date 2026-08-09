@@ -2,87 +2,92 @@
 
 **Status:** Living technical source of truth for the MIIRAG capstone implementation.
 
-**Normal teammate documentation:** [`QUICK_START.md`](QUICK_START.md)
+**Normal teammate guide:** [`QUICK_START.md`](QUICK_START.md)  
+**Dataset/profile guide:** [`DATASETS.md`](DATASETS.md)
 
-**Dataset/profile documentation:** [`DATASETS.md`](DATASETS.md)
-
-This runbook is intentionally more detailed. It is for recovery, reproducibility, debugging and explaining exactly how the capstone experiment was constructed. The normal team workflow should use the MIIRAG browser page and configuration layer rather than the low-level scripts/API commands documented here.
+This file is intentionally more technical. The normal teammate workflow is now browser/configuration driven; the low-level scripts and REST commands below are recovery/debugging tools.
 
 ---
 
-## 1. Current verified milestone
+## 1. Current verified milestone - 2026-08-09
 
-As of 2026-08-09:
+The MIIRAG engineering pipeline is complete enough to run the real scientific experiment.
 
-- the EdmCrack600 V0 baseline is trained and evaluated;
-- EdmCrack600 uses an immutable seed-42 420/90/90 train/validation/test split;
-- V0 is restored as the active model after a complete threshold-5 integration lifecycle test;
-- all four Human Loop outcomes (`accepted`, `corrected`, `redrawn`, `rejected`) have been exercised;
-- feedback freeze, deterministic split, YOLO materialization, V1 fine-tuning, fixed-validation comparison, persisted evaluation, promotion, live V1 loading, rollback and live V0 restoration were verified end-to-end;
-- the protected baseline test split was not used for the V1 promotion-decision path;
-- a code-level train-only feedback guard is verified for EdmCrack600 and generalized to newly prepared datasets through their own frozen split manifest;
-- MIIRAG now has a teammate-facing configuration/UI layer, dataset profiles, machine-local overrides, one-command CLI, browser experiment dashboard and one-click operations;
-- long operations are exposed as single-slot background jobs;
-- candidate experiments freeze the project configuration/promotion rules before V1 evaluation;
-- the low-level scripts remain recovery/debugging tools, not the normal teammate interface.
+Verified state:
 
-Latest verified code CI before this documentation update:
+- EdmCrack600 V0 is trained/evaluated and restored active after the complete integration lifecycle test.
+- The authoritative baseline split is frozen at seed 42: 420 train / 90 validation / 90 protected test.
+- All Human Loop outcomes were exercised: accepted, corrected, redrawn, rejected.
+- Feedback freeze → deterministic feedback split → YOLO materialization → V1 fine-tuning → fixed-validation comparison → persisted evaluation → promotion → live V1 load → rollback → live V0 restore was verified end-to-end.
+- The protected 90-image test split was not used for the V1 selection/promotion path.
+- The train-only feedback guard is verified and generalized to newly prepared compatible datasets.
+- The teammate configuration layer, dataset profiles, machine-local overrides and `python -m miirag` CLI are implemented.
+- Dataset preparation, V0 training, V1 creation and V1 evaluation are exposed as single-slot background jobs.
+- Candidate experiments freeze a configuration/promotion-rule snapshot before evaluation.
+- The browser MIIRAG experience is now guided rather than exposing an always-visible operations popup.
+- `/setup` is the single owner of the loaded dataset path; `/miirag` follows the loaded dataset and cannot select a competing path.
+- The MIIRAG page is explicitly scrollable inside the application's globally fixed viewport.
+- V0 and V1 have separate epoch/batch controls.
+- Hardware-sensitive image size and worker count are auto-managed; CPU/GPU/MPS devices are detected and exposed as a constrained dropdown.
+- Model family and pretrained checkpoint are constrained dropdowns rather than free text.
+- Once model history exists, baseline-defining settings are locked in both the UI and backend.
+
+Latest verified implementation CI before this runbook commit:
 
 ```text
-Run 67
-commit 4096f7c27f20bfd5a08f3eea00225823bf4973e9
-Python tests: PASS
-Python compile: PASS
+Run 74
+commit 6c5081a96543a1338cdfa47bf354e8047178dbea
+Python unit tests: PASS (166)
+Python compilation: PASS
 npm ci: PASS
-TypeScript/Vite build: PASS
+TypeScript/Vite production build: PASS
 ```
 
 The real 50-100-record scientific adaptation experiment has **not** yet been completed.
 
 ---
 
-## 2. Scientific objective and non-negotiable controls
+## 2. Scientific objective and mandatory controls
 
-MIIRAG extends Crack-to-Label with a local Human-in-the-Loop learning cycle for road-damage/crack segmentation.
-
-Scientific objective:
+Objective:
 
 ```text
-Does learning from human-reviewed AI proposals improve segmentation quality
-and/or reduce annotation correction effort?
+Determine whether learning from human-reviewed AI proposals improves
+road-crack segmentation quality and/or reduces annotation correction effort.
 ```
 
-Primary model-quality measures:
+Main model-quality measures:
 
 ```text
-IoU / Dice
+Mean / Global IoU
+Mean / Global Dice
 pixel precision / recall
 zero-prediction count
 ```
 
-Human-review measures available in the feedback system:
+Human-review evidence:
 
 ```text
 accepted
 corrected
 redrawn
 rejected
-review duration
-edit/interaction fields when populated
+review duration / correction effort fields when populated
 ```
 
-Mandatory controls:
+Non-negotiable controls:
 
-1. Development stays on `miirag-human-loop` until merge-ready.
-2. Model/data artifacts remain local below the dataset `output/miirag` workspace.
-3. Feedback is attributed to the checkpoint that actually produced the proposal.
+1. Development remains on `miirag-human-loop` until merge-ready.
+2. Model/data artifacts remain local below `<dataset>/output/miirag`.
+3. Feedback must be attributed to the checkpoint that actually produced the proposal.
 4. Only baseline **training-split** images may contribute adaptation feedback.
-5. Baseline validation images may be used for candidate comparison, never adaptation training.
-6. The protected baseline test split is reporting-only and must not influence feedback selection, hyperparameters, V1 design, promotion rules or model selection.
+5. Baseline validation images may be used for V0-vs-V1 comparison but never adaptation training.
+6. The protected baseline test split is reporting-only until model-selection decisions are frozen.
 7. Candidate training never auto-promotes.
 8. Promotion requires a persisted passing evaluation plus explicit manual action.
-9. The threshold-5 engineering experiment remains separate from the real 50-100-record scientific experiment.
-10. Promotion rules for a scientific V1 are frozen before candidate evaluation; current editable settings cannot retroactively change them.
+9. Threshold-5 integration artifacts remain separate from the real 50-100-record scientific experiment.
+10. Scientific promotion rules must be frozen before inspecting the candidate result.
+11. Once a baseline/model history exists, profile, baseline split, baseline model and V0 training configuration are immutable for that experiment workspace.
 
 ---
 
@@ -99,7 +104,6 @@ Fresh clone:
 git clone https://github.com/NTinkicht/crack-to-label_NTT.git
 cd crack-to-label_NTT
 git checkout miirag-human-loop
-git pull
 ```
 
 Existing clone:
@@ -111,9 +115,113 @@ git pull
 
 ---
 
-## 4. Configuration hierarchy - current default workflow
+## 4. Normal browser flow - authoritative page responsibilities
 
-Experiment parameters are now configuration rather than source-code edits.
+The page order is:
+
+```text
+/setup
+  ↓
+choose + validate + LOAD dataset
+  ↓
+/annotate
+  ↓
+review AI proposals / save annotations
+  ↓
+/miirag
+  ↓
+configure + supervise MIIRAG experiment lifecycle
+```
+
+### `/setup`
+
+This is the **only** dataset-path selector.
+
+It owns:
+
+- dataset path entry/browse;
+- source validation;
+- class/label setup required by Crack-to-Label;
+- loading the dataset into the backend session.
+
+### `/annotate`
+
+This is where the human reviews AI proposals and saves final annotations. MIIRAG captures attributable proposal/review feedback through the backend middleware when Human Loop is enabled.
+
+### `/miirag`
+
+This page follows the dataset already loaded by `/setup`.
+
+It does **not** expose a second editable dataset path. If the machine-local MIIRAG path differs from the actually loaded dataset, the loaded session path wins and is synchronized into the local MIIRAG configuration.
+
+If no dataset is loaded, `/miirag` shows only Step 1 and sends the user to Setup instead of showing premature experiment operations.
+
+---
+
+## 5. Browser guided lifecycle
+
+The old always-visible/fixed MIIRAG Operations popup is no longer the normal interface.
+
+The first card on `/miirag` is a **stage-aware Next Step**:
+
+```text
+Step 1  Load dataset in Setup
+   ↓
+Step 2  Prepare Dataset
+   ↓
+Step 3  Train V0
+   ↓
+Step 4  Collect Human Loop feedback in Annotator
+   ↓
+Step 5  Create V1 Candidate when threshold is ready
+   ↓
+Step 6  Evaluate V1 on frozen validation
+   ↓
+Step 7  Promote + Load OR Reject
+   ↓
+Rollback only when a valid superseded parent exists
+```
+
+Only the relevant action is prominent.
+
+While collecting feedback, MIIRAG explicitly tells the user that nothing needs to be clicked in the experiment page; the user returns to the annotator and the feedback counter updates automatically.
+
+Long-running job state auto-refreshes. The old manual **Refresh** button was removed.
+
+The old **Save Settings** label was replaced by **Apply Changes**, with an explicit notice:
+
+```text
+Applying settings never starts training.
+```
+
+---
+
+## 6. Scroll behavior
+
+Global application CSS intentionally uses:
+
+```css
+html,
+body,
+#root {
+  height: 100%;
+  overflow: hidden;
+}
+```
+
+Therefore route pages that need document-like scrolling must own an internal scroller.
+
+The MIIRAG route now uses:
+
+```text
+h-full overflow-y-auto
+```
+
+with bottom padding, so `/miirag` is scrollable without changing the annotation workspace's global layout behavior.
+
+---
+
+## 7. Configuration hierarchy
 
 Shared Git-tracked defaults:
 
@@ -141,30 +249,49 @@ configs/miirag/datasets/
 Resolution order:
 
 ```text
-shared project.yaml
+configs/miirag/project.yaml
         ↓ overridden by
 .miirag/local.yaml
         ↓ dataset path optionally overridden by
 MIIRAG_DATASET environment variable
 ```
 
-Common configurable groups:
+The browser normally maintains the local override; source-code edits are not required for experiment parameters.
+
+---
+
+## 8. Baseline model configuration
+
+The first trainable family is currently:
+
+```text
+yolo-segmentation
+adapter: ultralytics-yolo-segmentation
+```
+
+The UI model-family control is a dropdown generated from supported MIIRAG training capabilities. Arbitrary text is not accepted as the teammate workflow.
+
+Current known YOLO11 segmentation checkpoint choices:
+
+```text
+yolo11n-seg.pt
+yolo11s-seg.pt
+yolo11m-seg.pt
+yolo11l-seg.pt
+yolo11x-seg.pt
+```
+
+Adding a new model family requires a tested `TrainingAdapter`; it should not be enabled merely by allowing a user to type another family string.
+
+---
+
+## 9. V0 and V1 training controls
+
+V0 baseline and V1 adaptation are separate configuration groups.
+
+Default shared values:
 
 ```yaml
-dataset:
-  profile: edmcrack600
-  path: ""
-
-model:
-  family: yolo-segmentation
-  pretrained: yolo11n-seg.pt
-
-baseline_split:
-  train_fraction: 0.70
-  validation_fraction: 0.15
-  test_fraction: 0.15
-  seed: 42
-
 baseline_training:
   epochs: 50
   image_size: 640
@@ -173,16 +300,6 @@ baseline_training:
   workers: 0
   seed: 42
 
-human_loop:
-  enabled: true
-  threshold: 50
-  minimum_corrected: 1
-  eligible_outcomes:
-    - accepted
-    - corrected
-    - redrawn
-  manual_promotion: true
-
 adaptation:
   epochs: 10
   image_size: 640
@@ -190,133 +307,104 @@ adaptation:
   device: cpu
   workers: 0
   seed: 42
-
-promotion:
-  manual: true
-  rules:
-    - metric: mean_iou
-      direction: maximize
-      minimum_improvement: 0.0
-      required: true
 ```
 
-Important distinction:
-
-- shared project defaults may specify `human_loop.enabled: true`;
-- the core `HumanLoopService` itself remains safe/default-disabled when no dataset-scoped Human Loop config exists;
-- `miirag prepare` explicitly writes the configured Human Loop settings to a newly prepared dataset workspace.
-
----
-
-## 5. Teammate CLI
-
-Entry point:
-
-```powershell
-.\.venv\Scripts\python.exe -m miirag <command>
-```
-
-Available normal/recovery commands:
+Normal browser controls expose:
 
 ```text
-setup       interactive machine setup
-show        print fully resolved project configuration
-doctor      check local prerequisites/configuration
-set         change a common local override
-prepare     audit/freeze/inspect/materialize a dataset
-train-v0    train/evaluate/register configured V0
-start       start backend + frontend and open MIIRAG
+V0 baseline:
+  epochs
+  batch size
+
+V1 adaptation:
+  epochs
+  batch size
 ```
 
-Examples:
+Thus V0 epoch count is configurable before V0 is established.
 
-```powershell
-.\.venv\Scripts\python.exe -m miirag setup
-.\.venv\Scripts\python.exe -m miirag doctor
-.\.venv\Scripts\python.exe -m miirag show
-.\.venv\Scripts\python.exe -m miirag set human_loop.threshold 75
-.\.venv\Scripts\python.exe -m miirag set dataset.path "D:\Datasets\EdmCrack600"
-.\.venv\Scripts\python.exe -m miirag prepare
-.\.venv\Scripts\python.exe -m miirag train-v0
-.\.venv\Scripts\python.exe -m miirag start
-```
-
-The browser is preferred for normal team operation. CLI commands are useful for first setup and recovery.
-
----
-
-## 6. Browser MIIRAG dashboard
-
-Route:
-
-```text
-/miirag
-```
-
-The annotation toolbar contains a **MIIRAG** button.
-
-The settings page exposes the main experiment controls:
+After any model version exists in the dataset registry, the backend no longer applies incoming changes to:
 
 ```text
 dataset profile
-local dataset path
-Human Loop enabled/threshold/minimum corrected
-eligible outcomes
-model family / pretrained checkpoint
-baseline train/validation/test fractions + seed
-adaptation epochs/image size/batch/device/workers/seed
+model family
+pretrained checkpoint
+baseline split fractions/seed
+baseline-training epochs/batch/device/image-size/workers/seed
 ```
 
-Status shown in the browser:
+Human Loop and future V1 adaptation configuration remains changeable.
 
-```text
-loaded dataset
-active model
-train-only guard state + split digest
-Human Loop state
-feedback progress / threshold
-model registry versions
-candidate evaluation status
-```
-
-Operations panel:
-
-```text
-1. Prepare Dataset
-2. Train V0
-3. Create V1 Candidate
-4. Evaluate V1
-Promote + Load
-Reject Candidate
-Rollback + Load
-```
-
-These operations replace the manual REST/PowerShell workflow for normal teammates.
+This prevents a teammate-facing settings screen from silently rewriting the historical definition of V0.
 
 ---
 
-## 7. Background job safety
+## 10. Hardware detection and auto-managed fields
 
-Long operations run in process-local worker threads exposed through:
+The backend lazily probes PyTorch hardware so lightweight tests do not require the ML stack.
+
+Available device choices may include:
 
 ```text
-GET  /api/miirag/jobs
-GET  /api/miirag/jobs/{job_id}
-POST /api/miirag/jobs/prepare
-POST /api/miirag/jobs/train-v0
-POST /api/miirag/jobs/create-candidate
-POST /api/miirag/jobs/evaluate-candidate
+CPU (<logical core count>)
+GPU 0: <name> (<VRAM> GB)
+GPU 1: ...
+Apple GPU (MPS)
 ```
 
-Only one long MIIRAG job is allowed at a time.
+If CUDA is available, GPU 0 is recommended by default. If Apple MPS is available and CUDA is not, MPS is recommended. Otherwise CPU is recommended.
 
-The slot is reserved **before** the worker thread starts, preventing two concurrent preparation/training/evaluation jobs from mutating the same experiment workspace.
+Normal users do not edit `image_size` or `workers` directly.
 
-Keep the backend process running until the operation finishes. Job state itself is process-local; scientific/model artifacts are persisted to disk.
+Current automatic image-size policy:
+
+```text
+CPU:             640
+CUDA < 4 GB:     512
+CUDA 4-<12 GB:   640
+CUDA >= 12 GB:   768
+MPS:             640
+```
+
+Worker policy:
+
+```text
+Windows: 0
+other platforms: up to 4, based on logical CPU count
+```
+
+These values remain persisted with the training run for reproducibility even though they are hidden from ordinary UI controls.
 
 ---
 
-## 8. Supported dataset profiles
+## 11. Human Loop configuration
+
+Normal scientific target:
+
+```text
+enabled: true
+threshold: 50
+minimum_corrected: 1
+eligible outcomes:
+  accepted
+  corrected
+  redrawn
+manual promotion: true
+```
+
+Rejected records remain auditable but are not normally supervised adaptation examples.
+
+Integration-only threshold used earlier:
+
+```text
+threshold: 5
+```
+
+The threshold-5 records/batch/candidate are engineering evidence only and must not contaminate the scientific feedback batch.
+
+---
+
+## 12. Dataset profiles
 
 ### EdmCrack600
 
@@ -326,7 +414,7 @@ Profile:
 edmcrack600
 ```
 
-Verified source facts:
+Verified source:
 
 ```text
 images:             600
@@ -336,11 +424,11 @@ image dimensions:   1920 x 1080
 mask dimensions:    1920 x 1080
 image format:       PNG
 mask format:        PNG
-mask background:    RGB [0,0,0]
-mask foreground:    RGB [255,255,255]
+background:         RGB [0,0,0]
+foreground:         RGB [255,255,255]
 ```
 
-Authoritative profile pins:
+Pinned authoritative split:
 
 ```text
 docs/miirag/datasets/edmcrack600_baseline_split_v1.json
@@ -354,86 +442,29 @@ Profile:
 generic-binary-masks
 ```
 
-Current turnkey contract:
+Turnkey contract:
 
 ```text
 <dataset>/images/<stem>.png|jpg|jpeg
 <dataset>/masks/<same-stem>.png
 single foreground class
-RGB binary mask
-background [0,0,0]
-foreground [255,255,255]
+binary RGB masks
+black background / white foreground
 ```
 
-For a different annotation format/layout (COCO, VOC, multiclass semantics, instance-mask scheme, arbitrary pairing rule), add a tested dataset adapter/profile instead of modifying V0/V1 training code.
-
-See [`DATASETS.md`](DATASETS.md).
+COCO/VOC/multiclass/instance-mask/arbitrary layouts require a dedicated tested dataset adapter; they are not unlocked by editing YAML alone.
 
 ---
 
-## 9. Dataset preparation workflow
+## 13. Frozen EdmCrack600 identities
 
-Normal action:
-
-```text
-MIIRAG Operations → Prepare Dataset
-```
-
-Recovery CLI:
-
-```powershell
-.\.venv\Scripts\python.exe -m miirag prepare
-```
-
-One preparation operation performs:
-
-```text
-configuration/profile validation
-        ↓
-dataset audit
-        ↓
-freeze or reuse baseline split
-        ↓
-mask-semantics inspection
-        ↓
-prepare/reuse YOLO segmentation view
-```
-
-Generated generic-dataset artifacts:
-
-```text
-<dataset>/output/miirag/
-  dataset_audit.json
-  baseline_split.json
-  mask_semantics.json
-  human_loop_config.json
-  v0_yolo_seg/
-    data.yaml
-    preparation_report.json
-    images/...
-    labels/...
-```
-
-For EdmCrack600 the split is not regenerated; the committed pinned manifest is reused.
-
-Split protection:
-
-- rerun with same settings → reuse;
-- different settings after freeze → reject by default;
-- explicit replacement is allowed only for a local unpinned split before a model registry exists;
-- once a registry exists, replacement is refused and a new experiment/workspace should be created instead.
-
----
-
-## 10. Frozen EdmCrack600 identities
-
-Dataset inventory digest:
+Inventory digest:
 
 ```text
 10d8cade50c2c767725f3038a627854a1b2c63ad17dff664af213aa74144ab1b
 ```
 
-Baseline split source digest:
+Split source digest:
 
 ```text
 10e2cae747d97d8d55fbce95f95951201c5eebd9a6041e4f62d73ac01e1e5e57
@@ -454,75 +485,54 @@ validation:  90
 test:        90
 ```
 
-Never create a fresh random EdmCrack600 baseline split during a rerun.
+Protected test is reporting-only.
 
 ---
 
-## 11. Verified replacement VM environment
+## 14. Dataset preparation
 
-Repository policy:
-
-```text
-Python >=3.12,<3.13
-```
-
-Verified 2026-08-08 replacement VM stack:
+Normal action:
 
 ```text
-Python:               3.12.10
-pip:                  26.2.1
-Torch:                2.8.0+cpu
-Torchvision:          0.23.0+cpu
-Torchaudio:           2.8.0+cpu
-CUDA available:       False
-Ultralytics:          8.4.116
-NumPy:                2.5.1
-Pillow:               11.3.0
-OpenCV package:       4.14.0.94
-OpenCV import:        4.14.0
-SciPy:                1.18.0
-FastAPI:              0.141.1
-Uvicorn:              0.52.1
-aiofiles:              25.1.0
-python-multipart:      0.0.32
-Node.js:              v24.19.0
-npm:                   11.17.0
-Vite:                  5.4.21
-Device used:          CPU
-CPU:                   Intel Xeon Platinum 8272CL @ 2.60 GHz
+Guided Step 2 → Prepare Dataset
 ```
 
-New configuration dependency:
+Recovery CLI:
+
+```powershell
+.\.venv\Scripts\python.exe -m miirag prepare
+```
+
+Operation sequence:
 
 ```text
-PyYAML >=6.0.2,<7
+validate profile/config
+  ↓
+audit dataset
+  ↓
+freeze/reuse baseline split
+  ↓
+inspect mask semantics
+  ↓
+prepare/reuse YOLO segmentation view
 ```
 
-Recommended full project setup uses the repository installation path:
+Expected artifacts for an unpinned compatible dataset:
 
-```powershell
-uv sync --python 3.12
+```text
+<dataset>/output/miirag/
+  dataset_audit.json
+  baseline_split.json
+  mask_semantics.json
+  human_loop_config.json
+  v0_yolo_seg/
+    data.yaml
+    preparation_report.json
 ```
 
-On the already-provisioned replacement VM, installing only the newly introduced YAML dependency after pulling is sufficient:
+EdmCrack600 reuses the committed pinned split rather than creating another split.
 
-```powershell
-.\.venv\Scripts\python.exe -m pip install "PyYAML>=6.0.2,<7"
-```
-
-Frontend first-time install:
-
-```powershell
-cd gui\web\frontend
-npm ci
-cd ..\..\..
-```
-
----
-
-## 12. Legacy verified EdmCrack600 preparation result
-
-Prepared YOLO V0 view:
+Verified original EdmCrack600 YOLO view:
 
 ```text
 train images:           420
@@ -536,22 +546,14 @@ dropped contours:        16
 mean polygon raster IoU: 0.994647
 ```
 
-The new `Prepare Dataset` operation reuses a valid existing V0 view when its stored split digest matches the frozen split.
-
 ---
 
-## 13. V0 baseline - verified EdmCrack600 result
+## 15. EdmCrack600 V0 baseline - verified
 
 Version:
 
 ```text
 edmcrack600-yolo11n-seg-v0
-```
-
-Registry:
-
-```text
-<dataset>/output/miirag/models/model_registry.json
 ```
 
 Checkpoint:
@@ -572,7 +574,7 @@ Baseline report SHA256:
 4bea289916e42f357bf035a95afd1b81867b5d7e1817ee7e8d4e9ac5ff052da6
 ```
 
-Original CPU training duration:
+Original CPU duration:
 
 ```text
 ~5.53 hours
@@ -611,129 +613,50 @@ Test pixel recall:           0.443116
 Test zero predictions:       14
 ```
 
-The test metrics above are historical baseline reporting. They are not used to tune V1.
-
-### Current one-click V0 behavior
-
-`Train V0` now:
-
-1. validates the configured prepared dataset;
-2. trains/registers V0 if no active family model exists;
-3. computes the fixed raster validation/test baseline report;
-4. if the same V0 is already active, reuses training and only resumes any missing raster evaluation stage;
-5. refuses to overwrite a different active model silently.
+The test metrics are formal baseline reporting, not candidate-selection data.
 
 ---
 
-## 14. Exact active checkpoint loading
+## 16. Train-only feedback guard
 
-Runtime endpoints:
+The guard admits feedback only from the frozen baseline training role.
+
+It blocks:
 
 ```text
-GET  /api/miirag/models/active/inference
-POST /api/miirag/models/active/load
+validation IDs
+test IDs
+unknown IDs
 ```
 
-Verified EdmCrack600 V0 runtime configuration:
+centrally in `HumanLoopService.append_feedback`, and proposal capture is skipped for ineligible images.
+
+Verified VM test:
 
 ```text
-version_id:   edmcrack600-yolo11n-seg-v0
-model_family: yolo-segmentation
-adapter:      ultralytics-yolo-segmentation
-category:     Instance Segmentation
-model:        YOLO11 Segmentation
-size:         n
-weights:      custom
-checkpoint:   exact registered V0 best.pt
+4 tests
+OK
 ```
 
-The active resolver only attributes feedback when the actual loaded custom checkpoint matches the registered active checkpoint.
-
-Browser promotion/rollback actions automatically request active-checkpoint loading after the registry transition.
-
----
-
-## 15. Train-only feedback guard
-
-Core rule:
+Verified live capability:
 
 ```text
-train split       → feedback allowed
-validation split  → blocked
-protected test    → blocked
-unknown image ID  → blocked once a frozen split guard is active
-```
-
-EdmCrack600 live verification on 2026-08-08:
-
-```text
-4 focused tests: PASS
 feedback_train_split_guard: true
 feedback_split_source_digest:
 10e2cae747d97d8d55fbce95f95951201c5eebd9a6041e4f62d73ac01e1e5e57
 ```
 
-Guard discovery is now generic:
+Recovery verification:
 
-1. prefer `<dataset>/output/miirag/baseline_split.json` for newly prepared datasets;
-2. retain the committed EdmCrack600 split as backward-compatible candidate;
-3. activate only when the exact manifest source digest matches a registered model's `source_split_digest`.
-
-Therefore a new compatible dataset gains the same train-only protection after V0 is registered.
+```powershell
+Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:7878/api/miirag/capabilities" | ConvertTo-Json -Depth 6
+```
 
 ---
 
-## 16. Human Loop outcome semantics
+## 17. Integration Human Loop evidence
 
-```text
-accepted
-  final geometry matches proposal
-
-corrected
-  final geometry differs but retains sufficient proposal overlap
-
-redrawn
-  proposal substantially replaced
-
-rejected
-  no final validated proposal geometry
-```
-
-Default eligible supervised outcomes:
-
-```text
-accepted
-corrected
-redrawn
-```
-
-Rejected records remain auditable but are not normally training targets.
-
-`corrected_records` counts:
-
-```text
-corrected + redrawn
-```
-
-If a model predicts no geometry, the middleware removes any stale pending proposal; a later manual-only annotation is not misattributed as feedback from that model proposal.
-
----
-
-## 17. Historical threshold-5 integration experiment
-
-Temporary integration configuration:
-
-```json
-{
-  "enabled": true,
-  "threshold": 5,
-  "eligible_outcomes": ["accepted", "corrected", "redrawn"],
-  "minimum_corrected": 1,
-  "manual_promotion": true
-}
-```
-
-Observed feedback records:
+Recorded outcomes:
 
 ```text
 582.png  accepted
@@ -745,77 +668,37 @@ Observed feedback records:
 495.png  corrected
 ```
 
-Controlled literal Corrected test:
+First frozen batch:
 
 ```text
-495.png
-ProposalPolygons: 1
-FinalPolygons:    2
-Overlap:          1.000
-Outcome:          corrected
+edmcrack600-v0-integration-test-001
 ```
 
-First frozen integration batch:
+Membership:
 
 ```text
-batch id: edmcrack600-v0-integration-test-001
-
-582.png  accepted
-581.png  redrawn
-99.png   redrawn
-484.png  accepted
-481.png  accepted
+582 accepted
+581 redrawn
+99  redrawn
+484 accepted
+481 accepted
 ```
 
-`98.png / rejected` was excluded automatically.
+`98 rejected` was excluded automatically. `495 corrected` remained outside that first frozen integration batch and must not flow into the real scientific batch.
 
-`495.png / corrected` remained outside that first frozen batch and must be isolated as integration-only evidence before the real scientific batch begins.
-
----
-
-## 18. Historical deterministic integration feedback split
-
-Configuration:
+Feedback split:
 
 ```text
-train_fraction:      0.8
-validation_fraction: 0.2
-seed:                42
-source_count:        5
-```
-
-Digest:
-
-```text
+train 4
+validation 1
+seed 42
+source digest:
 4349e16347082cbd804c53fa92d125a978f228c3e3f979bad6c88282144ad75f
 ```
 
-Assignment:
-
-```text
-TRAIN (4)
-484.png  accepted
-99.png   redrawn
-582.png  accepted
-581.png  redrawn
-
-VALIDATION (1)
-481.png  accepted
-```
-
-Materialized integration feedback dataset:
-
-```text
-train records:         4
-validation records:    1
-hardlinks:             5
-copies:                0
-image size:            1920 x 1080
-```
-
 ---
 
-## 19. Historical integration V1
+## 18. Integration V1 - verified, not scientific evidence
 
 Candidate:
 
@@ -823,33 +706,20 @@ Candidate:
 edmcrack600-yolo11n-seg-v1-integration-001
 ```
 
-Parent:
+Training:
 
 ```text
-edmcrack600-yolo11n-seg-v0
-```
-
-Training settings:
-
-```text
+parent: exact active V0 checkpoint
 feedback train: 4
-feedback val:   1
-epochs:         3
-image size:     640
-batch:          2
-device:         cpu
-workers:        0
-seed:           42
-promotion:      disabled during training
+feedback validation: 1
+epochs: 3
+imgsz: 640
+batch: 2
+device: cpu
+seed: 42
 ```
 
-One-image feedback-validation values such as `mAP50=0.995` were only smoke signals and were never treated as scientific improvement evidence.
-
----
-
-## 20. Integration V0 vs V1 fixed-validation comparison
-
-Both models were compared on the exact frozen 90-image baseline validation split.
+90-image validation comparison:
 
 ```text
 Metric             V0        V1        Delta
@@ -862,326 +732,288 @@ Pixel recall       0.504065  0.504996  +0.000931
 Zero predictions   9         9          0
 ```
 
-Interpretation:
-
-```text
-effectively neutral
-integration mechanics verified
-not scientific evidence of Human Loop improvement
-```
-
-The protected test split was not evaluated for this decision path.
+Interpretation: effectively neutral. This proves the engineering loop, not scientific improvement.
 
 ---
 
-## 21. Integration-only promotion and rollback verification
+## 19. Promotion/live-load/rollback lifecycle - verified
 
-Temporary lifecycle gate:
-
-```text
-metric:               mean_iou
-direction:            maximize
-minimum_improvement:  0.0
-required:             true
-```
-
-Exact gate values:
+Temporary integration-only gate:
 
 ```text
-V0 mean_iou: 0.3355817737088051
-V1 mean_iou: 0.33607203637573263
-improvement: +0.0004902626669275323
-passed:      true
+metric: mean_iou
+direction: maximize
+minimum_improvement: 0.0
+required: true
 ```
 
-This rule was **integration-only**, not a scientific promotion criterion.
+Values:
 
-Verified sequence:
+```text
+V0: 0.3355817737088051
+V1: 0.33607203637573263
+delta: +0.0004902626669275323
+passed: true
+```
+
+V1 was promoted and the runtime was verified:
+
+```text
+loaded: true
+loading: false
+model: YOLO11 Segmentation (n)
+error_code: null
+custom_path: exact V1 best.pt
+```
+
+Rollback restored V0 registry state:
 
 ```text
 V0 active
-   ↓
-V1 candidate evaluated
-   ↓
-V1 promoted
-V0 superseded
-   ↓
-V1 exact best.pt loaded live
-loaded=true / loading=false / error_code=null
-   ↓
-rollback to V0
-V0 active / V1 superseded
-   ↓
-V0 exact original best.pt loaded live
-loaded=true / loading=false / error_code=null
+V1 superseded
+history contains promote + rollback
 ```
 
-Registry history recorded both transitions and the previous active versions.
+V0 was then explicitly reloaded and verified:
+
+```text
+loaded: true
+loading: false
+error_code: null
+custom_path: exact original V0 best.pt
+```
+
+Final integration state remains V0 active/live.
 
 ---
 
-## 22. Current configuration-driven V1 creation
+## 20. Background jobs
 
-Normal action:
-
-```text
-MIIRAG Operations → Create V1 Candidate
-```
-
-The operation is enabled when the active model's feedback pool is ready.
-
-It performs:
-
-1. use the explicit requested frozen batch, or recover the latest frozen batch not yet attached to a registered model;
-2. otherwise freeze the next threshold-sized eligible batch;
-3. write an immutable experiment snapshot below `output/miirag/experiments/`;
-4. freeze the current project configuration and promotion rules into that snapshot;
-5. create/reuse a deterministic 80/20 feedback split using adaptation seed;
-6. create/reuse the feedback YOLO dataset;
-7. fine-tune from the exact active checkpoint;
-8. register the result as `candidate` only.
-
-Default candidate naming:
+Endpoints:
 
 ```text
-<parent>-adapt-001
-<parent>-adapt-002
-...
+GET  /api/miirag/jobs
+GET  /api/miirag/jobs/{job_id}
+POST /api/miirag/jobs/prepare
+POST /api/miirag/jobs/train-v0
+POST /api/miirag/jobs/create-candidate
+POST /api/miirag/jobs/evaluate-candidate
 ```
 
-Candidate training never auto-promotes.
+Only one long-running MIIRAG job may reserve the process-local job slot at once.
+
+Keep the backend process alive until a job finishes. Scientific/model artifacts themselves are persisted to the dataset workspace.
 
 ---
 
-## 23. Current candidate evaluation policy
+## 21. Candidate experiment snapshot
 
-Normal action:
+When the real feedback threshold is ready, Create V1 Candidate saves an immutable experiment snapshot with the frozen feedback batch.
 
-```text
-MIIRAG Operations → Evaluate V1
-```
+The later candidate evaluation reads promotion rules from that snapshot rather than the current editable settings.
 
-Candidate evaluation:
-
-1. identifies the candidate and its parent baseline;
-2. finds the candidate's `feedback_batch_id`;
-3. loads the experiment snapshot frozen before candidate training;
-4. reads promotion rules from that snapshot, **not from current editable settings**;
-5. evaluates/reuses the candidate report on the exact frozen baseline validation split;
-6. computes the generic metric-rule gate;
-7. persists the evaluation to:
-
-```text
-<dataset>/output/miirag/evaluations/<candidate>.json
-```
-
-The existing promotion endpoint accepts promotion only when:
-
-```text
-candidate status == candidate
-persisted evaluation exists
-report belongs to candidate
-report passed == true
-current active model still matches evaluation baseline
-```
-
-The protected test split is not part of candidate selection.
+This prevents changing evaluation criteria after seeing candidate results.
 
 ---
 
-## 24. Browser promotion, rejection and rollback
+## 22. Installation / dependencies
 
-When a candidate has a passing persisted evaluation:
+Python policy:
 
 ```text
-Promote + Load
+>=3.12,<3.13
 ```
 
-performs the protected registry promotion, then asks Crack-to-Label to load the newly active exact checkpoint.
+Recommended fresh installation:
 
-When a candidate should not be used:
-
-```text
-Reject Candidate
+```powershell
+uv sync --python 3.12
 ```
 
-keeps the active baseline unchanged and records the candidate lifecycle status.
+Frontend:
 
-When the active model has a superseded parent:
-
-```text
-Rollback to <parent>
-```
-
-reactivates the chosen superseded checkpoint and loads it into the live inference runtime.
-
----
-
-## 25. Legacy low-level scripts - advanced/recovery only
-
-The following scripts remain valuable for debugging, reproducibility checks and targeted recovery, but teammates should not need them for normal experiment operation:
-
-```text
-scripts/miirag_audit_dataset.py
-scripts/miirag_inspect_mask_semantics.py
-scripts/miirag_prepare_yolo_v0_dataset.py
-scripts/miirag_train_v0.py
-scripts/miirag_prepare_feedback_dataset.py
-scripts/miirag_train_candidate.py
-scripts/miirag_evaluate_candidate_validation.py
-```
-
-Preferred equivalents:
-
-```text
-old audit + semantics + YOLO scripts
-  → Prepare Dataset
-
-old V0 training + raster evaluation scripts
-  → Train V0
-
-freeze + feedback split + materialize + candidate train scripts
-  → Create V1 Candidate
-
-candidate validation + evaluation API
-  → Evaluate V1
-
-manual promotion/load/rollback API calls
-  → dashboard lifecycle buttons
-```
-
-Do not delete the legacy scripts; they remain useful recovery entry points and CI/reference implementations.
-
----
-
-## 26. Key refactor commits
-
-Usability/configuration phase:
-
-```text
-caa9f80  feat(miirag): add teammate configuration layer
-41ffa11  build(miirag): support YAML config and local overrides
-f7961a5  feat(miirag): expose project config and dashboard API
-36e33fe  feat(miirag): add browser experiment dashboard
-3e743ee  feat(miirag): add config-driven dataset preparation
-72b8b7e  feat(miirag): generalize train-only guard to prepared datasets
-1a2b55c  feat(miirag): add background prepare and V0 jobs
-95fc13a  feat(miirag): add one-click preparation and V0 controls
-c39eba5  feat(miirag): add one-click V1 evaluation lifecycle
-4096f7c  test(miirag): accept queued or running initial job state
-```
-
-Earlier major implementation commits remain visible in Git history; notable stages include foundation/domain/store/adapters/lifecycle/API, frozen split, feedback capture/attribution, V0 training/evaluation, feedback materialization, candidate training and candidate validation.
-
----
-
-## 27. CI policy and latest verified result
-
-Current MIIRAG CI covers:
-
-```text
-Python 3.12
-MIIRAG unit/integration tests
-Python source compilation
-Node.js 24
+```powershell
+cd gui\web\frontend
 npm ci
-TypeScript + Vite production build
+cd ..\..\..
 ```
 
-Latest verified code run before this docs commit:
+New configuration dependency:
 
 ```text
-Run 67 - commit 4096f7c - success
+PyYAML>=6.0.2,<7
 ```
 
-Historical verified milestones include:
+It is present in:
 
 ```text
-Run 39 - commit 525d59c - success
-Run 45 - commit 4599ec0 - success
-Run 46 - commit f90947a - success
-Run 47 - commit 8d55384 - success
-Run 48 - commit 2200855 - success
-Run 49 - commit 9991617 - success
-Run 50 - commit cdd01e5 - success
-Run 51 - commit 943f8c1 - success
-Run 54 - commit 7a4984b - success
-Run 55 - commit daab1a7 - success
-Run 67 - commit 4096f7c - success
+pyproject.toml
+requirements.txt
+gui/web/backend/requirements.txt
 ```
 
-Never claim a newer commit passed until its workflow result is checked.
+So fresh supported setup paths install it automatically.
+
+For the older already-created replacement-VM venv only:
+
+```powershell
+.\.venv\Scripts\python.exe -m pip install "PyYAML>=6.0.2,<7"
+```
+
+Verified replacement VM stack used for the integration experiment:
+
+```text
+Python 3.12.10
+Torch 2.8.0+cpu
+Torchvision 0.23.0+cpu
+Torchaudio 2.8.0+cpu
+CUDA False
+Ultralytics 8.4.116
+NumPy 2.5.1
+Pillow 11.3.0
+OpenCV 4.14.0.94
+SciPy 1.18.0
+FastAPI 0.141.1
+Uvicorn 0.52.1
+Node 24.19.0
+npm 11.17.0
+Vite 5.4.21
+```
 
 ---
 
-## 28. Migration/recovery checklist
+## 23. Start / diagnose
 
-When moving an existing scientific experiment to another machine:
+Preferred teammate start:
 
-1. copy the **entire dataset directory**, including `output/miirag`;
-2. preserve absolute path when practical because older registry entries may contain absolute checkpoint paths;
-3. clone/pull `miirag-human-loop`;
-4. install Python 3.12 project dependencies and frontend dependencies;
-5. run `python -m miirag setup` to save the new machine-local dataset path/device;
-6. run `python -m miirag doctor`;
-7. start MIIRAG;
-8. load the dataset in Crack-to-Label;
-9. verify active model/checkpoint and guard status in the browser;
-10. verify frozen feedback batches/splits/experiment snapshots if continuing a V1 experiment;
-11. never recreate immutable splits/batches merely because the machine changed.
-
-Important older-workspace note:
-
-```text
-Registry/config entries may contain absolute paths.
+```powershell
+.\.venv\Scripts\python.exe -m miirag start
 ```
 
-If an old registry checkpoint path points to the previous machine, repair/migrate that path deliberately; do not retrain just to make the path valid.
+Diagnostics:
+
+```powershell
+.\.venv\Scripts\python.exe -m miirag doctor
+.\.venv\Scripts\python.exe -m miirag show
+```
+
+Manual backend recovery:
+
+```powershell
+.\.venv\Scripts\python.exe gui\web\backend\main.py
+```
+
+Manual frontend recovery:
+
+```powershell
+cd gui\web\frontend
+npm run dev
+```
+
+Do not use `npm audit fix --force` during the experiment.
 
 ---
 
-## 29. Current EdmCrack600 stop point before the real experiment
+## 24. Registry and runtime recovery commands
 
-Current intended safe model state:
+Registry status:
 
-```text
-V0 edmcrack600-yolo11n-seg-v0                  active
-V1 edmcrack600-yolo11n-seg-v1-integration-001 superseded
+```powershell
+$p="C:\Users\CISSTUDENT\Downloads\dataset-EdmCrack600-final\dataset-EdmCrack600\output\miirag\models\model_registry.json"; $j=Get-Content $p -Raw | ConvertFrom-Json; $j.versions | Select-Object version_id,status,parent_version | Format-Table -AutoSize
 ```
 
-V0 was verified loaded live after rollback.
+Active resolver:
 
-Train-only guard was verified live.
+```powershell
+Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:7878/api/miirag/models/active/inference" | ConvertTo-Json -Depth 8
+```
 
-The existing dataset-scoped Human Loop configuration may still reflect the temporary threshold-5 integration setting because the team paused before the final scientific cleanup.
+Load exact registered active checkpoint:
 
-Before real collection:
+```powershell
+$body=@{model_family="yolo-segmentation"} | ConvertTo-Json; Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:7878/api/miirag/models/active/load" -ContentType "application/json" -Body $body | ConvertTo-Json -Depth 8
+```
 
-1. isolate the remaining `495.png / corrected` threshold-5 integration record into integration-only history so it cannot enter the scientific batch;
-2. restore Human Loop to the real configuration (`enabled=true`, `threshold=50`, minimum corrected/redrawn requirement as agreed);
-3. confirm the active V0 feedback pool begins the scientific run with no available integration-only record mixed in;
-4. collect 50-100 genuine high-quality reviews from the frozen **420 training images only**;
-5. create the real V1 candidate through the configuration-driven operation;
-6. evaluate on the unchanged 90-image validation split using promotion rules frozen before training;
-7. promote only if the persisted gate and manual review justify it;
-8. use the protected 90-image test split only after all model-selection decisions are frozen;
-9. analyze final model quality plus acceptance/correction/redraw/rejection and annotation-effort/time evidence for the capstone report.
+Runtime verification:
+
+```powershell
+Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:7878/api/ai/status" | ConvertTo-Json -Depth 8
+Invoke-RestMethod -Method Get -Uri "http://127.0.0.1:7878/api/ai/config" | ConvertTo-Json -Depth 8
+```
+
+Expected successful runner state:
+
+```text
+loaded: true
+loading: false
+error_code: null
+```
 
 ---
 
-## 30. Operating principle going forward
+## 25. Legacy scripts - recovery/debug only
 
-For normal capstone work:
+The repository still contains `scripts/miirag_*.py` programs for reproducibility, tests and troubleshooting.
 
-> **If changing an experiment parameter requires editing Python or manually constructing an API request, treat that as a usability issue.**
+Examples include dataset audit, mask inspection, YOLO preparation, V0 training, feedback materialization, candidate training and fixed-validation comparison.
 
-Use:
+They should not be the normal teammate interface. If a supported normal experiment change requires constructing one of those commands, improve the configuration/UI layer instead.
+
+---
+
+## 26. CI milestones
+
+Selected verified milestones:
 
 ```text
-MIIRAG browser settings
-+ dataset profiles
-+ .miirag/local.yaml
-+ python -m miirag setup/doctor/start
+Run 45  4599ec0  feedback dataset materialization              PASS
+Run 46  f90947a  feedback dataset CLI import fix               PASS
+Run 48  2200855  controlled V1 candidate training              PASS
+Run 49  9991617  frozen V0-vs-V1 validation comparison         PASS
+Run 51  943f8c1  90-image integration comparison docs          PASS
+Run 54  7a4984b  train-only Human Loop feedback guard          PASS
+Run 55  daab1a7  guard/runbook docs                            PASS
+Run 67  4096f7c  background-job + frontend foundation          PASS
+Run 68  7dfa8e5  teammate quick-start/config workflow          PASS
+Run 73  41c027f  guided MIIRAG page build                      PASS
+Run 74  6c5081a  preserve established V0 configuration         PASS
 ```
 
-Use low-level scripts only when debugging/recovering a specific stage.
+Never claim a newer commit is green until its workflow result is checked.
+
+---
+
+## 27. Current scientific stop point / next work
+
+Engineering/usability state:
+
+```text
+V0 active + live verified
+integration V1 superseded
+train-only guard active
+browser teammate workflow implemented
+real scientific collection not yet started
+```
+
+Next sequence when the capstone experiment resumes:
+
+1. Isolate the remaining `495.png / corrected` threshold-5 integration-only feedback so it cannot enter the scientific batch.
+2. Restore Human Loop threshold to 50.
+3. Confirm V0 remains active/live and train-only guard remains active.
+4. Collect 50-100 genuine high-quality reviews from the frozen 420-image training split.
+5. Let the guided UI expose Create V1 Candidate when the threshold is ready.
+6. Freeze the real batch/config snapshot and train scientific V1 from exact active V0.
+7. Evaluate V0 vs V1 on the unchanged 90-image validation split using pre-agreed frozen rules.
+8. Promote only if justified.
+9. Freeze all choices.
+10. Run the protected 90-image test evaluation only for final reporting.
+11. Analyze IoU/Dice plus acceptance/correction/redraw/rejection and annotation effort/time.
+12. Use those results for the final capstone conclusions/report.
+
+---
+
+## 28. Team rule
+
+> **Experiment parameters are configuration, not source-code changes.**
+
+If a normal supported workflow requires editing Python or hand-building REST commands, treat that as a MIIRAG usability bug. Keep the scripts as the reproducibility/recovery layer, not the teammate interface.

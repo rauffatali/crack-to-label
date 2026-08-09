@@ -38,16 +38,59 @@ git checkout miirag-human-loop
 git pull
 ```
 
-## 3. Install once per machine
+## 3. Install once per Windows machine
 
-Python 3.12 is required.
+The project requires Python 3.12, but **you do not need to install Python separately when using `uv`**. `uv` can download the required Python version automatically.
+
+On a fresh Windows VM, run the following commands **in this order in the same PowerShell window**:
 
 ```powershell
+# 1. Install/update uv with Astral's official Windows installer.
+powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
+
+# 2. Make uv available immediately in THIS PowerShell session.
+#    This avoids having to close and reopen PowerShell after the installer.
+$env:Path = "$env:USERPROFILE\.local\bin;$env:Path"
+
+# 3. Verify uv before using it.
+uv --version
+
+# 4. Let uv install/use Python 3.12 and sync the project environment.
 uv sync --python 3.12
+
+# 5. Install the locked frontend dependencies.
 cd gui\web\frontend
 npm ci
 cd ..\..\..
 ```
+
+Expected checks after installation:
+
+```powershell
+uv --version
+.\.venv\Scripts\python.exe --version
+node --version
+npm --version
+```
+
+The Python command should report Python 3.12.x.
+
+### If `uv` is still not recognized
+
+Do not reinstall the repository or change MIIRAG code. Call the installed executable directly:
+
+```powershell
+& "$env:USERPROFILE\.local\bin\uv.exe" --version
+& "$env:USERPROFILE\.local\bin\uv.exe" sync --python 3.12
+```
+
+The installer command must contain the plain URL exactly as shown:
+
+```text
+https://astral.sh/uv/install.ps1
+```
+
+Do **not** paste Markdown link syntax such as `[https://...](https://...)` into PowerShell.
 
 `PyYAML>=6.0.2,<7` is included in the project dependencies and fallback requirements files.
 

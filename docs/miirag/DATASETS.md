@@ -1,6 +1,6 @@
 # MIIRAG Dataset Profiles
 
-Dataset profiles keep dataset assumptions out of the training code. A teammate selects a profile and a local dataset path; MIIRAG then prepares the experiment from configuration.
+Dataset profiles keep dataset assumptions out of training code. `/setup` chooses and loads the dataset path; the MIIRAG page chooses how that loaded dataset is interpreted.
 
 Profiles live in:
 
@@ -8,122 +8,88 @@ Profiles live in:
 configs/miirag/datasets/
 ```
 
-Current ready-to-use profiles:
+A **fresh clone defaults to `generic-binary-masks`**. Dataset-specific profiles remain optional choices.
+
+Current profiles:
 
 ```text
-edmcrack600
-  Current capstone dataset.
-  Uses the authoritative committed 420/90/90 baseline split.
-
 generic-binary-masks
-  Reusable paired single-class binary-mask dataset layout.
-```
+  Fresh-project default for paired single-class binary masks.
 
----
-
-## EdmCrack600
-
-Select:
-
-```text
 edmcrack600
+  Team 3's current capstone dataset profile.
+  Uses its authoritative committed 420/90/90 baseline split.
 ```
-
-Expected layout:
-
-```text
-<dataset>/
-  images/
-    1.png
-    2.png
-    ...
-  masks/
-    1.png
-    2.png
-    ...
-```
-
-The profile pins:
-
-```text
-docs/miirag/datasets/edmcrack600_baseline_split_v1.json
-```
-
-Frozen assignment:
-
-```text
-train:       420
-validation:   90
-test:         90
-seed:          42
-source digest:
-10e2cae747d97d8d55fbce95f95951201c5eebd9a6041e4f62d73ac01e1e5e57
-```
-
-Changing the baseline split settings while this profile is selected is rejected instead of silently changing the scientific experiment.
-
----
 
 ## Generic paired binary-mask datasets
 
-Select:
+Fresh default:
 
 ```text
 generic-binary-masks
 ```
 
-The current turnkey generic adapter supports **single-class paired binary segmentation masks** with this layout:
+Expected turnkey layout:
 
 ```text
 my-dataset/
   images/
-    road_001.png
-    road_002.jpg
-    road_003.jpeg
-    ...
+    item_001.png
+    item_002.jpg
+    item_003.jpeg
   masks/
-    road_001.png
-    road_002.png
-    road_003.png
-    ...
+    item_001.png
+    item_002.png
+    item_003.png
 ```
 
 Requirements:
 
-- image directory is named `images`;
-- mask directory is named `masks`;
-- each image and mask use the same file stem;
-- image extensions may be `.png`, `.jpg` or `.jpeg`;
+- image directory: `images`;
+- mask directory: `masks`;
+- matching image/mask file stems;
+- images may be `.png`, `.jpg` or `.jpeg`;
 - masks are PNG;
-- masks are binary RGB images with `[0,0,0]` background and `[255,255,255]` foreground;
-- one foreground class is currently supported by the configuration-driven YOLO feedback adapter.
+- masks are binary RGB with `[0,0,0]` background and `[255,255,255]` foreground;
+- one foreground class for the current configuration-driven YOLO adapter.
 
-Example:
+The generic profile deliberately uses the placeholder class name:
 
 ```text
-images/road_027.jpg
-masks/road_027.png
+target
 ```
 
-After choosing the profile and path, use **Prepare Dataset** in the MIIRAG Operations panel, or the recovery CLI:
+For a real experiment, create/select a dedicated profile if the class name, folder layout, mask semantics, annotation format, or split requirements differ.
+
+After loading the dataset in `/setup`, configure the profile in `/miirag` and use the guided **Prepare Dataset** action.
+
+Preparation performs:
+
+```text
+audit
+  ↓
+freeze/reuse split
+  ↓
+inspect mask semantics
+  ↓
+prepare YOLO segmentation view
+```
+
+Recovery CLI:
 
 ```powershell
 .\.venv\Scripts\python.exe -m miirag prepare
 ```
 
-Preparation performs the audit, freezes a baseline split, inspects mask semantics and prepares the YOLO segmentation view.
+## Split behavior for a new dataset
 
----
-
-## What happens to the split for a new dataset?
-
-For an unpinned generic dataset, the first successful preparation stores:
+For an unpinned generic dataset, first successful preparation stores:
 
 ```text
 <dataset>/output/miirag/baseline_split.json
 ```
 
-The default shared configuration is:
+Fresh defaults:
 
 ```yaml
 baseline_split:
@@ -133,34 +99,28 @@ baseline_split:
   seed: 42
 ```
 
-Those values can be changed from the MIIRAG page **before** the scientific baseline is established.
+Before model history exists these can be changed from MIIRAG. After model history exists, the experiment identity is protected:
 
-After the split is frozen:
-
-- rerunning preparation with the same settings reuses it;
-- different settings are rejected by default;
+- the frozen split is reused;
+- incompatible split settings are not silently applied;
 - split replacement is refused after a model registry exists;
-- the train-only Human Loop guard automatically uses the dataset's own frozen split after V0 is registered.
+- the train-only Human Loop guard uses the frozen split associated with the active model.
 
-This prevents validation/test images from silently entering adaptation data.
+V0 may later be explicitly retrained, but retraining uses this same frozen split so baseline versions remain comparable.
 
----
+## Creating another dataset profile
 
-## Creating a new profile
-
-Use:
+Copy:
 
 ```text
 configs/miirag/datasets/_template.yaml
 ```
 
-as the starting point.
+and update the dataset-specific fields. The template also uses the neutral placeholder class `target`.
 
-At the moment, a new profile is configuration-only when it follows the same **paired `images/` + `masks/` single-class binary-mask contract** described above.
+Configuration-only onboarding currently covers datasets following the paired single-class binary-mask contract. Do not claim that changing YAML alone supports COCO, Pascal VOC, multiclass semantic masks, instance masks, arbitrary folder layouts, or another pairing rule. Those require a tested dataset adapter.
 
-Do not claim that changing YAML alone supports COCO, Pascal VOC, multiclass semantic masks, instance masks, arbitrary folder layouts or a different annotation pairing rule. Those require a dedicated dataset adapter so the audit, preparation and Human Loop materialization all agree on the data semantics.
-
-The intended extension pattern is:
+Extension pattern:
 
 ```text
 new annotation/layout format
@@ -169,37 +129,61 @@ add/test dataset adapter
         ↓
 add dataset profile
         ↓
-keep training / Human Loop lifecycle unchanged
+reuse MIIRAG training / Human Loop lifecycle
 ```
 
-Do **not** modify V0/V1 training scripts just to accommodate a new dataset format.
+## Optional EdmCrack600 profile
 
----
+Team 3's existing scientific experiment uses:
 
-## Machine paths are not shared through Git
+```text
+edmcrack600
+```
 
-The shared profile identifies the dataset **format**, not where a teammate stored it.
+Verified source:
 
-Example local file:
+```text
+600 images
+600 paired binary masks
+1920 x 1080
+PNG images / PNG masks
+background RGB [0,0,0]
+foreground RGB [255,255,255]
+```
+
+It pins the authoritative split:
+
+```text
+docs/miirag/datasets/edmcrack600_baseline_split_v1.json
+
+train:       420
+validation:   90
+test:         90
+seed:          42
+```
+
+This is intentionally dataset-specific history, not a fresh MIIRAG default.
+
+## Machine paths are local
+
+Dataset paths are not shared through Git. Example for any generic compatible dataset:
 
 ```yaml
 # .miirag/local.yaml
 
 dataset:
-  profile: edmcrack600
-  path: D:\Datasets\EdmCrack600
+  profile: generic-binary-masks
+  path: D:\Datasets\MySegmentationDataset
 ```
 
-`.miirag/` is gitignored.
+Another teammate may use a different local path without creating a Git diff.
 
-Another teammate can use:
+For Team 3's existing EdmCrack600 workspace, a local override such as this remains correct:
 
 ```yaml
 dataset:
   profile: edmcrack600
-  path: C:\Users\Ahmed\Datasets\EdmCrack600
+  path: D:\Datasets\EdmCrack600
 ```
 
-without creating a Git diff.
-
-The same local override principle applies to machine-sensitive values such as CPU/GPU device selection.
+`.miirag/` is gitignored. Machine-sensitive device choices are local in the same way.

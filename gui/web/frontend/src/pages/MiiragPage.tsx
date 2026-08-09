@@ -155,8 +155,6 @@ export default function MiiragPage() {
       getMiiragJobs(),
     ])
 
-    // /setup is the only owner of the loaded dataset path. MIIRAG follows it.
-    // Synchronising the machine-local path here prevents two competing dataset choices.
     let resolvedDashboard = nextDashboard
     if (
       nextDashboard.dataset_loaded
@@ -375,7 +373,6 @@ export default function MiiragPage() {
     )
   }
 
-  const resolved = dashboard.project.resolved
   const feedback = dashboard.feedback
   const candidate = dashboard.models.find((model) => model.status === 'candidate') ?? null
   const evaluation = candidate ? dashboard.evaluations[candidate.version_id] ?? null : null

@@ -15,9 +15,18 @@ class MIIRAGJobApiTests(unittest.TestCase):
     def setUp(self) -> None:
         with miirag_jobs._LOCK:
             miirag_jobs._JOBS.clear()
+            miirag_jobs._ACTIVE_JOB_ID = None
         app = FastAPI()
         app.include_router(miirag_jobs.router)
         self.client = TestClient(app)
+
+    def tearDown(self) -> None:
+        deadline = time.time() + 1.0
+        while time.time() < deadline:
+            with miirag_jobs._LOCK:
+                if miirag_jobs._ACTIVE_JOB_ID is None:
+                    break
+            time.sleep(0.01)
 
     def _wait(self, job_id: str) -> dict:
         deadline = time.time() + 2.0

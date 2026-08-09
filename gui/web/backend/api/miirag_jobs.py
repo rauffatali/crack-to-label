@@ -17,6 +17,7 @@ from core.miirag.project_workflow import prepare_configured_dataset
 router = APIRouter(prefix="/api/miirag/jobs", tags=["miirag-jobs"])
 _LOCK = threading.RLock()
 _JOBS: dict[str, dict[str, Any]] = {}
+_ACTIVE_JOB_ID: str | None = None
 
 
 class PrepareJobPayload(BaseModel):
@@ -47,20 +48,17 @@ def _snapshot(job: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _running_job() -> dict[str, Any] | None:
-    return next(
-        (job for job in _JOBS.values() if job.get("status") in {"queued", "running"}),
-        None,
-    )
-
-
 def _start(kind: str, message: str, operation: Callable[[], Any]) -> dict[str, Any]:
+    global _ACTIVE_JOB_ID
     with _LOCK:
-        active = _running_job()
-        if active is not None:
-            raise ValueError(
-                f"MIIRAG job '{active['kind']}' is already {active['status']}. Wait for it to finish."
-            )
+        if _ACTIVE_JOB_ID is not None:
+            active = _JOBS.get(_ACTIVE_JOB_ID)
+            if active is not None and active.get("status") in {"queued", "running"}:
+                raise ValueError(
+                    f"MIIRAG job '{active['kind']}' is already {active['status']}. Wait for it to finish."
+                )
+            _ACTIVE_JOB_ID = None
+
         job_id = uuid4().hex
         job = {
             "job_id": job_id,
@@ -74,8 +72,12 @@ def _start(kind: str, message: str, operation: Callable[[], Any]) -> dict[str, A
             "error": None,
         }
         _JOBS[job_id] = job
+        # Reserve the single long-running slot before the worker thread exists.
+        # This closes the queued->running race for simultaneous HTTP requests.
+        _ACTIVE_JOB_ID = job_id
 
     def runner() -> None:
+        global _ACTIVE_JOB_ID
         with _LOCK:
             job["status"] = "running"
             job["started_at"] = _now()
@@ -93,6 +95,10 @@ def _start(kind: str, message: str, operation: Callable[[], Any]) -> dict[str, A
                 job["message"] = f"{kind} failed"
                 job["error"] = f"{type(exc).__name__}: {exc}"
                 job["finished_at"] = _now()
+        finally:
+            with _LOCK:
+                if _ACTIVE_JOB_ID == job_id:
+                    _ACTIVE_JOB_ID = None
 
     threading.Thread(
         target=runner,

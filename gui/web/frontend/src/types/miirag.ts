@@ -40,6 +40,15 @@ export interface MiiragFeedbackStatus {
   ready: boolean
 }
 
+export interface MiiragTrainingConfig {
+  epochs: number
+  image_size: number
+  batch_size: number
+  device: string
+  workers?: number
+  seed?: number
+}
+
 export interface MiiragResolvedConfig {
   project?: {
     name?: string
@@ -68,15 +77,9 @@ export interface MiiragResolvedConfig {
     test_fraction: number
     seed: number
   }
+  baseline_training?: MiiragTrainingConfig
   human_loop: MiiragHumanLoopConfig
-  adaptation: {
-    epochs: number
-    image_size: number
-    batch_size: number
-    device: string
-    workers?: number
-    seed?: number
-  }
+  adaptation: MiiragTrainingConfig
   promotion?: Record<string, unknown>
 }
 
@@ -119,4 +122,24 @@ export interface MiiragProjectConfigPatch {
   validation_fraction?: number
   test_fraction?: number
   split_seed?: number
+  baseline_epochs?: number
+  baseline_image_size?: number
+  baseline_batch_size?: number
+  baseline_device?: string
+  baseline_workers?: number
+  baseline_seed?: number
+}
+
+export type MiiragJobStatus = 'queued' | 'running' | 'succeeded' | 'failed'
+
+export interface MiiragJob {
+  job_id: string
+  kind: string
+  status: MiiragJobStatus
+  message: string | null
+  created_at: string
+  started_at: string | null
+  finished_at: string | null
+  result: Record<string, unknown> | null
+  error: string | null
 }

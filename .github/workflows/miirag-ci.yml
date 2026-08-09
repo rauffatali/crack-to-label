@@ -17,12 +17,14 @@ on:
       - "gui/web/backend/api/miirag.py"
       - "gui/web/backend/api/miirag_active_model.py"
       - "gui/web/backend/api/miirag_project.py"
+      - "gui/web/backend/api/miirag_jobs.py"
       - "gui/web/backend/miirag_capture.py"
       - "gui/web/backend/main.py"
       - "gui/web/frontend/src/App.tsx"
       - "gui/web/frontend/src/api/miirag.ts"
       - "gui/web/frontend/src/types/miirag.ts"
-      - "gui/web/frontend/src/pages/MiiragPage.tsx"
+      - "gui/web/frontend/src/pages/Miirag*.tsx"
+      - "gui/web/frontend/src/components/miirag/**"
       - "gui/web/frontend/src/components/panels/TopToolbar.tsx"
       - "gui/web/frontend/package.json"
       - "gui/web/frontend/package-lock.json"
@@ -42,12 +44,14 @@ on:
       - "gui/web/backend/api/miirag.py"
       - "gui/web/backend/api/miirag_active_model.py"
       - "gui/web/backend/api/miirag_project.py"
+      - "gui/web/backend/api/miirag_jobs.py"
       - "gui/web/backend/miirag_capture.py"
       - "gui/web/backend/main.py"
       - "gui/web/frontend/src/App.tsx"
       - "gui/web/frontend/src/api/miirag.ts"
       - "gui/web/frontend/src/types/miirag.ts"
-      - "gui/web/frontend/src/pages/MiiragPage.tsx"
+      - "gui/web/frontend/src/pages/Miirag*.tsx"
+      - "gui/web/frontend/src/components/miirag/**"
       - "gui/web/frontend/src/components/panels/TopToolbar.tsx"
       - "gui/web/frontend/package.json"
       - "gui/web/frontend/package-lock.json"
@@ -85,6 +89,7 @@ jobs:
           gui/web/backend/api/miirag.py
           gui/web/backend/api/miirag_active_model.py
           gui/web/backend/api/miirag_project.py
+          gui/web/backend/api/miirag_jobs.py
           gui/web/backend/miirag_capture.py
           gui/web/backend/main.py
 

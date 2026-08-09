@@ -1,6 +1,7 @@
 import axios from 'axios'
 import type {
   MiiragDashboardResponse,
+  MiiragJob,
   MiiragProjectConfigPatch,
   MiiragProjectConfigResponse,
 } from '../types/miirag'
@@ -47,5 +48,24 @@ export async function updateMiiragProjectConfig(
 
 export async function getMiiragDashboard(): Promise<MiiragDashboardResponse> {
   const { data } = await http.get<MiiragDashboardResponse>('/miirag/dashboard')
+  return data
+}
+
+export async function getMiiragJobs(): Promise<MiiragJob[]> {
+  const { data } = await http.get<{ jobs: MiiragJob[] }>('/miirag/jobs')
+  return data.jobs
+}
+
+export async function startMiiragPrepare(): Promise<MiiragJob> {
+  const { data } = await http.post<MiiragJob>('/miirag/jobs/prepare', {
+    verify_files: false,
+    rebuild_yolo: false,
+    replace_split: false,
+  })
+  return data
+}
+
+export async function startMiiragTrainV0(): Promise<MiiragJob> {
+  const { data } = await http.post<MiiragJob>('/miirag/jobs/train-v0', {})
   return data
 }

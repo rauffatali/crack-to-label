@@ -20,6 +20,7 @@ from core.miirag.project_config import (
     resolve_project_config,
     update_local_config,
 )
+from core.miirag.project_workflow import prepare_configured_dataset
 
 
 def _friendly_config(config: dict[str, Any]) -> dict[str, Any]:
@@ -99,22 +100,40 @@ def cmd_show(args: argparse.Namespace) -> int:
 
 def cmd_set(args: argparse.Namespace) -> int:
     patch: dict[str, Any]
-    if args.key == "dataset.path":
-        patch = {"dataset": {"path": args.value}}
-    elif args.key == "dataset.profile":
-        patch = {"dataset": {"profile": args.value}}
-    elif args.key == "human_loop.threshold":
-        patch = {"human_loop": {"threshold": int(args.value)}}
-    elif args.key == "adaptation.device":
-        patch = {"adaptation": {"device": args.value}}
-    elif args.key == "adaptation.epochs":
-        patch = {"adaptation": {"epochs": int(args.value)}}
-    elif args.key == "adaptation.batch_size":
-        patch = {"adaptation": {"batch_size": int(args.value)}}
+    key = args.key
+    value = args.value
+    if key == "dataset.path":
+        patch = {"dataset": {"path": value}}
+    elif key == "dataset.profile":
+        patch = {"dataset": {"profile": value}}
+    elif key == "human_loop.threshold":
+        patch = {"human_loop": {"threshold": int(value)}}
+    elif key == "human_loop.minimum_corrected":
+        patch = {"human_loop": {"minimum_corrected": int(value)}}
+    elif key == "adaptation.device":
+        patch = {"adaptation": {"device": value}}
+    elif key == "adaptation.epochs":
+        patch = {"adaptation": {"epochs": int(value)}}
+    elif key == "adaptation.batch_size":
+        patch = {"adaptation": {"batch_size": int(value)}}
+    elif key == "adaptation.image_size":
+        patch = {"adaptation": {"image_size": int(value)}}
+    elif key == "model.pretrained":
+        patch = {"model": {"pretrained": value}}
+    elif key == "baseline_split.train_fraction":
+        patch = {"baseline_split": {"train_fraction": float(value)}}
+    elif key == "baseline_split.validation_fraction":
+        patch = {"baseline_split": {"validation_fraction": float(value)}}
+    elif key == "baseline_split.test_fraction":
+        patch = {"baseline_split": {"test_fraction": float(value)}}
+    elif key == "baseline_split.seed":
+        patch = {"baseline_split": {"seed": int(value)}}
     else:
-        raise ValueError(f"Unsupported setting: {args.key}")
+        raise ValueError(f"Unsupported setting: {key}")
     update_local_config(patch)
-    print(f"Updated {args.key} in {DEFAULT_LOCAL_CONFIG}")
+    # Resolve immediately so invalid merged configurations do not go unnoticed.
+    resolve_project_config()
+    print(f"Updated {key} in {DEFAULT_LOCAL_CONFIG}")
     return 0
 
 
@@ -143,6 +162,8 @@ def _doctor_report() -> dict[str, Any]:
             add("Image directory", image_dir.is_dir(), str(image_dir))
             if str(profile.get("task")) == "binary-mask-segmentation":
                 add("Mask directory", mask_dir.is_dir(), str(mask_dir))
+            prepared = root / "output" / "miirag" / "v0_yolo_seg" / "data.yaml"
+            add("Prepared baseline data", prepared.is_file(), str(prepared))
             registry = root / "output" / "miirag" / "models" / "model_registry.json"
             add("Model registry", registry.is_file(), str(registry))
         else:
@@ -150,7 +171,15 @@ def _doctor_report() -> dict[str, Any]:
     except Exception as exc:
         add("Configuration", False, f"{type(exc).__name__}: {exc}")
 
-    required_names = {"Python", "Shared config", "Configuration", "Dataset profile", "Dataset path", "Image directory"}
+    required_names = {
+        "Python",
+        "Shared config",
+        "Configuration",
+        "Dataset profile",
+        "Dataset path",
+        "Image directory",
+        "Mask directory",
+    }
     ok = all(item["ok"] for item in checks if item["name"] in required_names)
     return {"ok": ok, "checks": checks}
 
@@ -167,6 +196,30 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             print(f"[{icon}] {item['name']}: {item['detail']}")
         print("\nReady." if report["ok"] else "\nSome setup items still need attention.")
     return 0 if report["ok"] else 1
+
+
+def cmd_prepare(args: argparse.Namespace) -> int:
+    print("MIIRAG dataset preparation")
+    print("==========================")
+    result = prepare_configured_dataset(
+        verify_files=args.verify_files,
+        rebuild_yolo=args.rebuild_yolo,
+        replace_local_split=args.replace_split,
+    )
+    if args.json:
+        print(json.dumps(result.to_dict(), indent=2))
+        return 0
+    print(f"Profile:       {result.profile_id}")
+    print(f"Dataset:       {result.dataset_path}")
+    print(f"Split:         {result.train_count} train / {result.validation_count} validation / {result.test_count} test")
+    print(f"Split digest:  {result.source_digest}")
+    print(f"Audit:         {result.audit_report}")
+    print(f"Split manifest:{result.split_manifest}")
+    print(f"Mask semantics:{result.mask_semantics}")
+    print(f"YOLO data:     {result.data_config}")
+    print("YOLO view:     " + ("reused" if result.reused_yolo_view else "prepared"))
+    print("\nDataset preparation is complete.")
+    return 0
 
 
 def _terminate(process: subprocess.Popen[Any] | None) -> None:
@@ -257,13 +310,34 @@ def build_parser() -> argparse.ArgumentParser:
             "dataset.path",
             "dataset.profile",
             "human_loop.threshold",
+            "human_loop.minimum_corrected",
             "adaptation.device",
             "adaptation.epochs",
             "adaptation.batch_size",
+            "adaptation.image_size",
+            "model.pretrained",
+            "baseline_split.train_fraction",
+            "baseline_split.validation_fraction",
+            "baseline_split.test_fraction",
+            "baseline_split.seed",
         ],
     )
     set_cmd.add_argument("value")
     set_cmd.set_defaults(func=cmd_set)
+
+    prepare = sub.add_parser(
+        "prepare",
+        help="Audit the configured dataset and prepare a frozen YOLO baseline view",
+    )
+    prepare.add_argument("--verify-files", action="store_true", help="Run Pillow integrity verification")
+    prepare.add_argument("--rebuild-yolo", action="store_true", help="Rebuild the generated YOLO view")
+    prepare.add_argument(
+        "--replace-split",
+        action="store_true",
+        help="Replace a local (non-pinned) split only when no model registry exists",
+    )
+    prepare.add_argument("--json", action="store_true")
+    prepare.set_defaults(func=cmd_prepare)
 
     start = sub.add_parser("start", help="Start backend and frontend with one command")
     start.add_argument("--port", type=int, default=7878)
@@ -278,7 +352,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args))
-    except (ValueError, FileNotFoundError) as exc:
+    except (ValueError, FileNotFoundError, NotADirectoryError) as exc:
         parser.error(str(exc))
         return 2
 

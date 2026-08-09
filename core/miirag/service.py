@@ -16,7 +16,6 @@ from .adapters import TrainingAdapterRegistry, YOLOSegmentationAdapter
 from .domain import FeedbackRecord, HumanLoopConfig
 from .feedback_guard import FeedbackSplitGuard
 from .lifecycle import ModelVersionRegistry
-from .project_config import human_loop_defaults, resolve_project_config
 from .splits import load_split_manifest
 from .store import FeedbackPoolStatus, FeedbackStore, FrozenFeedbackBatch
 
@@ -74,19 +73,15 @@ class HumanLoopService:
         return FeedbackSplitGuard.from_manifest(manifest)
 
     def load_config(self) -> HumanLoopConfig:
-        """Load dataset settings, falling back to shared/local project defaults."""
+        """Load persisted Human Loop settings or return validated defaults."""
 
-        if self.config_path.exists():
-            with self.config_path.open("r", encoding="utf-8") as handle:
-                payload = json.load(handle)
-            if not isinstance(payload, dict):
-                raise ValueError("MIIRAG Human Loop configuration must be a JSON object.")
-            return HumanLoopConfig.from_dict(payload)
-
-        try:
-            return HumanLoopConfig.from_dict(human_loop_defaults(resolve_project_config()))
-        except (OSError, ValueError, FileNotFoundError):
+        if not self.config_path.exists():
             return HumanLoopConfig()
+        with self.config_path.open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+        if not isinstance(payload, dict):
+            raise ValueError("MIIRAG Human Loop configuration must be a JSON object.")
+        return HumanLoopConfig.from_dict(payload)
 
     def save_config(self, config: HumanLoopConfig) -> HumanLoopConfig:
         """Persist Human Loop settings atomically and return the saved config."""

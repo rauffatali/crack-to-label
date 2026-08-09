@@ -35,6 +35,14 @@ class ProjectConfigPatch(BaseModel):
     epochs: int | None = Field(default=None, ge=1)
     image_size: int | None = Field(default=None, ge=32)
     batch_size: int | None = Field(default=None, ge=1)
+    workers: int | None = Field(default=None, ge=0)
+    adaptation_seed: int | None = None
+    model_family: str | None = None
+    pretrained: str | None = None
+    train_fraction: float | None = Field(default=None, gt=0, lt=1)
+    validation_fraction: float | None = Field(default=None, gt=0, lt=1)
+    test_fraction: float | None = Field(default=None, gt=0, lt=1)
+    split_seed: int | None = None
 
 
 def _current_service() -> HumanLoopService | None:
@@ -80,6 +88,8 @@ def update_project_config(body: ProjectConfigPatch) -> dict[str, Any]:
     dataset_patch: dict[str, Any] = {}
     human_patch: dict[str, Any] = {}
     adaptation_patch: dict[str, Any] = {}
+    model_patch: dict[str, Any] = {}
+    split_patch: dict[str, Any] = {}
 
     if body.dataset_profile is not None:
         dataset_patch["profile"] = body.dataset_profile.strip()
@@ -99,12 +109,32 @@ def update_project_config(body: ProjectConfigPatch) -> dict[str, Any]:
 
     if body.device is not None:
         adaptation_patch["device"] = body.device.strip()
-    for key in ("epochs", "image_size", "batch_size"):
+    for key in ("epochs", "image_size", "batch_size", "workers"):
         value = getattr(body, key)
         if value is not None:
             adaptation_patch[key] = value
+    if body.adaptation_seed is not None:
+        adaptation_patch["seed"] = body.adaptation_seed
     if adaptation_patch:
         patch["adaptation"] = adaptation_patch
+
+    if body.model_family is not None:
+        model_patch["family"] = body.model_family.strip()
+    if body.pretrained is not None:
+        model_patch["pretrained"] = body.pretrained.strip()
+    if model_patch:
+        patch["model"] = model_patch
+
+    if body.train_fraction is not None:
+        split_patch["train_fraction"] = body.train_fraction
+    if body.validation_fraction is not None:
+        split_patch["validation_fraction"] = body.validation_fraction
+    if body.test_fraction is not None:
+        split_patch["test_fraction"] = body.test_fraction
+    if body.split_seed is not None:
+        split_patch["seed"] = body.split_seed
+    if split_patch:
+        patch["baseline_split"] = split_patch
 
     old_local = _raw_local_config()
     try:

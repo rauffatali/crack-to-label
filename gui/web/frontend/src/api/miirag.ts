@@ -1,0 +1,51 @@
+import axios from 'axios'
+import type {
+  MiiragDashboardResponse,
+  MiiragProjectConfigPatch,
+  MiiragProjectConfigResponse,
+} from '../types/miirag'
+
+function resolveApiBase(): string {
+  const injected = (globalThis as unknown as { window?: any })?.window?.ctl?.apiBase
+  if (typeof injected === 'string' && injected.trim()) return injected.trim()
+  const envBase = (import.meta as any)?.env?.VITE_API_BASE
+  if (typeof envBase === 'string' && envBase.trim()) return envBase.trim()
+  return '/api'
+}
+
+const http = axios.create({
+  baseURL: resolveApiBase(),
+  timeout: 30_000,
+  headers: { 'Content-Type': 'application/json' },
+})
+
+export function miiragErrorMessage(error: unknown): string {
+  const err = error as {
+    friendlyMessage?: unknown
+    message?: unknown
+    response?: { data?: { detail?: unknown } }
+  }
+  if (typeof err?.friendlyMessage === 'string') return err.friendlyMessage
+  const detail = err?.response?.data?.detail
+  if (typeof detail === 'string') return detail
+  if (detail && typeof detail === 'object') return JSON.stringify(detail)
+  if (typeof err?.message === 'string') return err.message
+  return 'Unknown MIIRAG error'
+}
+
+export async function getMiiragProjectConfig(): Promise<MiiragProjectConfigResponse> {
+  const { data } = await http.get<MiiragProjectConfigResponse>('/miirag/project-config')
+  return data
+}
+
+export async function updateMiiragProjectConfig(
+  patch: MiiragProjectConfigPatch,
+): Promise<MiiragProjectConfigResponse> {
+  const { data } = await http.put<MiiragProjectConfigResponse>('/miirag/project-config', patch)
+  return data
+}
+
+export async function getMiiragDashboard(): Promise<MiiragDashboardResponse> {
+  const { data } = await http.get<MiiragDashboardResponse>('/miirag/dashboard')
+  return data
+}

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useStore, selectCurrentIndex, selectCanUndo, selectCanRedo, selectHasUnsavedChanges } from '../store'
 import { api } from '../api/client'
+import { ensureActiveMiiragModelLoaded, miiragErrorMessage } from '../api/miirag'
 import TopToolbar from '../components/panels/TopToolbar'
 import LeftPanel from '../components/panels/LeftPanel'
 import RightPanel from '../components/panels/RightPanel'
@@ -125,13 +126,44 @@ export default function AnnotatorPage() {
   }, [images, currentImageId, navigateTo])
 
   useEffect(() => {
-    void loadAIStatus()
-    void api.getAIConfig().then((cfg) => {
-      if (cfg) useStore.getState().setAIConfig(cfg)
-    })
+    let cancelled = false
+
+    const restoreRuntime = async () => {
+      if (images.length === 0) return
+      try {
+        const restored = await ensureActiveMiiragModelLoaded()
+        if (cancelled) return
+
+        await loadAIStatus()
+        const cfg = await api.getAIConfig()
+        if (cancelled) return
+        if (cfg) useStore.getState().setAIConfig(cfg)
+
+        if (restored.restored && restored.active_version) {
+          addToast(
+            `Active MIIRAG model ${restored.active_version} restored and ready.`,
+            'success',
+            3000,
+          )
+        }
+      } catch (err) {
+        if (cancelled) return
+        void loadAIStatus()
+        addToast(
+          `Active MIIRAG model could not be restored: ${miiragErrorMessage(err)}`,
+          'error',
+          7000,
+        )
+      }
+    }
+
+    void restoreRuntime()
     const t = setInterval(() => { void loadAIStatus() }, 10_000)
-    return () => clearInterval(t)
-  }, [loadAIStatus])
+    return () => {
+      cancelled = true
+      clearInterval(t)
+    }
+  }, [images.length, loadAIStatus, addToast])
 
   const aiStatus = useStore((s) => s.aiStatus)
   const supportsPointPrompt =

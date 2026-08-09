@@ -18,6 +18,7 @@ import {
 import type {
   MiiragDashboardResponse,
   MiiragJob,
+  MiiragModelVersion,
   MiiragOutcome,
   MiiragProjectConfigPatch,
 } from '../types/miirag'
@@ -137,6 +138,10 @@ function formFromDashboard(dashboard: MiiragDashboardResponse): FormState {
   }
 }
 
+function isBaseline(model: MiiragModelVersion): boolean {
+  return model.metadata?.baseline === true
+}
+
 export default function MiiragPage() {
   const navigate = useNavigate()
   const addToast = useStore((s) => s.addToast)
@@ -167,11 +172,12 @@ export default function MiiragPage() {
 
     setDashboard(resolvedDashboard)
     setJobs(nextJobs)
-    if (resetForm || !form || !dirty) {
-      setForm(formFromDashboard(resolvedDashboard))
-      setDirty(false)
-    }
-  }, [dirty, form])
+    setForm((current) => {
+      if (resetForm || !dirty || !current) return formFromDashboard(resolvedDashboard)
+      return current
+    })
+    if (resetForm) setDirty(false)
+  }, [dirty])
 
   useEffect(() => {
     let mounted = true
@@ -278,12 +284,16 @@ export default function MiiragPage() {
     }
   }
 
-  const launch = async (kind: 'prepare' | 'train-v0' | 'create-v1' | 'evaluate-v1', candidateVersion?: string) => {
+  const launch = async (
+    kind: 'prepare' | 'train-v0' | 'create-v1' | 'evaluate-v1',
+    candidateVersion?: string,
+    retrain = false,
+  ) => {
     setBusy(true)
     try {
       let job: MiiragJob
       if (kind === 'prepare') job = await startMiiragPrepare()
-      else if (kind === 'train-v0') job = await startMiiragTrainV0()
+      else if (kind === 'train-v0') job = await startMiiragTrainV0(retrain)
       else if (kind === 'create-v1') job = await startMiiragCreateCandidate()
       else job = await startMiiragEvaluateCandidate(candidateVersion)
       setJobs((current) => [job, ...current.filter((item) => item.job_id !== job.job_id)])
@@ -363,10 +373,9 @@ export default function MiiragPage() {
             <div className="text-xs font-semibold uppercase tracking-widest text-blue-300">Step 1 of the MIIRAG workflow</div>
             <h1 className="mt-2 text-2xl font-bold text-gray-50">Select and load a dataset first</h1>
             <p className="mt-3 text-sm leading-relaxed text-gray-400">
-              Dataset selection belongs to Crack-to-Label Setup. MIIRAG will use that exact loaded dataset; it no longer maintains a second competing dataset path.
+              Dataset selection belongs to Crack-to-Label Setup. MIIRAG starts from a reusable dataset-neutral profile and uses the exact dataset you load there.
             </p>
             <button className="btn-primary mt-6" onClick={() => navigate('/setup')}>Choose Dataset</button>
-            <p className="mt-3 text-xs text-gray-500">After the dataset is loaded, open MIIRAG from the annotation toolbar to continue with experiment configuration.</p>
           </div>
         </main>
       </div>
@@ -374,14 +383,16 @@ export default function MiiragPage() {
   }
 
   const feedback = dashboard.feedback
-  const candidate = dashboard.models.find((model) => model.status === 'candidate') ?? null
+  const candidate = dashboard.models.find(
+    (model) => model.status === 'candidate' && !isBaseline(model),
+  ) ?? null
   const evaluation = candidate ? dashboard.evaluations[candidate.version_id] ?? null : null
-  const rollbackTarget = dashboard.active_model?.parent_version
-    ? dashboard.models.find(
-        (model) => model.version_id === dashboard.active_model?.parent_version && model.status === 'superseded',
-      ) ?? null
-    : null
+  const baselineVersions = dashboard.models
+    .filter(isBaseline)
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+  const latestBaseline = baselineVersions[0] ?? null
   const hasModels = dashboard.models.length > 0
+  const hasBaseline = Boolean(latestBaseline)
   const locked = busy || Boolean(running)
   const managed = dashboard.hardware.device_defaults[form.device]
     ?? { image_size: 640, workers: 0 }
@@ -391,6 +402,30 @@ export default function MiiragPage() {
   const progress = feedback && feedback.threshold > 0
     ? Math.max(0, Math.min(100, (feedback.eligible_records / feedback.threshold) * 100))
     : 0
+  const rollbackTarget = dashboard.models
+    .filter(
+      (model) => model.status === 'superseded'
+        && model.model_family === dashboard.active_model?.model_family,
+    )
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0] ?? null
+
+  const retrainV0 = async () => {
+    if (!hasBaseline) {
+      await launch('train-v0')
+      return
+    }
+    const activeName = dashboard.active_model?.version_id || latestBaseline?.version_id || 'current model'
+    const okay = window.confirm(
+      `Retrain V0 from the currently configured pretrained checkpoint?\n\n`
+      + `Current active model: ${activeName}\n\n`
+      + `MIIRAG will create a NEW versioned baseline and will not overwrite the existing checkpoint. `
+      + `The current model stays active while training runs. Only after training and baseline evaluation succeed `
+      + `will the new V0 become active; the previous model is preserved for rollback. Existing Human Loop feedback `
+      + `remains stored under the model that produced it and will not be counted toward the new V0 feedback threshold.`,
+    )
+    if (!okay) return
+    await launch('train-v0', undefined, true)
+  }
 
   const currentStep = (() => {
     if (running) return {
@@ -405,8 +440,8 @@ export default function MiiragPage() {
     }
     if (!dashboard.active_model) return {
       title: 'Step 3 · Train the V0 baseline',
-      description: `Train the baseline with the configured model and ${form.baselineEpochs} epochs. This is the reference model used for Human Loop comparison.`,
-      action: <button className="btn-primary" disabled={locked || dirty} onClick={() => void launch('train-v0')}>Train V0</button>,
+      description: 'Review the Baseline V0 configuration below, apply any changes, then use its Train V0 button.',
+      action: null as React.ReactNode,
     }
     if (candidate && !evaluation) return {
       title: 'Step 6 · Evaluate the V1 candidate',
@@ -444,7 +479,7 @@ export default function MiiragPage() {
           <button className="btn-secondary" onClick={() => navigate('/annotate')}>← Annotator</button>
           <div className="min-w-0 flex-1">
             <h1 className="text-base font-semibold text-gray-100">MIIRAG Experiment</h1>
-            <p className="truncate text-xs text-gray-500">One loaded dataset · one experiment configuration · one guided lifecycle.</p>
+            <p className="truncate text-xs text-gray-500">Loaded dataset → baseline V0 → Human Loop → V1 evaluation.</p>
           </div>
           <div className="hidden text-right sm:block">
             <div className={`text-[11px] font-medium ${dirty ? 'text-amber-300' : 'text-gray-500'}`}>{dirty ? 'Unsaved changes' : 'Settings applied'}</div>
@@ -460,7 +495,7 @@ export default function MiiragPage() {
         {error && <div className="rounded-lg border border-red-800 bg-red-950/30 px-4 py-3 text-sm text-red-200">{error}</div>}
         {dirty && (
           <div className="rounded-lg border border-amber-800 bg-amber-950/25 px-4 py-3 text-xs text-amber-200">
-            You changed experiment settings. Apply them before starting the next training/preparation operation.
+            You changed experiment settings. Apply them before starting the next preparation/training operation.
           </div>
         )}
 
@@ -493,6 +528,39 @@ export default function MiiragPage() {
           <StatusCard label="Feedback" value={feedback ? `${feedback.eligible_records} / ${feedback.threshold}` : 'Not collecting yet'} detail={feedback ? `${feedback.corrected_records} corrected/redrawn` : undefined} good={feedback?.ready} />
         </div>
 
+        <Section
+          title="Baseline V0"
+          description="V0 is always visible. You may train it initially or deliberately retrain it later without overwriting previous checkpoints."
+        >
+          <div className="grid gap-3 lg:grid-cols-[1fr_1fr_auto] lg:items-end">
+            <div className="rounded border border-gray-700 bg-gray-900/40 p-3">
+              <div className="text-[11px] uppercase tracking-wide text-gray-500">Latest baseline version</div>
+              <div className="mt-1 font-mono text-xs font-semibold text-gray-200">{latestBaseline?.version_id || 'Not trained yet'}</div>
+              <div className="mt-1 text-[11px] text-gray-500">
+                {latestBaseline ? `Status: ${latestBaseline.status}` : 'Prepare the dataset before the first training run.'}
+              </div>
+            </div>
+            <div className="rounded border border-gray-700 bg-gray-900/40 p-3">
+              <div className="text-[11px] uppercase tracking-wide text-gray-500">Next V0 run</div>
+              <div className="mt-1 text-xs text-gray-200">{form.pretrained} · {form.baselineEpochs} epochs · batch {form.baselineBatchSize} · {form.device}</div>
+              <div className="mt-1 text-[11px] text-gray-500">Changing these settings affects only a future Train/Retrain V0 run.</div>
+            </div>
+            <button
+              className={hasBaseline ? 'btn-secondary whitespace-nowrap' : 'btn-primary whitespace-nowrap'}
+              disabled={!dashboard.workflow.prepared || locked || dirty || Boolean(candidate)}
+              onClick={() => void retrainV0()}
+              title={candidate ? 'Resolve the current V1 candidate before restarting the baseline.' : undefined}
+            >
+              {hasBaseline ? 'Retrain V0' : 'Train V0'}
+            </button>
+          </div>
+          {hasBaseline && (
+            <div className="mt-3 rounded border border-amber-900/60 bg-amber-950/20 px-3 py-2 text-[11px] leading-relaxed text-amber-200/90">
+              Retraining starts from the selected pretrained checkpoint and the same frozen dataset split. It creates a new versioned baseline; the current active model remains usable during training and is preserved for rollback after a successful replacement. Existing feedback stays attached to the model that generated it and is not transferred to the new V0.
+            </div>
+          )}
+        </Section>
+
         {feedback && (
           <Section title="Feedback progress" description="Only eligible, unfrozen records attributed to the active checkpoint are counted.">
             <div className="flex items-end justify-between gap-4">
@@ -510,20 +578,20 @@ export default function MiiragPage() {
 
         <div className="grid gap-5 xl:grid-cols-2">
           <div className="space-y-5">
-            <Section title="Current dataset" description="The dataset path comes only from Crack-to-Label Setup. MIIRAG cannot point to a different path.">
+            <Section title="Current dataset" description="The dataset path comes only from Crack-to-Label Setup. The profile describes how MIIRAG interprets that loaded dataset.">
               <div className="rounded border border-gray-700 bg-gray-900/40 p-3">
                 <div className="text-[11px] uppercase tracking-wide text-gray-500">Loaded path</div>
                 <div className="mt-1 break-all font-mono text-xs text-gray-200">{dashboard.dataset_path}</div>
               </div>
               <div className="mt-4 grid gap-4 sm:grid-cols-[1fr_auto] sm:items-end">
-                <Label text="Dataset profile" hint="Describes how MIIRAG interprets the loaded dataset; it does not choose another path.">
+                <Label text="Dataset profile" hint="Fresh MIIRAG setups default to the generic paired-binary-mask profile. Choose a dedicated profile only when a dataset needs custom layout/semantics or a pinned split.">
                   <select className={inputClass} value={form.datasetProfile} disabled={hasModels} onChange={(e) => update('datasetProfile', e.target.value)}>
                     {dashboard.project.profiles.map((name) => <option key={name} value={name}>{name}</option>)}
                   </select>
                 </Label>
                 <button className="btn-secondary" onClick={() => navigate('/setup')}>Change Dataset</button>
               </div>
-              {hasModels && <p className="mt-2 text-[11px] text-gray-500">Profile is locked because this dataset already has registered model history.</p>}
+              {hasModels && <p className="mt-2 text-[11px] text-gray-500">Profile is locked because this dataset already has model history.</p>}
             </Section>
 
             <Section title="Human Loop" description="Controls how many reviewed proposals are required before V1 can be created.">
@@ -555,15 +623,15 @@ export default function MiiragPage() {
               </div>
               <label className="mt-4 flex items-center gap-2 text-xs text-gray-300">
                 <input type="checkbox" className={checkClass} checked={form.manualPromotion} onChange={(e) => update('manualPromotion', e.target.checked)} />
-                Require manual model promotion
+                Require manual V1 promotion
               </label>
             </Section>
           </div>
 
           <div className="space-y-5">
-            <Section title="Baseline model" description="Choose the trainable family and pretrained checkpoint before V0 is created. These settings lock once model history exists.">
+            <Section title="Baseline V0 configuration" description="Dataset/split identity stays fixed after model history exists, while V0 training parameters remain editable for an explicit retraining run.">
               <div className="grid gap-4 sm:grid-cols-2">
-                <Label text="Model family" hint={supportedFamilies.length === 1 ? 'Only one MIIRAG training adapter is currently registered.' : 'Only supported training adapters are listed.'}>
+                <Label text="Model family" hint={hasModels ? 'Locked for this established experiment. A different trainable family should start a new experiment.' : supportedFamilies.length === 1 ? 'Only one MIIRAG training adapter is currently registered.' : 'Only supported training adapters are listed.'}>
                   <select className={inputClass} value={form.modelFamily} disabled={hasModels} onChange={(e) => {
                     const family = e.target.value
                     const option = dashboard.model_options.families.find((item) => item.value === family)
@@ -573,12 +641,13 @@ export default function MiiragPage() {
                     {dashboard.model_options.families.filter((item) => supportedFamilies.includes(item.value)).map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
                   </select>
                 </Label>
-                <Label text="Pretrained checkpoint" hint="Select a known checkpoint for the chosen family.">
-                  <select className={inputClass} value={form.pretrained} disabled={hasModels} onChange={(e) => update('pretrained', e.target.value)}>
+                <Label text="Pretrained checkpoint" hint={hasModels ? 'You may select another checkpoint for the next Retrain V0 run; historical V0 metadata is not changed.' : 'Starting checkpoint for V0.'}>
+                  <select className={inputClass} value={form.pretrained} onChange={(e) => update('pretrained', e.target.value)}>
                     {(familyOption?.pretrained ?? [form.pretrained]).map((item) => <option key={item} value={item}>{item}</option>)}
                   </select>
                 </Label>
               </div>
+
               <div className="mt-4 grid gap-4 sm:grid-cols-4">
                 <Label text="Train">
                   <input type="number" min={0.01} max={0.98} step={0.01} className={inputClass} disabled={hasModels} value={form.trainFraction} onChange={(e) => update('trainFraction', Number(e.target.value))} />
@@ -593,36 +662,30 @@ export default function MiiragPage() {
                   <input type="number" className={inputClass} disabled={hasModels} value={form.splitSeed} onChange={(e) => update('splitSeed', Number(e.target.value))} />
                 </Label>
               </div>
-              {hasModels && <p className="mt-2 text-[11px] text-gray-500">Model and baseline split settings are locked for this existing experiment.</p>}
-            </Section>
+              {hasModels && <p className="mt-2 text-[11px] text-gray-500">Frozen split settings remain locked so retrained baselines stay directly comparable.</p>}
 
-            <Section title="Training" description="V0 and V1 have separate epoch controls. Hardware-sensitive image size and worker count are managed automatically.">
-              <div className="mb-4">
-                <Label text="Compute device" hint={`Recommended on this machine: ${dashboard.hardware.recommended_device}. Image size ${managed.image_size}px and ${managed.workers} data workers will be applied automatically.`}>
+              <div className="mt-4 grid gap-4 sm:grid-cols-3">
+                <Label text="V0 epochs" hint="Editable even after V0 exists; applies to the next retraining run.">
+                  <input type="number" min={1} className={inputClass} value={form.baselineEpochs} onChange={(e) => update('baselineEpochs', Number(e.target.value))} />
+                </Label>
+                <Label text="V0 batch size">
+                  <input type="number" min={1} className={inputClass} value={form.baselineBatchSize} onChange={(e) => update('baselineBatchSize', Number(e.target.value))} />
+                </Label>
+                <Label text="Compute device" hint={`Recommended: ${dashboard.hardware.recommended_device}.`}>
                   <select className={inputClass} value={form.device} onChange={(e) => update('device', e.target.value)}>
                     {dashboard.hardware.devices.map((device) => <option key={device.value} value={device.value}>{device.label}{device.value === dashboard.hardware.recommended_device ? ' · recommended' : ''}</option>)}
                   </select>
                 </Label>
               </div>
-              <div className="grid gap-4 sm:grid-cols-2">
-                <div className="rounded-lg border border-gray-700 bg-gray-900/40 p-3">
-                  <div className="mb-3 text-xs font-semibold text-gray-200">V0 baseline training</div>
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <Label text="Epochs"><input type="number" min={1} className={inputClass} disabled={hasModels} value={form.baselineEpochs} onChange={(e) => update('baselineEpochs', Number(e.target.value))} /></Label>
-                    <Label text="Batch size"><input type="number" min={1} className={inputClass} disabled={hasModels} value={form.baselineBatchSize} onChange={(e) => update('baselineBatchSize', Number(e.target.value))} /></Label>
-                  </div>
-                  {hasModels && <p className="mt-2 text-[11px] text-gray-500">Locked because V0/model history already exists.</p>}
-                </div>
-                <div className="rounded-lg border border-gray-700 bg-gray-900/40 p-3">
-                  <div className="mb-3 text-xs font-semibold text-gray-200">V1 adaptation training</div>
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <Label text="Epochs"><input type="number" min={1} className={inputClass} value={form.adaptationEpochs} onChange={(e) => update('adaptationEpochs', Number(e.target.value))} /></Label>
-                    <Label text="Batch size"><input type="number" min={1} className={inputClass} value={form.adaptationBatchSize} onChange={(e) => update('adaptationBatchSize', Number(e.target.value))} /></Label>
-                  </div>
-                </div>
-              </div>
               <div className="mt-3 rounded border border-blue-900/60 bg-blue-950/20 px-3 py-2 text-[11px] text-blue-200/80">
-                Auto-managed for <strong>{form.device}</strong>: image size <strong>{managed.image_size}px</strong>, workers <strong>{managed.workers}</strong>. These values are saved with each run for reproducibility but are intentionally hidden from normal configuration.
+                Hardware-managed automatically for <strong>{form.device}</strong>: image size <strong>{managed.image_size}px</strong>, workers <strong>{managed.workers}</strong>. These values are stored with every run for reproducibility.
+              </div>
+            </Section>
+
+            <Section title="V1 adaptation training" description="These settings apply only when Human Loop feedback reaches the configured threshold and a V1 candidate is created.">
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Label text="V1 epochs"><input type="number" min={1} className={inputClass} value={form.adaptationEpochs} onChange={(e) => update('adaptationEpochs', Number(e.target.value))} /></Label>
+                <Label text="V1 batch size"><input type="number" min={1} className={inputClass} value={form.adaptationBatchSize} onChange={(e) => update('adaptationBatchSize', Number(e.target.value))} /></Label>
               </div>
             </Section>
           </div>
@@ -634,11 +697,12 @@ export default function MiiragPage() {
             {dashboard.models.length ? (
               <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs">
-                  <thead className="text-gray-500"><tr><th className="pb-2 pr-3 font-medium">Version</th><th className="pb-2 pr-3 font-medium">Status</th><th className="pb-2 font-medium">Parent</th></tr></thead>
+                  <thead className="text-gray-500"><tr><th className="pb-2 pr-3 font-medium">Version</th><th className="pb-2 pr-3 font-medium">Status</th><th className="pb-2 pr-3 font-medium">Kind</th><th className="pb-2 font-medium">Parent</th></tr></thead>
                   <tbody>{dashboard.models.map((model) => (
                     <tr key={model.version_id} className="border-t border-gray-700/70">
                       <td className="py-2 pr-3 font-mono text-gray-300">{model.version_id}</td>
                       <td className="py-2 pr-3">{model.status}</td>
+                      <td className="py-2 pr-3 text-gray-400">{isBaseline(model) ? 'V0 baseline' : 'V1 candidate/adaptation'}</td>
                       <td className="py-2 font-mono text-gray-500">{model.parent_version || '—'}</td>
                     </tr>
                   ))}</tbody>

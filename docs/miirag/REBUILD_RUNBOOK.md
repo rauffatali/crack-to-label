@@ -33,12 +33,13 @@ Verified state:
 - Once model history exists, baseline-defining settings are locked in both the UI and backend.
 - Persistent registry state and process-local AI runtime state are now reconciled automatically when `/annotate` opens: if an active MIIRAG checkpoint exists but the backend restart cleared the in-memory runner, the exact registered active checkpoint is restored and verified before it is treated as ready.
 - MIIRAG CI now watches the Annotator and Setup integration pages in addition to MIIRAG-specific frontend files.
+- The canonical team repository was renamed to `NTinkicht/crack-to-label_Team3`; teammate clone instructions and recovery documentation now use the new repository identity.
 
 Latest verified implementation CI before this runbook commit:
 
 ```text
-Run 78
-commit 99ddf0e51b68a72fff2c9ba2ab78c150c94cab4b
+Run 79
+commit 40f11a9fa45b5c4ebd68a96e81fb79017b481817
 Python unit tests: PASS (166)
 Python compilation: PASS
 npm ci: PASS
@@ -96,25 +97,30 @@ Non-negotiable controls:
 
 ## 3. Repository and branch
 
+Canonical repository:
+
 ```text
-Repository: NTinkicht/crack-to-label_NTT
+Repository: NTinkicht/crack-to-label_Team3
 Branch:     miirag-human-loop
 ```
 
 Fresh clone:
 
 ```powershell
-git clone https://github.com/NTinkicht/crack-to-label_NTT.git
-cd crack-to-label_NTT
+git clone https://github.com/NTinkicht/crack-to-label_Team3.git
+cd crack-to-label_Team3
 git checkout miirag-human-loop
 ```
 
-Existing clone:
+Existing clone created before the repository rename:
 
 ```powershell
+git remote set-url origin https://github.com/NTinkicht/crack-to-label_Team3.git
 git checkout miirag-human-loop
 git pull
 ```
+
+The GitHub repository ID is unchanged by the rename; the new repository name is the authoritative team-facing identity.
 
 ---
 
@@ -829,11 +835,11 @@ Verified frontend commits:
 
 ```text
 a5847bb  restore/verify exact active checkpoint helper
- ec3ddcb  invoke automatic restore when Annotator opens
+ec3ddcb  invoke automatic restore when Annotator opens
 99ddf0e  extend MIIRAG CI coverage to Annotator + Setup integration pages
 ```
 
-CI Run 78 verified the resulting integrated frontend build.
+CI Run 78 verified the resulting integrated frontend build. The later runbook documentation update was verified by Run 79.
 
 ---
 
@@ -1033,6 +1039,7 @@ Run 73  41c027f  guided MIIRAG page build                      PASS
 Run 74  6c5081a  preserve established V0 configuration         PASS
 Run 77  a5847bb  exact active-model runtime restore helper      PASS
 Run 78  99ddf0e  annotator restore + expanded CI coverage       PASS
+Run 79  40f11a9  automatic active-model restore docs            PASS
 ```
 
 Never claim a newer commit is green until its workflow result is checked.
@@ -1049,6 +1056,7 @@ integration V1 superseded
 train-only guard active
 browser teammate workflow implemented
 automatic exact-active runtime restore implemented
+canonical repository: NTinkicht/crack-to-label_Team3
 real scientific collection not yet started
 ```
 

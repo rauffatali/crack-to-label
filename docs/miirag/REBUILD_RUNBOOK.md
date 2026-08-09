@@ -31,12 +31,14 @@ Verified state:
 - Hardware-sensitive image size and worker count are auto-managed; CPU/GPU/MPS devices are detected and exposed as a constrained dropdown.
 - Model family and pretrained checkpoint are constrained dropdowns rather than free text.
 - Once model history exists, baseline-defining settings are locked in both the UI and backend.
+- Persistent registry state and process-local AI runtime state are now reconciled automatically when `/annotate` opens: if an active MIIRAG checkpoint exists but the backend restart cleared the in-memory runner, the exact registered active checkpoint is restored and verified before it is treated as ready.
+- MIIRAG CI now watches the Annotator and Setup integration pages in addition to MIIRAG-specific frontend files.
 
 Latest verified implementation CI before this runbook commit:
 
 ```text
-Run 74
-commit 6c5081a96543a1338cdfa47bf354e8047178dbea
+Run 78
+commit 99ddf0e51b68a72fff2c9ba2ab78c150c94cab4b
 Python unit tests: PASS (166)
 Python compilation: PASS
 npm ci: PASS
@@ -88,6 +90,7 @@ Non-negotiable controls:
 9. Threshold-5 integration artifacts remain separate from the real 50-100-record scientific experiment.
 10. Scientific promotion rules must be frozen before inspecting the candidate result.
 11. Once a baseline/model history exists, profile, baseline split, baseline model and V0 training configuration are immutable for that experiment workspace.
+12. "Active in the model registry" and "loaded in the current backend process" are distinct states; runtime use must resolve to the exact active checkpoint before predictions can be attributed to that MIIRAG version.
 
 ---
 
@@ -147,6 +150,8 @@ It owns:
 ### `/annotate`
 
 This is where the human reviews AI proposals and saves final annotations. MIIRAG captures attributable proposal/review feedback through the backend middleware when Human Loop is enabled.
+
+On Annotator mount, the frontend now reconciles the process-local AI runtime with the persistent MIIRAG model registry. If the dataset has an active MIIRAG model but the backend was restarted and therefore has no matching in-memory runner, the Annotator requests the exact active checkpoint, waits for asynchronous loading to finish, verifies `loading: false`, and confirms that `/api/ai/config` points to the same checkpoint before reporting it ready. Reopening Annotator when the correct checkpoint is already loaded is a no-op.
 
 ### `/miirag`
 
@@ -785,6 +790,51 @@ custom_path: exact original V0 best.pt
 
 Final integration state remains V0 active/live.
 
+### 19.1 Registry persistence versus process-local runtime
+
+The model registry persists below the dataset workspace, but the AI runner lives only in backend process memory. Therefore a backend restart can produce this legitimate intermediate state:
+
+```text
+registry: V0 active
+runtime:  no AI runner loaded
+```
+
+Before the automatic restore fix, returning to the Annotator after such a restart could produce `AI Model not loaded` when Detect was pressed even though MIIRAG correctly showed V0 as active.
+
+Current browser behavior:
+
+```text
+open /annotate
+  ↓
+read active MIIRAG registry entry
+  ↓
+read /api/ai/status + /api/ai/config
+  ↓
+if exact active checkpoint is already loaded → no-op
+  ↓ otherwise
+POST /api/miirag/models/active/load
+  ↓
+wait for asynchronous loader
+  ↓
+require loaded=true AND loading=false
+  ↓
+require /api/ai/config custom_path == exact active checkpoint
+  ↓
+Annotator reports active model ready
+```
+
+The check deliberately does not treat `loaded: true, loading: true` as final success because the previous runner can remain available while a replacement checkpoint is still loading.
+
+Verified frontend commits:
+
+```text
+a5847bb  restore/verify exact active checkpoint helper
+ ec3ddcb  invoke automatic restore when Annotator opens
+99ddf0e  extend MIIRAG CI coverage to Annotator + Setup integration pages
+```
+
+CI Run 78 verified the resulting integrated frontend build.
+
 ---
 
 ## 20. Background jobs
@@ -910,6 +960,8 @@ cd gui\web\frontend
 npm run dev
 ```
 
+After a backend restart, reload the dataset through Setup if the backend session was reset. When the loaded dataset has a registered active MIIRAG model, entering Annotator now restores that active checkpoint automatically. A manual active-load command should only be needed for diagnostics/recovery.
+
 Do not use `npm audit fix --force` during the experiment.
 
 ---
@@ -949,6 +1001,8 @@ loading: false
 error_code: null
 ```
 
+Also verify `custom_path` is the exact checkpoint path of the currently active MIIRAG registry entry; `loaded: true` alone is insufficient for runtime attribution.
+
 ---
 
 ## 25. Legacy scripts - recovery/debug only
@@ -977,6 +1031,8 @@ Run 67  4096f7c  background-job + frontend foundation          PASS
 Run 68  7dfa8e5  teammate quick-start/config workflow          PASS
 Run 73  41c027f  guided MIIRAG page build                      PASS
 Run 74  6c5081a  preserve established V0 configuration         PASS
+Run 77  a5847bb  exact active-model runtime restore helper      PASS
+Run 78  99ddf0e  annotator restore + expanded CI coverage       PASS
 ```
 
 Never claim a newer commit is green until its workflow result is checked.
@@ -992,6 +1048,7 @@ V0 active + live verified
 integration V1 superseded
 train-only guard active
 browser teammate workflow implemented
+automatic exact-active runtime restore implemented
 real scientific collection not yet started
 ```
 

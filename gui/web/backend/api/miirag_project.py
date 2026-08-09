@@ -78,8 +78,15 @@ def _current_service() -> HumanLoopService | None:
     return HumanLoopService(Path(dataset_path) / "output" / "miirag")
 
 
-def _experiment_locked(service: HumanLoopService | None) -> bool:
-    """Return whether baseline-defining settings must be treated as immutable."""
+def _baseline_structure_locked(service: HumanLoopService | None) -> bool:
+    """Return whether dataset/split/family identity is established.
+
+    Training hyperparameters and the pretrained checkpoint intentionally remain
+    editable after V0 exists so a user can launch an explicit versioned V0
+    retraining run. The dataset profile, frozen split and model family remain
+    immutable within an established experiment because changing them would alter
+    the experiment identity rather than merely retrain its baseline.
+    """
 
     if service is None:
         return False
@@ -119,10 +126,7 @@ def _normalised_path(value: str | Path | None) -> str:
 
 
 def _hardware_payload() -> dict[str, Any]:
-    """Return lightweight device choices plus safe auto-managed training defaults.
-
-    Torch is imported lazily so the lightweight CI/API tests do not need the ML stack.
-    """
+    """Return lightweight device choices plus safe auto-managed training defaults."""
 
     cpu_count = max(1, int(os.cpu_count() or 1))
     cpu_workers = 0 if os.name == "nt" else min(4, max(1, cpu_count // 2))
@@ -179,7 +183,6 @@ def _hardware_payload() -> dict[str, Any]:
                 device_defaults["mps"] = {"image_size": 640, "workers": 0}
                 recommended = "mps"
         except Exception:
-            # Hardware discovery should never prevent the experiment dashboard from loading.
             pass
 
     return {
@@ -233,8 +236,6 @@ def _workflow_payload(dataset_path: str | Path | None, project: dict[str, Any]) 
 
 @router.get("/project-config")
 def get_project_config() -> dict[str, Any]:
-    """Return resolved shared + machine-local MIIRAG configuration."""
-
     try:
         return _project_payload()
     except (OSError, ValueError, FileNotFoundError) as exc:
@@ -243,10 +244,10 @@ def get_project_config() -> dict[str, Any]:
 
 @router.put("/project-config")
 def update_project_config(body: ProjectConfigPatch) -> dict[str, Any]:
-    """Persist teammate settings while preserving established baseline identity."""
+    """Persist teammate settings without mutating established data/split identity."""
 
     service = _current_service()
-    locked = _experiment_locked(service)
+    structure_locked = _baseline_structure_locked(service)
 
     patch: dict[str, Any] = {}
     dataset_patch: dict[str, Any] = {}
@@ -256,11 +257,9 @@ def update_project_config(body: ProjectConfigPatch) -> dict[str, Any]:
     model_patch: dict[str, Any] = {}
     split_patch: dict[str, Any] = {}
 
-    # The loaded dataset path is machine-local and may be synchronized at any time.
     if body.dataset_path is not None:
         dataset_patch["path"] = body.dataset_path.strip()
-    # Once any model history exists, profile/model/split/V0 settings are baseline identity.
-    if body.dataset_profile is not None and not locked:
+    if body.dataset_profile is not None and not structure_locked:
         dataset_patch["profile"] = body.dataset_profile.strip()
     if dataset_patch:
         patch["dataset"] = dataset_patch
@@ -274,7 +273,7 @@ def update_project_config(body: ProjectConfigPatch) -> dict[str, Any]:
     if human_patch:
         patch["human_loop"] = human_patch
 
-    # Adaptation settings remain configurable for future V1 candidates.
+    # V1 adaptation settings always remain configurable for the next candidate.
     if body.device is not None:
         adaptation_patch["device"] = body.device.strip()
     for key in ("epochs", "image_size", "batch_size", "workers"):
@@ -286,28 +285,35 @@ def update_project_config(body: ProjectConfigPatch) -> dict[str, Any]:
     if adaptation_patch:
         patch["adaptation"] = adaptation_patch
 
-    if not locked:
-        if body.baseline_device is not None:
-            baseline_training_patch["device"] = body.baseline_device.strip()
-        for source, target in (
-            (body.baseline_epochs, "epochs"),
-            (body.baseline_image_size, "image_size"),
-            (body.baseline_batch_size, "batch_size"),
-            (body.baseline_workers, "workers"),
-            (body.baseline_seed, "seed"),
-        ):
-            if source is not None:
-                baseline_training_patch[target] = source
-        if baseline_training_patch:
-            patch["baseline_training"] = baseline_training_patch
+    # V0 training settings also remain configurable. If a baseline already
+    # exists these values apply only to a future explicit Retrain V0 operation;
+    # historical registry/report metadata is never rewritten.
+    if body.baseline_device is not None:
+        baseline_training_patch["device"] = body.baseline_device.strip()
+    for source, target in (
+        (body.baseline_epochs, "epochs"),
+        (body.baseline_image_size, "image_size"),
+        (body.baseline_batch_size, "batch_size"),
+        (body.baseline_workers, "workers"),
+        (body.baseline_seed, "seed"),
+    ):
+        if source is not None:
+            baseline_training_patch[target] = source
+    if baseline_training_patch:
+        patch["baseline_training"] = baseline_training_patch
 
-        if body.model_family is not None:
-            model_patch["family"] = body.model_family.strip()
-        if body.pretrained is not None:
-            model_patch["pretrained"] = body.pretrained.strip()
-        if model_patch:
-            patch["model"] = model_patch
+    # The trainable family is experiment identity and stays fixed once model
+    # history exists. The pretrained checkpoint is a retraining choice and may
+    # change for a new versioned V0 run within that family.
+    if body.model_family is not None and not structure_locked:
+        model_patch["family"] = body.model_family.strip()
+    if body.pretrained is not None:
+        model_patch["pretrained"] = body.pretrained.strip()
+    if model_patch:
+        patch["model"] = model_patch
 
+    # Frozen split identity cannot change after model history exists.
+    if not structure_locked:
         if body.train_fraction is not None:
             split_patch["train_fraction"] = body.train_fraction
         if body.validation_fraction is not None:
@@ -374,8 +380,6 @@ def _evaluation_summaries(service: HumanLoopService) -> dict[str, Any]:
 
 @router.get("/dashboard")
 def get_dashboard() -> dict[str, Any]:
-    """Return the compact state required by the browser MIIRAG dashboard."""
-
     session = get_session()
     project = _project_payload()
     hardware = _hardware_payload()

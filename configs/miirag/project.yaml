@@ -2,11 +2,14 @@
 # Teammates should normally change machine-specific values from the MIIRAG UI
 # or .miirag/local.yaml instead of editing Python source files.
 project:
-  name: miirag-road-damage
-  description: Human-in-the-loop road-damage segmentation experiment
+  name: miirag-experiment
+  description: Human-in-the-loop image segmentation experiment
 
 dataset:
-  profile: edmcrack600
+  # Start from the reusable paired-binary-mask profile. Dataset-specific profiles
+  # (for example edmcrack600) remain available when a dataset needs custom layout
+  # or an authoritative frozen split.
+  profile: generic-binary-masks
   # Keep machine-specific paths out of Git. Set this in .miirag/local.yaml,
   # through the MIIRAG setup command/UI, or via the MIIRAG_DATASET environment variable.
   path: ""

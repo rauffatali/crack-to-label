@@ -113,10 +113,46 @@ export interface MiiragEvaluationSummary {
   report_path: string
 }
 
+export interface MiiragHardwareDevice {
+  value: string
+  label: string
+  kind: 'cpu' | 'cuda' | 'mps' | string
+  memory_gb: number | null
+}
+
+export interface MiiragHardwareInfo {
+  devices: MiiragHardwareDevice[]
+  recommended_device: string
+  device_defaults: Record<string, {
+    image_size: number
+    workers: number
+  }>
+  managed_fields: string[]
+}
+
+export interface MiiragModelFamilyOption {
+  value: string
+  label: string
+  pretrained: string[]
+}
+
+export interface MiiragModelOptions {
+  families: MiiragModelFamilyOption[]
+}
+
+export interface MiiragWorkflowState {
+  dataset_bound: boolean
+  prepared: boolean
+  configured_path_matches_loaded: boolean
+}
+
 export interface MiiragDashboardResponse {
   dataset_loaded: boolean
   dataset_path: string | null
   project: MiiragProjectConfigResponse
+  hardware: MiiragHardwareInfo
+  model_options: MiiragModelOptions
+  workflow: MiiragWorkflowState
   human_loop: MiiragHumanLoopConfig | null
   capabilities: MiiragCapabilities | null
   models: MiiragModelVersion[]

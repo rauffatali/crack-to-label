@@ -116,3 +116,106 @@ export async function loadActiveMiiragModel(): Promise<Record<string, unknown>> 
   })
   return data
 }
+
+type AIRuntimeStatus = {
+  loaded: boolean
+  loading: boolean
+  message?: string
+  error_code?: string | null
+  load_attempt_id?: string | null
+}
+
+type AIRuntimeConfig = {
+  custom_path?: string | null
+}
+
+export type MiiragActiveRestoreResult = {
+  active_version: string | null
+  checkpoint_path: string | null
+  restored: boolean
+}
+
+function normaliseCheckpointPath(value: string | null | undefined): string {
+  const raw = String(value || '').trim().replace(/\\/g, '/').replace(/\/+/g, '/')
+  if (/^[A-Za-z]:\//.test(raw)) return raw.toLowerCase()
+  return raw
+}
+
+function sameCheckpointPath(a: string | null | undefined, b: string | null | undefined): boolean {
+  const left = normaliseCheckpointPath(a)
+  const right = normaliseCheckpointPath(b)
+  return Boolean(left && right && left === right)
+}
+
+async function getAIRuntimeStatus(): Promise<AIRuntimeStatus> {
+  const { data } = await http.get<AIRuntimeStatus>('/ai/status')
+  return data
+}
+
+async function getAIRuntimeConfig(): Promise<AIRuntimeConfig | null> {
+  const { data } = await http.get<{ config: AIRuntimeConfig | null }>('/ai/config')
+  return data.config ?? null
+}
+
+/**
+ * Make the persistent MIIRAG registry state and the process-local AI runner agree.
+ *
+ * A backend restart keeps the active registry entry on disk but clears the model
+ * runner from memory. This helper restores that exact active checkpoint and waits
+ * until the asynchronous AI loader has finished. It is safe to call repeatedly.
+ */
+export async function ensureActiveMiiragModelLoaded(
+  timeoutMs = 5 * 60_000,
+): Promise<MiiragActiveRestoreResult> {
+  const dashboard = await getMiiragDashboard()
+  const active = dashboard.active_model
+  if (!dashboard.dataset_loaded || !active) {
+    return { active_version: null, checkpoint_path: null, restored: false }
+  }
+
+  const checkpoint = active.checkpoint_path
+  let [status, config] = await Promise.all([
+    getAIRuntimeStatus(),
+    getAIRuntimeConfig(),
+  ])
+
+  if (status.loaded && !status.loading && sameCheckpointPath(config?.custom_path, checkpoint)) {
+    return {
+      active_version: active.version_id,
+      checkpoint_path: checkpoint,
+      restored: false,
+    }
+  }
+
+  // If the desired active checkpoint is not already the in-flight configuration,
+  // start a fresh exact-active load. If it is already loading, simply wait for it.
+  if (!(status.loading && sameCheckpointPath(config?.custom_path, checkpoint))) {
+    await loadActiveMiiragModel()
+  }
+
+  const deadline = Date.now() + Math.max(5_000, timeoutMs)
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => window.setTimeout(resolve, 400))
+    status = await getAIRuntimeStatus()
+
+    if (status.error_code && !status.loading) {
+      throw new Error(status.message || `AI model load failed (${status.error_code}).`)
+    }
+
+    if (status.loaded && !status.loading) {
+      config = await getAIRuntimeConfig()
+      if (!sameCheckpointPath(config?.custom_path, checkpoint)) {
+        throw new Error(
+          'AI runtime finished loading a checkpoint that does not match the active MIIRAG model.',
+        )
+      }
+      return {
+        active_version: active.version_id,
+        checkpoint_path: checkpoint,
+        restored: true,
+      }
+    }
+  }
+
+  throw new Error(`Timed out while restoring active MIIRAG model '${active.version_id}'.`)
+}

@@ -78,6 +78,17 @@ def _current_service() -> HumanLoopService | None:
     return HumanLoopService(Path(dataset_path) / "output" / "miirag")
 
 
+def _experiment_locked(service: HumanLoopService | None) -> bool:
+    """Return whether baseline-defining settings must be treated as immutable."""
+
+    if service is None:
+        return False
+    try:
+        return bool(service.model_registry.versions())
+    except (OSError, ValueError):
+        return False
+
+
 def _project_payload() -> dict[str, Any]:
     resolved = resolve_project_config()
     return {
@@ -232,7 +243,10 @@ def get_project_config() -> dict[str, Any]:
 
 @router.put("/project-config")
 def update_project_config(body: ProjectConfigPatch) -> dict[str, Any]:
-    """Persist common teammate settings without requiring source-code edits."""
+    """Persist teammate settings while preserving established baseline identity."""
+
+    service = _current_service()
+    locked = _experiment_locked(service)
 
     patch: dict[str, Any] = {}
     dataset_patch: dict[str, Any] = {}
@@ -242,10 +256,12 @@ def update_project_config(body: ProjectConfigPatch) -> dict[str, Any]:
     model_patch: dict[str, Any] = {}
     split_patch: dict[str, Any] = {}
 
-    if body.dataset_profile is not None:
-        dataset_patch["profile"] = body.dataset_profile.strip()
+    # The loaded dataset path is machine-local and may be synchronized at any time.
     if body.dataset_path is not None:
         dataset_patch["path"] = body.dataset_path.strip()
+    # Once any model history exists, profile/model/split/V0 settings are baseline identity.
+    if body.dataset_profile is not None and not locked:
+        dataset_patch["profile"] = body.dataset_profile.strip()
     if dataset_patch:
         patch["dataset"] = dataset_patch
 
@@ -258,6 +274,7 @@ def update_project_config(body: ProjectConfigPatch) -> dict[str, Any]:
     if human_patch:
         patch["human_loop"] = human_patch
 
+    # Adaptation settings remain configurable for future V1 candidates.
     if body.device is not None:
         adaptation_patch["device"] = body.device.strip()
     for key in ("epochs", "image_size", "batch_size", "workers"):
@@ -269,37 +286,38 @@ def update_project_config(body: ProjectConfigPatch) -> dict[str, Any]:
     if adaptation_patch:
         patch["adaptation"] = adaptation_patch
 
-    if body.baseline_device is not None:
-        baseline_training_patch["device"] = body.baseline_device.strip()
-    for source, target in (
-        (body.baseline_epochs, "epochs"),
-        (body.baseline_image_size, "image_size"),
-        (body.baseline_batch_size, "batch_size"),
-        (body.baseline_workers, "workers"),
-        (body.baseline_seed, "seed"),
-    ):
-        if source is not None:
-            baseline_training_patch[target] = source
-    if baseline_training_patch:
-        patch["baseline_training"] = baseline_training_patch
+    if not locked:
+        if body.baseline_device is not None:
+            baseline_training_patch["device"] = body.baseline_device.strip()
+        for source, target in (
+            (body.baseline_epochs, "epochs"),
+            (body.baseline_image_size, "image_size"),
+            (body.baseline_batch_size, "batch_size"),
+            (body.baseline_workers, "workers"),
+            (body.baseline_seed, "seed"),
+        ):
+            if source is not None:
+                baseline_training_patch[target] = source
+        if baseline_training_patch:
+            patch["baseline_training"] = baseline_training_patch
 
-    if body.model_family is not None:
-        model_patch["family"] = body.model_family.strip()
-    if body.pretrained is not None:
-        model_patch["pretrained"] = body.pretrained.strip()
-    if model_patch:
-        patch["model"] = model_patch
+        if body.model_family is not None:
+            model_patch["family"] = body.model_family.strip()
+        if body.pretrained is not None:
+            model_patch["pretrained"] = body.pretrained.strip()
+        if model_patch:
+            patch["model"] = model_patch
 
-    if body.train_fraction is not None:
-        split_patch["train_fraction"] = body.train_fraction
-    if body.validation_fraction is not None:
-        split_patch["validation_fraction"] = body.validation_fraction
-    if body.test_fraction is not None:
-        split_patch["test_fraction"] = body.test_fraction
-    if body.split_seed is not None:
-        split_patch["seed"] = body.split_seed
-    if split_patch:
-        patch["baseline_split"] = split_patch
+        if body.train_fraction is not None:
+            split_patch["train_fraction"] = body.train_fraction
+        if body.validation_fraction is not None:
+            split_patch["validation_fraction"] = body.validation_fraction
+        if body.test_fraction is not None:
+            split_patch["test_fraction"] = body.test_fraction
+        if body.split_seed is not None:
+            split_patch["seed"] = body.split_seed
+        if split_patch:
+            patch["baseline_split"] = split_patch
 
     old_local = _raw_local_config()
     try:
@@ -312,7 +330,6 @@ def update_project_config(body: ProjectConfigPatch) -> dict[str, Any]:
             pass
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    service = _current_service()
     if service is not None and human_patch:
         try:
             current = service.load_config().to_dict()

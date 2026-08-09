@@ -24,6 +24,9 @@ env/
 venv/
 ENV/
 
+# MIIRAG machine-local configuration
+.miirag/
+
 # IDE specific files
 .idea/
 .vscode/

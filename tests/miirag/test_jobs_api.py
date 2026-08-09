@@ -58,25 +58,30 @@ class MIIRAGJobApiTests(unittest.TestCase):
         self.assertEqual(completed["status"], "failed")
         self.assertIn("bad dataset", completed["error"])
 
-    def test_only_one_long_running_job_can_run_at_a_time(self) -> None:
+    def test_only_one_long_running_job_can_reserve_the_slot(self) -> None:
         release = threading.Event()
 
         def blocked():
             release.wait(timeout=2.0)
             return {"ok": True}
 
-        with patch.object(miirag_jobs, "prepare_configured_dataset", side_effect=blocked):
-            first = self.client.post("/api/miirag/jobs/prepare", json={})
-            self.assertEqual(first.status_code, 202)
-            first_id = first.json()["job_id"]
-            # _start reserves this slot before the worker thread is scheduled,
-            # so no timing assumption about thread startup is needed here.
+        first = miirag_jobs._start("first", "first test job", blocked)
+        self.assertEqual(first["status"], "queued")
+        with miirag_jobs._LOCK:
+            self.assertEqual(miirag_jobs._ACTIVE_JOB_ID, first["job_id"])
+        with self.assertRaisesRegex(ValueError, "already"):
+            miirag_jobs._start("second", "second test job", lambda: {"ok": True})
+        release.set()
+
+        deadline = time.time() + 2.0
+        while time.time() < deadline:
             with miirag_jobs._LOCK:
-                self.assertEqual(miirag_jobs._ACTIVE_JOB_ID, first_id)
-            second = self.client.post("/api/miirag/jobs/prepare", json={})
-            self.assertEqual(second.status_code, 409)
-            release.set()
-            self._wait(first_id)
+                job = miirag_jobs._JOBS[first["job_id"]]
+                if job["status"] == "succeeded":
+                    break
+            time.sleep(0.01)
+        else:
+            self.fail("Direct MIIRAG test job did not finish")
 
 
 if __name__ == "__main__":

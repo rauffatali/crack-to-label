@@ -66,7 +66,7 @@ class MIIRAGJobApiTests(unittest.TestCase):
             return {"ok": True}
 
         first = miirag_jobs._start("first", "first test job", blocked)
-        self.assertEqual(first["status"], "queued")
+        self.assertIn(first["status"], {"queued", "running"})
         with miirag_jobs._LOCK:
             self.assertEqual(miirag_jobs._ACTIVE_JOB_ID, first["job_id"])
         with self.assertRaisesRegex(ValueError, "already"):

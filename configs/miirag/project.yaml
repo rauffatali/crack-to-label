@@ -21,6 +21,14 @@ baseline_split:
   test_fraction: 0.15
   seed: 42
 
+baseline_training:
+  epochs: 50
+  image_size: 640
+  batch_size: 2
+  device: cpu
+  workers: 0
+  seed: 42
+
 human_loop:
   enabled: true
   threshold: 50

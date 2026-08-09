@@ -20,6 +20,7 @@ from core.miirag.project_config import (
     resolve_project_config,
     update_local_config,
 )
+from core.miirag.project_training import train_configured_baseline
 from core.miirag.project_workflow import prepare_configured_dataset
 
 
@@ -85,6 +86,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
         "dataset": {"profile": selected, "path": dataset_path},
         "human_loop": {"threshold": threshold},
         "adaptation": {"device": device},
+        "baseline_training": {"device": device},
     }
     update_local_config(patch)
     print(f"\nSaved machine-local configuration: {DEFAULT_LOCAL_CONFIG}")
@@ -118,6 +120,12 @@ def cmd_set(args: argparse.Namespace) -> int:
         patch = {"adaptation": {"batch_size": int(value)}}
     elif key == "adaptation.image_size":
         patch = {"adaptation": {"image_size": int(value)}}
+    elif key == "baseline_training.device":
+        patch = {"baseline_training": {"device": value}}
+    elif key == "baseline_training.epochs":
+        patch = {"baseline_training": {"epochs": int(value)}}
+    elif key == "baseline_training.batch_size":
+        patch = {"baseline_training": {"batch_size": int(value)}}
     elif key == "model.pretrained":
         patch = {"model": {"pretrained": value}}
     elif key == "baseline_split.train_fraction":
@@ -131,7 +139,6 @@ def cmd_set(args: argparse.Namespace) -> int:
     else:
         raise ValueError(f"Unsupported setting: {key}")
     update_local_config(patch)
-    # Resolve immediately so invalid merged configurations do not go unnoticed.
     resolve_project_config()
     print(f"Updated {key} in {DEFAULT_LOCAL_CONFIG}")
     return 0
@@ -209,16 +216,30 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(result.to_dict(), indent=2))
         return 0
-    print(f"Profile:       {result.profile_id}")
-    print(f"Dataset:       {result.dataset_path}")
-    print(f"Split:         {result.train_count} train / {result.validation_count} validation / {result.test_count} test")
-    print(f"Split digest:  {result.source_digest}")
-    print(f"Audit:         {result.audit_report}")
-    print(f"Split manifest:{result.split_manifest}")
-    print(f"Mask semantics:{result.mask_semantics}")
-    print(f"YOLO data:     {result.data_config}")
-    print("YOLO view:     " + ("reused" if result.reused_yolo_view else "prepared"))
+    print(f"Profile:        {result.profile_id}")
+    print(f"Dataset:        {result.dataset_path}")
+    print(f"Split:          {result.train_count} train / {result.validation_count} validation / {result.test_count} test")
+    print(f"Split digest:   {result.source_digest}")
+    print(f"Audit:          {result.audit_report}")
+    print(f"Split manifest: {result.split_manifest}")
+    print(f"Mask semantics: {result.mask_semantics}")
+    print(f"YOLO data:      {result.data_config}")
+    print("YOLO view:      " + ("reused" if result.reused_yolo_view else "prepared"))
     print("\nDataset preparation is complete.")
+    return 0
+
+
+def cmd_train_v0(args: argparse.Namespace) -> int:
+    print("MIIRAG V0 baseline training")
+    print("===========================")
+    result = train_configured_baseline(version_id=args.version)
+    if args.json:
+        print(json.dumps(result.to_dict(), indent=2, sort_keys=True))
+        return 0
+    print(f"Version:      {result.version_id}")
+    print(f"Checkpoint:   {result.checkpoint_path}")
+    print(f"Report:       {result.report_path}")
+    print("V0 is now registered active for its model family.")
     return 0
 
 
@@ -315,6 +336,9 @@ def build_parser() -> argparse.ArgumentParser:
             "adaptation.epochs",
             "adaptation.batch_size",
             "adaptation.image_size",
+            "baseline_training.device",
+            "baseline_training.epochs",
+            "baseline_training.batch_size",
             "model.pretrained",
             "baseline_split.train_fraction",
             "baseline_split.validation_fraction",
@@ -338,6 +362,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     prepare.add_argument("--json", action="store_true")
     prepare.set_defaults(func=cmd_prepare)
+
+    train_v0 = sub.add_parser("train-v0", help="Train/evaluate/register V0 from project configuration")
+    train_v0.add_argument("--version", default=None, help="Optional explicit V0 version identifier")
+    train_v0.add_argument("--json", action="store_true")
+    train_v0.set_defaults(func=cmd_train_v0)
 
     start = sub.add_parser("start", help="Start backend and frontend with one command")
     start.add_argument("--port", type=int, default=7878)

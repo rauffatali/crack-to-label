@@ -9,8 +9,9 @@ import unittest
 
 from core.miirag.domain import FeedbackOutcome, FeedbackRecord
 from core.miirag.feedback_guard import FeedbackSplitGuard
+from core.miirag.lifecycle import ModelVersionEntry, ModelVersionRegistry, ModelVersionStatus
 from core.miirag.service import HumanLoopService
-from core.miirag.splits import DatasetSplitConfig, DatasetSplitManifest
+from core.miirag.splits import DatasetSplitConfig, DatasetSplitManifest, save_split_manifest
 
 
 class FeedbackSplitGuardTests(unittest.TestCase):
@@ -69,6 +70,31 @@ class FeedbackSplitGuardTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not present in the frozen baseline split manifest"):
                 service.append_feedback(self._record("images/unknown.png", "unknown"))
             self.assertEqual(service.feedback_store.records("v0"), [])
+
+    def test_service_discovers_dataset_local_split_for_new_dataset(self) -> None:
+        with tempfile.TemporaryDirectory() as tempdir:
+            root = Path(tempdir) / "output" / "miirag"
+            save_split_manifest(root / "baseline_split.json", self.manifest)
+            registry = ModelVersionRegistry(root / "models")
+            registry.register(
+                ModelVersionEntry(
+                    version_id="v0",
+                    model_family="yolo-segmentation",
+                    adapter_id="ultralytics-yolo-segmentation",
+                    checkpoint_path=str(root / "training" / "v0" / "weights" / "best.pt"),
+                    parent_version=None,
+                    created_at=datetime.now(timezone.utc),
+                    status=ModelVersionStatus.ACTIVE,
+                    metrics={},
+                    metadata={"source_split_digest": self.manifest.source_digest},
+                )
+            )
+
+            service = HumanLoopService(root)
+            self.assertIsNotNone(service.feedback_guard)
+            self.assertEqual(service.feedback_guard.source_digest, self.manifest.source_digest)
+            self.assertTrue(service.feedback_image_eligible("images/train.png"))
+            self.assertFalse(service.feedback_image_eligible("images/val.png"))
 
 
 if __name__ == "__main__":  # pragma: no cover

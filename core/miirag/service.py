@@ -21,7 +21,7 @@ from .store import FeedbackPoolStatus, FeedbackStore, FrozenFeedbackBatch
 
 
 DEFAULT_TRAINING_MODEL_FAMILY = "yolo-segmentation"
-_DEFAULT_BASELINE_SPLIT = (
+_REPO_EDMCRACK600_SPLIT = (
     Path(__file__).resolve().parents[2]
     / "docs"
     / "miirag"
@@ -54,26 +54,45 @@ class HumanLoopService:
         registry.register(DEFAULT_TRAINING_MODEL_FAMILY, YOLOSegmentationAdapter())
         return registry
 
-    def _discover_feedback_guard(self) -> FeedbackSplitGuard | None:
-        """Enable the frozen train-only guard when this registry belongs to EdmCrack600."""
+    def _split_manifest_candidates(self) -> tuple[Path, ...]:
+        """Return local-first frozen baseline manifests that may guard this dataset."""
 
-        if not _DEFAULT_BASELINE_SPLIT.is_file():
-            return None
+        candidates: list[Path] = []
+        local = self.root / "baseline_split.json"
+        if local.is_file():
+            candidates.append(local)
+        # Existing EdmCrack600 experiments predate dataset-local split persistence.
+        # Keep the committed authoritative manifest as a backwards-compatible
+        # candidate, but use it only when a registry digest matches exactly.
+        if _REPO_EDMCRACK600_SPLIT.is_file():
+            candidates.append(_REPO_EDMCRACK600_SPLIT)
+        return tuple(candidates)
+
+    def _discover_feedback_guard(self) -> FeedbackSplitGuard | None:
+        """Enable train-only feedback from whichever frozen split owns this registry."""
+
         try:
-            manifest = load_split_manifest(_DEFAULT_BASELINE_SPLIT)
-            matches = any(
+            registry_digests = {
                 str(entry.metadata.get("source_split_digest", "") or "").strip()
-                == manifest.source_digest
                 for entry in self.model_registry.versions()
-            )
+            }
         except (OSError, ValueError):
             return None
-        if not matches:
+        registry_digests.discard("")
+        if not registry_digests:
             return None
-        return FeedbackSplitGuard.from_manifest(manifest)
+
+        for path in self._split_manifest_candidates():
+            try:
+                manifest = load_split_manifest(path)
+            except (OSError, ValueError, KeyError):
+                continue
+            if manifest.source_digest in registry_digests:
+                return FeedbackSplitGuard.from_manifest(manifest)
+        return None
 
     def load_config(self) -> HumanLoopConfig:
-        """Load persisted Human Loop settings or return validated defaults."""
+        """Load persisted Human Loop settings or return validated safe defaults."""
 
         if not self.config_path.exists():
             return HumanLoopConfig()

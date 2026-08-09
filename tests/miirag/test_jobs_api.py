@@ -47,6 +47,27 @@ class MIIRAGJobApiTests(unittest.TestCase):
         self.assertEqual(completed["status"], "succeeded")
         self.assertEqual(completed["result"]["profile_id"], "demo")
 
+    def test_retrain_v0_job_forwards_explicit_retrain_flag(self) -> None:
+        fake = SimpleNamespace(
+            to_dict=lambda: {
+                "version_id": "generic-yolo11n-seg-v0-r2",
+                "retrained": True,
+                "previous_active_version": "generic-yolo11n-seg-v0",
+            }
+        )
+        with patch.object(miirag_jobs, "train_configured_baseline", return_value=fake) as training:
+            started = self.client.post(
+                "/api/miirag/jobs/train-v0",
+                json={"retrain": True},
+            )
+            self.assertEqual(started.status_code, 202)
+            self.assertEqual(started.json()["kind"], "retrain-v0")
+            completed = self._wait(started.json()["job_id"])
+
+        self.assertEqual(completed["status"], "succeeded")
+        self.assertTrue(completed["result"]["retrained"])
+        training.assert_called_once_with(version_id=None, retrain=True)
+
     def test_failure_is_reported_without_crashing_api(self) -> None:
         with patch.object(
             miirag_jobs,

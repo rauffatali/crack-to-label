@@ -22,7 +22,7 @@ class MIIRAGJobApiTests(unittest.TestCase):
         self.client = TestClient(app)
 
     def tearDown(self) -> None:
-        deadline = time.time() + 1.0
+        deadline = time.time() + 2.0
         while time.time() < deadline:
             with miirag_jobs._LOCK:
                 if miirag_jobs._ACTIVE_JOB_ID is None:
@@ -59,22 +59,24 @@ class MIIRAGJobApiTests(unittest.TestCase):
         self.assertIn("bad dataset", completed["error"])
 
     def test_only_one_long_running_job_can_run_at_a_time(self) -> None:
-        entered = threading.Event()
         release = threading.Event()
 
         def blocked():
-            entered.set()
             release.wait(timeout=2.0)
             return {"ok": True}
 
         with patch.object(miirag_jobs, "prepare_configured_dataset", side_effect=blocked):
             first = self.client.post("/api/miirag/jobs/prepare", json={})
             self.assertEqual(first.status_code, 202)
-            self.assertTrue(entered.wait(timeout=1.0))
+            first_id = first.json()["job_id"]
+            # _start reserves this slot before the worker thread is scheduled,
+            # so no timing assumption about thread startup is needed here.
+            with miirag_jobs._LOCK:
+                self.assertEqual(miirag_jobs._ACTIVE_JOB_ID, first_id)
             second = self.client.post("/api/miirag/jobs/prepare", json={})
             self.assertEqual(second.status_code, 409)
             release.set()
-            self._wait(first.json()["job_id"])
+            self._wait(first_id)
 
 
 if __name__ == "__main__":

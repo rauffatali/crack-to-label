@@ -66,8 +66,8 @@ export async function startMiiragPrepare(): Promise<MiiragJob> {
   return data
 }
 
-export async function startMiiragTrainV0(): Promise<MiiragJob> {
-  const { data } = await http.post<MiiragJob>('/miirag/jobs/train-v0', {})
+export async function startMiiragTrainV0(retrain = false): Promise<MiiragJob> {
+  const { data } = await http.post<MiiragJob>('/miirag/jobs/train-v0', { retrain })
   return data
 }
 
@@ -187,8 +187,6 @@ export async function ensureActiveMiiragModelLoaded(
     }
   }
 
-  // If the desired active checkpoint is not already the in-flight configuration,
-  // start a fresh exact-active load. If it is already loading, simply wait for it.
   if (!(status.loading && sameCheckpointPath(config?.custom_path, checkpoint))) {
     await loadActiveMiiragModel()
   }

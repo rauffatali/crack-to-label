@@ -53,6 +53,12 @@ class MIIRAGProjectApiTests(unittest.TestCase):
         self.assertFalse(payload["dataset_loaded"])
         self.assertIsNone(payload["active_model"])
         self.assertIn("project", payload)
+        self.assertEqual(payload["workflow"]["prepared"], False)
+        self.assertEqual(payload["workflow"]["configured_path_matches_loaded"], False)
+        self.assertTrue(any(item["value"] == "cpu" for item in payload["hardware"]["devices"]))
+        families = payload["model_options"]["families"]
+        self.assertEqual(families[0]["value"], "yolo-segmentation")
+        self.assertIn("yolo11n-seg.pt", families[0]["pretrained"])
 
 
 if __name__ == "__main__":

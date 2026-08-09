@@ -30,6 +30,7 @@ class PrepareJobPayload(BaseModel):
 
 class TrainBaselineJobPayload(BaseModel):
     version_id: str | None = None
+    retrain: bool = False
 
 
 class CreateCandidateJobPayload(BaseModel):
@@ -152,11 +153,20 @@ def start_prepare(body: PrepareJobPayload) -> dict[str, Any]:
 
 @router.post("/train-v0", status_code=202)
 def start_train_baseline(body: TrainBaselineJobPayload) -> dict[str, Any]:
+    kind = "retrain-v0" if body.retrain else "train-v0"
+    message = (
+        "Training a new versioned V0 baseline; the current active model remains available until success"
+        if body.retrain
+        else "Training, evaluating and registering the configured V0 baseline"
+    )
     try:
         return _start(
-            "train-v0",
-            "Training, evaluating and registering the configured V0 baseline",
-            lambda: train_configured_baseline(version_id=body.version_id),
+            kind,
+            message,
+            lambda: train_configured_baseline(
+                version_id=body.version_id,
+                retrain=body.retrain,
+            ),
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

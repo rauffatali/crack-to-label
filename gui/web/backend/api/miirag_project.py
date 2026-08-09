@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -10,6 +11,7 @@ from pydantic import BaseModel, Field
 import yaml
 
 from core.miirag import FeedbackOutcome, HumanLoopConfig, HumanLoopService
+from core.miirag.evaluation import load_evaluation_report
 from core.miirag.project_config import (
     DEFAULT_LOCAL_CONFIG,
     available_dataset_profiles,
@@ -21,6 +23,7 @@ from ..session import get_session
 
 
 router = APIRouter(prefix="/api/miirag", tags=["miirag-project"])
+_SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 class ProjectConfigPatch(BaseModel):
@@ -43,6 +46,19 @@ class ProjectConfigPatch(BaseModel):
     validation_fraction: float | None = Field(default=None, gt=0, lt=1)
     test_fraction: float | None = Field(default=None, gt=0, lt=1)
     split_seed: int | None = None
+    baseline_epochs: int | None = Field(default=None, ge=1)
+    baseline_image_size: int | None = Field(default=None, ge=32)
+    baseline_batch_size: int | None = Field(default=None, ge=1)
+    baseline_device: str | None = None
+    baseline_workers: int | None = Field(default=None, ge=0)
+    baseline_seed: int | None = None
+
+
+def _safe_name(value: str) -> str:
+    cleaned = _SAFE_NAME_RE.sub("-", str(value or "").strip()).strip("-._")
+    if not cleaned:
+        raise ValueError("Version identifier must contain at least one safe character.")
+    return cleaned[:120]
 
 
 def _current_service() -> HumanLoopService | None:
@@ -88,6 +104,7 @@ def update_project_config(body: ProjectConfigPatch) -> dict[str, Any]:
     dataset_patch: dict[str, Any] = {}
     human_patch: dict[str, Any] = {}
     adaptation_patch: dict[str, Any] = {}
+    baseline_training_patch: dict[str, Any] = {}
     model_patch: dict[str, Any] = {}
     split_patch: dict[str, Any] = {}
 
@@ -117,6 +134,20 @@ def update_project_config(body: ProjectConfigPatch) -> dict[str, Any]:
         adaptation_patch["seed"] = body.adaptation_seed
     if adaptation_patch:
         patch["adaptation"] = adaptation_patch
+
+    if body.baseline_device is not None:
+        baseline_training_patch["device"] = body.baseline_device.strip()
+    for source, target in (
+        (body.baseline_epochs, "epochs"),
+        (body.baseline_image_size, "image_size"),
+        (body.baseline_batch_size, "batch_size"),
+        (body.baseline_workers, "workers"),
+        (body.baseline_seed, "seed"),
+    ):
+        if source is not None:
+            baseline_training_patch[target] = source
+    if baseline_training_patch:
+        patch["baseline_training"] = baseline_training_patch
 
     if body.model_family is not None:
         model_patch["family"] = body.model_family.strip()
@@ -167,6 +198,29 @@ def update_project_config(body: ProjectConfigPatch) -> dict[str, Any]:
     }
 
 
+def _evaluation_summaries(service: HumanLoopService) -> dict[str, Any]:
+    summaries: dict[str, Any] = {}
+    for entry in service.model_registry.versions():
+        if entry.status.value not in {"candidate", "active", "superseded", "rejected"}:
+            continue
+        path = service.root / "evaluations" / f"{_safe_name(entry.version_id)}.json"
+        if not path.is_file():
+            continue
+        try:
+            report = load_evaluation_report(path)
+        except (OSError, ValueError, KeyError):
+            continue
+        summaries[entry.version_id] = {
+            "baseline_version": report.baseline_version,
+            "candidate_version": report.candidate_version,
+            "evaluated_at": report.evaluated_at.isoformat(),
+            "passed": report.passed,
+            "results": [result.to_dict() for result in report.results],
+            "report_path": str(path),
+        }
+    return summaries
+
+
 @router.get("/dashboard")
 def get_dashboard() -> dict[str, Any]:
     """Return the compact state required by the browser MIIRAG dashboard."""
@@ -185,6 +239,7 @@ def get_dashboard() -> dict[str, Any]:
             "history": [],
             "active_model": None,
             "feedback": None,
+            "evaluations": {},
         }
 
     service = HumanLoopService(Path(dataset_path) / "output" / "miirag")
@@ -207,4 +262,5 @@ def get_dashboard() -> dict[str, Any]:
         "history": [event.to_dict() for event in service.model_registry.history()],
         "active_model": None if active is None else active.to_dict(),
         "feedback": feedback,
+        "evaluations": _evaluation_summaries(service),
     }

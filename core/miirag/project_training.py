@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 from pathlib import Path
 import re
 from typing import Any, Mapping
 
 from .baseline_training import BaselineTrainingSpec, train_and_register_baseline
 from .lifecycle import ModelVersionRegistry
-from .project_config import resolve_project_config
+from .mask_metrics import BaselineMaskEvaluationSpec, evaluate_baseline_masks
+from .project_config import REPO_ROOT, resolve_project_config
 
 
 _SAFE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -22,6 +24,15 @@ def _safe_component(value: str) -> str:
     return cleaned
 
 
+def _load_json(path: Path, label: str) -> dict[str, Any]:
+    if not path.is_file():
+        raise FileNotFoundError(f"{label} does not exist: {path}")
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError(f"{label} must contain a JSON object.")
+    return payload
+
+
 def default_baseline_version(config: Mapping[str, Any]) -> str:
     dataset = dict(config.get("dataset") or {})
     model = dict(config.get("model") or {})
@@ -30,21 +41,42 @@ def default_baseline_version(config: Mapping[str, Any]) -> str:
     return f"{profile}-{checkpoint}-v0"
 
 
+def baseline_split_path(config: Mapping[str, Any], dataset: Path) -> Path:
+    profile = dict(config.get("dataset_profile") or {})
+    pinned = str(profile.get("baseline_split_manifest", "") or "").strip()
+    if pinned:
+        path = Path(pinned).expanduser()
+        if not path.is_absolute():
+            path = REPO_ROOT / path
+        return path.resolve()
+    return dataset / "output" / "miirag" / "baseline_split.json"
+
+
 @dataclass(frozen=True)
 class ProjectBaselineResult:
     version_id: str
     checkpoint_path: Path
     report_path: Path
+    mask_metrics_path: Path
     validation_metrics: Mapping[str, float]
     test_metrics: Mapping[str, float]
+    validation_mask_metrics: Mapping[str, Any]
+    test_mask_metrics: Mapping[str, Any]
+    training_reused: bool
+    mask_evaluation_reused: bool
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "version_id": self.version_id,
             "checkpoint_path": str(self.checkpoint_path),
             "report_path": str(self.report_path),
+            "mask_metrics_path": str(self.mask_metrics_path),
             "validation_metrics": dict(self.validation_metrics),
             "test_metrics": dict(self.test_metrics),
+            "validation_mask_metrics": dict(self.validation_mask_metrics),
+            "test_mask_metrics": dict(self.test_mask_metrics),
+            "training_reused": self.training_reused,
+            "mask_evaluation_reused": self.mask_evaluation_reused,
         }
 
 
@@ -53,7 +85,12 @@ def train_configured_baseline(
     *,
     version_id: str | None = None,
 ) -> ProjectBaselineResult:
-    """Train/register V0 using the prepared dataset and shared/local MIIRAG config."""
+    """Train/register V0 and produce the fixed raster IoU/Dice baseline report.
+
+    The operation is restart-safe after a successful training registration: if
+    the same configured V0 is already active, training is reused and only a
+    missing raster mask report is computed.
+    """
 
     resolved = dict(config or resolve_project_config())
     dataset_cfg = dict(resolved.get("dataset") or {})
@@ -80,41 +117,94 @@ def train_configured_baseline(
     prepared = workspace / "v0_yolo_seg"
     data_config = prepared / "data.yaml"
     preparation_report = prepared / "preparation_report.json"
-    if not data_config.is_file() or not preparation_report.is_file():
-        raise FileNotFoundError(
-            "The configured dataset has not been prepared. Run `python -m miirag prepare` first."
-        )
+    semantics_report = workspace / "mask_semantics.json"
+    split_manifest = baseline_split_path(resolved, dataset)
+    for required in (data_config, preparation_report, semantics_report, split_manifest):
+        if not required.is_file():
+            raise FileNotFoundError(
+                f"The configured dataset is not fully prepared: missing {required}. "
+                "Run `python -m miirag prepare` first."
+            )
 
     epochs = int(train_cfg.get("epochs", 50))
     image_size = int(train_cfg.get("image_size", 640))
     batch_size = int(train_cfg.get("batch_size", 2))
     workers = int(train_cfg.get("workers", 0))
     seed = int(train_cfg.get("seed", 42))
-    device = str(train_cfg.get("device", "cpu") or "").strip() or None
+    device = str(train_cfg.get("device", "cpu") or "").strip() or "cpu"
     if epochs <= 0 or image_size <= 0 or batch_size <= 0 or workers < 0:
         raise ValueError("Invalid baseline_training values in MIIRAG configuration.")
 
     selected_version = _safe_component(version_id or default_baseline_version(resolved))
     registry = ModelVersionRegistry(workspace / "models")
-    spec = BaselineTrainingSpec(
-        version_id=selected_version,
-        pretrained_checkpoint=pretrained,
-        data_config=data_config,
-        preparation_report=preparation_report,
-        output_dir=workspace / "training",
-        epochs=epochs,
-        image_size=image_size,
-        batch_size=batch_size,
-        device=device,
-        seed=seed,
-        workers=workers,
-        model_family=model_family,
-    )
-    outcome = train_and_register_baseline(spec, registry)
+    active = registry.active(model_family)
+    training_reused = False
+
+    if active is None:
+        outcome = train_and_register_baseline(
+            BaselineTrainingSpec(
+                version_id=selected_version,
+                pretrained_checkpoint=pretrained,
+                data_config=data_config,
+                preparation_report=preparation_report,
+                output_dir=workspace / "training",
+                epochs=epochs,
+                image_size=image_size,
+                batch_size=batch_size,
+                device=device,
+                seed=seed,
+                workers=workers,
+                model_family=model_family,
+            ),
+            registry,
+        )
+        checkpoint_path = outcome.checkpoint_path
+        report_path = outcome.report_path
+        validation_metrics = outcome.validation_metrics
+        test_metrics = outcome.test_metrics
+    else:
+        if active.version_id != selected_version:
+            raise ValueError(
+                f"Model family '{model_family}' already has active version '{active.version_id}'. "
+                f"Configured V0 would be '{selected_version}'. Use the existing experiment or a new dataset workspace."
+            )
+        checkpoint_path = Path(active.checkpoint_path).expanduser().resolve()
+        report_path = workspace / "training" / selected_version / "miirag_baseline_report.json"
+        baseline_payload = _load_json(report_path, "Existing V0 baseline report")
+        if not checkpoint_path.is_file():
+            raise FileNotFoundError(f"Registered V0 checkpoint does not exist: {checkpoint_path}")
+        if str(baseline_payload.get("source_split_digest", "")) != str(active.metadata.get("source_split_digest", "")):
+            raise ValueError("Existing V0 report and registry entry have different source split digests.")
+        validation_metrics = dict(baseline_payload.get("validation_metrics") or {})
+        test_metrics = dict(baseline_payload.get("untouched_test_metrics") or {})
+        training_reused = True
+
+    mask_metrics_path = workspace / "training" / selected_version / "miirag_mask_metrics.json"
+    mask_evaluation_reused = mask_metrics_path.is_file()
+    if mask_evaluation_reused:
+        mask_report = _load_json(mask_metrics_path, "Existing V0 mask metrics report")
+    else:
+        mask_report = evaluate_baseline_masks(
+            BaselineMaskEvaluationSpec(
+                dataset_root=dataset,
+                baseline_report=report_path,
+                split_manifest=split_manifest,
+                mask_semantics_report=semantics_report,
+                output_path=mask_metrics_path,
+                image_size=image_size,
+                device=device,
+            )
+        )
+    roles = dict(mask_report.get("roles") or {})
     return ProjectBaselineResult(
         version_id=selected_version,
-        checkpoint_path=outcome.checkpoint_path,
-        report_path=outcome.report_path,
-        validation_metrics=outcome.validation_metrics,
-        test_metrics=outcome.test_metrics,
+        checkpoint_path=checkpoint_path,
+        report_path=report_path,
+        mask_metrics_path=mask_metrics_path,
+        validation_metrics=validation_metrics,
+        test_metrics=test_metrics,
+        validation_mask_metrics=dict(roles.get("validation") or {}),
+        test_mask_metrics=dict(roles.get("test") or {}),
+        training_reused=training_reused,
+        mask_evaluation_reused=mask_evaluation_reused,
     )

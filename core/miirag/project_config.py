@@ -107,11 +107,31 @@ def resolve_project_config(
     return resolved
 
 
+def _validate_training_block(config: Mapping[str, Any], name: str) -> None:
+    block = dict(config.get(name) or {})
+    if int(block.get("epochs", 0)) <= 0:
+        raise ValueError(f"{name}.epochs must be greater than zero.")
+    if int(block.get("image_size", 0)) <= 0:
+        raise ValueError(f"{name}.image_size must be greater than zero.")
+    if int(block.get("batch_size", 0)) <= 0:
+        raise ValueError(f"{name}.batch_size must be greater than zero.")
+    if int(block.get("workers", 0)) < 0:
+        raise ValueError(f"{name}.workers cannot be negative.")
+    if not str(block.get("device", "") or "").strip():
+        raise ValueError(f"{name}.device must not be empty.")
+
+
 def validate_project_config(config: Mapping[str, Any]) -> None:
     dataset = dict(config.get("dataset") or {})
     profile = str(dataset.get("profile", "") or "").strip()
     if not profile:
         raise ValueError("dataset.profile must be configured.")
+
+    model = dict(config.get("model") or {})
+    if not str(model.get("family", "") or "").strip():
+        raise ValueError("model.family must be configured.")
+    if not str(model.get("pretrained", "") or "").strip():
+        raise ValueError("model.pretrained must be configured.")
 
     split = dict(config.get("baseline_split") or {})
     train = float(split.get("train_fraction", 0))
@@ -136,13 +156,26 @@ def validate_project_config(config: Mapping[str, Any]) -> None:
             "human_loop.eligible_outcomes must contain supported feedback outcomes."
         )
 
-    adaptation = dict(config.get("adaptation") or {})
-    if int(adaptation.get("epochs", 0)) <= 0:
-        raise ValueError("adaptation.epochs must be greater than zero.")
-    if int(adaptation.get("image_size", 0)) <= 0:
-        raise ValueError("adaptation.image_size must be greater than zero.")
-    if int(adaptation.get("batch_size", 0)) <= 0:
-        raise ValueError("adaptation.batch_size must be greater than zero.")
+    _validate_training_block(config, "baseline_training")
+    _validate_training_block(config, "adaptation")
+
+    promotion = dict(config.get("promotion") or {})
+    rules = list(promotion.get("rules") or [])
+    if not rules:
+        raise ValueError("promotion.rules must contain at least one pre-agreed evaluation rule.")
+    for index, rule_raw in enumerate(rules):
+        if not isinstance(rule_raw, Mapping):
+            raise ValueError(f"promotion.rules[{index}] must be a mapping.")
+        rule = dict(rule_raw)
+        metric = str(rule.get("metric", "") or "").strip()
+        direction = str(rule.get("direction", "") or "").strip()
+        if not metric:
+            raise ValueError(f"promotion.rules[{index}].metric must not be empty.")
+        if direction not in {"maximize", "minimize"}:
+            raise ValueError(
+                f"promotion.rules[{index}].direction must be 'maximize' or 'minimize'."
+            )
+        float(rule.get("minimum_improvement", 0.0))
 
 
 def human_loop_defaults(config: Mapping[str, Any]) -> dict[str, Any]:

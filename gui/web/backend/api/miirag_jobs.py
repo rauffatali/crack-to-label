@@ -10,6 +10,8 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from core.miirag.project_adaptation import create_configured_candidate
+from core.miirag.project_evaluation import evaluate_configured_candidate
 from core.miirag.project_training import train_configured_baseline
 from core.miirag.project_workflow import prepare_configured_dataset
 
@@ -28,6 +30,15 @@ class PrepareJobPayload(BaseModel):
 
 class TrainBaselineJobPayload(BaseModel):
     version_id: str | None = None
+
+
+class CreateCandidateJobPayload(BaseModel):
+    candidate_version: str | None = None
+    batch_id: str | None = None
+
+
+class EvaluateCandidateJobPayload(BaseModel):
+    candidate_version: str | None = None
 
 
 def _now() -> str:
@@ -72,8 +83,6 @@ def _start(kind: str, message: str, operation: Callable[[], Any]) -> dict[str, A
             "error": None,
         }
         _JOBS[job_id] = job
-        # Reserve the single long-running slot before the worker thread exists.
-        # This closes the queued->running race for simultaneous HTTP requests.
         _ACTIVE_JOB_ID = job_id
 
     def runner() -> None:
@@ -146,8 +155,35 @@ def start_train_baseline(body: TrainBaselineJobPayload) -> dict[str, Any]:
     try:
         return _start(
             "train-v0",
-            "Training and evaluating the configured V0 baseline",
+            "Training, evaluating and registering the configured V0 baseline",
             lambda: train_configured_baseline(version_id=body.version_id),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/create-candidate", status_code=202)
+def start_create_candidate(body: CreateCandidateJobPayload) -> dict[str, Any]:
+    try:
+        return _start(
+            "create-v1-candidate",
+            "Freezing ready feedback and training a non-active V1 candidate",
+            lambda: create_configured_candidate(
+                candidate_version=body.candidate_version,
+                batch_id=body.batch_id,
+            ),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
+@router.post("/evaluate-candidate", status_code=202)
+def start_evaluate_candidate(body: EvaluateCandidateJobPayload) -> dict[str, Any]:
+    try:
+        return _start(
+            "evaluate-v1-candidate",
+            "Comparing V1 on frozen validation and applying frozen promotion rules",
+            lambda: evaluate_configured_candidate(candidate_version=body.candidate_version),
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

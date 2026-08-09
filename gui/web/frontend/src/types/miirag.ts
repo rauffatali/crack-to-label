@@ -90,6 +90,29 @@ export interface MiiragProjectConfigResponse {
   local_config_exists: boolean
 }
 
+export interface MiiragMetricEvaluation {
+  rule: {
+    metric: string
+    direction: 'maximize' | 'minimize'
+    minimum_improvement: number
+    required: boolean
+  }
+  baseline_value: number | null
+  candidate_value: number | null
+  improvement: number | null
+  passed: boolean
+  reason: string
+}
+
+export interface MiiragEvaluationSummary {
+  baseline_version: string
+  candidate_version: string
+  evaluated_at: string
+  passed: boolean
+  results: MiiragMetricEvaluation[]
+  report_path: string
+}
+
 export interface MiiragDashboardResponse {
   dataset_loaded: boolean
   dataset_path: string | null
@@ -100,6 +123,7 @@ export interface MiiragDashboardResponse {
   history: Record<string, unknown>[]
   active_model: MiiragModelVersion | null
   feedback: MiiragFeedbackStatus | null
+  evaluations: Record<string, MiiragEvaluationSummary>
 }
 
 export interface MiiragProjectConfigPatch {

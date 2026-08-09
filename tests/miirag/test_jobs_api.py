@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -58,15 +59,21 @@ class MIIRAGJobApiTests(unittest.TestCase):
         self.assertIn("bad dataset", completed["error"])
 
     def test_only_one_long_running_job_can_run_at_a_time(self) -> None:
-        def slow():
-            time.sleep(0.2)
+        entered = threading.Event()
+        release = threading.Event()
+
+        def blocked():
+            entered.set()
+            release.wait(timeout=2.0)
             return {"ok": True}
 
-        with patch.object(miirag_jobs, "prepare_configured_dataset", side_effect=slow):
+        with patch.object(miirag_jobs, "prepare_configured_dataset", side_effect=blocked):
             first = self.client.post("/api/miirag/jobs/prepare", json={})
             self.assertEqual(first.status_code, 202)
+            self.assertTrue(entered.wait(timeout=1.0))
             second = self.client.post("/api/miirag/jobs/prepare", json={})
             self.assertEqual(second.status_code, 409)
+            release.set()
             self._wait(first.json()["job_id"])
 
 

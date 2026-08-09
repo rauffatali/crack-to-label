@@ -35,16 +35,26 @@ class ProjectConfigTests(unittest.TestCase):
             ),
             encoding="utf-8",
         )
+        training = {
+            "epochs": 10,
+            "image_size": 640,
+            "batch_size": 2,
+            "device": "cpu",
+            "workers": 0,
+            "seed": 42,
+        }
         self.project.write_text(
             yaml.safe_dump(
                 {
                     "dataset": {"profile": "demo", "path": ""},
+                    "model": {"family": "yolo-segmentation", "pretrained": "yolo11n-seg.pt"},
                     "baseline_split": {
                         "train_fraction": 0.7,
                         "validation_fraction": 0.15,
                         "test_fraction": 0.15,
                         "seed": 42,
                     },
+                    "baseline_training": {**training, "epochs": 50},
                     "human_loop": {
                         "enabled": True,
                         "threshold": 50,
@@ -52,11 +62,17 @@ class ProjectConfigTests(unittest.TestCase):
                         "eligible_outcomes": ["accepted", "corrected", "redrawn"],
                         "manual_promotion": True,
                     },
-                    "adaptation": {
-                        "epochs": 10,
-                        "image_size": 640,
-                        "batch_size": 2,
-                        "device": "cpu",
+                    "adaptation": training,
+                    "promotion": {
+                        "manual": True,
+                        "rules": [
+                            {
+                                "metric": "mean_iou",
+                                "direction": "maximize",
+                                "minimum_improvement": 0.0,
+                                "required": True,
+                            }
+                        ],
                     },
                 }
             ),
@@ -112,6 +128,18 @@ class ProjectConfigTests(unittest.TestCase):
         payload["baseline_split"]["train_fraction"] = 0.8
         self.project.write_text(yaml.safe_dump(payload), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "sum to 1.0"):
+            resolve_project_config(
+                project_path=self.project,
+                local_path=self.local,
+                environ={},
+                profile_dir=self.profiles,
+            )
+
+    def test_missing_promotion_rules_are_rejected(self) -> None:
+        payload = yaml.safe_load(self.project.read_text(encoding="utf-8"))
+        payload["promotion"]["rules"] = []
+        self.project.write_text(yaml.safe_dump(payload), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "promotion.rules"):
             resolve_project_config(
                 project_path=self.project,
                 local_path=self.local,

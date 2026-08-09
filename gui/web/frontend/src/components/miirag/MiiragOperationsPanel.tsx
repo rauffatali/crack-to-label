@@ -3,7 +3,13 @@ import { useStore } from '../../store'
 import {
   getMiiragDashboard,
   getMiiragJobs,
+  loadActiveMiiragModel,
   miiragErrorMessage,
+  promoteMiiragCandidate,
+  rejectMiiragCandidate,
+  rollbackMiiragModel,
+  startMiiragCreateCandidate,
+  startMiiragEvaluateCandidate,
   startMiiragPrepare,
   startMiiragTrainV0,
 } from '../../api/miirag'
@@ -25,7 +31,7 @@ export default function MiiragOperationsPanel() {
       setJobs(nextJobs)
       setDashboard(nextDashboard)
     } catch {
-      // The main page already surfaces backend errors. Keep this status panel quiet.
+      // The settings page already surfaces backend errors. Keep this panel quiet.
     }
   }, [])
 
@@ -45,18 +51,31 @@ export default function MiiragOperationsPanel() {
     return () => window.clearInterval(timer)
   }, [running, refresh])
 
-  const launch = async (kind: 'prepare' | 'train-v0') => {
+  const candidate = dashboard?.models.find((model) => model.status === 'candidate') ?? null
+  const evaluation = candidate ? dashboard?.evaluations?.[candidate.version_id] ?? null : null
+  const rollbackTarget = dashboard?.active_model?.parent_version
+    ? dashboard.models.find(
+        (model) => model.version_id === dashboard.active_model?.parent_version && model.status === 'superseded',
+      ) ?? null
+    : null
+
+  const launch = async (kind: 'prepare' | 'train-v0' | 'create-v1' | 'evaluate-v1') => {
     setBusy(true)
     try {
-      const job = kind === 'prepare'
-        ? await startMiiragPrepare()
-        : await startMiiragTrainV0()
+      let job: MiiragJob
+      if (kind === 'prepare') job = await startMiiragPrepare()
+      else if (kind === 'train-v0') job = await startMiiragTrainV0()
+      else if (kind === 'create-v1') job = await startMiiragCreateCandidate()
+      else job = await startMiiragEvaluateCandidate(candidate?.version_id)
+
       setJobs((current) => [job, ...current.filter((item) => item.job_id !== job.job_id)])
-      addToast(
-        kind === 'prepare' ? 'Dataset preparation started' : 'V0 training started',
-        'success',
-        2500,
-      )
+      const labels: Record<typeof kind, string> = {
+        prepare: 'Dataset preparation started',
+        'train-v0': 'V0 training started',
+        'create-v1': 'V1 candidate creation started',
+        'evaluate-v1': 'V1 validation/evaluation started',
+      }
+      addToast(labels[kind], 'success', 2500)
       await refresh()
     } catch (err) {
       addToast(miiragErrorMessage(err), 'error', 5000)
@@ -65,8 +84,57 @@ export default function MiiragOperationsPanel() {
     }
   }
 
+  const promote = async () => {
+    if (!candidate || !evaluation?.passed) return
+    if (!window.confirm(`Promote ${candidate.version_id} and load it for inference?`)) return
+    setBusy(true)
+    try {
+      await promoteMiiragCandidate(candidate.version_id)
+      await loadActiveMiiragModel()
+      addToast('Candidate promoted; active checkpoint load started', 'success', 3500)
+      await refresh()
+    } catch (err) {
+      addToast(miiragErrorMessage(err), 'error', 6000)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const reject = async () => {
+    if (!candidate) return
+    if (!window.confirm(`Reject candidate ${candidate.version_id}? This keeps the current active model unchanged.`)) return
+    setBusy(true)
+    try {
+      await rejectMiiragCandidate(candidate.version_id)
+      addToast('Candidate rejected; active model unchanged', 'success', 3000)
+      await refresh()
+    } catch (err) {
+      addToast(miiragErrorMessage(err), 'error', 6000)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const rollback = async () => {
+    if (!rollbackTarget) return
+    if (!window.confirm(`Roll back to ${rollbackTarget.version_id} and load it for inference?`)) return
+    setBusy(true)
+    try {
+      await rollbackMiiragModel(rollbackTarget.version_id)
+      await loadActiveMiiragModel()
+      addToast('Rollback completed; restored checkpoint load started', 'success', 3500)
+      await refresh()
+    } catch (err) {
+      addToast(miiragErrorMessage(err), 'error', 6000)
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const configured = dashboard?.project.resolved.dataset.path?.trim() || ''
   const hasActive = Boolean(dashboard?.active_model)
+  const feedbackReady = Boolean(dashboard?.feedback?.ready)
+  const locked = busy || Boolean(running)
 
   if (!open) {
     return (
@@ -81,11 +149,11 @@ export default function MiiragOperationsPanel() {
   }
 
   return (
-    <aside className="fixed bottom-5 right-5 z-40 w-[min(390px,calc(100vw-2.5rem))] rounded-xl border border-gray-600 bg-gray-850 bg-gray-800/95 shadow-2xl backdrop-blur">
+    <aside className="fixed bottom-5 right-5 z-40 w-[min(430px,calc(100vw-2.5rem))] rounded-xl border border-gray-600 bg-gray-800/95 shadow-2xl backdrop-blur">
       <div className="flex items-start gap-3 border-b border-gray-700 px-4 py-3">
         <div className="min-w-0 flex-1">
           <div className="text-sm font-semibold text-gray-100">MIIRAG Operations</div>
-          <div className="mt-0.5 text-[11px] text-gray-500">Normal workflow actions - no PowerShell/API commands required.</div>
+          <div className="mt-0.5 text-[11px] text-gray-500">Prepare → V0 → feedback → V1 → evaluate → promote/rollback.</div>
         </div>
         <button type="button" className="text-gray-500 hover:text-gray-200" onClick={() => setOpen(false)} aria-label="Hide operations">×</button>
       </div>
@@ -95,22 +163,75 @@ export default function MiiragOperationsPanel() {
           <button
             type="button"
             className="btn-secondary text-xs"
-            disabled={busy || Boolean(running) || !configured}
+            disabled={locked || !configured}
             onClick={() => void launch('prepare')}
-            title={!configured ? 'Configure and save a dataset path first.' : 'Audit, freeze split, inspect masks and prepare YOLO data.'}
+            title={!configured ? 'Configure and save a dataset path first.' : 'Audit, freeze/reuse split, inspect masks and prepare YOLO data.'}
           >
-            Prepare Dataset
+            1. Prepare Dataset
           </button>
           <button
             type="button"
-            className="btn-primary text-xs"
-            disabled={busy || Boolean(running) || !configured || hasActive}
+            className="btn-secondary text-xs"
+            disabled={locked || !configured || hasActive}
             onClick={() => void launch('train-v0')}
-            title={hasActive ? 'A baseline/active model is already registered.' : 'Train, evaluate and register the configured V0 baseline.'}
+            title={hasActive ? 'An active baseline/model is already registered.' : 'Train, evaluate and register V0.'}
           >
-            Train V0
+            2. Train V0
+          </button>
+          <button
+            type="button"
+            className="btn-secondary text-xs"
+            disabled={locked || !hasActive || !feedbackReady || Boolean(candidate)}
+            onClick={() => void launch('create-v1')}
+            title={!feedbackReady ? 'Collect enough eligible Human Loop feedback first.' : 'Freeze feedback, materialize it and train a candidate without promotion.'}
+          >
+            3. Create V1 Candidate
+          </button>
+          <button
+            type="button"
+            className="btn-secondary text-xs"
+            disabled={locked || !candidate}
+            onClick={() => void launch('evaluate-v1')}
+            title="Compare V1 on the frozen baseline validation split using rules frozen before training."
+          >
+            4. Evaluate V1
           </button>
         </div>
+
+        {candidate && (
+          <div className="rounded border border-gray-700 bg-gray-900/40 px-3 py-2">
+            <div className="truncate text-xs font-medium text-gray-200" title={candidate.version_id}>{candidate.version_id}</div>
+            <div className="mt-1 flex items-center gap-2 text-[11px]">
+              <span className="text-gray-500">Candidate</span>
+              {evaluation ? (
+                <span className={evaluation.passed ? 'text-emerald-300' : 'text-red-300'}>
+                  Evaluation {evaluation.passed ? 'PASSED' : 'FAILED'}
+                </span>
+              ) : (
+                <span className="text-amber-300">Not evaluated</span>
+              )}
+            </div>
+            {evaluation?.results?.map((result) => (
+              <div key={result.rule.metric} className="mt-1 text-[10px] text-gray-500">
+                {result.rule.metric}: {result.baseline_value?.toFixed(6) ?? '—'} → {result.candidate_value?.toFixed(6) ?? '—'} · Δ {result.improvement?.toFixed(6) ?? '—'}
+              </div>
+            ))}
+            <div className="mt-2 grid grid-cols-2 gap-2">
+              <button type="button" className="btn-primary text-xs" disabled={locked || !evaluation?.passed} onClick={() => void promote()}>
+                Promote + Load
+              </button>
+              <button type="button" className="btn-secondary text-xs" disabled={locked} onClick={() => void reject()}>
+                Reject Candidate
+              </button>
+            </div>
+          </div>
+        )}
+
+        {rollbackTarget && (
+          <button type="button" className="btn-secondary w-full text-xs" disabled={locked} onClick={() => void rollback()}>
+            Roll back to {rollbackTarget.version_id}
+          </button>
+        )}
 
         {!configured && (
           <div className="rounded border border-amber-800 bg-amber-950/30 px-3 py-2 text-[11px] text-amber-200">
@@ -125,7 +246,7 @@ export default function MiiragOperationsPanel() {
               {running.kind}
             </div>
             <div className="mt-1 text-[11px] text-blue-300/80">{running.message || 'Running…'}</div>
-            <div className="mt-1 text-[10px] text-gray-500">Keep the backend running until this job finishes.</div>
+            <div className="mt-1 text-[10px] text-gray-500">Keep the backend running until this operation finishes.</div>
           </div>
         )}
 
@@ -142,9 +263,10 @@ export default function MiiragOperationsPanel() {
           </div>
         )}
 
-        <button type="button" className="w-full text-center text-[11px] text-gray-500 hover:text-gray-300" onClick={() => void refresh()}>
-          Refresh operation status
-        </button>
+        <div className="flex items-center justify-between text-[10px] text-gray-500">
+          <span>Feedback: {dashboard?.feedback ? `${dashboard.feedback.eligible_records}/${dashboard.feedback.threshold}` : '—'}</span>
+          <button type="button" className="hover:text-gray-300" onClick={() => void refresh()}>Refresh status</button>
+        </div>
       </div>
     </aside>
   )

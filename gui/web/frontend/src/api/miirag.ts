@@ -2,6 +2,7 @@ import axios from 'axios'
 import type {
   MiiragDashboardResponse,
   MiiragJob,
+  MiiragModelVersion,
   MiiragProjectConfigPatch,
   MiiragProjectConfigResponse,
 } from '../types/miirag'
@@ -67,5 +68,51 @@ export async function startMiiragPrepare(): Promise<MiiragJob> {
 
 export async function startMiiragTrainV0(): Promise<MiiragJob> {
   const { data } = await http.post<MiiragJob>('/miirag/jobs/train-v0', {})
+  return data
+}
+
+export async function startMiiragCreateCandidate(): Promise<MiiragJob> {
+  const { data } = await http.post<MiiragJob>('/miirag/jobs/create-candidate', {})
+  return data
+}
+
+export async function startMiiragEvaluateCandidate(candidateVersion?: string): Promise<MiiragJob> {
+  const { data } = await http.post<MiiragJob>('/miirag/jobs/evaluate-candidate', {
+    candidate_version: candidateVersion || null,
+  })
+  return data
+}
+
+export async function promoteMiiragCandidate(candidateVersion: string): Promise<MiiragModelVersion> {
+  const { data } = await http.post<MiiragModelVersion>(
+    `/miirag/models/${encodeURIComponent(candidateVersion)}/promote`,
+    { reason: 'Promoted from MIIRAG experiment dashboard after persisted passing evaluation' },
+  )
+  return data
+}
+
+export async function rejectMiiragCandidate(candidateVersion: string): Promise<MiiragModelVersion> {
+  const { data } = await http.post<MiiragModelVersion>(
+    `/miirag/models/${encodeURIComponent(candidateVersion)}/reject`,
+    { reason: 'Rejected from MIIRAG experiment dashboard after evaluation/manual review' },
+  )
+  return data
+}
+
+export async function rollbackMiiragModel(targetVersion: string): Promise<MiiragModelVersion> {
+  const { data } = await http.post<MiiragModelVersion>(
+    '/miirag/models/yolo-segmentation/rollback',
+    {
+      target_version: targetVersion,
+      reason: 'Rollback requested from MIIRAG experiment dashboard',
+    },
+  )
+  return data
+}
+
+export async function loadActiveMiiragModel(): Promise<Record<string, unknown>> {
+  const { data } = await http.post<Record<string, unknown>>('/miirag/models/active/load', {
+    model_family: 'yolo-segmentation',
+  })
   return data
 }

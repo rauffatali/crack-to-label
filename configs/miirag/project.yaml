@@ -6,9 +6,9 @@ project:
   description: Human-in-the-loop image segmentation experiment
 
 dataset:
-  # Start from the reusable paired-binary-mask profile. Dataset-specific profiles
-  # (for example edmcrack600) remain available when a dataset needs custom layout
-  # or an authoritative frozen split.
+  # Start from the reusable paired-binary-mask profile. Select a dedicated
+  # dataset profile only when custom layout, semantics, classes, or a pinned
+  # scientific split are required.
   profile: generic-binary-masks
   # Keep machine-specific paths out of Git. Set this in .miirag/local.yaml,
   # through the MIIRAG setup command/UI, or via the MIIRAG_DATASET environment variable.

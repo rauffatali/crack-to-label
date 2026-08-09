@@ -1,0 +1,11 @@
+# Machine-local overrides. Copy to .miirag/local.yaml (gitignored).
+dataset:
+  profile: edmcrack600
+  path: C:\path\to\your\dataset
+
+adaptation:
+  device: cpu
+
+# Optional: override shared Human Loop defaults for this machine.
+# human_loop:
+#   threshold: 50

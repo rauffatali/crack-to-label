@@ -1,0 +1,20 @@
+id: edmcrack600
+display_name: EdmCrack600
+task: binary-mask-segmentation
+class_names:
+  - crack
+images:
+  directory: images
+  extensions:
+    - .png
+masks:
+  directory: masks
+  extensions:
+    - .png
+  match: same_stem
+  mode: RGB
+  background: [0, 0, 0]
+  foreground: [255, 255, 255]
+notes: >-
+  Verified MIIRAG baseline dataset profile. The source archive is never modified;
+  generated splits, reports and checkpoints live under output/miirag.

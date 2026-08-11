@@ -236,18 +236,19 @@ def trainer_capabilities() -> TrainerCapabilitiesResponse:
         )
         for family in payload_dict["model_families"]:
             if family["family_id"] == "yolo11-detection":
-                family["local_training_supported"] = False
-                family["training_status"] = "planning_available"
-                family["unavailable_reason_code"] = "no_training_executor"
-                family["unavailable_reason"] = (
-                    "Planning adapter is registered, but no execution capability is enabled yet."
-                )
-        # Phase 1F-R3 diagnostics and planning do not authorize execution;
-        # capability availability must not turn into a start-training action.
-        payload_dict["can_start_training"] = False
-        payload_dict["unavailable_reasons"] = [
-            "Planning is available; local training execution remains disabled until runtime acceptance is complete."
-        ] if operational else [
+                family["local_training_supported"] = operational
+                family["training_status"] = "available" if operational else "planning_available"
+                if operational:
+                    family["unavailable_reason_code"] = None
+                    family["unavailable_reason"] = None
+                else:
+                    family["unavailable_reason_code"] = "no_training_executor"
+                    family["unavailable_reason"] = (
+                        "Planning adapter is registered, but no execution capability is enabled yet."
+                    )
+        # Allow starting training if the environment is fully operational
+        payload_dict["can_start_training"] = operational
+        payload_dict["unavailable_reasons"] = [] if operational else [
             "Real local training requires a compatible local framework and policy-approved local checkpoint."
         ]
         return TrainerCapabilitiesResponse.model_validate(payload_dict)

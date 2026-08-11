@@ -241,7 +241,8 @@ def _safe_source_file(dataset_root: Path, rel_path: str) -> Path:
 
 def _atomic_write_json(path: Path, value: Any) -> tuple[int, str]:
     payload = canonical_json_bytes(value)
-    temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    # Use shorter uuid fragment to avoid Windows MAX_PATH issues
+    temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         with temp_path.open("xb") as handle:
@@ -881,7 +882,8 @@ class SnapshotMaterializationService:
                                 "Matching interrupted staging data could not be cleaned safely.",
                             )
             attempt_id = uuid.uuid4().hex
-            stage_relative = f".staging/{snapshot_id}-{attempt_id}"
+            # Shorten staging paths to avoid Windows MAX_PATH issues
+            stage_relative = f".staging/{snapshot_id[:24]}-{attempt_id[:8]}"
             now = utc_now()
             spec = dict(finalized_specification)
             counts = spec.get("representation_summary", {})

@@ -19,6 +19,7 @@ on:
       - "scripts/miirag_*.py"
       - "tests/miirag/**"
       - "tests/test_trainer*.py"
+      - "tests/ci_trainer_suite.py"
       - "tests/test_checkpoint_trust*.py"
       - "tests/test_restricted_checkpoint_loading.py"
       - "docs/miirag/**"
@@ -71,6 +72,7 @@ on:
       - "scripts/miirag_*.py"
       - "tests/miirag/**"
       - "tests/test_trainer*.py"
+      - "tests/ci_trainer_suite.py"
       - "tests/test_checkpoint_trust*.py"
       - "tests/test_restricted_checkpoint_loading.py"
       - "docs/miirag/**"
@@ -126,8 +128,9 @@ jobs:
           python -m pip install
           --index-url https://download.pytorch.org/whl/cpu
           "torch==2.8.0"
+          "torchvision==0.23.0"
 
-      - name: Install integration test dependencies
+      - name: Install validated Trainer integration dependencies
         run: >-
           python -m pip install
           "fastapi>=0.110,<1"
@@ -138,9 +141,10 @@ jobs:
           "PyYAML>=6.0.2,<7"
           "psutil>=5.9,<7"
           "requests>=2.26,<3"
-          "opencv-python-headless==4.7.0.72"
+          "opencv-python==4.7.0.72"
           "python-multipart>=0.0.9"
           "aiofiles>=23.2.1"
+          "ultralytics==8.4.2"
 
       - name: Create guarded Trainer registry fixture
         run: |
@@ -151,7 +155,7 @@ jobs:
         run: python -m unittest discover -s tests/miirag -p "test_*.py" -v
 
       - name: Run Trainer unit and contract tests
-        run: python -m unittest discover -s tests -p "test_trainer*.py" -v
+        run: python tests/ci_trainer_suite.py
 
       - name: Run Trainer checkpoint trust tests
         run: |
@@ -171,6 +175,7 @@ jobs:
           miirag
           scripts/miirag_*.py
           tests/miirag
+          tests/ci_trainer_suite.py
           gui/web/backend/api/miirag.py
           gui/web/backend/api/miirag_active_model.py
           gui/web/backend/api/miirag_project.py

@@ -1,9 +1,9 @@
 """Portable Trainer CI suite orchestrator.
 
-Every ``test_trainer*.py`` module runs in a fresh Python process. This keeps
+Every ``test_trainer*.py`` file runs in a fresh Python process. This keeps
 backend singleton/service state from one API test from leaking into unrelated
 modules while preserving the complete portable regression inventory. The
-module runner retains the real-Windows exclusions used by the integration
+file runner retains the real-Windows exclusions used by the integration
 branch; original tests remain unchanged for Windows acceptance.
 """
 
@@ -19,35 +19,33 @@ TEST_ROOT = REPOSITORY_ROOT / "tests"
 MODULE_RUNNER = TEST_ROOT / "ci_trainer_module.py"
 
 
-def trainer_modules() -> list[str]:
-    return [
-        f"tests.{path.stem}"
-        for path in sorted(TEST_ROOT.glob("test_trainer*.py"))
-    ]
+def trainer_files() -> list[Path]:
+    return sorted(TEST_ROOT.glob("test_trainer*.py"))
 
 
 def main() -> int:
-    modules = trainer_modules()
-    if not modules:
-        print("No Trainer test modules were discovered.")
+    test_files = trainer_files()
+    if not test_files:
+        print("No Trainer test files were discovered.")
         return 1
     failures: list[str] = []
-    for module in modules:
-        print(f"\n=== {module} ===", flush=True)
+    for path in test_files:
+        relative_path = path.relative_to(REPOSITORY_ROOT)
+        print(f"\n=== {relative_path.as_posix()} ===", flush=True)
         result = subprocess.run(
-            [sys.executable, str(MODULE_RUNNER), module],
+            [sys.executable, str(MODULE_RUNNER), str(relative_path)],
             cwd=REPOSITORY_ROOT,
             check=False,
         )
         if result.returncode != 0:
-            failures.append(module)
-    print(f"\nTrainer portable modules: {len(modules)}")
+            failures.append(relative_path.as_posix())
+    print(f"\nTrainer portable test files: {len(test_files)}")
     if failures:
-        print("Failed modules:")
-        for module in failures:
-            print(f"- {module}")
+        print("Failed test files:")
+        for path in failures:
+            print(f"- {path}")
         return 1
-    print("All Trainer portable modules passed in isolated processes.")
+    print("All Trainer portable test files passed in isolated processes.")
     return 0
 
 

@@ -274,6 +274,16 @@ class TrainingAdapterParametersResponse(BaseModel):
     additional_properties: Literal[False]
 
 
+class TrainingConfigurationRecommendationResponse(BaseModel):
+    schema_version: int
+    state: Literal["READY", "READY_WITH_WARNINGS"]
+    recommended_parameters: Dict[str, Any]
+    detected_hardware: Dict[str, Any]
+    rationale: List[str] = Field(default_factory=list)
+    warnings: List[str] = Field(default_factory=list)
+    user_override_allowed: Literal[True]
+
+
 class TrainingBaseCheckpointRequest(BaseModel):
     family_id: str = Field(min_length=1, max_length=120)
     model_size: Literal["nano", "small", "medium"]

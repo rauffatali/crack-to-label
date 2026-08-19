@@ -63,6 +63,7 @@ from models.train.ultralytics import (
 from ..schemas import (
     TrainerCapabilitiesResponse,
     TrainingAdapterParametersResponse,
+    TrainingConfigurationRecommendationResponse,
     TrainingApprovalRequest,
     TrainingApprovalResponse,
     TrainingReadinessItem,
@@ -273,6 +274,34 @@ def trainer_adapter_parameters(adapter_id: str) -> TrainingAdapterParametersResp
     if adapter is None:
         raise HTTPException(status_code=404, detail="Training adapter was not found.")
     return TrainingAdapterParametersResponse.model_validate(adapter.parameter_schema())
+
+
+@router.get(
+    "/adapters/{adapter_id}/recommendation",
+    response_model=TrainingConfigurationRecommendationResponse,
+)
+def trainer_configuration_recommendation(
+    adapter_id: str,
+) -> TrainingConfigurationRecommendationResponse:
+    """Recommend a safe starting configuration for this local machine."""
+    adapters, _executors = create_operational_registries()
+    adapter = adapters.get(adapter_id)
+    if adapter is None:
+        raise HTTPException(status_code=404, detail="Training adapter was not found.")
+    if adapter_id != "ultralytics-yolo-detection":
+        raise HTTPException(
+            status_code=400,
+            detail="Machine-aware recommendations are not available for this adapter.",
+        )
+    # Keep optional hardware probing out of backend module import time.
+    # Some Trainer tests import this API module while exercising worker lifecycle;
+    # loading the recommendation path eagerly changes that worker-critical import order.
+    from models.train.ultralytics.hardware_recommendation import (
+        recommend_local_training_configuration,
+    )
+
+    payload = recommend_local_training_configuration()
+    return TrainingConfigurationRecommendationResponse.model_validate(payload)
 
 
 @router.get(

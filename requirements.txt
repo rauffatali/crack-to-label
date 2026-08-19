@@ -35,3 +35,6 @@ python-dotenv>=0.19.0
 requests>=2.26.0
 geopy==2.4.1
 tkintermapview==1.29
+
+# System resource detection for Trainer recommendations
+psutil>=5.9.0

@@ -849,6 +849,28 @@ export interface TrainingAdapterParametersResponse {
   additional_properties: false;
 }
 
+export interface TrainingConfigurationRecommendationResponse {
+  schema_version: number;
+  state: 'READY' | 'READY_WITH_WARNINGS';
+  recommended_parameters: Record<string, string | number | boolean>;
+  detected_hardware: {
+    platform: string;
+    cpu_count: number | null;
+    total_memory_bytes: number | null;
+    available_memory_bytes: number | null;
+    accelerator: {
+      kind: 'cpu' | 'cuda' | 'mps';
+      name: string;
+      availability: string;
+      total_memory_bytes: number | null;
+      free_memory_bytes: number | null;
+    };
+  };
+  rationale: string[];
+  warnings: string[];
+  user_override_allowed: true;
+}
+
 export type TrainingSplitPolicy = 'respect_existing' | 'generated_deterministic';
 export type TrainingSnapshotSpecificationState =
   | 'incomplete'

@@ -35,6 +35,7 @@ import type {
   ReviewIndexResponse,
   TrainerCapabilitiesResponse,
   TrainingAdapterParametersResponse,
+  TrainingConfigurationRecommendationResponse,
   TrainingApprovalResponse,
   TrainingAnnotationSource,
   TrainingApprovalState,
@@ -438,6 +439,15 @@ async function getTrainingAdapterParameters(
 ): Promise<TrainingAdapterParametersResponse> {
   const { data } = await http.get<TrainingAdapterParametersResponse>(
     `/trainer/adapters/${encodeURIComponent(adapterId)}/parameters`,
+  );
+  return data;
+}
+
+async function getTrainingConfigurationRecommendation(
+  adapterId: string,
+): Promise<TrainingConfigurationRecommendationResponse> {
+  const { data } = await http.get<TrainingConfigurationRecommendationResponse>(
+    `/trainer/adapters/${encodeURIComponent(adapterId)}/recommendation`,
   );
   return data;
 }
@@ -918,6 +928,7 @@ export const api = {
   updateTrainingApproval,
   revokeTrainingApproval,
   getTrainingAdapterParameters,
+  getTrainingConfigurationRecommendation,
   validateTrainingCompatibility,
   validateTrainingDraft,
   getTrainingBaseCheckpoints,

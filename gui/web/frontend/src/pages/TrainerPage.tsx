@@ -27,6 +27,7 @@ import {
 import type {
   TrainerCapabilitiesResponse,
   TrainingAdapterParametersResponse,
+  TrainingConfigurationRecommendationResponse,
   TrainingCompatibilityItem,
   TrainingDraftValidationResponse,
   TrainingBaseCheckpointAcquisition,
@@ -72,6 +73,11 @@ function displayIdentifier(value: string): string {
     .filter(Boolean)
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
     .join(' ')
+}
+
+function formatMemory(value: number | null): string {
+  if (!value || value <= 0) return 'Unknown'
+  return `${(value / (1024 ** 3)).toFixed(1)} GiB`
 }
 
 function familyTasks(family: TrainerFamilyCapability): string[] {
@@ -236,7 +242,9 @@ function TrainingDraftSection({
   context,
   schema,
   parameters,
+  recommendation,
   onParameterChange,
+  onApplyRecommendation,
   draft,
   stale,
   validating,
@@ -247,7 +255,9 @@ function TrainingDraftSection({
   context: TrainingDataContext | null
   schema: TrainingAdapterParametersResponse | null
   parameters: Record<string, unknown>
+  recommendation: TrainingConfigurationRecommendationResponse | null
   onParameterChange: (name: string, value: unknown) => void
+  onApplyRecommendation: () => void
   draft: TrainingDraftValidationResponse | null
   stale: boolean
   validating: boolean
@@ -298,7 +308,41 @@ function TrainingDraftSection({
       {schema && family && (
         <fieldset className="mt-4 border-t border-gray-700 pt-3">
           <legend className="text-sm font-semibold text-gray-200">Recommended parameters</legend>
-          <div className="mt-2 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+          {recommendation && (
+            <div className="mt-2 rounded-md border border-cyan-700/50 bg-cyan-950/20 p-3">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <p className="text-sm font-semibold text-cyan-100">System-aware recommendation</p>
+                  <p className="mt-1 text-xs text-gray-400">
+                    A conservative starting point based on this computer. You can still override every value.
+                  </p>
+                </div>
+                <button type="button" className="btn-secondary text-xs" onClick={onApplyRecommendation}>
+                  Reapply recommendation
+                </button>
+              </div>
+              <dl className="mt-3 grid grid-cols-2 gap-x-4 gap-y-2 text-xs sm:grid-cols-4">
+                <div><dt className="text-gray-500">Accelerator</dt><dd className="font-medium text-gray-100">{recommendation.detected_hardware.accelerator.name}</dd></div>
+                <div><dt className="text-gray-500">System memory</dt><dd className="font-medium text-gray-100">{formatMemory(recommendation.detected_hardware.total_memory_bytes)}</dd></div>
+                <div><dt className="text-gray-500">Available memory</dt><dd className="font-medium text-gray-100">{formatMemory(recommendation.detected_hardware.available_memory_bytes)}</dd></div>
+                <div><dt className="text-gray-500">CPU threads</dt><dd className="font-medium text-gray-100">{recommendation.detected_hardware.cpu_count ?? 'Unknown'}</dd></div>
+              </dl>
+              <p className="mt-3 text-xs text-gray-300">
+                Recommended now: {String(recommendation.recommended_parameters.device)} device,
+                {' '}batch {String(recommendation.recommended_parameters.batch_size)},
+                {' '}image {String(recommendation.recommended_parameters.image_size)},
+                {' '}workers {String(recommendation.recommended_parameters.workers)},
+                {' '}AMP {recommendation.recommended_parameters.amp ? 'on' : 'off'}.
+              </p>
+              {recommendation.rationale.map((reason) => (
+                <p key={reason} className="mt-1 text-xs text-gray-400">• {reason}</p>
+              ))}
+              {recommendation.warnings.map((warning) => (
+                <p key={warning} className="mt-1 text-xs text-amber-300">{warning}</p>
+              ))}
+            </div>
+          )}
+          <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
             {Object.entries(schema.fields)
               .filter(([name, field]) => !field.advanced && !['validation_percent', 'seed'].includes(name))
               .map(([name, field]) => (
@@ -447,6 +491,8 @@ function NewTrainingPanel({
   const [dataContext, setDataContext] = useState<TrainingDataContext | null>(null)
   const [parameterSchema, setParameterSchema] =
     useState<TrainingAdapterParametersResponse | null>(null)
+  const [parameterRecommendation, setParameterRecommendation] =
+    useState<TrainingConfigurationRecommendationResponse | null>(null)
   const [parameters, setParameters] = useState<Record<string, unknown>>({})
   const [draft, setDraft] = useState<TrainingDraftValidationResponse | null>(null)
   const [draftStale, setDraftStale] = useState(false)
@@ -594,21 +640,31 @@ function NewTrainingPanel({
     const adapterId = selectedFamily?.training_adapter_id
     if (!adapterId) {
       setParameterSchema(null)
+      setParameterRecommendation(null)
       setParameters({})
       return
     }
     let active = true
-    void api.getTrainingAdapterParameters(adapterId)
-      .then((schema) => {
+    void Promise.all([
+      api.getTrainingAdapterParameters(adapterId),
+      api.getTrainingConfigurationRecommendation(adapterId).catch(() => null),
+    ])
+      .then(([schema, recommendation]) => {
         if (!active) return
-        setParameterSchema(schema)
-        setParameters(Object.fromEntries(
+        const defaults = Object.fromEntries(
           Object.entries(schema.fields).map(([name, field]) => [name, field.default]),
-        ))
+        )
+        setParameterSchema(schema)
+        setParameterRecommendation(recommendation)
+        setParameters({
+          ...defaults,
+          ...(recommendation?.recommended_parameters ?? {}),
+        })
       })
       .catch(() => {
         if (!active) return
         setParameterSchema(null)
+        setParameterRecommendation(null)
         setDraftError('Training parameters could not be loaded.')
       })
     return () => { active = false }
@@ -1217,6 +1273,7 @@ function NewTrainingPanel({
         context={dataContext}
         schema={parameterSchema}
         parameters={parameters}
+        recommendation={parameterRecommendation}
         onParameterChange={(name, value) => {
           setParameters((current) => ({ ...current, [name]: value }))
           if (draft) {
@@ -1225,6 +1282,20 @@ function NewTrainingPanel({
           }
           if (finalizedDigest) {
             setFinalizedStaleReason(`${displayIdentifier(name)} changed.`)
+          }
+        }}
+        onApplyRecommendation={() => {
+          if (!parameterRecommendation) return
+          setParameters((current) => ({
+            ...current,
+            ...parameterRecommendation.recommended_parameters,
+          }))
+          if (draft) {
+            setDraftStale(true)
+            setSnapshotPlan(null)
+          }
+          if (finalizedDigest) {
+            setFinalizedStaleReason('Machine-aware recommendation reapplied.')
           }
         }}
         draft={draft}

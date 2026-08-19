@@ -1,10 +1,10 @@
 """Portable Trainer CI suite runner.
 
 Runs the full Trainer unittest discovery on the host platform while skipping
-only tests that are explicitly impossible to execute faithfully on that host.
-The skipped Windows process-tree cancellation case is exercised on real
-Windows during platform acceptance instead of patching pathlib/os semantics on
-Linux or macOS.
+only tests that cannot be exercised faithfully away from Windows. Those
+Windows process/diagnostic regressions remain in the original Trainer suite
+and are mandatory during real-Windows platform acceptance rather than being
+simulated through incompatible pathlib/process semantics on Linux or macOS.
 """
 
 from __future__ import annotations
@@ -26,6 +26,7 @@ if str(REPOSITORY_ROOT) not in sys.path:
 
 WINDOWS_ONLY_TEST_SUFFIXES = {
     "test_forced_windows_process_tree_cancellation_is_allowlisted",
+    "test_allowlisted_diagnostic_fault_preserves_authenticated_import_failure",
 }
 
 
@@ -50,7 +51,7 @@ def main() -> int:
         selected.addTest(case)
 
     for test_id in skipped:
-        print(f"CI platform skip: {test_id} (requires real Windows pathlib/process semantics)")
+        print(f"CI platform skip: {test_id} (requires real Windows process/diagnostic semantics)")
 
     result = unittest.TextTestRunner(verbosity=2).run(selected)
     return 0 if result.wasSuccessful() else 1

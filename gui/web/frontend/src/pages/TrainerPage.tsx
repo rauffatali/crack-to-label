@@ -272,6 +272,10 @@ function TrainingDraftSection({
       : draft?.draft_state
         ?? (!family ? 'needs_model' : selectedCount === 0 ? 'needs_candidates' : 'empty')
   const summary = draft
+  const isSegmentation = family?.family_id === 'yolo11-segmentation'
+  const proposedInstanceCount = isSegmentation
+    ? summary?.instance_counts.total_proposed_instances
+    : summary?.instance_counts.total_proposed_boxes
   return (
     <section className="panel p-4" aria-labelledby="training-draft-heading">
       <div className="flex flex-wrap items-start justify-between gap-3">
@@ -301,7 +305,7 @@ function TrainingDraftSection({
         <dt className="text-gray-500">Warnings</dt><dd>{summary?.warning_candidates ?? '—'}</dd>
         <dt className="text-gray-500">Incompatible</dt><dd>{summary?.incompatible_candidates ?? '—'}</dd>
         <dt className="text-gray-500">Classes</dt><dd>{summary?.class_map.length ?? '—'}</dd>
-        <dt className="text-gray-500">Box instances</dt><dd>{summary?.instance_counts.total_proposed_boxes ?? '—'}</dd>
+        <dt className="text-gray-500">{isSegmentation ? 'Segmentation instances' : 'Box instances'}</dt><dd>{proposedInstanceCount ?? '—'}</dd>
         <dt className="text-gray-500">Confirmed empty</dt><dd>{summary?.confirmed_empty_images ?? '—'}</dd>
       </dl>
 
@@ -427,13 +431,26 @@ function TrainingDraftSection({
           <div className="rounded-md border border-gray-700 p-3">
             <h3 className="text-sm font-semibold">Annotation representation</h3>
             <dl className="mt-2 grid grid-cols-[1fr_auto] gap-1 text-xs">
-              <dt>Explicit boxes</dt><dd>{summary.representation_image_counts.explicit_boxes ?? 0} images</dd>
-              <dt>Boxes derived from polygons</dt><dd>{summary.representation_image_counts.derived_from_polygons ?? 0} images</dd>
-              <dt>Boxes derived from masks</dt><dd>{summary.representation_image_counts.derived_from_instance_masks ?? 0} images</dd>
-              <dt>Confirmed empty</dt><dd>{summary.representation_image_counts.confirmed_empty ?? 0} images</dd>
-              <dt>Incompatible</dt><dd>{summary.representation_image_counts.incompatible ?? 0} images</dd>
-              <dt>Explicit box instances</dt><dd>{summary.instance_counts.explicit_boxes ?? 0}</dd>
-              <dt>Derived box instances</dt><dd>{summary.instance_counts.derived_boxes ?? 0}</dd>
+              {isSegmentation ? (
+                <>
+                  <dt>Explicit polygons</dt><dd>{summary.representation_image_counts.explicit_polygons ?? 0} images</dd>
+                  <dt>Binary masks</dt><dd>{summary.representation_image_counts.binary_masks ?? 0} images</dd>
+                  <dt>Confirmed empty</dt><dd>{summary.representation_image_counts.confirmed_empty ?? 0} images</dd>
+                  <dt>Incompatible</dt><dd>{summary.representation_image_counts.incompatible ?? 0} images</dd>
+                  <dt>Explicit polygon instances</dt><dd>{summary.instance_counts.explicit_polygons ?? 0}</dd>
+                  <dt>Mask-derived contour instances</dt><dd>{summary.instance_counts.binary_masks ?? 0}</dd>
+                </>
+              ) : (
+                <>
+                  <dt>Explicit boxes</dt><dd>{summary.representation_image_counts.explicit_boxes ?? 0} images</dd>
+                  <dt>Boxes derived from polygons</dt><dd>{summary.representation_image_counts.derived_from_polygons ?? 0} images</dd>
+                  <dt>Boxes derived from masks</dt><dd>{summary.representation_image_counts.derived_from_instance_masks ?? 0} images</dd>
+                  <dt>Confirmed empty</dt><dd>{summary.representation_image_counts.confirmed_empty ?? 0} images</dd>
+                  <dt>Incompatible</dt><dd>{summary.representation_image_counts.incompatible ?? 0} images</dd>
+                  <dt>Explicit box instances</dt><dd>{summary.instance_counts.explicit_boxes ?? 0}</dd>
+                  <dt>Derived box instances</dt><dd>{summary.instance_counts.derived_boxes ?? 0}</dd>
+                </>
+              )}
             </dl>
           </div>
           <div className="rounded-md border border-gray-700 p-3">
@@ -875,12 +892,13 @@ function NewTrainingPanel({
   }
 
   const acquireBaseCheckpoint = async (modelSize: 'nano' | 'small') => {
-    if (selectedFamily?.family_id !== 'yolo11-detection') return
+    const familyId = selectedFamily?.family_id
+    if (familyId !== 'yolo11-detection' && familyId !== 'yolo11-segmentation') return
     setCheckpointAcquisitionBusy(true)
     setCheckpointAcquisitionError(null)
     try {
       await api.acquireTrainingBaseCheckpoint({
-        family_id: 'yolo11-detection',
+        family_id: familyId,
         model_size: modelSize,
       })
       await refreshBaseCheckpoints()

@@ -20,9 +20,12 @@ from models.train.ultralytics import (
 
 TRAINER_CAPABILITY_SCHEMA_VERSION = 2
 TRAINER_STATUS = "planning_available"
-# A registered adapter is enough for deterministic planning. Real local
-# execution is advertised only after that family's worker path is complete.
-OPERATIONAL_LOCAL_TRAINING_FAMILIES = frozenset({"yolo11-detection"})
+# Structural capability means a bounded local execution contract exists. The
+# web API performs the stronger runtime gate (framework + verified checkpoint)
+# before advertising that a concrete machine can start training now.
+OPERATIONAL_LOCAL_TRAINING_FAMILIES = frozenset(
+    {"yolo11-detection", "yolo11-segmentation"}
+)
 
 
 @dataclass(frozen=True)

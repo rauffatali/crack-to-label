@@ -11,9 +11,11 @@ from pydantic import BaseModel, Field
 
 from core.models.weights import get_weights_dir
 from core.trainer.checkpoints import CheckpointReferenceError
+from core.trainer.nonblocking_segmentation_checkpoint_acquisition import (
+    NonBlockingSegmentationCheckpointAcquisitionService,
+)
 from core.trainer.segmentation_checkpoint_acquisition import (
     SegmentationCheckpointAcquisitionError,
-    SegmentationCheckpointAcquisitionService,
 )
 from core.trainer.segmentation_checkpoints import (
     SEGMENTATION_FAMILY_ID,
@@ -43,11 +45,11 @@ class TaskCheckpointValidateRequest(BaseModel):
 
 
 _SERVICE_LOCK = threading.RLock()
-_SERVICE: SegmentationCheckpointAcquisitionService | None = None
+_SERVICE: NonBlockingSegmentationCheckpointAcquisitionService | None = None
 _SERVICE_ROOT: str | None = None
 
 
-def _service() -> SegmentationCheckpointAcquisitionService:
+def _service() -> NonBlockingSegmentationCheckpointAcquisitionService:
     global _SERVICE, _SERVICE_ROOT
     root = Path(get_weights_dir()).absolute()
     key = str(root)
@@ -55,7 +57,7 @@ def _service() -> SegmentationCheckpointAcquisitionService:
         if _SERVICE is None or _SERVICE_ROOT != key:
             if _SERVICE is not None:
                 _SERVICE.close()
-            _SERVICE = SegmentationCheckpointAcquisitionService(root)
+            _SERVICE = NonBlockingSegmentationCheckpointAcquisitionService(root)
             _SERVICE_ROOT = key
         return _SERVICE
 

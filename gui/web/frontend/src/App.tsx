@@ -6,6 +6,7 @@ import SetupPage from './pages/SetupPage'
 import AnnotatorPage from './pages/AnnotatorPage'
 import CollectorPage from './pages/CollectorPage'
 import AnalyticsPage from './pages/AnalyticsPage'
+import TrainerPage from './pages/TrainerPage'
 import MiiragPage from './pages/MiiragPage'
 import { tryRestoreWebSession } from './lib/sessionRestore'
 import { formatShortcutLabel } from './lib/platform'
@@ -45,8 +46,6 @@ function ConnectionBadge({ state }: { state: ConnectionState }) {
   )
 }
 
-// ─── Single toast item ────────────────────────────────────────────────────────
-
 function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: string) => void }) {
   const iconMap: Record<Toast['severity'], string> = {
     info:    'ℹ',
@@ -79,8 +78,6 @@ function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: string)
   )
 }
 
-// ─── Toast container ─────────────────────────────────────────────────────────
-
 function ToastContainer() {
   const toasts = useStore((s) => s.toasts)
   const removeToast = useStore((s) => s.removeToast)
@@ -100,8 +97,6 @@ function ToastContainer() {
   )
 }
 
-// ─── Shortcuts help overlay ───────────────────────────────────────────────────
-
 /** Mirrors `SegmentationAnnotator.SHORTCUT_BINDINGS` in `gui/ctk/annotation_window.py` + web nav. */
 type ShortcutRow = { group: string; keys: string; description: string; source?: string }
 const SHORTCUTS = shortcutsData.map((row) => ({
@@ -115,7 +110,6 @@ function ShortcutsHelp() {
 
   if (!show) return null
 
-  // Group rows
   const groups = Array.from(new Set(SHORTCUTS.map((s) => s.group)))
 
   return (
@@ -124,7 +118,6 @@ function ShortcutsHelp() {
         className="modal-box w-[min(720px,95vw)] max-h-[85vh] flex flex-col"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Header */}
         <div className="flex items-center justify-between px-5 py-3 border-b border-gray-700">
           <h2 className="text-base font-semibold text-gray-100">Keyboard Shortcuts</h2>
           <button
@@ -136,7 +129,6 @@ function ShortcutsHelp() {
           </button>
         </div>
 
-        {/* Body */}
         <div className="flex-1 overflow-y-auto p-5">
           <table className="w-full text-sm border-collapse">
             <thead>
@@ -170,7 +162,6 @@ function ShortcutsHelp() {
           </table>
         </div>
 
-        {/* Footer */}
         <div className="px-5 py-3 border-t border-gray-700 flex justify-end">
           <button className="btn-secondary" onClick={() => setShow(false)}>
             Close
@@ -181,14 +172,10 @@ function ShortcutsHelp() {
   )
 }
 
-// ─── Root redirect ────────────────────────────────────────────────────────────
-
 function RootRedirect() {
   const images = useStore((s) => s.images)
   return <Navigate to={images.length > 0 ? '/annotate' : '/setup'} replace />
 }
-
-// ─── App ──────────────────────────────────────────────────────────────────────
 
 export default function App() {
   const [connection, setConnection] = useState<ConnectionState>('checking')
@@ -200,23 +187,15 @@ export default function App() {
   const setSettings = useStore((s) => s.setSettings)
   const settings = useStore((s) => s.settings)
 
-  // Load settings on mount
   const loadSettings = useCallback(async () => {
     try {
       const s = await api.getSettings()
-      // Use setSettings but bypass the API call – directly set in store
-      // We call the store setter with the fetched value; since it calls saveSettings
-      // internally we just set the state directly via a local approach.
-      // Actually we want to just hydrate the store without re-saving.
-      // We'll set it through the store action which saves it – that's fine on first load.
       void setSettings(s)
     } catch {
       // Backend not ready yet – will retry via health poll
     }
   }, [setSettings])
 
-  // Health polling + process-aware session restore (dataset path + last image).
-  // User intent persists, while backend job/session state is process-local.
   useEffect(() => {
     let stopped = false
     let timer: ReturnType<typeof setTimeout> | null = null
@@ -233,8 +212,6 @@ export default function App() {
       try {
         const health = await api.health()
         if (stopped) return
-        // Production always supplies the process ID. The fallback keeps local
-        // frontend mocks compatible without weakening production detection.
         const instanceId = health.backend_instance_id || `legacy:${health.version}`
         const firstReady = observedInstanceId === null
         const processChanged = !firstReady && observedInstanceId !== instanceId
@@ -291,7 +268,6 @@ export default function App() {
     }
   }, [addToast, loadSettings])
 
-  // Surface renderer crashes as an on-screen overlay (helps debug "blue screen").
   useEffect(() => {
     const onError = (e: ErrorEvent) => {
       const msg = e?.error?.stack || e?.message || 'Unknown error'
@@ -309,7 +285,6 @@ export default function App() {
     }
   }, [])
 
-  // Suppress unused settings warning – settings is read by child components via store
   void settings
 
   if (!sessionReady || startupTimedOut) {
@@ -357,8 +332,8 @@ export default function App() {
         <Route path="/annotate" element={<AnnotatorPage />} />
         <Route path="/collector" element={<CollectorPage />} />
         <Route path="/analytics" element={<AnalyticsPage />} />
+        <Route path="/trainer" element={<TrainerPage />} />
         <Route path="/miirag" element={<MiiragPage />} />
-        {/* Catch-all */}
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
 

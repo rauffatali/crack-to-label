@@ -5,6 +5,7 @@ import { useStore } from '../../store'
 import type {
   AIConfig,
   TrainingRealPreflightResponse,
+  TrainingRunEvent,
   TrainingRunRecord,
   TrainingSnapshotRecord,
   TrainingSnapshotVerifyResponse,
@@ -23,6 +24,217 @@ function label(value: string): string {
 
 function metric(value: unknown): string {
   return typeof value === 'number' && Number.isFinite(value) ? value.toFixed(4) : '—'
+}
+
+function finiteNumber(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) ? value : null
+}
+
+function formatDuration(seconds: number | null): string {
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) return '—'
+  const total = Math.round(seconds)
+  const hours = Math.floor(total / 3600)
+  const minutes = Math.floor((total % 3600) / 60)
+  const secs = total % 60
+  if (hours > 0) return `${hours}h ${minutes}m ${secs}s`
+  if (minutes > 0) return `${minutes}m ${secs}s`
+  return `${secs}s`
+}
+
+function elapsedSeconds(startedAt: string | null, completedAt: string | null): number | null {
+  if (!startedAt) return null
+  const start = Date.parse(startedAt)
+  const end = completedAt ? Date.parse(completedAt) : Date.now()
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return null
+  return (end - start) / 1000
+}
+
+type EpochPoint = {
+  epoch: number
+  box_loss?: number
+  cls_loss?: number
+  dfl_loss?: number
+  precision?: number
+  recall?: number
+  map50?: number
+  map50_95?: number
+}
+
+type EpochMetricKey = Exclude<keyof EpochPoint, 'epoch'>
+
+type ChartSeries = {
+  key: EpochMetricKey
+  label: string
+  strokeClass: string
+  dotClass: string
+}
+
+function epochPoints(events: TrainingRunEvent[]): EpochPoint[] {
+  // Charts are built only from real completed-epoch events emitted by the worker.
+  // Keeping one point per epoch also prevents duplicate poll results from drawing duplicate points.
+  const byEpoch = new Map<number, EpochPoint>()
+  for (const event of events) {
+    if (event.event_type !== 'EPOCH_COMPLETED') continue
+    const epoch = finiteNumber(event.payload.epoch)
+    if (epoch === null) continue
+    const point: EpochPoint = { epoch }
+    for (const key of [
+      'box_loss', 'cls_loss', 'dfl_loss',
+      'precision', 'recall', 'map50', 'map50_95',
+    ] as EpochMetricKey[]) {
+      const value = finiteNumber(event.payload[key])
+      if (value !== null) point[key] = value
+    }
+    byEpoch.set(epoch, point)
+  }
+  return [...byEpoch.values()].sort((a, b) => a.epoch - b.epoch)
+}
+
+function latestBatchProgress(events: TrainingRunEvent[]): {
+  epoch: number
+  batch: number
+  totalBatches: number
+} | null {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]
+    if (event.event_type !== 'BATCH_PROGRESS') continue
+    const epoch = finiteNumber(event.payload.epoch)
+    const batch = finiteNumber(event.payload.batch)
+    const totalBatches = finiteNumber(event.payload.total_batches)
+    if (epoch !== null && batch !== null && totalBatches !== null && totalBatches > 0) {
+      return { epoch, batch, totalBatches }
+    }
+  }
+  return null
+}
+
+function bestEpoch(points: EpochPoint[]): number | null {
+  let best: { epoch: number; value: number } | null = null
+  for (const point of points) {
+    if (point.map50_95 === undefined) continue
+    if (!best || point.map50_95 > best.value) {
+      best = { epoch: point.epoch, value: point.map50_95 }
+    }
+  }
+  return best?.epoch ?? null
+}
+
+function TrainingLineChart({
+  title,
+  description,
+  points,
+  series,
+  fixedRange,
+}: {
+  title: string
+  description: string
+  points: EpochPoint[]
+  series: ChartSeries[]
+  fixedRange?: [number, number]
+}) {
+  const width = 640
+  const height = 220
+  const left = 46
+  const right = 18
+  const top = 18
+  const bottom = 34
+  const plotWidth = width - left - right
+  const plotHeight = height - top - bottom
+  const values = points.flatMap((point) => (
+    series
+      .map((item) => point[item.key])
+      .filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
+  ))
+
+  if (points.length === 0 || values.length === 0) {
+    return (
+      <div className="rounded border border-gray-700 bg-gray-900/30 p-3">
+        <h4 className="text-sm font-semibold text-gray-200">{title}</h4>
+        <p className="mt-1 text-xs text-gray-500">Waiting for the first completed epoch.</p>
+      </div>
+    )
+  }
+
+  // Precision, recall and mAP are bounded metrics, so callers can pin their
+  // Y-axis to a meaningful range instead of showing impossible negative values.
+  let minValue = fixedRange?.[0] ?? Math.min(...values)
+  let maxValue = fixedRange?.[1] ?? Math.max(...values)
+  if (!fixedRange && minValue === maxValue) {
+    const padding = Math.abs(minValue) > 0 ? Math.abs(minValue) * 0.05 : 0.05
+    minValue -= padding
+    maxValue += padding
+  }
+  const minEpoch = points[0].epoch
+  const maxEpoch = points[points.length - 1].epoch
+  const epochSpan = Math.max(1, maxEpoch - minEpoch)
+  const valueSpan = maxValue - minValue
+
+  const x = (epoch: number) => left + ((epoch - minEpoch) / epochSpan) * plotWidth
+  const y = (value: number) => top + ((maxValue - value) / valueSpan) * plotHeight
+  const pathFor = (key: EpochMetricKey) => points
+    .filter((point) => typeof point[key] === 'number')
+    .map((point, index) => `${index === 0 ? 'M' : 'L'} ${x(point.epoch).toFixed(2)} ${y(point[key] as number).toFixed(2)}`)
+    .join(' ')
+
+  return (
+    <div className="rounded border border-gray-700 bg-gray-900/30 p-3">
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div>
+          <h4 className="text-sm font-semibold text-gray-200">{title}</h4>
+          <p className="mt-0.5 text-xs text-gray-500">{description}</p>
+        </div>
+        <div className="flex flex-wrap gap-3 text-xs text-gray-400">
+          {series.map((item) => (
+            <span key={item.key} className="inline-flex items-center gap-1.5">
+              <span className={`h-2 w-2 rounded-full ${item.dotClass}`} />
+              {item.label}
+            </span>
+          ))}
+        </div>
+      </div>
+      <svg
+        viewBox={`0 0 ${width} ${height}`}
+        className="mt-3 h-48 w-full"
+        role="img"
+        aria-label={`${title}. ${description}`}
+      >
+        {[0, 0.5, 1].map((fraction) => {
+          const gridY = top + fraction * plotHeight
+          const gridValue = maxValue - fraction * valueSpan
+          return (
+            <g key={fraction}>
+              <line x1={left} x2={width - right} y1={gridY} y2={gridY} className="stroke-gray-800" strokeWidth="1" />
+              <text x={left - 7} y={gridY + 4} textAnchor="end" className="fill-gray-500 text-[10px]">
+                {gridValue.toFixed(3)}
+              </text>
+            </g>
+          )
+        })}
+        <line x1={left} x2={width - right} y1={height - bottom} y2={height - bottom} className="stroke-gray-700" strokeWidth="1" />
+        {series.map((item) => (
+          <g key={item.key}>
+            <path d={pathFor(item.key)} fill="none" className={item.strokeClass} strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" />
+            {points.map((point) => {
+              const value = point[item.key]
+              if (typeof value !== 'number') return null
+              return (
+                <circle
+                  key={`${item.key}-${point.epoch}`}
+                  cx={x(point.epoch)}
+                  cy={y(value)}
+                  r="3"
+                  className={`${item.strokeClass} fill-gray-950`}
+                  strokeWidth="2"
+                />
+              )
+            })}
+          </g>
+        ))}
+        <text x={left} y={height - 10} className="fill-gray-500 text-[10px]">Epoch {minEpoch}</text>
+        <text x={width - right} y={height - 10} textAnchor="end" className="fill-gray-500 text-[10px]">Epoch {maxEpoch}</text>
+      </svg>
+    </div>
+  )
 }
 
 export default function LocalTrainingPanel({
@@ -44,6 +256,7 @@ export default function LocalTrainingPanel({
   const setAIConfig = useStore((state) => state.setAIConfig)
   const [preflight, setPreflight] = useState<TrainingRealPreflightResponse | null>(null)
   const [run, setRun] = useState<TrainingRunRecord | null>(null)
+  const [events, setEvents] = useState<TrainingRunEvent[]>([])
   const [reviewing, setReviewing] = useState(false)
   const [busy, setBusy] = useState(false)
   const [advanced, setAdvanced] = useState(false)
@@ -116,12 +329,41 @@ export default function LocalTrainingPanel({
     }
   }, [run?.run_id, run?.status])
 
+  useEffect(() => {
+    if (!run) {
+      setEvents([])
+      return
+    }
+    // Reuse the Trainer's existing structured-event endpoint. Active runs are
+    // polled so the UI can update without inventing or estimating metric values.
+    let active = true
+    const refresh = () => {
+      void api.getTrainingRunEvents(run.run_id, 0)
+        .then((response) => { if (active) setEvents(response.events) })
+        .catch(() => undefined)
+    }
+    refresh()
+    if (!ACTIVE.has(run.status)) {
+      return () => { active = false }
+    }
+    const timer = window.setInterval(refresh, 1000)
+    return () => {
+      active = false
+      window.clearInterval(timer)
+    }
+  }, [run?.run_id, run?.status])
+
+  const history = useMemo(() => epochPoints(events), [events])
+  const batchProgress = useMemo(() => latestBatchProgress(events), [events])
+  const bestEpochNumber = useMemo(() => bestEpoch(history), [history])
+
   if (!ready || !snapshot) return null
 
   const start = async () => {
     if (!checkpointReferenceId) return
     setBusy(true)
     setError(null)
+    setEvents([])
     try {
       const created = await api.createTrainingRun({
         snapshot_id: snapshot.snapshot_id,
@@ -176,7 +418,52 @@ export default function LocalTrainingPanel({
 
   const safetyBlocked = dirty || saving || Boolean(preview)
   const framework = preflight?.framework_metadata
-  const latest = run?.latest_metrics ?? {}
+  const persistedLatest = run?.latest_metrics ?? {}
+  // The run summary can lag behind the event stream by a poll tick. Prefer the
+  // newest completed-epoch values already visible in the charts, then fall back
+  // to the persisted run summary for fields not present in that event.
+  const latestEpochPoint = history.length > 0 ? history[history.length - 1] : null
+  const latest = latestEpochPoint ? { ...persistedLatest, ...latestEpochPoint } : persistedLatest
+  // current_stage is persisted when the supervisor changes lifecycle state, while
+  // worker events carry finer-grained stages such as training/validating. Use the
+  // newest structured event for the live label so it does not stay on model loading.
+  const latestEvent = events.reduce<TrainingRunEvent | null>((current, event) => (
+    !current || event.sequence_number > current.sequence_number ? event : current
+  ), null)
+  const visibleStage = run && ACTIVE.has(run.status) && latestEvent?.stage
+    ? latestEvent.stage
+    : run?.current_stage
+  const visibleMessage = run && ACTIVE.has(run.status) && latestEvent?.safe_message
+    ? latestEvent.safe_message
+    : run?.latest_safe_message
+  const totalEpochs = run?.total_epochs ?? finiteNumber(parameters.epochs)
+  // The event stream can be one poll ahead of the persisted run record. Prefer
+  // its epoch so a fresh "Epoch N started" message is never paired with N-1.
+  const eventEpoch = latestEvent ? finiteNumber(latestEvent.payload.epoch) : null
+  const visibleEpoch = eventEpoch ?? batchProgress?.epoch ?? run?.current_epoch ?? null
+  const completedEpochFromHistory = latestEpochPoint?.epoch ?? 0
+  // A batch event from the previous epoch remains in the event history until the
+  // new epoch emits its first batch. Hide that stale batch label in the meantime.
+  const visibleBatchProgress = batchProgress?.epoch === visibleEpoch ? batchProgress : null
+  // Prefer batch-level progress while an epoch is running; fall back to the
+  // latest completed epoch when the worker has not emitted a batch event yet.
+  const progressFraction = (() => {
+    if (run?.status === 'COMPLETED') return 1
+    if (!totalEpochs || totalEpochs <= 0) return 0
+    if (batchProgress && batchProgress.epoch <= totalEpochs) {
+      return Math.min(1, Math.max(0, (
+        (batchProgress.epoch - 1) + (batchProgress.batch / batchProgress.totalBatches)
+      ) / totalEpochs))
+    }
+    return Math.min(1, Math.max(0, completedEpochFromHistory / totalEpochs))
+  })()
+  const progressPercent = Math.round(progressFraction * 100)
+  const elapsed = run ? elapsedSeconds(run.started_at, run.completed_at) : null
+  // ETA is intentionally a simple elapsed/progress estimate. It stays unavailable
+  // until measurable progress exists rather than presenting a fabricated duration.
+  const eta = run && ACTIVE.has(run.status) && elapsed !== null && progressFraction > 0 && progressFraction < 1
+    ? Math.max(0, (elapsed / progressFraction) - elapsed)
+    : null
 
   return (
     <section className="panel p-4" aria-labelledby="local-training-heading">
@@ -235,18 +522,50 @@ export default function LocalTrainingPanel({
 
       {run && ACTIVE.has(run.status) && (
         <div className="mt-4" role="status" aria-live="polite">
-          <div className="flex flex-wrap justify-between gap-2">
-            <h3 className="font-semibold">Training YOLO11 Detection</h3>
-            <span className="text-xs">Heartbeat: {label(run.heartbeat_health)}</span>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="font-semibold">Training YOLO11 Detection</h3>
+              <p className="mt-1 text-sm text-gray-400">{visibleMessage}</p>
+            </div>
+            <div className="text-right text-xs text-gray-400">
+              <div>{label(run.status)} · {label(visibleStage ?? run.current_stage)}</div>
+              <div className="mt-1">Heartbeat: {label(run.heartbeat_health)}</div>
+            </div>
           </div>
-          <p className="mt-2">Epoch {run.current_epoch ?? '—'} / {run.total_epochs ?? '—'}</p>
-          <p className="text-sm text-gray-400">{run.latest_safe_message}</p>
-          <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-5">
-            <div><dt>Box loss</dt><dd>{metric(latest.box_loss)}</dd></div>
-            <div><dt>Precision</dt><dd>{metric(latest.precision)}</dd></div>
-            <div><dt>Recall</dt><dd>{metric(latest.recall)}</dd></div>
-            <div><dt>mAP50</dt><dd>{metric(latest.map50)}</dd></div>
-            <div><dt>mAP50–95</dt><dd>{metric(latest.map50_95)}</dd></div>
+
+          <div className="mt-4 rounded border border-gray-700 bg-gray-900/30 p-4">
+            <div className="flex flex-wrap items-end justify-between gap-3">
+              <div>
+                <div className="text-xs uppercase tracking-wide text-gray-500">Progress</div>
+                <div className="mt-1 text-2xl font-semibold text-gray-100">{progressPercent}%</div>
+              </div>
+              <div className="text-right text-sm">
+                <div>Current epoch {visibleEpoch ?? '—'} / {run.total_epochs ?? '—'}</div>
+                {totalEpochs && (
+                  <div className="mt-1 text-gray-400">Completed {completedEpochFromHistory} / {totalEpochs}</div>
+                )}
+                {visibleBatchProgress && (
+                  <div className="mt-1 text-gray-400">Batch {visibleBatchProgress.batch} / {visibleBatchProgress.totalBatches}</div>
+                )}
+              </div>
+            </div>
+            <div className="mt-3 h-2.5 overflow-hidden rounded-full bg-gray-800" aria-label={`Training progress ${progressPercent}%`}>
+              <div className="h-full rounded-full bg-green-500 transition-all duration-500" style={{ width: `${progressPercent}%` }} />
+            </div>
+            <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-2">
+              <div><dt className="text-xs text-gray-500">Elapsed</dt><dd>{formatDuration(elapsed)}</dd></div>
+              <div><dt className="text-xs text-gray-500">Estimated remaining</dt><dd>{formatDuration(eta)}</dd></div>
+            </dl>
+          </div>
+
+          <dl className="mt-4 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">Box loss</dt><dd className="mt-1 text-lg">{metric(latest.box_loss)}</dd></div>
+            <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">Class loss</dt><dd className="mt-1 text-lg">{metric(latest.cls_loss)}</dd></div>
+            <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">DFL loss</dt><dd className="mt-1 text-lg">{metric(latest.dfl_loss)}</dd></div>
+            <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">Precision</dt><dd className="mt-1 text-lg">{metric(latest.precision)}</dd></div>
+            <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">Recall</dt><dd className="mt-1 text-lg">{metric(latest.recall)}</dd></div>
+            <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">mAP50</dt><dd className="mt-1 text-lg">{metric(latest.map50)}</dd></div>
+            <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">mAP50–95</dt><dd className="mt-1 text-lg">{metric(latest.map50_95)}</dd></div>
           </dl>
           {run.cancellable && (
             <button type="button" className="btn-secondary mt-4" disabled={busy} onClick={() => { void cancel() }}>
@@ -258,15 +577,34 @@ export default function LocalTrainingPanel({
 
       {run?.status === 'COMPLETED' && (
         <div className="mt-4 rounded border border-green-700 bg-green-950/20 p-4">
-          <h3 className="font-semibold text-green-100">Training completed</h3>
-          <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-2">
-            <div><dt>Best checkpoint</dt><dd>{run.checkpoint_state === 'verified' ? 'Verified' : '—'}</dd></div>
-            <div><dt>Last checkpoint</dt><dd>{run.checkpoint_state === 'verified' ? 'Verified' : '—'}</dd></div>
-            <div><dt>Completed epochs</dt><dd>{run.current_epoch ?? '—'}</dd></div>
-            <div><dt>Box mAP50</dt><dd>{metric(latest.map50)}</dd></div>
-            <div><dt>Box mAP50–95</dt><dd>{metric(latest.map50_95)}</dd></div>
-            <div><dt>Precision / Recall</dt><dd>{metric(latest.precision)} / {metric(latest.recall)}</dd></div>
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h3 className="font-semibold text-green-100">Training completed</h3>
+              <p className="mt-1 text-sm text-green-200">Verified checkpoints and final metrics are available.</p>
+            </div>
+            <span className="rounded-full border border-green-700 px-2.5 py-1 text-xs text-green-100">100%</span>
+          </div>
+          <dl className="mt-4 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
+            <div><dt className="text-xs text-gray-400">Best epoch</dt><dd>{bestEpochNumber ?? '—'}</dd></div>
+            <div><dt className="text-xs text-gray-400">Total duration</dt><dd>{formatDuration(elapsed)}</dd></div>
+            <div><dt className="text-xs text-gray-400">Best checkpoint</dt><dd>{run.checkpoint_state === 'verified' ? 'Verified' : '—'}</dd></div>
+            <div><dt className="text-xs text-gray-400">Last checkpoint</dt><dd>{run.checkpoint_state === 'verified' ? 'Verified' : '—'}</dd></div>
+            <div><dt className="text-xs text-gray-400">Completed epochs</dt><dd>{run.current_epoch ?? '—'} / {run.total_epochs ?? '—'}</dd></div>
+            <div><dt className="text-xs text-gray-400">Precision</dt><dd>{metric(latest.precision)}</dd></div>
+            <div><dt className="text-xs text-gray-400">Recall</dt><dd>{metric(latest.recall)}</dd></div>
+            <div><dt className="text-xs text-gray-400">mAP50</dt><dd>{metric(latest.map50)}</dd></div>
+            <div><dt className="text-xs text-gray-400">mAP50–95</dt><dd>{metric(latest.map50_95)}</dd></div>
           </dl>
+          <div className="mt-4 border-t border-green-900 pt-3">
+            <div className="text-xs uppercase tracking-wide text-gray-400">Configuration used</div>
+            <dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-5">
+              <div><dt className="text-xs text-gray-500">Model</dt><dd>YOLO11 {label(String(run.parameters.model_size ?? '—'))}</dd></div>
+              <div><dt className="text-xs text-gray-500">Device</dt><dd>{String(run.parameters.device ?? '—')}</dd></div>
+              <div><dt className="text-xs text-gray-500">Image size</dt><dd>{String(run.parameters.image_size ?? '—')}</dd></div>
+              <div><dt className="text-xs text-gray-500">Batch size</dt><dd>{String(run.parameters.batch_size ?? '—')}</dd></div>
+              <div><dt className="text-xs text-gray-500">Epochs</dt><dd>{String(run.parameters.epochs ?? run.total_epochs ?? '—')}</dd></div>
+            </dl>
+          </div>
           <p className="mt-3 text-sm text-green-200">
             This checkpoint has not been evaluated independently, registered in Model Lake, or activated.
           </p>
@@ -275,6 +613,47 @@ export default function LocalTrainingPanel({
               Reload previous inference model
             </button>
           )}
+        </div>
+      )}
+
+      {run && history.length > 0 && (
+        <div className="mt-5">
+          <div className="mb-3">
+            <h3 className="font-semibold text-gray-100">Training curves</h3>
+            <p className="mt-1 text-sm text-gray-400">Metrics recorded after each completed epoch.</p>
+          </div>
+          <div className="grid gap-4 xl:grid-cols-2">
+            <TrainingLineChart
+              title="Loss over epochs"
+              description="Lower loss generally indicates the model is fitting the training data better."
+              points={history}
+              series={[
+                { key: 'box_loss', label: 'Box loss', strokeClass: 'stroke-cyan-400', dotClass: 'bg-cyan-400' },
+                { key: 'cls_loss', label: 'Class loss', strokeClass: 'stroke-violet-400', dotClass: 'bg-violet-400' },
+                { key: 'dfl_loss', label: 'DFL loss', strokeClass: 'stroke-amber-400', dotClass: 'bg-amber-400' },
+              ]}
+            />
+            <TrainingLineChart
+              title="mAP over epochs"
+              description="Higher mAP indicates stronger detection performance on validation data."
+              points={history}
+              fixedRange={[0, 1]}
+              series={[
+                { key: 'map50', label: 'mAP50', strokeClass: 'stroke-green-400', dotClass: 'bg-green-400' },
+                { key: 'map50_95', label: 'mAP50–95', strokeClass: 'stroke-blue-400', dotClass: 'bg-blue-400' },
+              ]}
+            />
+            <TrainingLineChart
+              title="Precision and recall over epochs"
+              description="Precision tracks false positives; recall tracks missed detections."
+              points={history}
+              fixedRange={[0, 1]}
+              series={[
+                { key: 'precision', label: 'Precision', strokeClass: 'stroke-fuchsia-400', dotClass: 'bg-fuchsia-400' },
+                { key: 'recall', label: 'Recall', strokeClass: 'stroke-orange-400', dotClass: 'bg-orange-400' },
+              ]}
+            />
+          </div>
         </div>
       )}
 

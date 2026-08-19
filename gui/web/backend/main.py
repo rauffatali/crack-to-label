@@ -42,6 +42,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     trainer,
     trainer_checkpoint_dispatch,
     trainer_readiness_dispatch,
+    trainer_snapshot_execution_dispatch,
     trainer_task_dispatch,
 )
 from gui.web.backend.miirag_capture import MIIRAGCaptureMiddleware  # noqa: E402
@@ -117,11 +118,12 @@ app.include_router(export.router)
 app.include_router(collector.router)
 # Task-aware checkpoint routes come first because the Phase 1 acquisition
 # schema was Detection-only. Source-readiness dispatch reuses expensive source
-# scans for paging/subset selection, then task dispatch overrides the remaining
-# Detection-specific Trainer internals. All other Trainer endpoints continue
-# through the legacy router below.
+# scans for paging/subset selection. Snapshot execution dispatch makes READY
+# immutable snapshots authoritative for real-training parameters/checkpoints,
+# then task dispatch overrides the remaining Detection-specific internals.
 app.include_router(trainer_checkpoint_dispatch.router)
 app.include_router(trainer_readiness_dispatch.router)
+app.include_router(trainer_snapshot_execution_dispatch.router)
 app.include_router(trainer_task_dispatch.router)
 app.include_router(trainer.router)
 app.include_router(miirag.router)

@@ -363,8 +363,8 @@ class SessionState:
     def transition_inference_for_training(
         self, device: str, confirmed: bool
     ) -> Dict[str, Any]:
-        """Block GPU inference, drain its runner lock, and dispose explicitly."""
-        if device != "cuda:0":
+        """Block accelerated inference, drain its runner lock, and dispose explicitly."""
+        if device not in {"cuda:0", "mps"}:
             return {"inference_unloaded": False, "previous_inference": None}
         with self._lock:
             runner = self.ai_runner

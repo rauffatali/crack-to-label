@@ -2281,9 +2281,16 @@ class LocalRunService:
         if exit_code != 0:
             attempt_dir = self._attempt_dir(run_id, attempt_id)
             worker_failure = self._read_bounded_json(contained_path(attempt_dir, "worker_failure.json"))
+            fallback_failure_code = (
+                "TRAINING_CUDA_OOM"
+                if real_training and exit_code == 10
+                else "TRAINING_MPS_OOM"
+                if real_training and exit_code == 11
+                else "WORKER_EXIT_FAILED"
+            )
             failure_code = str(
                 (worker_failure or {}).get("code")
-                or ("TRAINING_CUDA_OOM" if real_training and exit_code == 10 else "WORKER_EXIT_FAILED")
+                or fallback_failure_code
             )
             failure_stage = str((worker_failure or {}).get("stage") or ("worker_failed" if real_training else "worker_failed"))
             failure_message = str(
@@ -2291,6 +2298,8 @@ class LocalRunService:
                 or (
                     "CUDA memory was exhausted. Reduce batch or image size, use YOLO11 Nano, or select CPU."
                     if failure_code == "TRAINING_CUDA_OOM"
+                    else "Apple GPU memory was exhausted. Reduce batch or image size, use YOLO11 Nano, or select CPU."
+                    if failure_code == "TRAINING_MPS_OOM"
                     else (
                         "The real-training worker exited unsuccessfully."
                         if real_training

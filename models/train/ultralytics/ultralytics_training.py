@@ -8,6 +8,7 @@ remain safe to import in FastAPI: Ultralytics and torch are imported only by
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 import importlib.metadata
 import importlib.util
 import json
@@ -62,7 +63,7 @@ OPTIONAL_TRAINING_ARTIFACTS = frozenset(
     }
 )
 SUPPORTED_MODEL_SIZES = frozenset({"nano", "small"})
-SUPPORTED_DEVICES = frozenset({"cpu", "cuda:0"})
+SUPPORTED_DEVICES = frozenset({"cpu", "cuda:0", "mps"})
 MIN_ULTRALYTICS_VERSION = (8, 3, 0)
 MAX_ULTRALYTICS_VERSION = (9, 0, 0)
 REAL_EXECUTION_BUNDLE_SCHEMA_VERSION = 1
@@ -108,7 +109,10 @@ def validate_real_training_parameters(values: Mapping[str, Any]) -> dict[str, An
             "YOLO11 Medium is planning-only; local training supports Nano and Small.",
         )
     if result["device"] not in SUPPORTED_DEVICES:
-        raise LocalExecutionError("DEVICE_UNSUPPORTED", "Select CPU or the validated CUDA device.")
+        raise LocalExecutionError(
+            "DEVICE_UNSUPPORTED",
+            "Select CPU, the validated CUDA device, or Apple MPS.",
+        )
     if result["pretrained"] is not True:
         raise LocalExecutionError(
             "BASE_CHECKPOINT_REQUIRED",
@@ -285,6 +289,75 @@ def _safe_nvidia_smi() -> dict[str, Any]:
     }
 
 
+@lru_cache(maxsize=1)
+def _safe_mps_probe() -> dict[str, Any]:
+    """Probe PyTorch MPS support in an isolated child process.
+
+    The Trainer backend intentionally does not import torch in-process during
+    preflight.  The short-lived child can safely answer whether this exact
+    Python/PyTorch environment was built with MPS and can use it.
+    """
+    if os.sys.platform != "darwin":
+        return {
+            "availability": "UNAVAILABLE",
+            "built": False,
+            "available": False,
+            "initialized": False,
+            "platform_supported": False,
+        }
+    probe = (
+        "import json, torch; "
+        "backend=getattr(torch.backends, 'mps', None); "
+        "built=bool(backend and backend.is_built()); "
+        "available=bool(backend and backend.is_available()); "
+        "print(json.dumps({'built': built, 'available': available}))"
+    )
+    try:
+        completed = subprocess.run(
+            [os.sys.executable, "-c", probe],
+            check=False,
+            capture_output=True,
+            text=True,
+            shell=False,
+            timeout=20,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {
+            "availability": "UNKNOWN",
+            "built": None,
+            "available": None,
+            "initialized": False,
+            "platform_supported": True,
+        }
+    if completed.returncode != 0:
+        return {
+            "availability": "UNKNOWN",
+            "built": None,
+            "available": None,
+            "initialized": False,
+            "platform_supported": True,
+        }
+    try:
+        payload = json.loads(completed.stdout.strip().splitlines()[-1])
+        built = bool(payload.get("built"))
+        available = bool(payload.get("available"))
+    except (IndexError, TypeError, ValueError, json.JSONDecodeError):
+        return {
+            "availability": "UNKNOWN",
+            "built": None,
+            "available": None,
+            "initialized": False,
+            "platform_supported": True,
+        }
+    return {
+        "availability": "AVAILABLE" if built and available else "UNAVAILABLE",
+        "built": built,
+        "available": available,
+        "initialized": False,
+        "platform_supported": True,
+    }
+
+
 def real_training_preflight(
     *,
     run_root: Path,
@@ -349,9 +422,12 @@ def real_training_preflight(
     except CheckpointReferenceError:
         reasons.append("BASE_CHECKPOINT_INVALID")
     cuda = _safe_nvidia_smi()
+    mps = _safe_mps_probe()
     device = validated.get("device")
     if device == "cuda:0" and cuda["availability"] != "AVAILABLE":
         reasons.append("CUDA_DEVICE_UNAVAILABLE")
+    if device == "mps" and mps["availability"] != "AVAILABLE":
+        reasons.append("MPS_DEVICE_UNAVAILABLE")
     inference = dict(active_inference or {})
     unsaved = any(
         bool(inference.get(key))
@@ -365,12 +441,13 @@ def real_training_preflight(
         reasons.append("UNSAVED_ANNOTATION_WORK")
     if int(inference.get("active_requests") or 0) > 0:
         reasons.append("ACTIVE_INFERENCE_REQUESTS")
-    needs_unload = bool(device == "cuda:0" and inference.get("active_model"))
+    accelerator_training = device in {"cuda:0", "mps"}
+    needs_unload = bool(accelerator_training and inference.get("active_model"))
     if needs_unload:
         warnings.append(
             {
                 "code": "INFERENCE_UNLOAD_CONFIRMATION_REQUIRED",
-                "message": "The active inference model must be explicitly unloaded before GPU training.",
+                "message": "The active inference model must be explicitly unloaded before accelerated training.",
             }
         )
     state = "UNSUPPORTED" if reasons else (
@@ -378,7 +455,17 @@ def real_training_preflight(
             "SUPPORTED_WITH_WARNINGS" if warnings else "SUPPORTED"
         )
     )
-    gpu = (cuda.get("devices") or [{}])[0] if cuda.get("devices") else {}
+    if device == "cuda:0":
+        gpu = (cuda.get("devices") or [{}])[0] if cuda.get("devices") else {}
+    elif device == "mps":
+        gpu = {
+            "identity": "Apple Metal Performance Shaders",
+            "availability": mps.get("availability"),
+            "unified_memory": True,
+            "queried_in_isolated_subprocess": True,
+        }
+    else:
+        gpu = {}
     return {
         "schema_version": 1,
         "state": state,
@@ -399,12 +486,14 @@ def real_training_preflight(
         "available_memory_bytes": host.get("available_memory_bytes"),
         "cpu_count": host.get("cpu_count"),
         "cuda": cuda,
+        "mps": mps,
         "gpu": gpu,
         "active_inference": inference,
         "framework_metadata": {
             "ultralytics_version": ultralytics_version,
             "torch_version": torch_version,
             "metadata_only": True,
+            "mps_probe_isolated": True,
         },
         "checkpoint": checkpoint,
         "offline_required": True,

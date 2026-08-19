@@ -668,7 +668,7 @@ export default function LocalTrainingPanel({
             </dl>
           )}
           <p className="mt-1 text-sm">{run.safe_error_message ?? run.latest_safe_message}</p>
-          {run.error_code === 'TRAINING_CUDA_OOM' && (
+          {['TRAINING_CUDA_OOM', 'TRAINING_MPS_OOM'].includes(run.error_code ?? '') && (
             <p className="mt-2 text-sm">Reduce batch or image size, use YOLO11 Nano, or select CPU.</p>
           )}
           <p className="mt-2 text-sm">No model was registered. Partial checkpoints are non-final.</p>

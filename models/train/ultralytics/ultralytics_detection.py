@@ -86,14 +86,14 @@ class UltralyticsYoloDetectionAdapter(TrainingAdapter):
         },
         "device": {
             "type": "enum",
-            "allowed_values": ["cpu", "cuda:0"],
+            "allowed_values": ["cpu", "cuda:0", "mps"],
             "default": "cpu",
         },
         "amp": {
             "type": "boolean",
             "default": False,
             "advanced": True,
-            "recommendation": "AMP is recommended only for a validated CUDA device.",
+            "recommendation": "AMP is currently supported only for a validated CUDA device; keep it disabled for CPU and MPS.",
         },
         "patience": {
             "type": "integer",
@@ -159,8 +159,8 @@ class UltralyticsYoloDetectionAdapter(TrainingAdapter):
                     raise ParameterValidationError(
                         f"{name} must be a multiple of {multiple}."
                     )
-        if result["device"] == "cpu" and result["amp"]:
-            raise ParameterValidationError("AMP is supported only with the validated CUDA device.")
+        if result["device"] != "cuda:0" and result["amp"]:
+            raise ParameterValidationError("AMP is currently supported only with the validated CUDA device.")
         return result
 
     def validate_model(self, model_specification: Mapping[str, Any]) -> None:

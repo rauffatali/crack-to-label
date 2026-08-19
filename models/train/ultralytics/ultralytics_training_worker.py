@@ -470,6 +470,12 @@ def _is_cuda_oom(exc: BaseException) -> bool:
     return type(exc).__name__ == "OutOfMemoryError" or "out of memory" in str(exc).casefold()
 
 
+def _is_mps_oom(exc: BaseException) -> bool:
+    """Classify Apple MPS memory exhaustion without masking unrelated failures."""
+    message = str(exc).casefold()
+    return "mps backend out of memory" in message or ("mps" in message and "out of memory" in message)
+
+
 def _write_private_diagnostic(attempt_dir: Path, record: Mapping[str, Any]) -> None:
     diagnostic_dir = contained_path(attempt_dir, "diagnostics")
     diagnostic_dir.mkdir(parents=True, exist_ok=True)
@@ -889,6 +895,8 @@ def execute(
                 device=(
                     "0"
                     if params["device"] == "cuda:0"
+                    else "mps"
+                    if params["device"] == "mps"
                     else "cpu"
                 ),
                 seed=int(params["seed"]),
@@ -1098,12 +1106,19 @@ def execute(
         mark_exit(2, exit_category=exc.code, diagnostic_id=diagnostic_id)
         return 2
     except Exception as exc:
-        is_oom = _is_cuda_oom(exc)
+        selected_device = str((bundle.get("validated_parameters") or {}).get("device") or "")
+        is_cuda_oom = selected_device == "cuda:0" and _is_cuda_oom(exc)
+        is_mps_oom = selected_device == "mps" and _is_mps_oom(exc)
+        accelerator_oom = is_cuda_oom or is_mps_oom
         diagnostic_id = f"diagnostic-{uuid.uuid4().hex}"
-        if is_oom:
+        if is_cuda_oom:
             failure_code = "TRAINING_CUDA_OOM"
             failure_stage = "TRAINING"
             safe_message = "CUDA memory was exhausted. Reduce batch or image size, use YOLO11 Nano, or select CPU."
+        elif is_mps_oom:
+            failure_code = "TRAINING_MPS_OOM"
+            failure_stage = "TRAINING"
+            safe_message = "Apple GPU memory was exhausted. Reduce batch or image size, use YOLO11 Nano, or select CPU."
         elif isinstance(exc, PathContainmentError):
             failure_code = "TRAINING_OUTPUT_CONTAINMENT_FAILED"
             failure_stage = "TRAINING_OUTPUT_CONTAINMENT"
@@ -1167,8 +1182,8 @@ def execute(
                 pass
         _write_public_failure(attempt_dir, public_failure(categorized, diagnostic_id=diagnostic_id))
         emit(
-            "TRAINING_CUDA_OOM" if is_oom else "ERROR",
-            "cuda_oom" if is_oom else failure_stage,
+            failure_code if accelerator_oom else "ERROR",
+            "cuda_oom" if is_cuda_oom else "mps_oom" if is_mps_oom else failure_stage,
             safe_message,
             {
                 "failure_code": categorized.code,
@@ -1177,12 +1192,13 @@ def execute(
                 "diagnostic_id": diagnostic_id,
             },
         )
+        exit_code = 10 if is_cuda_oom else 11 if is_mps_oom else 2
         mark_exit(
-            10 if is_oom else 2,
+            exit_code,
             exit_category=categorized.code,
             diagnostic_id=diagnostic_id,
         )
-        return 10 if is_oom else 2
+        return exit_code
     finally:
         stop.set()
         thread.join(timeout=1)

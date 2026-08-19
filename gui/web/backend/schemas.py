@@ -642,6 +642,7 @@ class TrainingRealPreflightResponse(BaseModel):
     available_memory_bytes: Optional[int] = None
     cpu_count: Optional[int] = None
     cuda: Dict[str, Any]
+    mps: Dict[str, Any]
     gpu: Dict[str, Any]
     active_inference: Dict[str, Any]
     framework_metadata: Dict[str, Any]

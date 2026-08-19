@@ -1310,6 +1310,7 @@ export interface TrainingRealPreflightResponse {
   available_memory_bytes: number | null;
   cpu_count: number | null;
   cuda: Record<string, unknown>;
+  mps: Record<string, unknown>;
   gpu: Record<string, unknown>;
   active_inference: Record<string, unknown>;
   framework_metadata: {

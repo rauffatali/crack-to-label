@@ -52,6 +52,7 @@ MODEL_LOAD_CODES = frozenset(
         "TRAINING_OUTPUT_CONTAINMENT_FAILED",
         "TRAINING_WORKER_FAILED",
         "TRAINING_CUDA_OOM",
+        "TRAINING_MPS_OOM",
     }
 )
 

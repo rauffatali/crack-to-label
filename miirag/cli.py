@@ -259,9 +259,6 @@ def _terminate(process: subprocess.Popen[Any] | None) -> None:
 def cmd_start(args: argparse.Namespace) -> int:
     config = resolve_project_config()
     dataset_path = str((config.get("dataset") or {}).get("path") or "").strip()
-    if not dataset_path:
-        print("Dataset path is not configured. Run: python -m miirag setup", file=sys.stderr)
-        return 2
 
     backend_cmd = [
         sys.executable,
@@ -278,6 +275,8 @@ def cmd_start(args: argparse.Namespace) -> int:
     frontend_cmd = None if args.backend_only else [npm or "npm", "run", "dev", "--", "--host", "127.0.0.1"]
 
     print("Starting MIIRAG...")
+    if not dataset_path:
+        print("No dataset is configured yet; opening Setup so one can be selected in the browser.")
     print("Backend:", " ".join(backend_cmd))
     backend: subprocess.Popen[Any] | None = None
     frontend: subprocess.Popen[Any] | None = None
@@ -288,7 +287,8 @@ def cmd_start(args: argparse.Namespace) -> int:
                 raise RuntimeError("npm was not found. Install Node.js or use --backend-only.")
             print("Frontend:", " ".join(frontend_cmd))
             frontend = subprocess.Popen(frontend_cmd, cwd=frontend_dir)
-        url = f"http://127.0.0.1:{5173 if frontend is not None else args.port}/miirag"
+        route = "/miirag" if dataset_path else "/setup"
+        url = f"http://127.0.0.1:{5173 if frontend is not None else args.port}{route}"
         if not args.no_browser:
             time.sleep(1.5)
             webbrowser.open(url)

@@ -41,6 +41,7 @@ dependencies = [
     "sam3-mac; sys_platform == 'darwin'",
     "CTkToolTip>=0.8",
     "python-dotenv>=0.19.0",
+    "PyYAML>=6.0.2,<7",
     "requests>=2.26.0",
     "geopy==2.4.1",
     "tkintermapview==1.29",

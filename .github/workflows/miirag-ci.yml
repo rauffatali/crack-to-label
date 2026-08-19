@@ -156,9 +156,6 @@ jobs:
       - name: Run MIIRAG unit tests
         run: python -m unittest discover -s tests/miirag -p "test_*.py" -v
 
-      # Keep each Step 2 slice visible in the Actions job summary. These
-      # diagnostic steps continue so one failure cannot hide another; the full
-      # Trainer gate below remains authoritative and fails the job if needed.
       - name: Step 2A segmentation planning
         continue-on-error: true
         run: python -m unittest tests.test_trainer_segmentation_planning -v
@@ -183,15 +180,48 @@ jobs:
         continue-on-error: true
         run: python -m unittest tests.test_trainer_segmentation_checkpoint_acquisition -v
 
+      # Temporary Step 2 diagnostics: isolate legacy areas so a stale Phase 1
+      # assumption is visible in the Actions summary even when framework logs
+      # are too large for the hosted log viewer. The authoritative full suite
+      # still follows and must pass before Step 2 is complete.
+      - name: Legacy foundation and readiness regressions
+        continue-on-error: true
+        run: >-
+          python -m unittest
+          tests.test_trainer_candidate_inventory
+          tests.test_trainer_foundation
+          tests.test_trainer_readiness
+          tests.test_trainer_model_loading
+          tests.test_trainer_path_identity
+          -v
+
+      - name: Legacy execution and worker regressions
+        continue-on-error: true
+        run: >-
+          python -m unittest
+          tests.test_trainer_local_execution
+          tests.test_trainer_worker_identity
+          -v
+
+      - name: Legacy snapshot regressions
+        continue-on-error: true
+        run: >-
+          python -m unittest
+          tests.test_trainer_snapshot_specification
+          tests.test_trainer_snapshot_materialization
+          -v
+
+      - name: Legacy Ultralytics detection regressions
+        continue-on-error: true
+        run: >-
+          python -m unittest
+          tests.test_trainer_ultralytics_planning
+          tests.test_trainer_ultralytics_checkpoint_acquisition
+          tests.test_trainer_ultralytics_local_training
+          -v
+
       - name: Run Trainer unit, checkpoint, and contract tests
         run: python tests/ci_trainer_suite.py
-
-      # The broader checkpoint-trust policy files are full-workstation audits:
-      # they intentionally inspect a Windows .venv, CUDA PyTorch, CTK, SAM,
-      # RF-DETR, Transformers and other optional runtime packages. They remain
-      # unchanged and are exercised during real Windows/full-environment
-      # acceptance. Trainer-specific checksum/acquisition/trusted-resolution
-      # coverage is already included in ci_trainer_suite.py above.
 
       - name: Compile MIIRAG and Trainer sources
         run: >-

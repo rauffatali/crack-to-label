@@ -1,8 +1,7 @@
-"""Public Ultralytics detection planning and local-training API.
+"""Public Ultralytics planning and local-training API.
 
-Exports are lazy so planning-only consumers do not initialize the execution
-stack, while callers retain the concise ``from models.train.ultralytics import``
-interface.
+Exports remain lazy so capability/planning consumers do not initialize torch or
+Ultralytics at import time.
 """
 
 from __future__ import annotations
@@ -11,14 +10,20 @@ from importlib import import_module
 from typing import Any
 
 __all__ = [
+    # Backward-compatible detection identifiers.
     "ADAPTER_ID",
     "FAMILY_ID",
     "DeferredTrainingOperation",
     "ParameterValidationError",
+    "UltralyticsYoloDetectionAdapter",
+    # Segmentation identifiers.
+    "SEGMENTATION_ADAPTER_ID",
+    "SEGMENTATION_FAMILY_ID",
+    "UltralyticsYoloSegmentationAdapter",
+    # Shared execution API.
     "REAL_EXECUTION_MODE",
     "REAL_WORKER_ENTRYPOINT_ID",
     "DIAGNOSTIC_FAULTS",
-    "UltralyticsYoloDetectionAdapter",
     "build_real_execution_bundle",
     "package_version",
     "prepare_ultralytics_dataset",
@@ -35,12 +40,19 @@ _DETECTION_EXPORTS = {
     "ParameterValidationError",
     "UltralyticsYoloDetectionAdapter",
 }
-_TRAINING_EXPORTS = set(__all__) - _DETECTION_EXPORTS
+_SEGMENTATION_EXPORTS = {
+    "SEGMENTATION_ADAPTER_ID",
+    "SEGMENTATION_FAMILY_ID",
+    "UltralyticsYoloSegmentationAdapter",
+}
+_TRAINING_EXPORTS = set(__all__) - _DETECTION_EXPORTS - _SEGMENTATION_EXPORTS
 
 
 def __getattr__(name: str) -> Any:
     if name in _DETECTION_EXPORTS:
         module_name = ".ultralytics_detection"
+    elif name in _SEGMENTATION_EXPORTS:
+        module_name = ".ultralytics_segmentation"
     elif name in _TRAINING_EXPORTS:
         module_name = ".ultralytics_training"
     else:

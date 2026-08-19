@@ -226,6 +226,74 @@ class SegmentationCheckpointApiRoutingTests(unittest.TestCase):
         legacy_cancel.assert_called_once_with("nano")
         fake_service.cancel.assert_not_called()
 
+    def test_legacy_cancel_without_family_infers_unique_segmentation_transfer(self):
+        from gui.web.backend.api import trainer_checkpoint_dispatch as dispatch
+        from gui.web.backend.main import app
+
+        segmentation = Mock()
+        segmentation.list_states.return_value = (
+            {"model_size": "nano", "status": "downloading"},
+        )
+        segmentation.cancel.return_value = {
+            "model_size": "nano",
+            "status": "cancelling",
+        }
+        detection = Mock()
+        detection.list_states.return_value = (
+            {"model_size": "nano", "status": "missing"},
+        )
+        with (
+            patch.object(dispatch, "_service", return_value=segmentation),
+            patch.object(
+                dispatch.legacy,
+                "_checkpoint_acquisition_service",
+                return_value=detection,
+            ),
+            patch.object(
+                dispatch.legacy,
+                "trainer_cancel_base_checkpoint_acquisition",
+                side_effect=AssertionError("legacy Detection cancellation was invoked"),
+            ),
+        ):
+            with TestClient(app) as client:
+                response = client.delete(
+                    "/api/trainer/base-checkpoints/acquire/nano"
+                )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["status"], "cancelling")
+        segmentation.cancel.assert_called_once_with("nano")
+
+    def test_legacy_cancel_without_family_rejects_ambiguous_active_transfers(self):
+        from gui.web.backend.api import trainer_checkpoint_dispatch as dispatch
+        from gui.web.backend.main import app
+
+        segmentation = Mock()
+        segmentation.list_states.return_value = (
+            {"model_size": "nano", "status": "downloading"},
+        )
+        detection = Mock()
+        detection.list_states.return_value = (
+            {"model_size": "nano", "status": "downloading"},
+        )
+        with (
+            patch.object(dispatch, "_service", return_value=segmentation),
+            patch.object(
+                dispatch.legacy,
+                "_checkpoint_acquisition_service",
+                return_value=detection,
+            ),
+        ):
+            with TestClient(app) as client:
+                response = client.delete(
+                    "/api/trainer/base-checkpoints/acquire/nano"
+                )
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(
+            response.json()["detail"]["code"],
+            "CHECKPOINT_ACQUISITION_FAMILY_REQUIRED",
+        )
+        segmentation.cancel.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

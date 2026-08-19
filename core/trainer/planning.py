@@ -30,13 +30,13 @@ COMPATIBLE = "compatible"
 COMPATIBLE_WITH_WARNING = "compatible_with_warning"
 INCOMPATIBLE = "incompatible"
 
-# Detection provenance is preserved for backward compatibility.
+# These stable provenance values predate task-extensible planning. Their
+# meaning is now task-aware: for segmentation DERIVED_FROM_POLYGON means the
+# polygon source is preserved, never reduced to a box; DERIVED_FROM_INSTANCE_MASK
+# means deterministic mask-to-polygon vectorization.
 EXPLICIT_BOX = "EXPLICIT_BOX"
 DERIVED_FROM_POLYGON = "DERIVED_FROM_POLYGON"
 DERIVED_FROM_INSTANCE_MASK = "DERIVED_FROM_INSTANCE_MASK"
-# Segmentation provenance never implies box conversion.
-EXPLICIT_POLYGON = "EXPLICIT_POLYGON"
-DERIVED_FROM_BINARY_MASK = "DERIVED_FROM_BINARY_MASK"
 CONFIRMED_EMPTY = "CONFIRMED_EMPTY"
 
 SUPPORTED_PLANNING_FAMILIES = {
@@ -68,7 +68,7 @@ class CandidateCompatibility:
     derived_box_count: int
     reason_codes: tuple[str, ...]
     reasons: tuple[str, ...]
-    # Task-neutral/segmentation counters added without changing detection semantics.
+    # Task-neutral/segmentation counters. Older API clients safely ignore them.
     proposed_instance_count: int = 0
     explicit_polygon_count: int = 0
     mask_instance_count: int = 0
@@ -191,9 +191,6 @@ def _empty_compatibility(
         derived_box_count=0,
         reason_codes=reason_codes,
         reasons=reasons,
-        proposed_instance_count=0,
-        explicit_polygon_count=0,
-        mask_instance_count=0,
     )
 
 
@@ -224,10 +221,11 @@ def _counts_for_item(
             0,
         )
     representations = set(item.representations)
-    # Source readiness counts one source file only once even if alternate
-    # representations coexist. Exact per-representation object counts are
-    # revalidated when the frozen source file is materialized.
-    box_count = item.annotation_count if "boxes" in representations and "polygons" not in representations else 0
+    box_count = (
+        item.annotation_count
+        if "boxes" in representations and "polygons" not in representations
+        else 0
+    )
     polygon_count = item.annotation_count if "polygons" in representations else 0
     mask_count = 1 if "masks" in representations else 0
     return box_count, polygon_count, mask_count
@@ -283,10 +281,7 @@ def _evaluate_detection_candidate(
                 else ("EXPLICIT_BOXES_VALID",)
             ),
             reasons=(
-                (
-                    "Valid explicit boxes are used; alternate representations are "
-                    "not stacked as duplicate exports."
-                )
+                "Valid explicit boxes are used; alternate representations are not stacked as duplicate exports."
                 if warnings
                 else "Valid class-resolved explicit boxes are directly compatible.",
             ),
@@ -304,8 +299,7 @@ def _evaluate_detection_candidate(
             derived_box_count=polygon_count,
             reason_codes=("BOXES_DERIVED_FROM_POLYGON",),
             reasons=(
-                "Detection boxes will be deterministically derived from valid "
-                "class-resolved instance polygons.",
+                "Detection boxes will be deterministically derived from valid class-resolved instance polygons.",
             ),
             proposed_instance_count=polygon_count,
             explicit_polygon_count=polygon_count,
@@ -340,7 +334,7 @@ def _evaluate_segmentation_candidate(
             image_id=item.image_id,
             rel_path=item.rel_path,
             status=COMPATIBLE_WITH_WARNING if ignored else COMPATIBLE,
-            provenance=EXPLICIT_POLYGON,
+            provenance=DERIVED_FROM_POLYGON,
             proposed_box_count=0,
             explicit_box_count=0,
             derived_box_count=0,
@@ -352,13 +346,17 @@ def _evaluate_segmentation_candidate(
             reasons=(
                 "Valid class-resolved polygons are preserved as segmentation geometry; alternate representations are not stacked."
                 if ignored
-                else "Valid class-resolved instance polygons are directly compatible and will be preserved."
+                else "Valid class-resolved instance polygons are directly compatible and will be preserved.",
             ),
             proposed_instance_count=polygon_count,
             explicit_polygon_count=polygon_count,
         )
     if mask_count > 0 or "masks" in representations:
-        resolved_classes = [str(value or "").strip() for value in class_labels if str(value or "").strip()]
+        resolved_classes = [
+            str(value or "").strip()
+            for value in class_labels
+            if str(value or "").strip()
+        ]
         if len(resolved_classes) != 1:
             return _incompatible(
                 item,
@@ -371,7 +369,7 @@ def _evaluate_segmentation_candidate(
             image_id=item.image_id,
             rel_path=item.rel_path,
             status=COMPATIBLE_WITH_WARNING,
-            provenance=DERIVED_FROM_BINARY_MASK,
+            provenance=DERIVED_FROM_INSTANCE_MASK,
             proposed_box_count=0,
             explicit_box_count=0,
             derived_box_count=0,
@@ -440,7 +438,11 @@ def evaluate_candidate(
 def _family_adapter(family_id: str):
     families = build_model_family_registry()
     family = families.get(family_id)
-    if family is None or family_id not in SUPPORTED_PLANNING_FAMILIES or not family.training_adapter_id:
+    if (
+        family is None
+        or family_id not in SUPPORTED_PLANNING_FAMILIES
+        or not family.training_adapter_id
+    ):
         raise TrainingPlanningError("The selected family has no planning adapter.")
     adapters, _executors = create_operational_registries()
     adapter = adapters.get(family.training_adapter_id)
@@ -460,7 +462,7 @@ def analyze_compatibility(
     result_page: int = 1,
     result_page_size: int = 100,
 ) -> dict[str, Any]:
-    family, adapter = _family_adapter(family_id)
+    family, _adapter = _family_adapter(family_id)
     if annotation_source not in {APP_OUTPUT, SOURCE_DATASET}:
         raise TrainingPlanningError("Annotation source is invalid.")
     if result_page < 1 or not 1 <= result_page_size <= 500:
@@ -499,8 +501,6 @@ def analyze_compatibility(
             EXPLICIT_BOX,
             DERIVED_FROM_POLYGON,
             DERIVED_FROM_INSTANCE_MASK,
-            EXPLICIT_POLYGON,
-            DERIVED_FROM_BINARY_MASK,
             CONFIRMED_EMPTY,
         )
     }
@@ -528,8 +528,8 @@ def analyze_compatibility(
             "explicit_boxes": provenance_images[EXPLICIT_BOX],
             "derived_from_polygons": provenance_images[DERIVED_FROM_POLYGON],
             "derived_from_instance_masks": provenance_images[DERIVED_FROM_INSTANCE_MASK],
-            "explicit_polygons": provenance_images[EXPLICIT_POLYGON],
-            "derived_from_binary_masks": provenance_images[DERIVED_FROM_BINARY_MASK],
+            "explicit_polygons": sum(item.explicit_polygon_count > 0 for item in results),
+            "binary_masks": sum(item.mask_instance_count > 0 for item in results),
             "confirmed_empty": provenance_images[CONFIRMED_EMPTY],
             "incompatible": incompatible,
         },

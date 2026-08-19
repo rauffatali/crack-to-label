@@ -117,7 +117,7 @@ class StandaloneSegmentationWorkflowTests(unittest.TestCase):
         self.assertEqual(plan["split_summary"]["policy"], "generated_deterministic")
         self.assertEqual(plan["split_summary"]["training_images"], 6)
         self.assertEqual(plan["split_summary"]["validation_images"], 2)
-        self.assertNotIn("authoritative_frozen_split", plan["specification"])
+        self.assertNotIn("authoritative_manifest", plan["specification"]["split_policy"])
 
         record = self._materialize(plan)
         snapshot_dir = self.snapshots / record["snapshot_id"]
@@ -150,12 +150,12 @@ class StandaloneSegmentationWorkflowTests(unittest.TestCase):
         self.assertEqual(plan["split_summary"]["training_images"], 4)
         self.assertEqual(plan["split_summary"]["validation_images"], 2)
         self.assertEqual(plan["split_summary"]["excluded_images"], 2)
-        authority = plan["specification"]["authoritative_frozen_split"]
+        authority = plan["specification"]["split_policy"]["authoritative_manifest"]
         self.assertEqual(authority["manifest_digest"], installed.manifest_digest)
         self.assertEqual(authority["test_count"], 2)
         excluded = dict(plan["specification"]["excluded_candidates"])
         for rel in self.images[6:]:
-            self.assertEqual(excluded[stable_image_id(rel)], "FROZEN_TEST_SPLIT_EXCLUDED")
+            self.assertEqual(excluded[stable_image_id(rel)], "TEST_SPLIT_EXCLUDED")
 
         record = self._materialize(plan)
         snapshot_dir = self.snapshots / record["snapshot_id"]

@@ -52,6 +52,7 @@ function elapsedSeconds(startedAt: string | null, completedAt: string | null): n
 type EpochPoint = {
   epoch: number
   box_loss?: number
+  seg_loss?: number
   cls_loss?: number
   dfl_loss?: number
   precision?: number
@@ -79,7 +80,7 @@ function epochPoints(events: TrainingRunEvent[]): EpochPoint[] {
     if (epoch === null) continue
     const point: EpochPoint = { epoch }
     for (const key of [
-      'box_loss', 'cls_loss', 'dfl_loss',
+      'box_loss', 'seg_loss', 'cls_loss', 'dfl_loss',
       'precision', 'recall', 'map50', 'map50_95',
     ] as EpochMetricKey[]) {
       const value = finiteNumber(event.payload[key])
@@ -362,6 +363,10 @@ export default function LocalTrainingPanel({
 
   if (!ready || !snapshot) return null
 
+  const isSegmentation = snapshot.model_family_id === 'yolo11-segmentation'
+  const taskLabel = isSegmentation ? 'Segmentation' : 'Detection'
+  const validationMetricLabel = isSegmentation ? 'Mask mAP50–95' : 'mAP50–95'
+
   const start = async () => {
     if (!checkpointReferenceId) return
     setBusy(true)
@@ -473,7 +478,7 @@ export default function LocalTrainingPanel({
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
           <h2 id="local-training-heading" className="text-lg font-semibold text-gray-100">
-            Local YOLO11 Detection training
+            Local YOLO11 {taskLabel} training
           </h2>
           <p className="mt-1 text-sm text-gray-400">
             Real training runs in an isolated process and produces unregistered checkpoints.
@@ -527,7 +532,7 @@ export default function LocalTrainingPanel({
         <div className="mt-4" role="status" aria-live="polite">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <h3 className="font-semibold">Training YOLO11 Detection</h3>
+              <h3 className="font-semibold">Training YOLO11 {taskLabel}</h3>
               <p className="mt-1 text-sm text-gray-400">{visibleMessage}</p>
             </div>
             <div className="text-right text-xs text-gray-400">
@@ -563,22 +568,25 @@ export default function LocalTrainingPanel({
 
           <dl className="mt-4 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
             <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">Box loss</dt><dd className="mt-1 text-lg">{metric(latest.box_loss)}</dd></div>
+            {isSegmentation && (
+              <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">Segmentation loss</dt><dd className="mt-1 text-lg">{metric(latest.seg_loss)}</dd></div>
+            )}
             <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">Class loss</dt><dd className="mt-1 text-lg">{metric(latest.cls_loss)}</dd></div>
             <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">DFL loss</dt><dd className="mt-1 text-lg">{metric(latest.dfl_loss)}</dd></div>
-            <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">Precision</dt><dd className="mt-1 text-lg">{metric(latest.precision)}</dd></div>
-            <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">Recall</dt><dd className="mt-1 text-lg">{metric(latest.recall)}</dd></div>
-            <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">mAP50</dt><dd className="mt-1 text-lg">{metric(latest.map50)}</dd></div>
-            <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">mAP50–95</dt><dd className="mt-1 text-lg">{metric(latest.map50_95)}</dd></div>
+            <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">{isSegmentation ? 'Mask precision' : 'Precision'}</dt><dd className="mt-1 text-lg">{metric(latest.precision)}</dd></div>
+            <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">{isSegmentation ? 'Mask recall' : 'Recall'}</dt><dd className="mt-1 text-lg">{metric(latest.recall)}</dd></div>
+            <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">{isSegmentation ? 'Mask mAP50' : 'mAP50'}</dt><dd className="mt-1 text-lg">{metric(latest.map50)}</dd></div>
+            <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">{validationMetricLabel}</dt><dd className="mt-1 text-lg">{metric(latest.map50_95)}</dd></div>
           </dl>
           {bestValidationPoint && (
             <div className="mt-4 rounded border border-blue-800 bg-blue-950/20 p-3">
-              <div className="text-xs uppercase tracking-wide text-blue-300">Best so far · by mAP50–95</div>
+              <div className="text-xs uppercase tracking-wide text-blue-300">Best so far · by {validationMetricLabel}</div>
               <dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-5">
                 <div><dt className="text-xs text-gray-500">Epoch</dt><dd>{bestValidationPoint.epoch}</dd></div>
-                <div><dt className="text-xs text-gray-500">mAP50–95</dt><dd>{metric(bestValidationPoint.map50_95)}</dd></div>
-                <div><dt className="text-xs text-gray-500">mAP50</dt><dd>{metric(bestValidationPoint.map50)}</dd></div>
-                <div><dt className="text-xs text-gray-500">Precision</dt><dd>{metric(bestValidationPoint.precision)}</dd></div>
-                <div><dt className="text-xs text-gray-500">Recall</dt><dd>{metric(bestValidationPoint.recall)}</dd></div>
+                <div><dt className="text-xs text-gray-500">{validationMetricLabel}</dt><dd>{metric(bestValidationPoint.map50_95)}</dd></div>
+                <div><dt className="text-xs text-gray-500">{isSegmentation ? 'Mask mAP50' : 'mAP50'}</dt><dd>{metric(bestValidationPoint.map50)}</dd></div>
+                <div><dt className="text-xs text-gray-500">{isSegmentation ? 'Mask precision' : 'Precision'}</dt><dd>{metric(bestValidationPoint.precision)}</dd></div>
+                <div><dt className="text-xs text-gray-500">{isSegmentation ? 'Mask recall' : 'Recall'}</dt><dd>{metric(bestValidationPoint.recall)}</dd></div>
               </dl>
             </div>
           )}
@@ -600,13 +608,13 @@ export default function LocalTrainingPanel({
             <span className="rounded-full border border-green-700 px-2.5 py-1 text-xs text-green-100">100%</span>
           </div>
           <div className="mt-4 rounded border border-green-800 bg-green-950/20 p-3">
-            <div className="text-xs uppercase tracking-wide text-green-300">Best validation result · by mAP50–95</div>
+            <div className="text-xs uppercase tracking-wide text-green-300">Best validation result · by {validationMetricLabel}</div>
             <dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-5">
               <div><dt className="text-xs text-gray-400">Epoch</dt><dd>{bestEpochNumber ?? '—'}</dd></div>
-              <div><dt className="text-xs text-gray-400">mAP50–95</dt><dd>{metric(bestValidationPoint?.map50_95)}</dd></div>
-              <div><dt className="text-xs text-gray-400">mAP50</dt><dd>{metric(bestValidationPoint?.map50)}</dd></div>
-              <div><dt className="text-xs text-gray-400">Precision</dt><dd>{metric(bestValidationPoint?.precision)}</dd></div>
-              <div><dt className="text-xs text-gray-400">Recall</dt><dd>{metric(bestValidationPoint?.recall)}</dd></div>
+              <div><dt className="text-xs text-gray-400">{validationMetricLabel}</dt><dd>{metric(bestValidationPoint?.map50_95)}</dd></div>
+              <div><dt className="text-xs text-gray-400">{isSegmentation ? 'Mask mAP50' : 'mAP50'}</dt><dd>{metric(bestValidationPoint?.map50)}</dd></div>
+              <div><dt className="text-xs text-gray-400">{isSegmentation ? 'Mask precision' : 'Precision'}</dt><dd>{metric(bestValidationPoint?.precision)}</dd></div>
+              <div><dt className="text-xs text-gray-400">{isSegmentation ? 'Mask recall' : 'Recall'}</dt><dd>{metric(bestValidationPoint?.recall)}</dd></div>
             </dl>
           </div>
           <dl className="mt-4 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
@@ -618,7 +626,7 @@ export default function LocalTrainingPanel({
           <div className="mt-4 border-t border-green-900 pt-3">
             <div className="text-xs uppercase tracking-wide text-gray-400">Configuration used</div>
             <dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-5">
-              <div><dt className="text-xs text-gray-500">Model</dt><dd>YOLO11 {label(String(run.parameters.model_size ?? '—'))}</dd></div>
+              <div><dt className="text-xs text-gray-500">Model</dt><dd>YOLO11 {taskLabel} {label(String(run.parameters.model_size ?? '—'))}</dd></div>
               <div><dt className="text-xs text-gray-500">Device</dt><dd>{String(run.parameters.device ?? '—')}</dd></div>
               <div><dt className="text-xs text-gray-500">Image size</dt><dd>{String(run.parameters.image_size ?? '—')}</dd></div>
               <div><dt className="text-xs text-gray-500">Batch size</dt><dd>{String(run.parameters.batch_size ?? '—')}</dd></div>
@@ -647,7 +655,12 @@ export default function LocalTrainingPanel({
               title="Loss over epochs"
               description="Lower loss generally indicates the model is fitting the training data better."
               points={history}
-              series={[
+              series={isSegmentation ? [
+                { key: 'box_loss', label: 'Box loss', strokeClass: 'stroke-cyan-400', dotClass: 'bg-cyan-400' },
+                { key: 'seg_loss', label: 'Segmentation loss', strokeClass: 'stroke-pink-400', dotClass: 'bg-pink-400' },
+                { key: 'cls_loss', label: 'Class loss', strokeClass: 'stroke-violet-400', dotClass: 'bg-violet-400' },
+                { key: 'dfl_loss', label: 'DFL loss', strokeClass: 'stroke-amber-400', dotClass: 'bg-amber-400' },
+              ] : [
                 { key: 'box_loss', label: 'Box loss', strokeClass: 'stroke-cyan-400', dotClass: 'bg-cyan-400' },
                 { key: 'cls_loss', label: 'Class loss', strokeClass: 'stroke-violet-400', dotClass: 'bg-violet-400' },
                 { key: 'dfl_loss', label: 'DFL loss', strokeClass: 'stroke-amber-400', dotClass: 'bg-amber-400' },
@@ -655,22 +668,26 @@ export default function LocalTrainingPanel({
             />
             <TrainingLineChart
               title="mAP over epochs"
-              description="Higher mAP indicates stronger detection performance on validation data."
+              description={isSegmentation
+                ? 'Higher mask mAP indicates stronger segmentation performance on validation data.'
+                : 'Higher mAP indicates stronger detection performance on validation data.'}
               points={history}
               fixedRange={[0, 1]}
               series={[
-                { key: 'map50', label: 'mAP50', strokeClass: 'stroke-green-400', dotClass: 'bg-green-400' },
-                { key: 'map50_95', label: 'mAP50–95', strokeClass: 'stroke-blue-400', dotClass: 'bg-blue-400' },
+                { key: 'map50', label: isSegmentation ? 'Mask mAP50' : 'mAP50', strokeClass: 'stroke-green-400', dotClass: 'bg-green-400' },
+                { key: 'map50_95', label: validationMetricLabel, strokeClass: 'stroke-blue-400', dotClass: 'bg-blue-400' },
               ]}
             />
             <TrainingLineChart
               title="Precision and recall over epochs"
-              description="Precision tracks false positives; recall tracks missed detections."
+              description={isSegmentation
+                ? 'Mask precision tracks false-positive mask regions; mask recall tracks missed crack regions.'
+                : 'Precision tracks false positives; recall tracks missed detections.'}
               points={history}
               fixedRange={[0, 1]}
               series={[
-                { key: 'precision', label: 'Precision', strokeClass: 'stroke-fuchsia-400', dotClass: 'bg-fuchsia-400' },
-                { key: 'recall', label: 'Recall', strokeClass: 'stroke-orange-400', dotClass: 'bg-orange-400' },
+                { key: 'precision', label: isSegmentation ? 'Mask precision' : 'Precision', strokeClass: 'stroke-fuchsia-400', dotClass: 'bg-fuchsia-400' },
+                { key: 'recall', label: isSegmentation ? 'Mask recall' : 'Recall', strokeClass: 'stroke-orange-400', dotClass: 'bg-orange-400' },
               ]}
             />
           </div>
@@ -711,7 +728,7 @@ export default function LocalTrainingPanel({
           <div role="dialog" aria-modal="true" aria-labelledby="training-review-heading" className="w-full max-w-xl rounded-lg border border-gray-600 bg-gray-800 p-5">
             <h3 id="training-review-heading" className="text-lg font-semibold">Review local training</h3>
             <ul className="mt-3 space-y-1 text-sm">
-              <li>Model: YOLO11 Detection — {label(String(parameters.model_size))}</li>
+              <li>Model: YOLO11 {taskLabel} — {label(String(parameters.model_size))}</li>
               <li>Checkpoint: {checkpointReferenceId}</li>
               <li>Snapshot: {snapshot.snapshot_id}</li>
               <li>Annotation source: {label(snapshot.annotation_source)}</li>

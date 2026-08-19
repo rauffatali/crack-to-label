@@ -163,8 +163,11 @@ class StandaloneSegmentationWorkflowTests(unittest.TestCase):
         provenance = json.loads((snapshot_dir / "provenance.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["train_count"], 4)
         self.assertEqual(manifest["validation_count"], 2)
+        self.assertEqual(manifest["candidate_count"], 6)
         self.assertEqual(len(provenance["candidates"]), 6)
-        materialized_ids = {row["stable_id"] for row in provenance["candidates"]}
+        materialized_ids = {
+            row["stable_candidate_id"] for row in provenance["candidates"]
+        }
         for rel in self.images[6:]:
             self.assertNotIn(stable_image_id(rel), materialized_ids)
 

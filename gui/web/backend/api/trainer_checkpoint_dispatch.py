@@ -121,24 +121,33 @@ def trainer_acquire_base_checkpoint(body: TaskCheckpointAcquireRequest):
         ) from exc
 
 
-@router.post("/base-checkpoints/acquisitions/{model_size}/cancel")
-def trainer_cancel_base_checkpoint_acquisition(model_size: str):
+def _cancel_base_checkpoint_acquisition(model_size: str, family_id: str):
     if model_size not in {"nano", "small"}:
         raise HTTPException(
             status_code=422,
             detail="Only Nano and Small checkpoint acquisitions are supported.",
         )
-    # Detection cancellation remains available through its existing route. A
-    # task-aware client always knows the selected family; the segmentation UI
-    # reaches this override while Detection requests continue to its legacy
-    # service before an acquisition is shown.
+    if family_id != SEGMENTATION_FAMILY_ID:
+        return legacy.trainer_cancel_base_checkpoint_acquisition(model_size)
     try:
         return _service().cancel(model_size)
     except SegmentationCheckpointAcquisitionError as exc:
-        # If no segmentation job is active, preserve Phase 1 Detection behavior.
-        if exc.code == "CHECKPOINT_ACQUISITION_NOT_ACTIVE":
-            return legacy.trainer_cancel_base_checkpoint_acquisition(model_size)
         raise HTTPException(
             status_code=409,
             detail={"code": exc.code, "message": exc.safe_message},
         ) from exc
+
+
+@router.delete("/base-checkpoints/acquire/{model_size}")
+def trainer_cancel_base_checkpoint_acquisition(
+    model_size: str,
+    family_id: str = Query(default=DETECTION_FAMILY_ID, min_length=1, max_length=120),
+):
+    """Cancel the selected family's acquisition through the legacy public URL."""
+    return _cancel_base_checkpoint_acquisition(model_size, family_id)
+
+
+@router.post("/base-checkpoints/acquisitions/{model_size}/cancel")
+def trainer_cancel_base_checkpoint_acquisition_compat(model_size: str):
+    """Compatibility alias for the first segmentation integration prototype."""
+    return _cancel_base_checkpoint_acquisition(model_size, SEGMENTATION_FAMILY_ID)

@@ -53,7 +53,9 @@ def main() -> int:
     for test_id in skipped:
         print(f"CI platform skip: {test_id} (requires real Windows process/diagnostic semantics)")
 
-    result = unittest.TextTestRunner(verbosity=2).run(selected)
+    # Compact output keeps successful runs readable as the integration suite
+    # grows; unittest still prints complete tracebacks for every failure/error.
+    result = unittest.TextTestRunner(verbosity=1).run(selected)
     return 0 if result.wasSuccessful() else 1
 
 

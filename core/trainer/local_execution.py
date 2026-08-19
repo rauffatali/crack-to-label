@@ -223,12 +223,18 @@ def process_start_identity(pid: int, *, raise_errors: bool = False) -> str | Non
                 raise
             return None
     try:
-        stat_fields = Path(f"/proc/{pid}/stat").read_text(encoding="ascii").split()
-        return f"proc-start-ticks:{stat_fields[21]}"
+        import psutil  # type: ignore[import-not-found]
+
+        created_at = float(psutil.Process(int(pid)).create_time())
+        return f"psutil-create-time:{created_at:.6f}"
     except Exception:
-        if raise_errors:
-            raise
-        return None
+        try:
+            stat_fields = Path(f"/proc/{pid}/stat").read_text(encoding="ascii").split()
+            return f"proc-start-ticks:{stat_fields[21]}"
+        except Exception:
+            if raise_errors:
+                raise
+            return None
 
 
 def inspect_process_liveness(pid: int, expected_start: str | None = None) -> str:

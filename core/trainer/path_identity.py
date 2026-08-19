@@ -52,7 +52,10 @@ class PathContainmentResult:
 
 
 def _strip_extended_prefix(value: str) -> str:
-    text = str(value).replace("/", "\\")
+    text = str(value)
+    if os.name != "nt":
+        return text
+    text = text.replace("/", "\\")
     upper = text.upper()
     if upper.startswith("\\\\?\\UNC\\"):
         return r"\\" + text[8:]
@@ -63,9 +66,10 @@ def _strip_extended_prefix(value: str) -> str:
 
 def _normal_form(value: str) -> str:
     text = _strip_extended_prefix(value)
-    # normpath preserves UNC roots and removes redundant separators/dots.
-    text = ntpath.normpath(text)
-    return ntpath.normcase(text)
+    if os.name == "nt":
+        # normpath preserves UNC roots and removes redundant separators/dots.
+        return ntpath.normcase(ntpath.normpath(text))
+    return os.path.normcase(os.path.normpath(text))
 
 
 def _is_reparse(path: Path) -> bool:
@@ -197,6 +201,19 @@ def canonicalize_path(path: str | os.PathLike[str], *, must_exist: bool = False)
         exists = candidate.exists()
     except OSError as exc:
         raise PathIdentityError("The path identity could not be inspected safely.") from exc
+    if os.name != "nt":
+        # On POSIX systems (including macOS), standard system paths can cross
+        # symlinks such as /var -> /private/var. Resolve the filesystem identity
+        # first, then rely on canonical containment to reject escapes.
+        if exists:
+            return Path(os.path.realpath(str(candidate)))
+        if must_exist:
+            raise PathIdentityError("The path does not exist.")
+        ancestor, remainder = _nearest_existing(candidate)
+        _validate_child_components(remainder)
+        ancestor_identity = Path(os.path.realpath(str(ancestor)))
+        return ancestor_identity.joinpath(*remainder)
+
     if exists:
         _assert_no_reparse_chain(candidate)
         final = _final_path_by_handle(candidate)
@@ -229,7 +246,8 @@ def canonical_containment(
         root_text = _normal_form(str(root_identity))
         candidate_text = _normal_form(str(candidate_identity))
         try:
-            contained = ntpath.commonpath([root_text, candidate_text]) == root_text
+            commonpath = ntpath.commonpath if os.name == "nt" else os.path.commonpath
+            contained = commonpath([root_text, candidate_text]) == root_text
         except ValueError:
             contained = False
         reason = None if contained else "candidate_outside_approved_root"

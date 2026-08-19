@@ -29,6 +29,7 @@ on:
       - "gui/web/backend/api/miirag_project.py"
       - "gui/web/backend/api/miirag_jobs.py"
       - "gui/web/backend/api/trainer.py"
+      - "gui/web/backend/api/trainer_*.py"
       - "gui/web/backend/api/ai.py"
       - "gui/web/backend/api/annotations.py"
       - "gui/web/backend/miirag_capture.py"
@@ -82,6 +83,7 @@ on:
       - "gui/web/backend/api/miirag_project.py"
       - "gui/web/backend/api/miirag_jobs.py"
       - "gui/web/backend/api/trainer.py"
+      - "gui/web/backend/api/trainer_*.py"
       - "gui/web/backend/api/ai.py"
       - "gui/web/backend/api/annotations.py"
       - "gui/web/backend/miirag_capture.py"
@@ -154,6 +156,33 @@ jobs:
       - name: Run MIIRAG unit tests
         run: python -m unittest discover -s tests/miirag -p "test_*.py" -v
 
+      # Keep each Step 2 slice visible in the Actions job summary. These
+      # diagnostic steps continue so one failure cannot hide another; the full
+      # Trainer gate below remains authoritative and fails the job if needed.
+      - name: Step 2A segmentation planning
+        continue-on-error: true
+        run: python -m unittest tests.test_trainer_segmentation_planning -v
+
+      - name: Step 2B segmentation geometry
+        continue-on-error: true
+        run: python -m unittest tests.test_trainer_segmentation_geometry -v
+
+      - name: Step 2B segmentation snapshot specification
+        continue-on-error: true
+        run: python -m unittest tests.test_trainer_segmentation_snapshot_specification -v
+
+      - name: Step 2B segmentation snapshot materialization
+        continue-on-error: true
+        run: python -m unittest tests.test_trainer_segmentation_snapshot_materialization -v
+
+      - name: Step 2C segmentation local training
+        continue-on-error: true
+        run: python -m unittest tests.test_trainer_segmentation_local_training -v
+
+      - name: Step 2D segmentation checkpoint acquisition
+        continue-on-error: true
+        run: python -m unittest tests.test_trainer_segmentation_checkpoint_acquisition -v
+
       - name: Run Trainer unit, checkpoint, and contract tests
         run: python tests/ci_trainer_suite.py
 
@@ -183,6 +212,8 @@ jobs:
           gui/web/backend/api/miirag_project.py
           gui/web/backend/api/miirag_jobs.py
           gui/web/backend/api/trainer.py
+          gui/web/backend/api/trainer_task_dispatch.py
+          gui/web/backend/api/trainer_checkpoint_dispatch.py
           gui/web/backend/miirag_capture.py
           gui/web/backend/main.py
 

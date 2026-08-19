@@ -1,17 +1,19 @@
-"""Run one Trainer unittest module in a fresh process for portable CI."""
+"""Run one Trainer unittest file in a fresh process for portable CI."""
 
 from __future__ import annotations
 
 import argparse
-import importlib
+import importlib.util
 from pathlib import Path
 import sys
 import unittest
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
-if str(REPOSITORY_ROOT) not in sys.path:
-    sys.path.insert(0, str(REPOSITORY_ROOT))
+TEST_ROOT = REPOSITORY_ROOT / "tests"
+for import_root in (REPOSITORY_ROOT, TEST_ROOT):
+    if str(import_root) not in sys.path:
+        sys.path.insert(0, str(import_root))
 
 WINDOWS_ONLY_TEST_SUFFIXES = {
     "test_forced_windows_process_tree_cancellation_is_allowlisted",
@@ -27,11 +29,32 @@ def iter_cases(suite: unittest.TestSuite):
             yield item
 
 
+def load_test_file(path: Path):
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(TEST_ROOT.resolve())
+    except ValueError as exc:
+        raise RuntimeError(f"Trainer CI test path must stay below {TEST_ROOT}: {resolved}") from exc
+    if not resolved.is_file() or resolved.suffix != ".py":
+        raise RuntimeError(f"Trainer CI test file does not exist: {resolved}")
+    module_name = resolved.stem
+    spec = importlib.util.spec_from_file_location(module_name, resolved)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to create import specification for {resolved}")
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[module_name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("module")
+    parser.add_argument("test_file")
     args = parser.parse_args()
-    module = importlib.import_module(args.module)
+    path = Path(args.test_file)
+    if not path.is_absolute():
+        path = REPOSITORY_ROOT / path
+    module = load_test_file(path)
     discovered = unittest.defaultTestLoader.loadTestsFromModule(module)
     selected = unittest.TestSuite()
     skipped: list[str] = []

@@ -303,7 +303,7 @@ class LocalExecutionFixture(unittest.TestCase):
                 for family in payload["model_families"]
                 if family["local_training_supported"]
             ],
-            ["yolo11-detection"],
+            ["yolo11-detection", "yolo11-segmentation"],
         )
         preflight = local_environment_preflight(
             run_root=self.snapshots.parent / "runs",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 import tempfile
 import unittest
@@ -17,16 +18,22 @@ from core.models.train.ultralytics.model_loading import (
 
 class ModelLoadingDiagnosticsTests(unittest.TestCase):
     def test_retained_checkpoint_metadata_and_hash_revalidation(self):
-        checkpoint = Path("weights/yolo11n.pt")
-        metadata = checkpoint_metadata(
-            checkpoint,
-            "sha256:0ebbc80d4a7680d14987a577cd21342b65ecfd94632bd9a8da63ae6417644ee1",
-        )
-        self.assertEqual(metadata["file_size_bytes"], 5_613_764)
-        self.assertTrue(metadata["sha256"].startswith("sha256:"))
-        with self.assertRaises(ModelLoadFailure) as caught:
-            checkpoint_metadata(checkpoint, "sha256:" + "0" * 64)
-        self.assertEqual(caught.exception.code, "CHECKPOINT_HASH_MISMATCH")
+        # Keep this test reproducible on a fresh clone/CI runner. Real model
+        # weights are intentionally gitignored and must not be required for a
+        # metadata/hash contract test.
+        with tempfile.TemporaryDirectory(prefix="trainer-checkpoint-metadata-") as temp_dir:
+            checkpoint = Path(temp_dir) / "checkpoint.pt"
+            payload = b"crack-to-label-trainer-checkpoint-fixture\n" * 32
+            checkpoint.write_bytes(payload)
+            expected = "sha256:" + hashlib.sha256(payload).hexdigest()
+
+            metadata = checkpoint_metadata(checkpoint, expected)
+            self.assertEqual(metadata["file_size_bytes"], len(payload))
+            self.assertEqual(metadata["sha256"], expected)
+
+            with self.assertRaises(ModelLoadFailure) as caught:
+                checkpoint_metadata(checkpoint, "sha256:" + "0" * 64)
+            self.assertEqual(caught.exception.code, "CHECKPOINT_HASH_MISMATCH")
 
     def test_known_and_unknown_failures_are_categorized(self):
         known = classify_model_load_exception(

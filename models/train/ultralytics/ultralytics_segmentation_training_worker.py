@@ -14,9 +14,7 @@ import math
 from pathlib import Path
 from typing import Any, Mapping
 
-from core.trainer.segmentation_checkpoints import (
-    resolve_trusted_segmentation_checkpoint_path,
-)
+from core.trainer.segmentation_checkpoints import resolve_trusted_segmentation_checkpoint_path
 from core.trainer.snapshot_materialization import contained_path
 from core.models.train.ultralytics.model_loading import (
     load_validated_ultralytics_checkpoint as _shared_model_loader,
@@ -164,28 +162,66 @@ def execute(
         "resolver": _worker.resolve_trusted_checkpoint_path,
         "loader": _worker.load_validated_ultralytics_checkpoint,
         "metrics": _worker._metrics,
+        "atomic_json": _worker._atomic_json,
     }
+    deferred_exit: dict[str, Any] = {}
+
+    def atomic_with_deferred_exit(path: Path, value: Any) -> None:
+        candidate = Path(path)
+        if candidate.name == "worker_exit.json":
+            deferred_exit["path"] = candidate
+            deferred_exit["value"] = dict(value)
+            return
+        previous["atomic_json"](candidate, value)
+
     _worker.validate_real_execution_bundle = validate_segmentation_execution_bundle
     _worker.REAL_WORKER_ENTRYPOINT_ID = SEGMENTATION_REAL_WORKER_ENTRYPOINT_ID
     _worker.resolve_trusted_checkpoint_path = _segmentation_checkpoint_resolver
     _worker.load_validated_ultralytics_checkpoint = _segmentation_model_loader
     _worker._metrics = segmentation_metrics
+    _worker._atomic_json = atomic_with_deferred_exit
+    code = 2
     try:
-        code = _worker.execute(
-            Path(training_root),
-            Path(weights_root),
-            Path(bundle_path),
-            worker_token,
+        code = int(
+            _worker.execute(
+                Path(training_root),
+                Path(weights_root),
+                Path(bundle_path),
+                worker_token,
+            )
         )
         if code == 0:
-            _repair_task_metadata(Path(training_root), Path(bundle_path))
-        return int(code)
+            try:
+                _repair_task_metadata(Path(training_root), Path(bundle_path))
+            except Exception:
+                # Do not publish a successful terminal record if the task
+                # metadata/manifest cannot be made self-consistent.
+                code = 2
+                bundle = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
+                attempt_dir = Path(bundle_path).parent
+                previous["atomic_json"](
+                    contained_path(attempt_dir, "worker_failure.json"),
+                    {
+                        "code": "SEGMENTATION_ARTIFACT_METADATA_FAILED",
+                        "stage": "collecting_artifacts",
+                        "message": "Segmentation artifacts could not be finalized safely.",
+                        "retryable": True,
+                    },
+                )
+        return code
     finally:
         _worker.validate_real_execution_bundle = previous["validator"]
         _worker.REAL_WORKER_ENTRYPOINT_ID = previous["entrypoint"]
         _worker.resolve_trusted_checkpoint_path = previous["resolver"]
         _worker.load_validated_ultralytics_checkpoint = previous["loader"]
         _worker._metrics = previous["metrics"]
+        _worker._atomic_json = previous["atomic_json"]
+        if deferred_exit:
+            exit_record = dict(deferred_exit["value"])
+            exit_record["exit_code"] = int(code)
+            if code != 0 and str(exit_record.get("exit_category") or "") == "completed":
+                exit_record["exit_category"] = "SEGMENTATION_ARTIFACT_METADATA_FAILED"
+            previous["atomic_json"](deferred_exit["path"], exit_record)
 
 
 def main() -> int:

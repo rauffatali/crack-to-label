@@ -3,22 +3,13 @@ import ModalShell from './ModalShell'
 import { useStore } from '../../store'
 import { api, isCheckpointTrustAckError } from '../../api/client'
 import type { AICategory, AIModelInfo, AIConfig } from '../../types'
+import { AI_BACKEND_FILTERS, formatBackend } from '../../lib/modelPresentation'
 
 function formatDevices(devices: string[]): string {
   return (devices || [])
     .map((d) => String(d).trim().toUpperCase())
     .filter(Boolean)
     .join(' / ')
-}
-
-function formatBackend(backend?: string): string {
-  const value = String(backend || 'native').trim().toLowerCase()
-  if (value === 'hf') return 'Hugging Face Transformers'
-  if (value === 'native') return 'Source'
-  if (value === 'ultralytics') return 'Ultralytics'
-  if (value === 'torchvision') return 'Torchvision'
-  if (value === 'roboflow') return 'Roboflow'
-  return value
 }
 
 function formatModelSource(model?: AIModelInfo): string {
@@ -30,15 +21,6 @@ function formatModelSource(model?: AIModelInfo): string {
   if (runner) return `${backend} | ${runner.toUpperCase()}`
   return backend
 }
-
-const backendFilters = [
-  { value: 'all', label: 'All' },
-  { value: 'native', label: 'Source' },
-  { value: 'hf', label: 'Hugging Face' },
-  { value: 'ultralytics', label: 'Ultralytics' },
-  { value: 'torchvision', label: 'Torchvision' },
-  { value: 'roboflow', label: 'Roboflow' },
-]
 
 interface AIModelDialogProps {
   onClose: () => void
@@ -360,7 +342,7 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
               value={backendFilter}
               onChange={(e) => setBackendFilter(e.target.value)}
             >
-              {backendFilters.map((option) => (
+              {AI_BACKEND_FILTERS.map((option) => (
                 <option key={option.value} value={option.value}>
                   {option.label}
                 </option>

@@ -6,6 +6,8 @@ const webRoot = path.join(__dirname, '..')
 
 module.exports = defineConfig({
   testDir: e2eDir,
+  globalSetup: path.join(e2eDir, 'playwright-server.cjs'),
+  globalTeardown: path.join(e2eDir, 'playwright-server-teardown.cjs'),
   fullyParallel: true,
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,
@@ -23,12 +25,4 @@ module.exports = defineConfig({
     screenshot: 'only-on-failure',
   },
   projects: [{ name: 'chromium', use: { ...devices['Desktop Chrome'] } }],
-  webServer: {
-    // Bind explicitly: on some Windows setups the default host is not reachable at 127.0.0.1.
-    command: 'npx vite --host 127.0.0.1 --port 5173',
-    cwd: __dirname,
-    url: 'http://127.0.0.1:5173',
-    reuseExistingServer: !process.env.CI,
-    timeout: 120_000,
-  },
 })

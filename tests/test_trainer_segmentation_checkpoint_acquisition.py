@@ -1,0 +1,166 @@
+"""Segmentation checkpoint acquisition and shared API routing regressions."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import tempfile
+import threading
+import time
+import unittest
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+
+from core.trainer.segmentation_checkpoint_acquisition import (
+    SegmentationCheckpointAcquisitionError,
+    SegmentationCheckpointAcquisitionService,
+)
+from core.trainer.segmentation_checkpoints import (
+    SEGMENTATION_FAMILY_ID,
+    segmentation_checkpoint_registry_id,
+)
+
+
+class SegmentationCheckpointAcquisitionTests(unittest.TestCase):
+    def test_success_promotes_local_hashed_checkpoint_without_network(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def download(_url, destination, progress, cancellation):
+                self.assertFalse(cancellation.is_set())
+                payload = b"segmentation-checkpoint-test-bytes" * 100
+                destination.write_bytes(payload)
+                progress(len(payload), len(payload))
+                return {"downloaded_bytes": len(payload)}
+
+            service = SegmentationCheckpointAcquisitionService(
+                root, download_implementation=download
+            )
+            started = service.start("nano")
+            self.assertEqual(started["status"], "downloading")
+            deadline = time.monotonic() + 5
+            state = started
+            while time.monotonic() < deadline:
+                state = service.list_states(SEGMENTATION_FAMILY_ID)[0]
+                if state["status"] == "available":
+                    break
+                time.sleep(0.01)
+            service.close()
+            self.assertEqual(state["status"], "available")
+            self.assertEqual(
+                state["registry_id"], segmentation_checkpoint_registry_id("nano")
+            )
+            self.assertTrue((root / "yolo11n-seg.pt").is_file())
+            self.assertTrue(state["checkpoint"]["sha256"])
+            self.assertFalse(any(path.suffix == ".part" for path in root.iterdir()))
+
+    def test_cancel_removes_partial_and_allows_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            entered = threading.Event()
+
+            def slow_download(_url, destination, progress, cancellation):
+                with destination.open("xb") as handle:
+                    entered.set()
+                    for index in range(100):
+                        if cancellation.is_set():
+                            from core.trainer.segmentation_checkpoint_acquisition import _Cancelled
+
+                            raise _Cancelled()
+                        handle.write(b"x" * 1024)
+                        progress((index + 1) * 1024, 100 * 1024)
+                        time.sleep(0.005)
+                return None
+
+            service = SegmentationCheckpointAcquisitionService(
+                root, download_implementation=slow_download
+            )
+            service.start("small")
+            self.assertTrue(entered.wait(1))
+            cancelled = service.cancel("small")
+            self.assertIn(cancelled["status"], {"cancelling", "cancelled"})
+            deadline = time.monotonic() + 5
+            state = cancelled
+            while time.monotonic() < deadline:
+                state = service.list_states(SEGMENTATION_FAMILY_ID)[1]
+                if state["status"] == "cancelled":
+                    break
+                time.sleep(0.01)
+            self.assertEqual(state["status"], "cancelled")
+            self.assertFalse((root / "yolo11s-seg.pt").exists())
+            self.assertFalse(any(path.name.endswith(".part") for path in root.iterdir()))
+            retry = service.start("small")
+            self.assertEqual(retry["status"], "downloading")
+            service.close()
+
+    def test_medium_is_not_downloadable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            service = SegmentationCheckpointAcquisitionService(Path(directory))
+            with self.assertRaises(SegmentationCheckpointAcquisitionError) as caught:
+                service.start("medium")
+            service.close()
+        self.assertEqual(caught.exception.code, "CHECKPOINT_ACQUISITION_UNSUPPORTED")
+
+    def test_destination_conflict_never_overwrites_unknown_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            destination = root / "yolo11n-seg.pt"
+            destination.write_bytes(b"")
+            service = SegmentationCheckpointAcquisitionService(root)
+            with self.assertRaises(SegmentationCheckpointAcquisitionError) as caught:
+                service.start("nano")
+            service.close()
+            self.assertEqual(destination.read_bytes(), b"")
+        self.assertEqual(caught.exception.code, "CHECKPOINT_DESTINATION_CONFLICT")
+
+
+class SegmentationCheckpointApiRoutingTests(unittest.TestCase):
+    def test_task_checkpoint_router_precedes_detection_only_legacy_route(self):
+        # Import after service tests so backend module initialization cannot
+        # affect their isolated weights roots.
+        from gui.web.backend.main import app
+
+        matching = [
+            route
+            for route in app.routes
+            if getattr(route, "path", None) == "/api/trainer/base-checkpoints"
+            and "GET" in getattr(route, "methods", set())
+        ]
+        self.assertGreaterEqual(len(matching), 2)
+        self.assertIn(
+            "trainer_checkpoint_dispatch",
+            matching[0].endpoint.__module__,
+        )
+
+    def test_segmentation_checkpoint_list_exposes_downloadable_nano_small(self):
+        from gui.web.backend.api import trainer_checkpoint_dispatch as dispatch
+        from gui.web.backend.main import app
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_service = SegmentationCheckpointAcquisitionService(
+                root,
+                download_implementation=lambda *_args: None,
+            )
+            with (
+                patch.object(dispatch, "get_weights_dir", return_value=root),
+                patch.object(dispatch, "_service", return_value=fake_service),
+            ):
+                with TestClient(app) as client:
+                    response = client.get(
+                        "/api/trainer/base-checkpoints",
+                        params={"family_id": SEGMENTATION_FAMILY_ID},
+                    )
+            fake_service.close()
+        self.assertEqual(response.status_code, 200, response.text)
+        payload = response.json()
+        self.assertEqual(payload["family_id"], SEGMENTATION_FAMILY_ID)
+        self.assertTrue(payload["download_available"])
+        self.assertEqual(
+            [item["model_size"] for item in payload["acquisitions"]],
+            ["nano", "small"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

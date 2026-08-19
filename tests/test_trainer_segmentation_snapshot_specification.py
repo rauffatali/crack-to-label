@@ -103,27 +103,19 @@ class SegmentationSnapshotSpecificationTests(unittest.TestCase):
             second["specification"]["specification_id"],
         )
 
-    def test_changed_mask_invalidates_draft_digest(self):
-        draft = self.draft()
+    def test_changed_mask_marks_frozen_specification_stale(self):
+        first = self.plan()
+        frozen_digest = first["specification"]["integrity"]["specification_digest"]
         mask = np.zeros((32, 48), dtype=np.uint8)
         mask[1:20, 1:20] = 255
         Image.fromarray(mask).save(self.root / "masks" / "0.png")
-        with self.assertRaisesRegex(ValueError, "draft changed"):
-            plan_segmentation_snapshot_specification(
-                dataset_root=self.root,
-                images=self.images,
-                class_labels=self.labels,
-                family_id=SEGMENTATION_FAMILY_ID,
-                adapter_id=SEGMENTATION_ADAPTER_ID,
-                annotation_source="source_dataset",
-                selected_candidate_ids=self.selected,
-                parameters={"pretrained": False, "epochs": 2},
-                split_policy="generated_deterministic",
-                base_checkpoint_registry_id=None,
-                weights_root=self.weights,
-                snapshot_root=self.snapshots,
-                expected_draft_digest=draft["draft_digest"],
-            )
+        changed = self.plan(expected_specification_digest=frozen_digest)
+        self.assertEqual(changed["specification_state"], "stale")
+        self.assertFalse(changed["ready_for_materialization"])
+        self.assertIn(
+            "SPECIFICATION_INPUTS_CHANGED",
+            {item["code"] for item in changed["blocking_reasons"]},
+        )
 
     def test_test_split_candidate_is_excluded(self):
         (self.root / "test" / "images").mkdir(parents=True)

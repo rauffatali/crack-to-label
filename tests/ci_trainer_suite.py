@@ -9,6 +9,8 @@ simulated through incompatible pathlib/process semantics on Linux or macOS.
 
 from __future__ import annotations
 
+from contextlib import redirect_stderr, redirect_stdout
+import io
 from pathlib import Path
 import sys
 import unittest
@@ -53,9 +55,27 @@ def main() -> int:
     for test_id in skipped:
         print(f"CI platform skip: {test_id} (requires real Windows process/diagnostic semantics)")
 
-    # Compact output keeps successful runs readable as the integration suite
-    # grows; unittest still prints complete tracebacks for every failure/error.
-    result = unittest.TextTestRunner(verbosity=1).run(selected)
+    # Some runtime tests intentionally exercise third-party frameworks which
+    # can be chatty even when they pass. Capture that noise so a failing CI run
+    # exposes the actual unittest traceback instead of hundreds of framework
+    # progress lines. Successful runs print only the compact unittest summary.
+    runner_output = io.StringIO()
+    incidental_output = io.StringIO()
+    with redirect_stdout(incidental_output), redirect_stderr(incidental_output):
+        result = unittest.TextTestRunner(stream=runner_output, verbosity=1).run(selected)
+
+    print(runner_output.getvalue(), end="")
+    if not result.wasSuccessful():
+        failed_ids = [case.id() for case, _traceback in [*result.failures, *result.errors]]
+        print("\nTrainer CI failed tests:")
+        for test_id in failed_ids:
+            print(f"- {test_id}")
+        captured = incidental_output.getvalue()
+        if captured:
+            # Keep enough context for framework/subprocess diagnostics without
+            # allowing a noisy dependency to hide the failing assertions.
+            print("\nCaptured test output (tail):")
+            print(captured[-12000:])
     return 0 if result.wasSuccessful() else 1
 
 

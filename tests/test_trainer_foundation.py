@@ -59,13 +59,27 @@ class TrainerFamilyCapabilityTests(unittest.TestCase):
         self.assertFalse(yolo11.remote_training_supported)
         self.assertIsNone(yolo11.unavailable_reason)
 
-    def test_only_yolo11_family_has_the_local_training_contract(self):
+    def test_yolo11_segmentation_has_local_executor_contract_and_no_remote_path(self):
+        response = build_trainer_capability_response()
+        yolo11 = next(item for item in response.model_families if item.family_id == "yolo11-segmentation")
+        self.assertEqual(yolo11.training_status, TrainingStatus.PLANNING_AVAILABLE)
+        self.assertEqual(yolo11.supported_training_tasks, ("instance_segmentation",))
+        self.assertEqual(
+            yolo11.required_annotation_representations,
+            ("instance_polygons", "semantic_masks"),
+        )
+        self.assertEqual(yolo11.training_adapter_id, "ultralytics-yolo-segmentation")
+        self.assertTrue(yolo11.local_training_supported)
+        self.assertFalse(yolo11.remote_training_supported)
+        self.assertIsNone(yolo11.unavailable_reason)
+
+    def test_only_yolo11_detection_and_segmentation_have_local_training_contracts(self):
         response = build_trainer_capability_response()
         self.assertTrue(response.can_start_training)
         self.assertTrue(response.model_families)
         self.assertEqual(
             [item.family_id for item in response.model_families if item.local_training_supported],
-            ["yolo11-detection"],
+            ["yolo11-detection", "yolo11-segmentation"],
         )
         self.assertFalse(any(item.remote_training_supported for item in response.model_families))
         self.assertFalse(any(item.training_status is TrainingStatus.AVAILABLE for item in response.model_families))
@@ -212,7 +226,7 @@ class TrainerApiTests(unittest.TestCase):
         self.assertFalse(payload["can_start_training"])
         self.assertEqual(
             payload["registered_training_adapters"],
-            ["ultralytics-yolo-detection"],
+            ["ultralytics-yolo-detection", "ultralytics-yolo-segmentation"],
         )
         self.assertEqual(payload["registered_executors"], ["local"])
         self.assertTrue(payload["dry_run_available"])

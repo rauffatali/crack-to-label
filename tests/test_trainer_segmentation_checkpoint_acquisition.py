@@ -116,21 +116,35 @@ class SegmentationCheckpointAcquisitionTests(unittest.TestCase):
 
 class SegmentationCheckpointApiRoutingTests(unittest.TestCase):
     def test_task_checkpoint_router_precedes_detection_only_legacy_route(self):
-        # Import after service tests so backend module initialization cannot
-        # affect their isolated weights roots.
+        # Prove precedence through the public HTTP contract rather than FastAPI
+        # route-table internals. If the legacy Detection handler is touched for
+        # a segmentation request, this test fails immediately.
+        from gui.web.backend.api import trainer_checkpoint_dispatch as dispatch
         from gui.web.backend.main import app
 
-        matching = [
-            route
-            for route in app.routes
-            if getattr(route, "path", None) == "/api/trainer/base-checkpoints"
-            and "GET" in getattr(route, "methods", set())
-        ]
-        self.assertGreaterEqual(len(matching), 2)
-        self.assertIn(
-            "trainer_checkpoint_dispatch",
-            matching[0].endpoint.__module__,
-        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fake_service = SegmentationCheckpointAcquisitionService(
+                root,
+                download_implementation=lambda *_args: None,
+            )
+            with (
+                patch.object(dispatch, "get_weights_dir", return_value=root),
+                patch.object(dispatch, "_service", return_value=fake_service),
+                patch.object(
+                    dispatch.legacy,
+                    "trainer_base_checkpoints",
+                    side_effect=AssertionError("legacy Detection route was invoked"),
+                ),
+            ):
+                with TestClient(app) as client:
+                    response = client.get(
+                        "/api/trainer/base-checkpoints",
+                        params={"family_id": SEGMENTATION_FAMILY_ID},
+                    )
+            fake_service.close()
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["family_id"], SEGMENTATION_FAMILY_ID)
 
     def test_segmentation_checkpoint_list_exposes_downloadable_nano_small(self):
         from gui.web.backend.api import trainer_checkpoint_dispatch as dispatch

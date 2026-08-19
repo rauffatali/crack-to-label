@@ -20,6 +20,7 @@ on:
       - "tests/miirag/**"
       - "tests/test_trainer*.py"
       - "tests/ci_trainer_suite.py"
+      - "tests/ci_trainer_module.py"
       - "tests/test_checkpoint_trust*.py"
       - "tests/test_restricted_checkpoint_loading.py"
       - "docs/miirag/**"
@@ -74,6 +75,7 @@ on:
       - "tests/miirag/**"
       - "tests/test_trainer*.py"
       - "tests/ci_trainer_suite.py"
+      - "tests/ci_trainer_module.py"
       - "tests/test_checkpoint_trust*.py"
       - "tests/test_restricted_checkpoint_loading.py"
       - "docs/miirag/**"
@@ -158,27 +160,27 @@ jobs:
 
       - name: Step 2A segmentation planning
         continue-on-error: true
-        run: python -m unittest tests.test_trainer_segmentation_planning -v
+        run: python tests/ci_trainer_module.py tests/test_trainer_segmentation_planning.py
 
       - name: Step 2B segmentation geometry
         continue-on-error: true
-        run: python -m unittest tests.test_trainer_segmentation_geometry -v
+        run: python tests/ci_trainer_module.py tests/test_trainer_segmentation_geometry.py
 
       - name: Step 2B segmentation snapshot specification
         continue-on-error: true
-        run: python -m unittest tests.test_trainer_segmentation_snapshot_specification -v
+        run: python tests/ci_trainer_module.py tests/test_trainer_segmentation_snapshot_specification.py
 
       - name: Step 2B segmentation snapshot materialization
         continue-on-error: true
-        run: python -m unittest tests.test_trainer_segmentation_snapshot_materialization -v
+        run: python tests/ci_trainer_module.py tests/test_trainer_segmentation_snapshot_materialization.py
 
       - name: Step 2C segmentation local training
         continue-on-error: true
-        run: python -m unittest tests.test_trainer_segmentation_local_training -v
+        run: python tests/ci_trainer_module.py tests/test_trainer_segmentation_local_training.py
 
       - name: Step 2D segmentation checkpoint acquisition
         continue-on-error: true
-        run: python -m unittest tests.test_trainer_segmentation_checkpoint_acquisition -v
+        run: python tests/ci_trainer_module.py tests/test_trainer_segmentation_checkpoint_acquisition.py
 
       # Temporary Step 2 diagnostics: isolate legacy areas so a stale Phase 1
       # assumption is visible in the Actions summary even when framework logs
@@ -186,39 +188,31 @@ jobs:
       # still follows and must pass before Step 2 is complete.
       - name: Legacy foundation and readiness regressions
         continue-on-error: true
-        run: >-
-          python -m unittest
-          tests.test_trainer_candidate_inventory
-          tests.test_trainer_foundation
-          tests.test_trainer_readiness
-          tests.test_trainer_model_loading
-          tests.test_trainer_path_identity
-          -v
+        run: |
+          python tests/ci_trainer_module.py tests/test_trainer_candidate_inventory.py
+          python tests/ci_trainer_module.py tests/test_trainer_foundation.py
+          python tests/ci_trainer_module.py tests/test_trainer_readiness.py
+          python tests/ci_trainer_module.py tests/test_trainer_model_loading.py
+          python tests/ci_trainer_module.py tests/test_trainer_path_identity.py
 
       - name: Legacy execution and worker regressions
         continue-on-error: true
-        run: >-
-          python -m unittest
-          tests.test_trainer_local_execution
-          tests.test_trainer_worker_identity
-          -v
+        run: |
+          python tests/ci_trainer_module.py tests/test_trainer_local_execution.py
+          python tests/ci_trainer_module.py tests/test_trainer_worker_identity.py
 
       - name: Legacy snapshot regressions
         continue-on-error: true
-        run: >-
-          python -m unittest
-          tests.test_trainer_snapshot_specification
-          tests.test_trainer_snapshot_materialization
-          -v
+        run: |
+          python tests/ci_trainer_module.py tests/test_trainer_snapshot_specification.py
+          python tests/ci_trainer_module.py tests/test_trainer_snapshot_materialization.py
 
       - name: Legacy Ultralytics detection regressions
         continue-on-error: true
-        run: >-
-          python -m unittest
-          tests.test_trainer_ultralytics_planning
-          tests.test_trainer_ultralytics_checkpoint_acquisition
-          tests.test_trainer_ultralytics_local_training
-          -v
+        run: |
+          python tests/ci_trainer_module.py tests/test_trainer_ultralytics_planning.py
+          python tests/ci_trainer_module.py tests/test_trainer_ultralytics_checkpoint_acquisition.py
+          python tests/ci_trainer_module.py tests/test_trainer_ultralytics_local_training.py
 
       - name: Run Trainer unit, checkpoint, and contract tests
         run: python tests/ci_trainer_suite.py
@@ -237,6 +231,7 @@ jobs:
           scripts/miirag_*.py
           tests/miirag
           tests/ci_trainer_suite.py
+          tests/ci_trainer_module.py
           gui/web/backend/api/miirag.py
           gui/web/backend/api/miirag_active_model.py
           gui/web/backend/api/miirag_project.py

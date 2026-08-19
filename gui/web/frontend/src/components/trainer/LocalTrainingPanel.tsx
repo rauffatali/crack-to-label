@@ -108,15 +108,15 @@ function latestBatchProgress(events: TrainingRunEvent[]): {
   return null
 }
 
-function bestEpoch(points: EpochPoint[]): number | null {
-  let best: { epoch: number; value: number } | null = null
+function bestEpochPoint(points: EpochPoint[]): EpochPoint | null {
+  let best: EpochPoint | null = null
   for (const point of points) {
     if (point.map50_95 === undefined) continue
-    if (!best || point.map50_95 > best.value) {
-      best = { epoch: point.epoch, value: point.map50_95 }
+    if (!best || best.map50_95 === undefined || point.map50_95 > best.map50_95) {
+      best = point
     }
   }
-  return best?.epoch ?? null
+  return best
 }
 
 function TrainingLineChart({
@@ -355,7 +355,10 @@ export default function LocalTrainingPanel({
 
   const history = useMemo(() => epochPoints(events), [events])
   const batchProgress = useMemo(() => latestBatchProgress(events), [events])
-  const bestEpochNumber = useMemo(() => bestEpoch(history), [history])
+  // Keep the best validation point tied to one real completed epoch so the
+  // summary cannot accidentally mix the best epoch with the latest metrics.
+  const bestValidationPoint = useMemo(() => bestEpochPoint(history), [history])
+  const bestEpochNumber = bestValidationPoint?.epoch ?? null
 
   if (!ready || !snapshot) return null
 
@@ -567,6 +570,18 @@ export default function LocalTrainingPanel({
             <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">mAP50</dt><dd className="mt-1 text-lg">{metric(latest.map50)}</dd></div>
             <div className="rounded bg-gray-900/40 p-3"><dt className="text-xs text-gray-500">mAP50–95</dt><dd className="mt-1 text-lg">{metric(latest.map50_95)}</dd></div>
           </dl>
+          {bestValidationPoint && (
+            <div className="mt-4 rounded border border-blue-800 bg-blue-950/20 p-3">
+              <div className="text-xs uppercase tracking-wide text-blue-300">Best so far · by mAP50–95</div>
+              <dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-5">
+                <div><dt className="text-xs text-gray-500">Epoch</dt><dd>{bestValidationPoint.epoch}</dd></div>
+                <div><dt className="text-xs text-gray-500">mAP50–95</dt><dd>{metric(bestValidationPoint.map50_95)}</dd></div>
+                <div><dt className="text-xs text-gray-500">mAP50</dt><dd>{metric(bestValidationPoint.map50)}</dd></div>
+                <div><dt className="text-xs text-gray-500">Precision</dt><dd>{metric(bestValidationPoint.precision)}</dd></div>
+                <div><dt className="text-xs text-gray-500">Recall</dt><dd>{metric(bestValidationPoint.recall)}</dd></div>
+              </dl>
+            </div>
+          )}
           {run.cancellable && (
             <button type="button" className="btn-secondary mt-4" disabled={busy} onClick={() => { void cancel() }}>
               Cancel training
@@ -584,16 +599,21 @@ export default function LocalTrainingPanel({
             </div>
             <span className="rounded-full border border-green-700 px-2.5 py-1 text-xs text-green-100">100%</span>
           </div>
+          <div className="mt-4 rounded border border-green-800 bg-green-950/20 p-3">
+            <div className="text-xs uppercase tracking-wide text-green-300">Best validation result · by mAP50–95</div>
+            <dl className="mt-2 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-5">
+              <div><dt className="text-xs text-gray-400">Epoch</dt><dd>{bestEpochNumber ?? '—'}</dd></div>
+              <div><dt className="text-xs text-gray-400">mAP50–95</dt><dd>{metric(bestValidationPoint?.map50_95)}</dd></div>
+              <div><dt className="text-xs text-gray-400">mAP50</dt><dd>{metric(bestValidationPoint?.map50)}</dd></div>
+              <div><dt className="text-xs text-gray-400">Precision</dt><dd>{metric(bestValidationPoint?.precision)}</dd></div>
+              <div><dt className="text-xs text-gray-400">Recall</dt><dd>{metric(bestValidationPoint?.recall)}</dd></div>
+            </dl>
+          </div>
           <dl className="mt-4 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
-            <div><dt className="text-xs text-gray-400">Best epoch</dt><dd>{bestEpochNumber ?? '—'}</dd></div>
             <div><dt className="text-xs text-gray-400">Total duration</dt><dd>{formatDuration(elapsed)}</dd></div>
+            <div><dt className="text-xs text-gray-400">Completed epochs</dt><dd>{run.current_epoch ?? '—'} / {run.total_epochs ?? '—'}</dd></div>
             <div><dt className="text-xs text-gray-400">Best checkpoint</dt><dd>{run.checkpoint_state === 'verified' ? 'Verified' : '—'}</dd></div>
             <div><dt className="text-xs text-gray-400">Last checkpoint</dt><dd>{run.checkpoint_state === 'verified' ? 'Verified' : '—'}</dd></div>
-            <div><dt className="text-xs text-gray-400">Completed epochs</dt><dd>{run.current_epoch ?? '—'} / {run.total_epochs ?? '—'}</dd></div>
-            <div><dt className="text-xs text-gray-400">Precision</dt><dd>{metric(latest.precision)}</dd></div>
-            <div><dt className="text-xs text-gray-400">Recall</dt><dd>{metric(latest.recall)}</dd></div>
-            <div><dt className="text-xs text-gray-400">mAP50</dt><dd>{metric(latest.map50)}</dd></div>
-            <div><dt className="text-xs text-gray-400">mAP50–95</dt><dd>{metric(latest.map50_95)}</dd></div>
           </dl>
           <div className="mt-4 border-t border-green-900 pt-3">
             <div className="text-xs uppercase tracking-wide text-gray-400">Configuration used</div>

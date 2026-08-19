@@ -9,8 +9,19 @@ Linux or macOS.
 
 from __future__ import annotations
 
+from pathlib import Path
 import sys
 import unittest
+
+
+# Running this file directly makes ``tests/`` Python's first import root.
+# Add the repository root explicitly so the suite sees ``core``, ``models``
+# and ``gui`` exactly as it does when invoked through unittest from the repo
+# root. Keep ``tests/`` on sys.path as well because several Trainer tests
+# intentionally import shared sibling fixtures by module name.
+REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
+if str(REPOSITORY_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPOSITORY_ROOT))
 
 
 WINDOWS_ONLY_TEST_SUFFIXES = {

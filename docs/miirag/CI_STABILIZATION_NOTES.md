@@ -1,1 +1,0 @@
-Temporary notes for the Trainer + MIIRAG structural integration gate. The original Trainer local-execution test file must remain intact; platform-specific Windows simulation is filtered only by the CI suite runner on non-Windows hosts.

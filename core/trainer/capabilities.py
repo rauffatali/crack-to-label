@@ -20,6 +20,9 @@ from models.train.ultralytics import (
 
 TRAINER_CAPABILITY_SCHEMA_VERSION = 2
 TRAINER_STATUS = "planning_available"
+# A registered adapter is enough for deterministic planning. Real local
+# execution is advertised only after that family's worker path is complete.
+OPERATIONAL_LOCAL_TRAINING_FAMILIES = frozenset({"yolo11-detection"})
 
 
 @dataclass(frozen=True)
@@ -77,11 +80,18 @@ def _effective_capability(
             "Planning adapter is available; training execution is unavailable "
             "because no executor is registered."
         )
+    elif adapter_registered and family.family_id not in OPERATIONAL_LOCAL_TRAINING_FAMILIES:
+        reason_code = TrainingUnavailableReason.PLANNED_NOT_OPERATIONAL
+        reason = "Planning is available; the local training worker is not operational yet."
     else:
         reason_code = TrainingUnavailableReason.NO_TRAINING_ADAPTER
         reason = "No operational training adapter is registered for this family."
 
-    local_supported = adapter_registered and has_local_training_executor
+    local_supported = (
+        adapter_registered
+        and has_local_training_executor
+        and family.family_id in OPERATIONAL_LOCAL_TRAINING_FAMILIES
+    )
     if local_supported:
         reason_code = None
         reason = None

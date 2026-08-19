@@ -1,6 +1,6 @@
 # Trainer YOLO11 Segmentation adapter
 
-Status: **implemented on `miirag-trainer-integration`; final Step 2 combined CI acceptance pending.**
+Status: **Step 2 accepted on `miirag-trainer-integration`; portable combined CI gate green.**
 
 This document defines the standalone Trainer contract for the second operational Ultralytics training family: YOLO11 instance segmentation. It complements the existing Detection adapter documentation and records the boundaries that must remain true when the Trainer is later used by MIIRAG.
 
@@ -74,6 +74,8 @@ Segmentation has an independent checkpoint catalog instead of reusing Detection 
 - `yolo11m-seg.pt`
 
 Nano and Small have an explicit app-owned acquisition workflow for fresh workstations. Acquisition uses an HTTPS allowlist, bounded downloads, a temporary `.part` destination, cancellation, local SHA-256 calculation and atomic no-overwrite promotion. Unknown destination files are never overwritten.
+
+The shared Trainer browser can start and cancel Segmentation checkpoint acquisition. Cancellation is family-aware; legacy callers that omit the family are accepted only when exactly one matching family has an active transfer, otherwise the request fails closed instead of cancelling an ambiguous download.
 
 The training worker itself remains offline. It receives only an already-resolved and integrity-checked checkpoint reference.
 

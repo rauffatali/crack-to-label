@@ -27,6 +27,7 @@ from . import trainer as legacy
 
 router = APIRouter(prefix="/api/trainer", tags=["trainer"])
 DETECTION_FAMILY_ID = "yolo11-detection"
+_ACTIVE_ACQUISITION_STATES = frozenset({"downloading", "cancelling"})
 
 
 class TaskCheckpointAcquireRequest(BaseModel):
@@ -138,13 +139,56 @@ def _cancel_base_checkpoint_acquisition(model_size: str, family_id: str):
         ) from exc
 
 
+def _active_for_model(states, model_size: str) -> bool:
+    return any(
+        str(state.get("model_size")) == model_size
+        and str(state.get("status")) in _ACTIVE_ACQUISITION_STATES
+        for state in states
+    )
+
+
+def _resolve_cancel_family(model_size: str, family_id: str | None) -> str:
+    if family_id:
+        if family_id not in {DETECTION_FAMILY_ID, SEGMENTATION_FAMILY_ID}:
+            raise HTTPException(
+                status_code=422,
+                detail="Checkpoint acquisition family is not supported.",
+            )
+        return family_id
+
+    # Backward compatibility for pre-Step-2 clients that only sent model size.
+    # Infer only when one family has the matching active transfer. If both do,
+    # fail closed instead of cancelling the wrong family's download.
+    segmentation_active = _active_for_model(
+        _service().list_states(SEGMENTATION_FAMILY_ID), model_size
+    )
+    detection_active = _active_for_model(
+        legacy._checkpoint_acquisition_service().list_states(DETECTION_FAMILY_ID),
+        model_size,
+    )
+    if segmentation_active and detection_active:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "CHECKPOINT_ACQUISITION_FAMILY_REQUIRED",
+                "message": "More than one matching checkpoint download is active; select the model family before cancelling.",
+            },
+        )
+    if segmentation_active:
+        return SEGMENTATION_FAMILY_ID
+    return DETECTION_FAMILY_ID
+
+
 @router.delete("/base-checkpoints/acquire/{model_size}")
 def trainer_cancel_base_checkpoint_acquisition(
     model_size: str,
-    family_id: str = Query(default=DETECTION_FAMILY_ID, min_length=1, max_length=120),
+    family_id: str | None = Query(default=None, min_length=1, max_length=120),
 ):
     """Cancel the selected family's acquisition through the legacy public URL."""
-    return _cancel_base_checkpoint_acquisition(model_size, family_id)
+    return _cancel_base_checkpoint_acquisition(
+        model_size,
+        _resolve_cancel_family(model_size, family_id),
+    )
 
 
 @router.post("/base-checkpoints/acquisitions/{model_size}/cancel")

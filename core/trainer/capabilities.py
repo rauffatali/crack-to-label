@@ -13,7 +13,10 @@ from .models import (
     TrainingUnavailableReason,
 )
 from .registries import TrainingAdapterRegistry, TrainingExecutorRegistry
-from models.train.ultralytics import UltralyticsYoloDetectionAdapter
+from models.train.ultralytics import (
+    UltralyticsYoloDetectionAdapter,
+    UltralyticsYoloSegmentationAdapter,
+)
 
 TRAINER_CAPABILITY_SCHEMA_VERSION = 2
 TRAINER_STATUS = "planning_available"
@@ -37,12 +40,13 @@ class TrainerCapabilityResponse:
 def create_operational_registries() -> tuple[
     TrainingAdapterRegistry, TrainingExecutorRegistry
 ]:
-    """Register planning and dry-run capabilities without enabling training."""
+    """Register framework-inert adapters and the bounded local executor."""
     from .local_execution import LocalDryRunExecutor
 
     families = build_model_family_registry()
     adapters = TrainingAdapterRegistry(families)
     adapters.register(UltralyticsYoloDetectionAdapter())
+    adapters.register(UltralyticsYoloSegmentationAdapter())
     executors = TrainingExecutorRegistry()
     executors.register(LocalDryRunExecutor())
     return adapters, executors
@@ -77,8 +81,6 @@ def _effective_capability(
         reason_code = TrainingUnavailableReason.NO_TRAINING_ADAPTER
         reason = "No operational training adapter is registered for this family."
 
-    # Phase 1A deliberately has no executors. The conjunction keeps future
-    # availability honest when adapters arrive before an execution target.
     local_supported = adapter_registered and has_local_training_executor
     if local_supported:
         reason_code = None

@@ -1,5 +1,5 @@
 import React, { useState, useCallback } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { useStore, selectCanUndo, selectCanRedo, selectHasUnsavedChanges } from '../../store'
 import SettingsDialog from '../dialogs/SettingsDialog'
 import AIModelDialog from '../dialogs/AIModelDialog'
@@ -30,13 +30,9 @@ import {
   IcoWand,
 } from '../icons/Icons'
 
-// ─── Separator ────────────────────────────────────────────────────────────────
-
 function Sep() {
   return <span className="toolbar-sep" aria-hidden="true" />
 }
-
-// ─── Tool button ─────────────────────────────────────────────────────────────
 
 interface ToolBtnProps {
   label: string
@@ -79,8 +75,6 @@ function ToolBtn({
   )
 }
 
-// ─── Zoom display ─────────────────────────────────────────────────────────────
-
 function ZoomDisplay() {
   const zoom = useStore((s) => s.zoom)
   return (
@@ -90,20 +84,16 @@ function ZoomDisplay() {
   )
 }
 
-// ─── Props ────────────────────────────────────────────────────────────────────
-
 interface TopToolbarProps {
   onFitToWindow: () => void
   predictPanel?: React.ReactNode
 }
 
-// ─── TopToolbar ───────────────────────────────────────────────────────────────
-
 export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarProps) {
   const navigate = useNavigate()
+  const location = useLocation()
   const aiPredictSepRef = React.useRef<HTMLSpanElement | null>(null)
 
-  // Store state
   const activeTool         = useStore((s) => s.activeTool)
   const showMaskOverlay    = useStore((s) => s.showMaskOverlay)
   const showBoxOverlay     = useStore((s) => s.showBoxOverlay)
@@ -124,7 +114,6 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
   const hasMaskOverlaySource = hasMask || hasPolygonMask
   const hasBoxOverlaySource = hasBoxSource
 
-  // Store actions
   const setActiveTool      = useStore((s) => s.setActiveTool)
   const toggleMaskOverlay  = useStore((s) => s.toggleMaskOverlay)
   const toggleBoxOverlay   = useStore((s) => s.toggleBoxOverlay)
@@ -136,14 +125,11 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
   const setShowShortcutsHelp   = useStore((s) => s.setShowShortcutsHelp)
   const addToast           = useStore((s) => s.addToast)
 
-  // Dialog open state
   const [showSettings,  setShowSettings]  = useState(false)
   const [showAIModel,   setShowAIModel]   = useState(false)
   const [showLabelDlg,  setShowLabelDlg]  = useState(false)
   const [showFilterDlg, setShowFilterDlg] = useState(false)
   const [dlgAnchor, setDlgAnchor] = useState<{ left: number; top: number; width: number; height: number } | null>(null)
-
-  // ── Handlers ──
 
   const handleSave = useCallback(async () => {
     const saved = await saveCurrentAnnotations()
@@ -161,8 +147,6 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
 
   const handleZoomIn  = useCallback(() => setZoom(zoom * 1.25), [zoom, setZoom])
   const handleZoomOut = useCallback(() => setZoom(zoom / 1.25), [zoom, setZoom])
-
-  // ── Render ──
 
   return (
     <>
@@ -183,12 +167,29 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
           <span className="hidden sm:inline">Collector</span>
         </ToolBtn>
 
-        <ToolBtn label="Analytics" onClick={() => navigate('/analytics')}>
+        <ToolBtn
+          label="Analytics"
+          active={location.pathname === '/analytics'}
+          onClick={() => navigate('/analytics')}
+        >
           <IcoChartBars />
           <span className="hidden sm:inline">Analytics</span>
         </ToolBtn>
 
-        <ToolBtn label="MIIRAG experiment" onClick={() => navigate('/miirag')}>
+        <ToolBtn
+          label="Trainer"
+          active={location.pathname === '/trainer'}
+          onClick={() => navigate('/trainer')}
+        >
+          <IcoRobot />
+          <span className="hidden sm:inline">Trainer</span>
+        </ToolBtn>
+
+        <ToolBtn
+          label="MIIRAG experiment"
+          active={location.pathname === '/miirag'}
+          onClick={() => navigate('/miirag')}
+        >
           <IcoRobot />
           <span className="hidden sm:inline">MIIRAG</span>
         </ToolBtn>
@@ -213,7 +214,6 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
         role="toolbar"
         aria-label="Tools menu"
       >
-
         <ToolBtn
           label="Select tool"
           shortcut="V / Esc"

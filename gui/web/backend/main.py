@@ -40,6 +40,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     miirag_project,
     settings,
     trainer,
+    trainer_task_dispatch,
 )
 from gui.web.backend.miirag_capture import MIIRAGCaptureMiddleware  # noqa: E402
 
@@ -112,6 +113,10 @@ app.include_router(ai.router)
 app.include_router(settings.router)
 app.include_router(export.router)
 app.include_router(collector.router)
+# Task-aware Trainer routes intentionally come first. They override only the
+# Phase 1 endpoints whose implementation was detection-specific; all other
+# Trainer endpoints continue through the legacy router below.
+app.include_router(trainer_task_dispatch.router)
 app.include_router(trainer.router)
 app.include_router(miirag.router)
 app.include_router(miirag_project.router)
@@ -126,8 +131,8 @@ app.include_router(collector.ws_router)
 
 @app.on_event("startup")
 def initialize_trainer_execution_registry() -> None:
-    """Reconcile durable local Trainer runs before serving requests."""
-    trainer.initialize_local_execution()
+    """Reconcile durable task-aware local Trainer runs before serving requests."""
+    trainer_task_dispatch.initialize_task_aware_services()
 
 
 @app.on_event("shutdown")

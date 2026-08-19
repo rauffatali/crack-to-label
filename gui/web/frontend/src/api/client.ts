@@ -505,7 +505,7 @@ async function validateTrainingBaseCheckpoint(payload: {
 }
 
 async function acquireTrainingBaseCheckpoint(payload: {
-  family_id: 'yolo11-detection';
+  family_id: 'yolo11-detection' | 'yolo11-segmentation';
   model_size: 'nano' | 'small';
 }): Promise<TrainingBaseCheckpointAcquisition> {
   const { data } = await http.post<TrainingBaseCheckpointAcquisition>(

@@ -14,6 +14,7 @@ from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query
 
+from core.miirag.project_config import resolve_project_config
 from core.models.train.ultralytics import CheckpointAcquisitionError
 from core.models.weights import get_weights_dir
 from core.trainer.capabilities import build_trainer_capability_response
@@ -23,6 +24,12 @@ from core.trainer.checkpoints import (
     validate_base_checkpoint_reference,
 )
 from core.trainer.local_execution import LocalExecutionError
+from core.trainer.planning import (
+    TrainingPlanningError,
+    analyze_compatibility,
+    validate_training_draft,
+)
+from core.trainer.readiness import SOURCE_DATASET
 from core.trainer.segmentation_checkpoints import (
     SEGMENTATION_FAMILY_ID,
     list_local_segmentation_checkpoints,
@@ -62,7 +69,10 @@ from ..schemas import (
     TrainingBaseCheckpointListResponse,
     TrainingBaseCheckpointReference,
     TrainingBaseCheckpointRequest,
+    TrainingCompatibilityResponse,
     TrainingConfigurationRecommendationResponse,
+    TrainingDraftValidationResponse,
+    TrainingPlanningRequest,
     TrainingRealPreflightRequest,
     TrainingRealPreflightResponse,
     TrainingSnapshotMaterializeRequest,
@@ -77,6 +87,45 @@ router = APIRouter(prefix="/api/trainer", tags=["trainer"])
 DETECTION_FAMILY_ID = "yolo11-detection"
 DETECTION_ADAPTER_ID = "ultralytics-yolo-detection"
 TASK_FAMILIES = frozenset({DETECTION_FAMILY_ID, SEGMENTATION_FAMILY_ID})
+
+
+def _configured_source_class_labels() -> list[str]:
+    """Return dataset-profile labels without leaking Annotator labels into source data.
+
+    The loaded application's label catalogue and the source dataset's semantic
+    class map are independent concepts.  Dataset profiles are the configured
+    authority for source-data semantics when they declare class names.  The
+    fallback remains the current session labels for legacy/unprofiled datasets.
+    """
+    try:
+        config = resolve_project_config()
+    except Exception:
+        return []
+    profile = dict(config.get("dataset_profile") or {})
+    labels: list[str] = []
+    for raw in list(profile.get("class_names") or []):
+        value = str(raw or "").strip()
+        if value:
+            labels.append(value)
+    return labels
+
+
+def _planning_session(annotation_source: str) -> tuple[Path, list[str], list[str]]:
+    root, images, session_labels = legacy._planning_session()
+    if annotation_source == SOURCE_DATASET:
+        source_labels = _configured_source_class_labels()
+        if source_labels:
+            return root, images, source_labels
+    return root, images, session_labels
+
+
+def _materialization_context(annotation_source: str) -> dict:
+    root, images, labels = _planning_session(annotation_source)
+    return {
+        "dataset_root": root,
+        "images": images,
+        "class_labels": labels,
+    }
 
 
 def initialize_task_aware_services() -> None:
@@ -128,7 +177,7 @@ def _task_run_service() -> TaskAwareLocalRunService:
 
 
 def _snapshot_plan_payload(body: TrainingSnapshotPlanRequest) -> dict:
-    root, images, labels = legacy._planning_session()
+    root, images, labels = _planning_session(body.annotation_source)
     common = dict(
         dataset_root=root,
         images=images,
@@ -248,6 +297,61 @@ def trainer_configuration_recommendation(
     )
 
 
+@router.post("/compatibility", response_model=TrainingCompatibilityResponse)
+def trainer_compatibility(
+    body: TrainingPlanningRequest,
+) -> TrainingCompatibilityResponse:
+    root, images, labels = _planning_session(body.annotation_source)
+    try:
+        payload = analyze_compatibility(
+            dataset_root=root,
+            images=images,
+            class_labels=labels,
+            family_id=body.family_id,
+            annotation_source=body.annotation_source,
+            selected_candidate_ids=body.selected_candidate_ids,
+            result_page=body.result_page,
+            result_page_size=body.result_page_size,
+        )
+        return TrainingCompatibilityResponse.model_validate(payload)
+    except TrainingPlanningError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        legacy.logger.exception("Task-aware Trainer compatibility validation failed")
+        raise HTTPException(
+            status_code=409,
+            detail="Training compatibility could not be validated against current data.",
+        ) from exc
+
+
+@router.post("/draft/validate", response_model=TrainingDraftValidationResponse)
+def trainer_validate_draft(
+    body: TrainingPlanningRequest,
+) -> TrainingDraftValidationResponse:
+    root, images, labels = _planning_session(body.annotation_source)
+    try:
+        payload = validate_training_draft(
+            dataset_root=root,
+            images=images,
+            class_labels=labels,
+            family_id=body.family_id,
+            annotation_source=body.annotation_source,
+            selected_candidate_ids=body.selected_candidate_ids,
+            parameters=body.parameters,
+            result_page=body.result_page,
+            result_page_size=body.result_page_size,
+        )
+        return TrainingDraftValidationResponse.model_validate(payload)
+    except TrainingPlanningError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except Exception as exc:
+        legacy.logger.exception("Task-aware Trainer draft validation failed")
+        raise HTTPException(
+            status_code=409,
+            detail="Training draft could not be validated against current data.",
+        ) from exc
+
+
 @router.get(
     "/base-checkpoints", response_model=TrainingBaseCheckpointListResponse
 )
@@ -265,8 +369,6 @@ def trainer_base_checkpoints(
                 TrainingBaseCheckpointReference.model_validate(item.to_dict())
                 for item in checkpoints
             ],
-            # The task path is fully offline-safe even without acquisition;
-            # acquisition is enabled separately only after provenance parity.
             download_available=False,
             acquisitions=[],
         )
@@ -354,7 +456,7 @@ def trainer_materialize_snapshot(
         record = _task_materializer().submit(
             finalized_specification=specification,
             planning_request=plan_body.model_dump(mode="json"),
-            context_provider=legacy._materialization_context,
+            context_provider=lambda: _materialization_context(body.annotation_source),
             revalidate=lambda: _snapshot_plan_payload(plan_body),
         )
         return TrainingSnapshotRecord.model_validate(record)
@@ -389,7 +491,7 @@ def trainer_retry_snapshot(snapshot_id: str) -> TrainingSnapshotRecord:
         result = service.submit(
             finalized_specification=record.get("finalized_specification", {}),
             planning_request=request.model_dump(mode="json"),
-            context_provider=legacy._materialization_context,
+            context_provider=lambda: _materialization_context(request.annotation_source),
             revalidate=lambda: _snapshot_plan_payload(request),
         )
         return TrainingSnapshotRecord.model_validate(result)

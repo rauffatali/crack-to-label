@@ -160,9 +160,13 @@ class StandaloneSegmentationWorkflowTests(unittest.TestCase):
         record = self._materialize(plan)
         snapshot_dir = self.snapshots / record["snapshot_id"]
         manifest = json.loads((snapshot_dir / "manifest.json").read_text(encoding="utf-8"))
+        provenance = json.loads((snapshot_dir / "provenance.json").read_text(encoding="utf-8"))
         self.assertEqual(manifest["train_count"], 4)
         self.assertEqual(manifest["validation_count"], 2)
-        self.assertEqual(manifest["image_count"], 6)
+        self.assertEqual(len(provenance["candidates"]), 6)
+        materialized_ids = {row["stable_id"] for row in provenance["candidates"]}
+        for rel in self.images[6:]:
+            self.assertNotIn(stable_image_id(rel), materialized_ids)
 
 
 if __name__ == "__main__":

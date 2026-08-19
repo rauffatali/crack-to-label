@@ -7,6 +7,11 @@ import json
 from pathlib import Path
 from typing import Any, Mapping
 
+from core.trainer.frozen_split_install import (
+    NATIVE_FROZEN_SPLIT_RELATIVE_PATH,
+    install_profile_frozen_split,
+)
+
 from .dataset_audit import audit_dataset, write_audit_report
 from .domain import HumanLoopConfig
 from .mask_semantics import inspect_mask_semantics, write_mask_semantics_report
@@ -28,6 +33,7 @@ class ProjectPreparationResult:
     profile_id: str
     audit_report: Path
     split_manifest: Path
+    trainer_split_manifest: Path
     mask_semantics: Path
     yolo_dir: Path
     data_config: Path
@@ -44,6 +50,7 @@ class ProjectPreparationResult:
             "profile_id": self.profile_id,
             "audit_report": str(self.audit_report),
             "split_manifest": str(self.split_manifest),
+            "trainer_split_manifest": str(self.trainer_split_manifest),
             "mask_semantics": str(self.mask_semantics),
             "yolo_dir": str(self.yolo_dir),
             "data_config": str(self.data_config),
@@ -135,7 +142,14 @@ def prepare_configured_dataset(
     rebuild_yolo: bool = False,
     replace_local_split: bool = False,
 ) -> ProjectPreparationResult:
-    """Audit, freeze/reuse a split, inspect masks, and create the YOLO baseline view."""
+    """Audit, freeze/reuse a split, inspect masks, and create the YOLO baseline view.
+
+    The frozen experiment split is also published into Trainer's dataset-local
+    authority location. This is intentionally dataset-neutral: a profile may
+    provide a pre-agreed split, or MIIRAG may freeze a new split for another
+    dataset. Datasets trained directly in Trainer without MIIRAG preparation
+    remain free to use Trainer's existing split controls.
+    """
 
     resolved = dict(config or resolve_project_config())
     dataset_cfg = dict(resolved.get("dataset") or {})
@@ -163,8 +177,6 @@ def prepare_configured_dataset(
     workspace = dataset / "output" / "miirag"
     workspace.mkdir(parents=True, exist_ok=True)
 
-    # Applying project defaults is an explicit preparation action. The core
-    # HumanLoopService remains opt-in when used outside a configured project.
     service = HumanLoopService(workspace)
     if not service.config_path.exists():
         service.save_config(HumanLoopConfig.from_dict(human_loop_defaults(resolved)))
@@ -186,6 +198,19 @@ def prepare_configured_dataset(
         _split_config(resolved),
         replace_local_split=replace_local_split,
     )
+
+    # Publish exactly the same verified scientific split to standalone Trainer.
+    # The installer refuses inventory drift and conflicting existing authority.
+    trainer_split = install_profile_frozen_split(
+        dataset_root=dataset,
+        source_manifest=split_path,
+        image_ids=image_ids,
+    )
+    trainer_split_path = dataset / NATIVE_FROZEN_SPLIT_RELATIVE_PATH
+    if trainer_split.source_digest != split.source_digest:
+        raise ValueError(
+            "Trainer frozen split identity does not match the prepared MIIRAG split."
+        )
 
     semantics = inspect_mask_semantics(dataset, audit)
     semantics_path = write_mask_semantics_report(
@@ -230,6 +255,7 @@ def prepare_configured_dataset(
         profile_id=profile_id,
         audit_report=audit_path,
         split_manifest=split_path,
+        trainer_split_manifest=trainer_split_path,
         mask_semantics=semantics_path,
         yolo_dir=yolo_dir,
         data_config=data_config,

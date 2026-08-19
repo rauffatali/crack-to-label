@@ -89,6 +89,22 @@ export default function SnapshotPlanningPanel({
     : plan?.specification_state ?? (draftReady ? 'incomplete' : 'incomplete')
   const storage = plan?.specification.estimated_storage
   const checkpoint = plan?.specification.base_checkpoint_reference
+  const splitSummary = plan?.split_summary as (
+    TrainingSnapshotPlanResponse['split_summary'] & {
+      requested_policy?: string
+      authoritative_manifest?: {
+        source_kind?: string
+        source_relative_path?: string
+        source_count?: number
+        manifest_digest?: string
+        train_count?: number
+        validation_count?: number
+        test_count?: number
+      }
+    }
+  ) | undefined
+  const authoritativeManifest = splitSummary?.authoritative_manifest
+  const frozenSplitActive = Boolean(authoritativeManifest)
 
   return (
     <section className="panel p-4" aria-labelledby="snapshot-plan-heading">
@@ -116,24 +132,53 @@ export default function SnapshotPlanningPanel({
         </div>
       ) : (
         <>
+          {frozenSplitActive && (
+            <div className="mt-4 rounded-md border border-cyan-700/60 bg-cyan-950/20 p-3 text-sm text-cyan-100" role="status">
+              <p className="font-semibold">Authoritative frozen split detected for this dataset</p>
+              <p className="mt-1 text-xs text-gray-300">
+                This dataset carries a verified scientific train/validation/test manifest. Trainer
+                preserves that exact membership and keeps the test role out of the training snapshot.
+                Other datasets without a frozen manifest continue to use the normal split controls.
+              </p>
+              <dl className="mt-3 grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-1 text-xs sm:max-w-2xl">
+                <dt className="text-gray-400">Train</dt>
+                <dd>{authoritativeManifest?.train_count ?? '—'}</dd>
+                <dt className="text-gray-400">Validation</dt>
+                <dd>{authoritativeManifest?.validation_count ?? '—'}</dd>
+                <dt className="text-gray-400">Protected test</dt>
+                <dd>{authoritativeManifest?.test_count ?? '—'}</dd>
+                <dt className="text-gray-400">Manifest source</dt>
+                <dd className="max-w-sm truncate text-right" title={authoritativeManifest?.source_relative_path ?? ''}>
+                  {authoritativeManifest?.source_relative_path ?? 'Dataset-local authority'}
+                </dd>
+              </dl>
+            </div>
+          )}
+
           <fieldset className="mt-4 grid grid-cols-1 gap-3 border-t border-gray-700 pt-3 sm:grid-cols-2 lg:grid-cols-4">
             <legend className="text-sm font-semibold text-gray-200">Split controls</legend>
             <label className="text-xs text-gray-400">
               Split policy
-              <select
-                className="input mt-1 w-full"
-                value={splitPolicy}
-                onChange={(event) => onSplitPolicyChange(event.target.value as TrainingSplitPolicy)}
-              >
-                <option value="respect_existing">
-                  Respect existing dataset split
-                  {plan?.recommended_policy === 'respect_existing' ? ' — recommended' : ''}
-                </option>
-                <option value="generated_deterministic">
-                  Generate deterministic split
-                  {plan?.recommended_policy === 'generated_deterministic' ? ' — recommended' : ''}
-                </option>
-              </select>
+              {frozenSplitActive ? (
+                <div className="input mt-1 w-full cursor-not-allowed opacity-80">
+                  Authoritative frozen manifest
+                </div>
+              ) : (
+                <select
+                  className="input mt-1 w-full"
+                  value={splitPolicy}
+                  onChange={(event) => onSplitPolicyChange(event.target.value as TrainingSplitPolicy)}
+                >
+                  <option value="respect_existing">
+                    Respect existing dataset split
+                    {plan?.recommended_policy === 'respect_existing' ? ' — recommended' : ''}
+                  </option>
+                  <option value="generated_deterministic">
+                    Generate deterministic split
+                    {plan?.recommended_policy === 'generated_deterministic' ? ' — recommended' : ''}
+                  </option>
+                </select>
+              )}
             </label>
             <label className="text-xs text-gray-400">
               Validation percent
@@ -143,13 +188,14 @@ export default function SnapshotPlanningPanel({
                 min={5}
                 max={50}
                 step={1}
-                disabled={splitPolicy !== 'generated_deterministic'}
+                disabled={frozenSplitActive || splitPolicy !== 'generated_deterministic'}
                 value={Number(parameters.validation_percent ?? 20)}
                 onChange={(event) => onPlanningParameterChange(
                   'validation_percent',
                   Number(event.target.value),
                 )}
               />
+              {frozenSplitActive && <span className="mt-1 block">Defined by the frozen manifest.</span>}
             </label>
             <label className="text-xs text-gray-400">
               Deterministic seed
@@ -159,9 +205,11 @@ export default function SnapshotPlanningPanel({
                 min={0}
                 max={2147483647}
                 step={1}
+                disabled={frozenSplitActive}
                 value={Number(parameters.seed ?? 42)}
                 onChange={(event) => onPlanningParameterChange('seed', Number(event.target.value))}
               />
+              {frozenSplitActive && <span className="mt-1 block">Not used to rewrite frozen membership.</span>}
             </label>
             <label className="text-xs text-gray-400">
               Base checkpoint
@@ -273,9 +321,9 @@ export default function SnapshotPlanningPanel({
                   <h3 className="text-sm font-semibold text-gray-100">Split plan</h3>
                   <dl className="mt-2 grid grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-1 text-xs">
                     <dt className="text-gray-400">Policy</dt>
-                    <dd>{displayIdentifier(plan.split_summary.policy)}</dd>
+                    <dd>{displayIdentifier(String(plan.split_summary.policy))}</dd>
                     <dt className="text-gray-400">Seed</dt>
-                    <dd>{plan.split_summary.seed}</dd>
+                    <dd>{frozenSplitActive ? 'Frozen membership' : plan.split_summary.seed}</dd>
                     <dt className="text-gray-400">Training images</dt>
                     <dd>{plan.split_summary.training_images}</dd>
                     <dt className="text-gray-400">Validation images</dt>

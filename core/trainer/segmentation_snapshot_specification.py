@@ -1,9 +1,14 @@
 """Deterministic snapshot specification planning for YOLO11 segmentation.
 
 This module shares the proven split/integrity primitives with the detection
-Trainer while keeping segmentation conversion semantics separate.  Polygon
-vertices are preserved.  Supported single-class binary masks are vectorized
+Trainer while keeping segmentation conversion semantics separate. Polygon
+vertices are preserved. Supported single-class binary masks are vectorized
 into deterministic external contours and are never converted to boxes.
+
+If the loaded dataset carries a verified dataset-local frozen split manifest,
+that authority takes precedence over ad-hoc generated/folder membership. The
+behavior is dataset-neutral: no dataset name is special-cased, and datasets
+without such a manifest keep the existing split behavior unchanged.
 """
 
 from __future__ import annotations
@@ -18,6 +23,12 @@ from typing import Any, Mapping, Sequence
 
 from PIL import Image
 
+from .frozen_split import (
+    FROZEN_MANIFEST_SPLIT,
+    FrozenSplitError,
+    discover_frozen_split_manifest,
+    frozen_candidate_membership,
+)
 from .planning import (
     COMPATIBLE,
     COMPATIBLE_WITH_WARNING,
@@ -209,6 +220,11 @@ def plan_segmentation_snapshot_specification(
         page_size=max(1, len(images)),
     )
     inventory = {item.stable_id: item for item in report.items}
+    try:
+        frozen_manifest = discover_frozen_split_manifest(Path(dataset_root), images)
+    except FrozenSplitError as exc:
+        raise SnapshotPlanningError(str(exc)) from exc
+
     compatibility = tuple(
         evaluate_candidate(
             Path(dataset_root),
@@ -263,7 +279,8 @@ def plan_segmentation_snapshot_specification(
     eligible: list[PlanningCandidate] = []
     content_owner: dict[str, str] = {}
     for candidate in candidates:
-        if candidate.original_split == "test":
+        frozen_role = frozen_manifest.role(candidate.rel_path) if frozen_manifest else None
+        if frozen_role == "test" or (frozen_manifest is None and candidate.original_split == "test"):
             exclusions.append((candidate.stable_id, "TEST_SPLIT_EXCLUDED"))
             continue
         existing = content_owner.get(candidate.image_content_digest)
@@ -278,7 +295,17 @@ def plan_segmentation_snapshot_specification(
         )
 
     split_started = time.perf_counter()
-    if split_policy == RESPECT_EXISTING_SPLIT:
+    effective_split_policy = split_policy
+    if frozen_manifest is not None:
+        try:
+            train_ids, validation_ids = frozen_candidate_membership(
+                frozen_manifest, eligible
+            )
+        except FrozenSplitError as exc:
+            raise SnapshotPlanningError(str(exc)) from exc
+        effective_split_policy = FROZEN_MANIFEST_SPLIT
+        membership_source = "frozen_manifest"
+    elif split_policy == RESPECT_EXISTING_SPLIT:
         train_ids, validation_ids = _preserved_split(eligible)
         membership_source = "preserved"
     else:
@@ -321,6 +348,13 @@ def plan_segmentation_snapshot_specification(
         ),
         *coverage_warnings,
     ]
+    if frozen_manifest is not None:
+        warnings.append(
+            (
+                "AUTHORITATIVE_FROZEN_SPLIT_ENFORCED",
+                "A verified dataset-local frozen split is authoritative; its train/validation membership is preserved and its test role is excluded from training.",
+            )
+        )
     if any(item.provenance == DERIVED_FROM_INSTANCE_MASK for item in eligible):
         warnings.append(
             (
@@ -349,17 +383,18 @@ def plan_segmentation_snapshot_specification(
 
     representation = Counter(item.provenance for item in eligible)
     warning_count = sum(item.status == COMPATIBLE_WITH_WARNING for item in compatibility)
-    split_manifest_digest = canonical_digest(
-        {
-            "version": SPLIT_POLICY_VERSION,
-            "policy": split_policy,
-            "seed": int(normalized_parameters["seed"]),
-            "validation_percent": int(normalized_parameters["validation_percent"]),
-            "train_candidate_ids": train_ids,
-            "validation_candidate_ids": validation_ids,
-            "excluded_candidates": sorted(exclusions),
-        }
-    )
+    split_digest_payload: dict[str, Any] = {
+        "version": SPLIT_POLICY_VERSION,
+        "policy": effective_split_policy,
+        "seed": int(normalized_parameters["seed"]),
+        "validation_percent": int(normalized_parameters["validation_percent"]),
+        "train_candidate_ids": train_ids,
+        "validation_candidate_ids": validation_ids,
+        "excluded_candidates": sorted(exclusions),
+    }
+    if frozen_manifest is not None:
+        split_digest_payload["authoritative_manifest"] = frozen_manifest.provenance()
+    split_manifest_digest = canonical_digest(split_digest_payload)
     parameter_digest = canonical_digest(
         {
             "adapter_id": adapter_id,
@@ -393,6 +428,22 @@ def plan_segmentation_snapshot_specification(
         raise SnapshotPlanningError("The future snapshot path escapes its managed root.") from exc
 
     conversion_policy = _segmentation_conversion_policy(eligible)
+    split_policy_payload: dict[str, Any] = {
+        "policy": effective_split_policy,
+        "version": SPLIT_POLICY_VERSION,
+        "seed": int(normalized_parameters["seed"]),
+        "validation_percent": int(normalized_parameters["validation_percent"]),
+        "mixed_unsplit_behavior": "block_preserve_existing",
+        "test_behavior": "exclude",
+    }
+    if frozen_manifest is not None:
+        split_policy_payload.update(
+            {
+                "requested_policy": split_policy,
+                "authoritative_manifest": frozen_manifest.provenance(),
+            }
+        )
+
     specification: dict[str, Any] = {
         "schema_version": SNAPSHOT_SPECIFICATION_SCHEMA_VERSION,
         "specification_id": "",
@@ -404,14 +455,7 @@ def plan_segmentation_snapshot_specification(
         "selected_candidate_ids": tuple(sorted(stable_ids)),
         "included_candidate_ids": tuple(sorted(item.stable_id for item in eligible)),
         "excluded_candidates": tuple(sorted(exclusions)),
-        "split_policy": {
-            "policy": split_policy,
-            "version": SPLIT_POLICY_VERSION,
-            "seed": int(normalized_parameters["seed"]),
-            "validation_percent": int(normalized_parameters["validation_percent"]),
-            "mixed_unsplit_behavior": "block_preserve_existing",
-            "test_behavior": "exclude",
-        },
+        "split_policy": split_policy_payload,
         "train_candidate_ids": train_ids,
         "validation_candidate_ids": validation_ids,
         "class_map": tuple(asdict(item) for item in class_map),
@@ -467,11 +511,12 @@ def plan_segmentation_snapshot_specification(
             ]
         )
 
+    train_members = set(train_ids)
     membership = [
         SplitMembership(
             stable_id=item.stable_id,
             original_split=item.original_split,
-            planned_split="train" if item.stable_id in set(train_ids) else "validation",
+            planned_split="train" if item.stable_id in train_members else "validation",
             membership_source=membership_source,
             provenance=item.provenance,
         )
@@ -485,7 +530,7 @@ def plan_segmentation_snapshot_specification(
                 None,
             ),
             planned_split="excluded",
-            membership_source="excluded",
+            membership_source="frozen_manifest" if frozen_manifest else "excluded",
             provenance=next(
                 (candidate.provenance for candidate in candidates if candidate.stable_id == stable_id),
                 None,
@@ -500,9 +545,6 @@ def plan_segmentation_snapshot_specification(
     train_set, validation_set = set(train_ids), set(validation_ids)
     complete_validation_ms = (time.perf_counter() - complete_started) * 1000
 
-    # API payloads are ordinary JSON collections; the semantic digest above is
-    # computed before converting tuples to lists, which canonical_digest handles
-    # identically and deterministically.
     json_specification = {
         **specification,
         "selected_candidate_ids": list(specification["selected_candidate_ids"]),
@@ -519,6 +561,24 @@ def plan_segmentation_snapshot_specification(
         },
     }
     state = str(specification["state"])
+    split_summary: dict[str, Any] = {
+        "policy": effective_split_policy,
+        "requested_policy": split_policy,
+        "seed": int(normalized_parameters["seed"]),
+        "validation_percent": int(normalized_parameters["validation_percent"]),
+        "training_images": len(train_ids),
+        "validation_images": len(validation_ids),
+        "excluded_images": len(exclusions),
+        "confirmed_empty_train": sum(
+            item.confirmed_empty for item in eligible if item.stable_id in train_set
+        ),
+        "confirmed_empty_validation": sum(
+            item.confirmed_empty for item in eligible if item.stable_id in validation_set
+        ),
+    }
+    if frozen_manifest is not None:
+        split_summary["authoritative_manifest"] = frozen_manifest.provenance()
+
     return {
         "schema_version": SNAPSHOT_SPECIFICATION_SCHEMA_VERSION,
         "specification_state": state,
@@ -535,18 +595,13 @@ def plan_segmentation_snapshot_specification(
             if existing_counts["train"] and existing_counts["validation"] and not existing_counts["unsplit"]
             else GENERATED_SPLIT
         ),
-        "available_policies": [RESPECT_EXISTING_SPLIT, GENERATED_SPLIT],
+        "available_policies": (
+            [FROZEN_MANIFEST_SPLIT]
+            if frozen_manifest is not None
+            else [RESPECT_EXISTING_SPLIT, GENERATED_SPLIT]
+        ),
         "existing_split_counts": dict(existing_counts),
-        "split_summary": {
-            "policy": split_policy,
-            "seed": int(normalized_parameters["seed"]),
-            "validation_percent": int(normalized_parameters["validation_percent"]),
-            "training_images": len(train_ids),
-            "validation_images": len(validation_ids),
-            "excluded_images": len(exclusions),
-            "confirmed_empty_train": sum(item.confirmed_empty for item in eligible if item.stable_id in train_set),
-            "confirmed_empty_validation": sum(item.confirmed_empty for item in eligible if item.stable_id in validation_set),
-        },
+        "split_summary": split_summary,
         "class_coverage": coverage,
         "warnings": [{"code": code, "message": message} for code, message in warnings],
         "blocking_reasons": [

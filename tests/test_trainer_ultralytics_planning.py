@@ -26,6 +26,7 @@ from core.trainer.readiness import (
 from core.trainer.registries import RegistryValidationError, TrainingAdapterRegistry
 from models.train.ultralytics import (
     ADAPTER_ID,
+    SEGMENTATION_ADAPTER_ID,
     DeferredTrainingOperation,
     ParameterValidationError,
     UltralyticsYoloDetectionAdapter,
@@ -41,7 +42,10 @@ class UltralyticsAdapterTests(unittest.TestCase):
             item for item in response.model_families
             if item.family_id == "yolo11-detection"
         )
-        self.assertEqual(response.registered_training_adapters, (ADAPTER_ID,))
+        self.assertEqual(
+            response.registered_training_adapters,
+            (ADAPTER_ID, SEGMENTATION_ADAPTER_ID),
+        )
         self.assertEqual(family.training_status, "planning_available")
         self.assertEqual(family.training_adapter_id, ADAPTER_ID)
         self.assertTrue(family.local_training_supported)

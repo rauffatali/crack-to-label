@@ -287,7 +287,11 @@ export default function App() {
 
   void settings
 
-  if (!sessionReady || startupTimedOut) {
+  // A startup timeout is only a startup failure before the first successful
+  // backend session. Once routes have been exposed, keep the user's current
+  // work visible through transient CPU/load outages and communicate status via
+  // the connection badge instead of replacing the whole app.
+  if (!sessionReady) {
     return (
       <div className="min-h-screen bg-gray-900 flex items-center justify-center text-gray-400 text-sm">
         {startupTimedOut ? 'Backend startup failed. Retrying…' : 'Connecting…'}

@@ -858,7 +858,6 @@ function NewTrainingPanel({
     dataContext,
     draft,
     draftStale,
-    finalizedDigest,
     parameters,
     selectedFamily,
     splitPolicy,

@@ -10,12 +10,13 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import threading
 import time
 import uuid
-from typing import Any
+from typing import Any, Mapping
 
 from .local_execution import (
     ARTIFACT_MANIFEST_SCHEMA_VERSION,
@@ -36,9 +37,20 @@ class WorkerCancelled(RuntimeError):
     pass
 
 
+class DryRunValidationError(RuntimeError):
+    """Bounded, user-safe validation failure emitted by the dry-run worker."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = str(code)
+        self.safe_message = str(message)
+
+
 _ATOMIC_JSON_LOCK = threading.Lock()
 _ATOMIC_REPLACE_RETRIES = 20
 _ATOMIC_REPLACE_DELAY_SECONDS = 0.01
+_DETECTION_ANNOTATION_SCHEMA_VERSION = 1
+_SEGMENTATION_ANNOTATION_SCHEMA_VERSION = 2
 
 
 def _atomic_json(path: Path, value: Any) -> None:
@@ -71,6 +83,139 @@ def _atomic_json(path: Path, value: Any) -> None:
             temp.unlink(missing_ok=True)
 
 
+def _finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _validate_class_index(value: Any, class_count: int) -> None:
+    if not isinstance(value, int) or isinstance(value, bool) or not 0 <= value < class_count:
+        raise DryRunValidationError(
+            "ANNOTATION_CLASS_INDEX_INVALID",
+            "A canonical annotation contains a class index outside the frozen class map.",
+        )
+
+
+def _validate_detection_object(obj: Mapping[str, Any], *, width: int, height: int, class_count: int) -> None:
+    _validate_class_index(obj.get("class_index"), class_count)
+    box = obj.get("bbox_xyxy_pixels")
+    if not isinstance(box, list) or len(box) != 4 or not all(_finite_number(value) for value in box):
+        raise DryRunValidationError(
+            "DETECTION_ANNOTATION_GEOMETRY_INVALID",
+            "A canonical detection annotation contains invalid box geometry.",
+        )
+    x1, y1, x2, y2 = (float(value) for value in box)
+    if x2 <= x1 or y2 <= y1 or x1 < 0 or y1 < 0 or x2 > width or y2 > height:
+        raise DryRunValidationError(
+            "DETECTION_ANNOTATION_GEOMETRY_INVALID",
+            "A canonical detection annotation contains invalid box geometry.",
+        )
+
+
+def _polygon_area(points: list[list[Any]]) -> float:
+    area = 0.0
+    for index, point in enumerate(points):
+        next_point = points[(index + 1) % len(points)]
+        area += float(point[0]) * float(next_point[1])
+        area -= float(next_point[0]) * float(point[1])
+    return abs(area) * 0.5
+
+
+def _validate_segmentation_object(obj: Mapping[str, Any], *, width: int, height: int, class_count: int) -> None:
+    _validate_class_index(obj.get("class_index"), class_count)
+    polygon = obj.get("polygon_xy_pixels")
+    if (
+        not isinstance(polygon, list)
+        or len(polygon) < 3
+        or any(
+            not isinstance(point, list)
+            or len(point) != 2
+            or not all(_finite_number(value) for value in point)
+            for point in polygon
+        )
+    ):
+        raise DryRunValidationError(
+            "SEGMENTATION_ANNOTATION_GEOMETRY_INVALID",
+            "A canonical segmentation annotation contains invalid polygon geometry.",
+        )
+    if any(
+        float(point[0]) < 0
+        or float(point[1]) < 0
+        or float(point[0]) > width
+        or float(point[1]) > height
+        for point in polygon
+    ) or _polygon_area(polygon) <= 0:
+        raise DryRunValidationError(
+            "SEGMENTATION_ANNOTATION_GEOMETRY_INVALID",
+            "A canonical segmentation annotation contains invalid polygon geometry.",
+        )
+    if "bbox_xyxy_pixels" in obj:
+        raise DryRunValidationError(
+            "SEGMENTATION_ANNOTATION_REDUCED_TO_BOX",
+            "Canonical segmentation annotations must preserve polygon geometry and must not contain derived boxes.",
+        )
+
+
+def validate_canonical_annotation(document: Mapping[str, Any], *, class_count: int) -> int:
+    """Validate one immutable canonical annotation and return its object count.
+
+    Detection schema v1 and instance-segmentation schema v2 are intentionally
+    distinct.  The dry-run validates the task-specific geometry rather than
+    forcing segmentation snapshots through the legacy box-only contract.
+    """
+    schema_version = document.get("schema_version")
+    task = document.get("task")
+    if schema_version == _DETECTION_ANNOTATION_SCHEMA_VERSION and task not in {None, "object_detection"}:
+        raise DryRunValidationError(
+            "ANNOTATION_SCHEMA_TASK_MISMATCH",
+            "The canonical annotation schema does not match its declared training task.",
+        )
+    if schema_version == _SEGMENTATION_ANNOTATION_SCHEMA_VERSION and task != "instance_segmentation":
+        raise DryRunValidationError(
+            "ANNOTATION_SCHEMA_TASK_MISMATCH",
+            "The canonical annotation schema does not match its declared training task.",
+        )
+    if schema_version not in {_DETECTION_ANNOTATION_SCHEMA_VERSION, _SEGMENTATION_ANNOTATION_SCHEMA_VERSION}:
+        raise DryRunValidationError(
+            "ANNOTATION_SCHEMA_UNSUPPORTED",
+            "The immutable snapshot contains an unsupported canonical annotation schema.",
+        )
+
+    width = document.get("width")
+    height = document.get("height")
+    if (
+        not isinstance(width, int)
+        or isinstance(width, bool)
+        or width <= 0
+        or not isinstance(height, int)
+        or isinstance(height, bool)
+        or height <= 0
+        or class_count <= 0
+    ):
+        raise DryRunValidationError(
+            "ANNOTATION_METADATA_INVALID",
+            "A canonical annotation contains invalid image or class-map metadata.",
+        )
+    objects = document.get("objects")
+    if not isinstance(objects, list) or any(not isinstance(obj, Mapping) for obj in objects):
+        raise DryRunValidationError(
+            "ANNOTATION_OBJECTS_INVALID",
+            "A canonical annotation contains an invalid object collection.",
+        )
+    negative = document.get("negative_example")
+    if not isinstance(negative, bool) or (negative and objects):
+        raise DryRunValidationError(
+            "NEGATIVE_ANNOTATION_INVALID",
+            "A confirmed-empty canonical annotation must contain no objects.",
+        )
+
+    for obj in objects:
+        if schema_version == _SEGMENTATION_ANNOTATION_SCHEMA_VERSION:
+            _validate_segmentation_object(obj, width=width, height=height, class_count=class_count)
+        else:
+            _validate_detection_object(obj, width=width, height=height, class_count=class_count)
+    return len(objects)
+
+
 def execute(training_root: Path, bundle_path: Path, worker_token: str) -> int:
     training_root = Path(training_root).absolute()
     bundle_path = Path(bundle_path).absolute()
@@ -88,6 +233,7 @@ def execute(training_root: Path, bundle_path: Path, worker_token: str) -> int:
     artifacts = contained_path(attempt_dir, "artifacts", must_exist=True)
     events_path = contained_path(attempt_dir, "events.jsonl")
     heartbeat_path = contained_path(attempt_dir, "heartbeat.json")
+    failure_path = contained_path(attempt_dir, "worker_failure.json")
     cancel_path = contained_path(attempt_dir, "cancel.request")
     sequence = 0
     stage_holder = {"stage": "worker_starting"}
@@ -149,6 +295,7 @@ def execute(training_root: Path, bundle_path: Path, worker_token: str) -> int:
             ("DRY_RUN_STAGE_STARTED", "validating_annotations", "Validating canonical annotations."),
         ]
         verification = None
+        class_count = 0
         for index, (event_type, stage, message) in enumerate(stages, start=1):
             if cancel_path.exists():
                 raise WorkerCancelled()
@@ -159,23 +306,43 @@ def execute(training_root: Path, bundle_path: Path, worker_token: str) -> int:
                     not verification["verified"]
                     or verification["content_digest"] != bundle["snapshot_content_digest"]
                 ):
-                    raise RuntimeError("Snapshot integrity verification failed.")
+                    raise DryRunValidationError(
+                        "SNAPSHOT_INTEGRITY_FAILED",
+                        "Immutable snapshot integrity verification failed.",
+                    )
             elif stage == "validating_execution_bundle":
                 validate_execution_bundle(bundle)
             elif stage == "validating_class_map":
                 class_map = json.loads((snapshot_dir / "class_map.json").read_text(encoding="utf-8"))
-                if class_map.get("schema_version") != 1 or not isinstance(class_map.get("items"), list):
-                    raise RuntimeError("Class map verification failed.")
+                items = class_map.get("items")
+                if class_map.get("schema_version") != 1 or not isinstance(items, list) or not items:
+                    raise DryRunValidationError(
+                        "CLASS_MAP_INVALID",
+                        "The immutable snapshot class map is invalid.",
+                    )
+                class_count = len(items)
             elif stage == "validating_split":
                 split = json.loads((snapshot_dir / "split_manifest.json").read_text(encoding="utf-8"))
                 if split.get("schema_version") != 1:
-                    raise RuntimeError("Split manifest verification failed.")
+                    raise DryRunValidationError(
+                        "SPLIT_MANIFEST_INVALID",
+                        "The immutable snapshot split manifest is invalid.",
+                    )
             elif stage == "validating_annotations":
                 annotation_paths = list((snapshot_dir / "data").glob("*/annotations/*.json"))
+                if not annotation_paths:
+                    raise DryRunValidationError(
+                        "ANNOTATIONS_MISSING",
+                        "The immutable snapshot contains no canonical annotations.",
+                    )
                 for annotation_path in annotation_paths:
                     document = json.loads(annotation_path.read_text(encoding="utf-8"))
-                    if document.get("schema_version") != 1:
-                        raise RuntimeError("Canonical annotation verification failed.")
+                    if not isinstance(document, Mapping):
+                        raise DryRunValidationError(
+                            "ANNOTATION_DOCUMENT_INVALID",
+                            "A canonical annotation document is invalid.",
+                        )
+                    validate_canonical_annotation(document, class_count=class_count)
             time.sleep(0.06)
             emit(
                 "DRY_RUN_PROGRESS", stage, f"{message} Complete.",
@@ -187,7 +354,10 @@ def execute(training_root: Path, bundle_path: Path, worker_token: str) -> int:
         annotations = list((snapshot_dir / "data").glob("*/annotations/*.json"))
         annotation_count = 0
         for path in annotations:
-            annotation_count += len(json.loads(path.read_text(encoding="utf-8")).get("objects") or [])
+            document = json.loads(path.read_text(encoding="utf-8"))
+            annotation_count += validate_canonical_annotation(
+                document, class_count=len(class_map.get("items") or [])
+            )
         emit("DRY_RUN_STAGE_STARTED", "writing_report", "Writing structured dry-run report.")
         report = {
             "schema_version": DRY_RUN_REPORT_SCHEMA_VERSION,
@@ -242,8 +412,41 @@ def execute(training_root: Path, bundle_path: Path, worker_token: str) -> int:
     except WorkerCancelled:
         emit("WARNING", "cancelled", "Worker stopped after a cooperative cancellation request.")
         return 3
+    except DryRunValidationError as exc:
+        failure_stage = stage_holder["stage"]
+        _atomic_json(
+            failure_path,
+            {
+                "code": exc.code,
+                "stage": failure_stage,
+                "message": exc.safe_message,
+                "retryable": False,
+            },
+        )
+        emit(
+            "ERROR",
+            failure_stage,
+            exc.safe_message,
+            {"failure_code": exc.code, "failure_stage": failure_stage},
+        )
+        return 2
     except Exception:
-        emit("ERROR", stage_holder["stage"], "Structured dry-run worker failed safely.")
+        failure_stage = stage_holder["stage"]
+        _atomic_json(
+            failure_path,
+            {
+                "code": "DRY_RUN_WORKER_FAILED",
+                "stage": failure_stage,
+                "message": "The structured dry-run worker encountered an unexpected validation error.",
+                "retryable": True,
+            },
+        )
+        emit(
+            "ERROR",
+            failure_stage,
+            "The structured dry-run worker encountered an unexpected validation error.",
+            {"failure_code": "DRY_RUN_WORKER_FAILED", "failure_stage": failure_stage},
+        )
         return 2
     finally:
         stop.set()

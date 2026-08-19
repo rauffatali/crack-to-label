@@ -39,6 +39,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     miirag_jobs,
     miirag_project,
     settings,
+    trainer,
 )
 from gui.web.backend.miirag_capture import MIIRAGCaptureMiddleware  # noqa: E402
 
@@ -111,6 +112,7 @@ app.include_router(ai.router)
 app.include_router(settings.router)
 app.include_router(export.router)
 app.include_router(collector.router)
+app.include_router(trainer.router)
 app.include_router(miirag.router)
 app.include_router(miirag_project.router)
 app.include_router(miirag_jobs.router)
@@ -120,6 +122,18 @@ app.include_router(ai.ws_router)
 app.include_router(export.ws_router)
 app.include_router(dataset.ws_router)
 app.include_router(collector.ws_router)
+
+
+@app.on_event("startup")
+def initialize_trainer_execution_registry() -> None:
+    """Reconcile durable local Trainer runs before serving requests."""
+    trainer.initialize_local_execution()
+
+
+@app.on_event("shutdown")
+def shutdown_trainer_execution_workers() -> None:
+    """Do not leave Trainer-owned workers after deliberate app exit."""
+    trainer.shutdown_local_execution()
 
 # ---------------------------------------------------------------------------
 # Health check

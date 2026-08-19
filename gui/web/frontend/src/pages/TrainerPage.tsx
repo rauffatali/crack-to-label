@@ -40,13 +40,11 @@ import type {
   TrainingStatus,
 } from '../types'
 
-type TrainerTab = 'new-training' | 'training-runs' | 'custom-models' | 'compute'
+type TrainerTab = 'new-training' | 'training-runs'
 
 const TABS: ReadonlyArray<{ id: TrainerTab; label: string }> = [
   { id: 'new-training', label: 'New Training' },
   { id: 'training-runs', label: 'Training Runs' },
-  { id: 'custom-models', label: 'Custom Models' },
-  { id: 'compute', label: 'Compute' },
 ]
 
 const STATUS_CLASSES: Record<TrainingStatus, string> = {
@@ -499,7 +497,6 @@ function NewTrainingPanel({
   capabilities: TrainerCapabilitiesResponse | null
   onRetry: () => void
 }) {
-  const disabledReasonId = useId()
   const filterPanelId = useId()
   const [filtersExpanded, setFiltersExpanded] = useState(false)
   const [selectedBackendId, setSelectedBackendId] = useState('')
@@ -1147,37 +1144,19 @@ function NewTrainingPanel({
 
   return (
     <div className="space-y-4">
-      <section className="panel p-4">
-        <h2 className="text-lg font-semibold text-gray-100">Trainer foundation is available</h2>
-        {capabilities.unavailable_reasons.length > 0 ? (
-          <ul className="mt-2 list-disc pl-5 text-sm text-gray-300 space-y-1">
-            {capabilities.unavailable_reasons.map((reason) => <li key={reason}>{reason}</li>)}
-          </ul>
-        ) : (
-          <p className="mt-2 text-sm text-gray-300">Operational training capabilities are registered.</p>
-        )}
-        <p id={disabledReasonId} className="mt-3 text-xs text-gray-400">
-          Start Training is unavailable until both an operational training adapter and compute executor are registered.
-        </p>
-        <button
-          type="button"
-          className="btn-primary mt-3 opacity-50 cursor-not-allowed"
-          disabled
-          aria-disabled="true"
-          aria-describedby={disabledReasonId}
-        >
-          Start Training
-        </button>
-      </section>
-
       <section className="panel p-4" aria-labelledby="trainer-model-heading">
         <div>
           <h2 id="trainer-model-heading" className="text-lg font-semibold text-gray-100">
             Choose training model
           </h2>
           <p className="text-sm text-gray-400">
-            Planning availability is separate from training execution availability.
+            Select an operational model family compatible with the training task and dataset annotations.
           </p>
+          {capabilities.unavailable_reasons.length > 0 && (
+            <ul className="mt-3 list-disc space-y-1 rounded-md border border-amber-700/60 bg-amber-950/20 p-3 pl-8 text-xs text-amber-100">
+              {capabilities.unavailable_reasons.map((reason) => <li key={reason}>{reason}</li>)}
+            </ul>
+          )}
           {selectedFamily && !filteredFamilies.some((family) => (
             family.family_id === selectedFamily.family_id
           )) && (
@@ -1377,15 +1356,6 @@ function NewTrainingPanel({
   )
 }
 
-function EmptyPanel({ heading, message }: { heading: string; message: string }) {
-  return (
-    <section className="panel p-5">
-      <h2 className="text-lg font-semibold text-gray-100">{heading}</h2>
-      <p className="mt-2 text-sm text-gray-400">{message}</p>
-    </section>
-  )
-}
-
 export default function TrainerPage() {
   const [activeTab, setActiveTab] = useState<TrainerTab>('new-training')
   const [loading, setLoading] = useState(true)
@@ -1435,7 +1405,7 @@ export default function TrainerPage() {
   }
 
   return (
-    <div className="h-[100dvh] overflow-y-auto overflow-x-hidden bg-gray-900 text-gray-200 px-4 py-6">
+    <div className="h-[100dvh] overflow-y-auto overflow-x-hidden bg-gray-900 px-3 py-4 text-gray-200 sm:px-4 sm:py-6">
       <main className="max-w-[1400px] mx-auto space-y-5 pb-6">
         <nav className="flex flex-wrap items-center gap-3" aria-label="Primary pages">
           <Link to="/annotate" className="btn-secondary text-sm py-1.5 px-3">← Annotator</Link>
@@ -1445,15 +1415,15 @@ export default function TrainerPage() {
 
         <header>
           <h1 className="text-3xl font-semibold text-gray-100">Trainer</h1>
-          <p className="mt-1 text-sm text-gray-400">
-            Framework-independent training capability discovery.
+          <p className="mt-1 max-w-3xl text-sm text-gray-400">
+            Train supported model families on compatible datasets with machine-aware configuration, live progress, and reproducible run history.
           </p>
         </header>
 
         <div
           role="tablist"
           aria-label="Trainer sections"
-          className="flex flex-wrap gap-1 rounded-lg border border-gray-700 bg-gray-800 p-1"
+          className="flex w-full flex-wrap gap-1 rounded-lg border border-gray-700 bg-gray-800 p-1 sm:w-fit"
         >
           {TABS.map((tab, index) => (
             <button
@@ -1468,7 +1438,7 @@ export default function TrainerPage() {
               onClick={() => selectTab(tab.id)}
               onKeyDown={handleTabKeyDown}
               className={[
-                'rounded-md px-3 py-2 text-sm font-medium outline-none',
+                'min-w-0 flex-1 rounded-md px-3 py-2 text-sm font-medium outline-none sm:flex-none',
                 'focus-visible:ring-2 focus-visible:ring-blue-400 focus-visible:ring-offset-2 focus-visible:ring-offset-gray-900',
                 activeTab === tab.id
                   ? 'bg-blue-600 text-white'
@@ -1504,34 +1474,6 @@ export default function TrainerPage() {
             className="outline-none focus-visible:ring-2 focus-visible:ring-blue-400 rounded-lg"
           >
             <TrainingRunsPanel />
-          </div>
-        )}
-        {activeTab === 'custom-models' && (
-          <div
-            id={`${idPrefix}-custom-models-panel`}
-            role="tabpanel"
-            aria-labelledby={`${idPrefix}-custom-models-tab`}
-            tabIndex={0}
-            className="outline-none focus-visible:ring-2 focus-visible:ring-blue-400 rounded-lg"
-          >
-            <EmptyPanel
-              heading="Custom Models"
-              message="No trained custom models are registered yet."
-            />
-          </div>
-        )}
-        {activeTab === 'compute' && (
-          <div
-            id={`${idPrefix}-compute-panel`}
-            role="tabpanel"
-            aria-labelledby={`${idPrefix}-compute-tab`}
-            tabIndex={0}
-            className="outline-none focus-visible:ring-2 focus-visible:ring-blue-400 rounded-lg"
-          >
-            <EmptyPanel
-              heading="Compute"
-              message="No compute executors are available yet."
-            />
           </div>
         )}
       </main>

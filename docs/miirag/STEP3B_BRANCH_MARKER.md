@@ -1,1 +1,0 @@
-Step 3B standalone Trainer validation starts from the green generic authoritative-split integration checkpoint. UI work must remove redundancy rather than add parallel workflow components.

@@ -28,6 +28,7 @@ function activityLabel(url: string, method: string): string | null {
   if (url === '/trainer/base-checkpoints' && upperMethod === 'GET') return 'Refreshing local checkpoints'
   if (url.startsWith('/trainer/split/plan')) return 'Planning train/validation split'
   if (url.startsWith('/trainer/snapshot-specification/validate')) return 'Finalizing snapshot specification'
+  if (url === '/trainer/snapshots/materialize' && upperMethod === 'POST') return 'Creating immutable snapshot'
   if (url.includes('/verify') && url.startsWith('/trainer/snapshots/')) return 'Verifying snapshot integrity'
   if (url.startsWith('/trainer/local-training-preflight')) return 'Checking training environment'
   return null

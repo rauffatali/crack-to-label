@@ -154,13 +154,15 @@ jobs:
       - name: Run MIIRAG unit tests
         run: python -m unittest discover -s tests/miirag -p "test_*.py" -v
 
-      - name: Run Trainer unit and contract tests
+      - name: Run Trainer unit, checkpoint, and contract tests
         run: python tests/ci_trainer_suite.py
 
-      - name: Run Trainer checkpoint trust tests
-        run: |
-          python -m unittest discover -s tests -p "test_checkpoint_trust*.py" -v
-          python -m unittest discover -s tests -p "test_restricted_checkpoint_loading.py" -v
+      # The broader checkpoint-trust policy files are full-workstation audits:
+      # they intentionally inspect a Windows .venv, CUDA PyTorch, CTK, SAM,
+      # RF-DETR, Transformers and other optional runtime packages. They remain
+      # unchanged and are exercised during real Windows/full-environment
+      # acceptance. Trainer-specific checksum/acquisition/trusted-resolution
+      # coverage is already included in ci_trainer_suite.py above.
 
       - name: Compile MIIRAG and Trainer sources
         run: >-

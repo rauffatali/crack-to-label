@@ -7,7 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from fastapi.testclient import TestClient
 
@@ -174,6 +174,57 @@ class SegmentationCheckpointApiRoutingTests(unittest.TestCase):
             [item["model_size"] for item in payload["acquisitions"]],
             ["nano", "small"],
         )
+
+    def test_segmentation_cancel_uses_segmentation_service_not_detection(self):
+        from gui.web.backend.api import trainer_checkpoint_dispatch as dispatch
+        from gui.web.backend.main import app
+
+        fake_service = Mock()
+        fake_service.cancel.return_value = {
+            "model_size": "nano",
+            "status": "cancelled",
+        }
+        with (
+            patch.object(dispatch, "_service", return_value=fake_service),
+            patch.object(
+                dispatch.legacy,
+                "trainer_cancel_base_checkpoint_acquisition",
+                side_effect=AssertionError("legacy Detection cancellation was invoked"),
+            ),
+        ):
+            with TestClient(app) as client:
+                response = client.delete(
+                    "/api/trainer/base-checkpoints/acquire/nano",
+                    params={"family_id": SEGMENTATION_FAMILY_ID},
+                )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["status"], "cancelled")
+        fake_service.cancel.assert_called_once_with("nano")
+
+    def test_detection_cancel_delegates_to_legacy_service(self):
+        from gui.web.backend.api import trainer_checkpoint_dispatch as dispatch
+        from gui.web.backend.main import app
+
+        fake_service = Mock()
+        fake_service.cancel.side_effect = AssertionError(
+            "segmentation cancellation service was invoked"
+        )
+        with (
+            patch.object(dispatch, "_service", return_value=fake_service),
+            patch.object(
+                dispatch.legacy,
+                "trainer_cancel_base_checkpoint_acquisition",
+                return_value={"model_size": "nano", "status": "cancelled"},
+            ) as legacy_cancel,
+        ):
+            with TestClient(app) as client:
+                response = client.delete(
+                    "/api/trainer/base-checkpoints/acquire/nano",
+                    params={"family_id": "yolo11-detection"},
+                )
+        self.assertEqual(response.status_code, 200, response.text)
+        legacy_cancel.assert_called_once_with("nano")
+        fake_service.cancel.assert_not_called()
 
 
 if __name__ == "__main__":

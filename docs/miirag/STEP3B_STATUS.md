@@ -1,0 +1,1 @@
+Step 3B is the standalone Trainer validation and UI consistency phase. Temporary development should move to a dedicated branch after this checkpoint.

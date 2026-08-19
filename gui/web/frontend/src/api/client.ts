@@ -516,12 +516,10 @@ async function acquireTrainingBaseCheckpoint(payload: {
 }
 
 async function cancelTrainingBaseCheckpointAcquisition(
-  familyId: 'yolo11-detection' | 'yolo11-segmentation',
   modelSize: 'nano' | 'small',
 ): Promise<TrainingBaseCheckpointAcquisition> {
   const { data } = await http.delete<TrainingBaseCheckpointAcquisition>(
     `/trainer/base-checkpoints/acquire/${modelSize}`,
-    { params: { family_id: familyId } },
   );
   return data;
 }

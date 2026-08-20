@@ -21,6 +21,19 @@ function label(value: string): string {
     .join(' ')
 }
 
+function newestMeaningfulDryRun(
+  runs: TrainingRunRecord[],
+  snapshotId: string,
+): TrainingRunRecord | null {
+  const matching = runs
+    .filter((item) => (
+      item.snapshot_id === snapshotId
+      && item.execution_mode === 'structured_dry_run'
+    ))
+    .sort((left, right) => Date.parse(right.created_at) - Date.parse(left.created_at))
+  return matching.find((item) => item.status === 'COMPLETED' || ACTIVE.has(item.status)) ?? null
+}
+
 export default function LocalExecutionPanel({
   snapshot,
   verification,
@@ -39,18 +52,29 @@ export default function LocalExecutionPanel({
     && (!verification || verification.verified)
 
   useEffect(() => {
-    if (!ready) return
+    setRun(null)
+    setConfirming(false)
+    setError(null)
+    if (!ready || !snapshot) {
+      setPreflight(null)
+      return
+    }
     let active = true
-    void api.getTrainingLocalPreflight()
-      .then((value) => { if (active) setPreflight(value) })
-      .catch((caught: unknown) => {
-        if (active) {
-          setError(
-            (caught as { friendlyMessage?: string }).friendlyMessage
-            ?? 'Local execution preflight is unavailable.',
-          )
-        }
-      })
+    void Promise.all([
+      api.getTrainingLocalPreflight(),
+      api.listTrainingRuns(),
+    ]).then(([preflightValue, history]) => {
+      if (!active) return
+      setPreflight(preflightValue)
+      setRun(newestMeaningfulDryRun(history.runs, snapshot.snapshot_id))
+    }).catch((caught: unknown) => {
+      if (active) {
+        setError(
+          (caught as { friendlyMessage?: string }).friendlyMessage
+          ?? 'Local execution preflight is unavailable.',
+        )
+      }
+    })
     return () => { active = false }
   }, [ready, snapshot?.snapshot_id])
 
@@ -142,8 +166,8 @@ export default function LocalExecutionPanel({
               <dd className="mt-1 text-sm text-gray-100">Local structured dry run</dd>
             </div>
             <div className="rounded-md bg-gray-900/35 p-3">
-              <dt className="text-xs text-gray-500">Training support</dt>
-              <dd className="mt-1 text-sm text-gray-100">Unavailable</dd>
+              <dt className="text-xs text-gray-500">Purpose</dt>
+              <dd className="mt-1 text-sm text-gray-100">Validation only</dd>
             </div>
           </dl>
           {preflight.warnings.map((warning) => (
@@ -183,10 +207,17 @@ export default function LocalExecutionPanel({
 
       {run?.status === 'COMPLETED' && (
         <div className="mt-4 rounded-md border border-green-700/60 bg-green-950/20 p-4">
-          <h3 className="font-semibold text-green-100">Execution dry run completed</h3>
-          <p className="mt-1 text-sm text-green-200">
-            Execution infrastructure validated. No model training was performed.
-          </p>
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div>
+              <h3 className="font-semibold text-green-100">Execution dry run completed</h3>
+              <p className="mt-1 text-sm text-green-200">
+                Execution infrastructure validated. No model training was performed.
+              </p>
+            </div>
+            <span className="rounded-full border border-green-700/60 px-2.5 py-1 text-xs text-green-200">
+              Restored from run history
+            </span>
+          </div>
           <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-2">
             {[
               ['Snapshot integrity', 'Verified'],

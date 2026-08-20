@@ -203,6 +203,10 @@ export default function SnapshotMaterializationPanel({
       {snapshot && ready && (
         <div className="mt-4 rounded-md border border-green-700/60 bg-green-900/20 p-3">
           <h3 className="font-semibold text-green-100">Snapshot ready</h3>
+          <p className="mt-1 text-xs text-green-200">
+            This snapshot is immutable. Real training uses the model, checkpoint, split and parameters frozen here;
+            changes made in a new draft do not alter this snapshot.
+          </p>
           <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
             <div><dt className="text-xs text-green-300/70">Snapshot ID</dt><dd className="break-all">{snapshot.snapshot_id}</dd></div>
             <div><dt className="text-xs text-green-300/70">Images</dt><dd>{snapshot.candidate_count.toLocaleString()}</dd></div>

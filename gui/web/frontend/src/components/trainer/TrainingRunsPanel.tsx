@@ -8,12 +8,26 @@ const ACTIVE = new Set([
   'COLLECTING_ARTIFACTS', 'VERIFYING', 'CANCELLING',
 ])
 
+const TERMINAL = new Set([
+  'COMPLETED', 'FAILED', 'CANCELLED', 'INTERRUPTED', 'ORPHANED',
+])
+
 function label(value: string): string {
   return value
     .split(/[-_]/)
     .filter(Boolean)
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
     .join(' ')
+}
+
+function heartbeatLabel(run: TrainingRunRecord): string {
+  return TERMINAL.has(run.status) ? 'Not applicable' : label(run.heartbeat_health)
+}
+
+function bestMetricLabel(run: TrainingRunRecord): string {
+  return run.model_family_id.includes('segmentation')
+    ? 'Best mask mAP50–95'
+    : 'Best mAP50–95'
 }
 
 export default function TrainingRunsPanel() {
@@ -67,7 +81,7 @@ export default function TrainingRunsPanel() {
             Training Runs
           </h2>
           <p className="mt-1 text-sm text-gray-400">
-            Durable execution dry runs and real local YOLO11 Detection training.
+            Durable execution validation and real local YOLO11 training runs across supported tasks.
           </p>
         </div>
         <button type="button" className="btn-secondary" onClick={() => { void refresh() }}>
@@ -103,12 +117,12 @@ export default function TrainingRunsPanel() {
               <div><dt className="text-xs text-gray-500">Model</dt><dd>{run.model_family_id}</dd></div>
               <div><dt className="text-xs text-gray-500">Execution</dt><dd>{run.dry_run ? 'Execution dry run' : 'Real local training'}</dd></div>
               <div><dt className="text-xs text-gray-500">Stage</dt><dd>{label(run.current_stage)}</dd></div>
-              <div><dt className="text-xs text-gray-500">Heartbeat</dt><dd>{label(run.heartbeat_health)}</dd></div>
+              <div><dt className="text-xs text-gray-500">Heartbeat</dt><dd>{heartbeatLabel(run)}</dd></div>
               <div><dt className="text-xs text-gray-500">Attempts</dt><dd>{run.attempts.length}</dd></div>
               <div><dt className="text-xs text-gray-500">Created</dt><dd>{new Date(run.created_at).toLocaleString()}</dd></div>
               <div><dt className="text-xs text-gray-500">Epoch</dt><dd>{run.dry_run ? 'Not applicable' : `${run.current_epoch ?? '—'} / ${run.total_epochs ?? '—'}`}</dd></div>
-              <div><dt className="text-xs text-gray-500">Best mAP50–95</dt><dd>{run.best_metric == null ? '—' : run.best_metric.toFixed(4)}</dd></div>
-              <div><dt className="text-xs text-gray-500">Checkpoint</dt><dd>{label(run.checkpoint_state)}</dd></div>
+              <div><dt className="text-xs text-gray-500">{bestMetricLabel(run)}</dt><dd>{run.best_metric == null ? '—' : run.best_metric.toFixed(4)}</dd></div>
+              <div><dt className="text-xs text-gray-500">Checkpoint</dt><dd>{run.dry_run ? 'Not applicable' : label(run.checkpoint_state)}</dd></div>
               <div><dt className="text-xs text-gray-500">Model size</dt><dd>{String(run.parameters.model_size ?? '—')}</dd></div>
             </dl>
             <p className="mt-3 text-sm text-gray-300">

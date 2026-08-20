@@ -16,6 +16,36 @@ const ACTIVE = new Set([
   'COLLECTING_ARTIFACTS', 'VERIFYING', 'CANCELLING',
 ])
 
+type SnapshotExecutionConfiguration = {
+  schema_version: number
+  snapshot_id: string
+  specification_digest: string
+  model_family_id: string
+  training_adapter_id: string
+  parameters: Record<string, unknown>
+  checkpoint_reference_id: string
+  checkpoint: Record<string, unknown>
+}
+
+function resolveTrainerApiBase(): string {
+  const injected = (globalThis as unknown as { window?: { ctl?: { apiBase?: unknown } } })?.window?.ctl?.apiBase
+  if (typeof injected === 'string' && injected.trim()) return injected.trim()
+  const envBase = (import.meta as unknown as { env?: { VITE_API_BASE?: unknown } })?.env?.VITE_API_BASE
+  if (typeof envBase === 'string' && envBase.trim()) return envBase.trim()
+  return '/api'
+}
+
+async function getSnapshotExecutionConfiguration(snapshotId: string): Promise<SnapshotExecutionConfiguration> {
+  const response = await fetch(
+    `${resolveTrainerApiBase()}/trainer/snapshots/${encodeURIComponent(snapshotId)}/execution-configuration`,
+    { headers: { Accept: 'application/json' } },
+  )
+  if (!response.ok) {
+    throw new Error(`Snapshot execution configuration request failed (${response.status}).`)
+  }
+  return await response.json() as SnapshotExecutionConfiguration
+}
+
 function label(value: string): string {
   return value.split(/[-_]/).filter(Boolean)
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
@@ -71,8 +101,6 @@ type ChartSeries = {
 }
 
 function epochPoints(events: TrainingRunEvent[]): EpochPoint[] {
-  // Charts are built only from real completed-epoch events emitted by the worker.
-  // Keeping one point per epoch also prevents duplicate poll results from drawing duplicate points.
   const byEpoch = new Map<number, EpochPoint>()
   for (const event of events) {
     if (event.event_type !== 'EPOCH_COMPLETED') continue
@@ -156,8 +184,6 @@ function TrainingLineChart({
     )
   }
 
-  // Precision, recall and mAP are bounded metrics, so callers can pin their
-  // Y-axis to a meaningful range instead of showing impossible negative values.
   let minValue = fixedRange?.[0] ?? Math.min(...values)
   let maxValue = fixedRange?.[1] ?? Math.max(...values)
   if (!fixedRange && minValue === maxValue) {
@@ -259,6 +285,7 @@ export default function LocalTrainingPanel({
   const [run, setRun] = useState<TrainingRunRecord | null>(null)
   const [events, setEvents] = useState<TrainingRunEvent[]>([])
   const [reviewing, setReviewing] = useState(false)
+  const [reviewConfiguration, setReviewConfiguration] = useState<SnapshotExecutionConfiguration | null>(null)
   const [busy, setBusy] = useState(false)
   const [advanced, setAdvanced] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -286,6 +313,11 @@ export default function LocalTrainingPanel({
     }).catch(() => undefined)
     return () => { active = false }
   }, [ready, snapshot?.snapshot_id])
+
+  useEffect(() => {
+    setReviewConfiguration(null)
+    setReviewing(false)
+  }, [snapshot?.snapshot_id])
 
   useEffect(() => {
     if (!ready || !snapshot || !checkpointReferenceId || run) {
@@ -335,8 +367,6 @@ export default function LocalTrainingPanel({
       setEvents([])
       return
     }
-    // Reuse the Trainer's existing structured-event endpoint. Active runs are
-    // polled so the UI can update without inventing or estimating metric values.
     let active = true
     const refresh = () => {
       void api.getTrainingRunEvents(run.run_id, 0)
@@ -356,8 +386,6 @@ export default function LocalTrainingPanel({
 
   const history = useMemo(() => epochPoints(events), [events])
   const batchProgress = useMemo(() => latestBatchProgress(events), [events])
-  // Keep the best validation point tied to one real completed epoch so the
-  // summary cannot accidentally mix the best epoch with the latest metrics.
   const bestValidationPoint = useMemo(() => bestEpochPoint(history), [history])
   const bestEpochNumber = bestValidationPoint?.epoch ?? null
 
@@ -367,8 +395,31 @@ export default function LocalTrainingPanel({
   const taskLabel = isSegmentation ? 'Segmentation' : 'Detection'
   const validationMetricLabel = isSegmentation ? 'Mask mAP50–95' : 'mAP50–95'
 
+  const openReview = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      const configuration = await getSnapshotExecutionConfiguration(snapshot.snapshot_id)
+      if (configuration.snapshot_id !== snapshot.snapshot_id) {
+        throw new Error('Snapshot execution configuration does not match the selected snapshot.')
+      }
+      setReviewConfiguration(configuration)
+      setReviewing(true)
+    } catch (caught: unknown) {
+      setReviewConfiguration(null)
+      setReviewing(false)
+      setError(
+        caught instanceof Error
+          ? caught.message
+          : 'The immutable snapshot execution configuration could not be loaded.',
+      )
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const start = async () => {
-    if (!checkpointReferenceId) return
+    if (!checkpointReferenceId || !reviewConfiguration) return
     setBusy(true)
     setError(null)
     setEvents([])
@@ -379,8 +430,8 @@ export default function LocalTrainingPanel({
         training_adapter_id: snapshot.training_adapter_id,
         executor_id: 'local',
         execution_mode: 'ultralytics-detection-training-v1',
-        parameters,
-        checkpoint_reference_id: checkpointReferenceId,
+        parameters: reviewConfiguration.parameters,
+        checkpoint_reference_id: reviewConfiguration.checkpoint_reference_id,
       })
       setRun(await api.startLocalTraining(created.run_id, {
         confirm_inference_unload: Boolean(preflight?.inference_unload_required),
@@ -427,14 +478,8 @@ export default function LocalTrainingPanel({
   const safetyBlocked = dirty || saving || Boolean(preview)
   const framework = preflight?.framework_metadata
   const persistedLatest = run?.latest_metrics ?? {}
-  // The run summary can lag behind the event stream by a poll tick. Prefer the
-  // newest completed-epoch values already visible in the charts, then fall back
-  // to the persisted run summary for fields not present in that event.
   const latestEpochPoint = history.length > 0 ? history[history.length - 1] : null
   const latest = latestEpochPoint ? { ...persistedLatest, ...latestEpochPoint } : persistedLatest
-  // current_stage is persisted when the supervisor changes lifecycle state, while
-  // worker events carry finer-grained stages such as training/validating. Use the
-  // newest structured event for the live label so it does not stay on model loading.
   const latestEvent = events.reduce<TrainingRunEvent | null>((current, event) => (
     !current || event.sequence_number > current.sequence_number ? event : current
   ), null)
@@ -445,16 +490,10 @@ export default function LocalTrainingPanel({
     ? latestEvent.safe_message
     : run?.latest_safe_message
   const totalEpochs = run?.total_epochs ?? finiteNumber(parameters.epochs)
-  // The event stream can be one poll ahead of the persisted run record. Prefer
-  // its epoch so a fresh "Epoch N started" message is never paired with N-1.
   const eventEpoch = latestEvent ? finiteNumber(latestEvent.payload.epoch) : null
   const visibleEpoch = eventEpoch ?? batchProgress?.epoch ?? run?.current_epoch ?? null
   const completedEpochFromHistory = latestEpochPoint?.epoch ?? 0
-  // A batch event from the previous epoch remains in the event history until the
-  // new epoch emits its first batch. Hide that stale batch label in the meantime.
   const visibleBatchProgress = batchProgress?.epoch === visibleEpoch ? batchProgress : null
-  // Prefer batch-level progress while an epoch is running; fall back to the
-  // latest completed epoch when the worker has not emitted a batch event yet.
   const progressFraction = (() => {
     if (run?.status === 'COMPLETED') return 1
     if (!totalEpochs || totalEpochs <= 0) return 0
@@ -467,8 +506,6 @@ export default function LocalTrainingPanel({
   })()
   const progressPercent = Math.round(progressFraction * 100)
   const elapsed = run ? elapsedSeconds(run.started_at, run.completed_at) : null
-  // ETA is intentionally a simple elapsed/progress estimate. It stays unavailable
-  // until measurable progress exists rather than presenting a fabricated duration.
   const eta = run && ACTIVE.has(run.status) && elapsed !== null && progressFraction > 0 && progressFraction < 1
     ? Math.max(0, (elapsed / progressFraction) - elapsed)
     : null
@@ -521,9 +558,9 @@ export default function LocalTrainingPanel({
             type="button"
             className="btn-primary mt-4"
             disabled={!preflight.can_start_training || safetyBlocked || busy}
-            onClick={() => setReviewing(true)}
+            onClick={() => { void openReview() }}
           >
-            Start local training
+            {busy ? 'Loading frozen configuration…' : 'Start local training'}
           </button>
         </>
       )}
@@ -723,19 +760,21 @@ export default function LocalTrainingPanel({
         </dl>
       )}
 
-      {reviewing && preflight && (
+      {reviewing && preflight && reviewConfiguration && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
           <div role="dialog" aria-modal="true" aria-labelledby="training-review-heading" className="w-full max-w-xl rounded-lg border border-gray-600 bg-gray-800 p-5">
             <h3 id="training-review-heading" className="text-lg font-semibold">Review local training</h3>
+            <p className="mt-1 text-xs text-green-300">Configuration from immutable snapshot</p>
             <ul className="mt-3 space-y-1 text-sm">
-              <li>Model: YOLO11 {taskLabel} — {label(String(parameters.model_size))}</li>
-              <li>Checkpoint: {checkpointReferenceId}</li>
+              <li>Model: YOLO11 {taskLabel} — {label(String(reviewConfiguration.parameters.model_size))}</li>
+              <li>Checkpoint: {String(reviewConfiguration.checkpoint.display_name ?? reviewConfiguration.checkpoint_reference_id)}</li>
               <li>Snapshot: {snapshot.snapshot_id}</li>
               <li>Annotation source: {label(snapshot.annotation_source)}</li>
               <li>Images: {snapshot.train_count} train / {snapshot.validation_count} validation</li>
               <li>Classes: {classCount ?? 'Verified frozen class map'}</li>
-              <li>Image size / epochs / batch: {String(parameters.image_size)} / {String(parameters.epochs)} / {String(parameters.batch_size)}</li>
-              <li>Device / AMP: {String(parameters.device)} / {String(parameters.amp)}</li>
+              <li>Image size / epochs / batch: {String(reviewConfiguration.parameters.image_size)} / {String(reviewConfiguration.parameters.epochs)} / {String(reviewConfiguration.parameters.batch_size)}</li>
+              <li>Device / AMP: {String(reviewConfiguration.parameters.device)} / {String(reviewConfiguration.parameters.amp)}</li>
+              <li>Workers / seed: {String(reviewConfiguration.parameters.workers)} / {String(reviewConfiguration.parameters.seed)}</li>
               <li>Disk estimate: {Math.ceil(preflight.estimated_required_disk_bytes / 1048576)} MiB</li>
               <li>Inference unload: {preflight.inference_unload_required ? 'Required after this confirmation' : 'Not required'}</li>
               <li>Environment: Ultralytics {framework?.ultralytics_version}, PyTorch {framework?.torch_version}</li>

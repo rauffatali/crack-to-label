@@ -170,6 +170,7 @@ export interface MiiragProjectConfigPatch {
   minimum_corrected?: number
   eligible_outcomes?: MiiragOutcome[]
   manual_promotion?: boolean
+  /** Legacy fields retained for backwards-compatible config parsing. Training UI belongs to Trainer. */
   device?: string
   epochs?: number
   image_size?: number
@@ -202,4 +203,82 @@ export interface MiiragJob {
   finished_at: string | null
   result: Record<string, unknown> | null
   error: string | null
+}
+
+export interface MiiragTrainerRunSummary {
+  run_id: string
+  display_name: string
+  snapshot_id: string
+  status: string
+  completed_at: string | null
+  model_family_id: string
+  model_size: string | null
+  epochs: number | null
+  image_size: number | null
+  batch_size: number | null
+  device: string | null
+  best_metric: number | null
+  checkpoint_state: string
+  registered_version: string | null
+}
+
+export interface MiiragTrainerRunListResponse {
+  runs: MiiragTrainerRunSummary[]
+}
+
+export interface MiiragAdaptationHandoff {
+  schema_version: number
+  handoff_id: string
+  purpose: 'human-loop-adaptation'
+  created_at: string
+  source_dataset_path: string
+  training_dataset_path: string
+  parent_version: string
+  parent_checkpoint_registry_id: string
+  parent_checkpoint_sha256: string
+  model_family_id: 'yolo11-segmentation'
+  model_size: 'nano' | 'small' | 'medium'
+  candidate_version: string
+  batch_id: string
+  train_count: number
+  validation_count: number
+  feedback_outcomes: Record<MiiragOutcome, number> | Record<string, number>
+  experiment_snapshot: string
+  feedback_split: string
+  status: string
+  trainer_run_id?: string
+}
+
+export interface MiiragFeedbackAnalyticsRecord {
+  feedback_session_id: string
+  image_id: string
+  outcome: MiiragOutcome
+  duration_seconds: number
+  edit_count: number | null
+  interaction_rounds: number | null
+  eligible_for_supervised_batch: boolean
+  completed_at: string
+}
+
+export interface MiiragFeedbackAnalytics {
+  model_version: string
+  total_records: number
+  outcomes: Record<MiiragOutcome, number>
+  rates: {
+    acceptance_rate: number
+    correction_rate: number
+    redraw_rate: number
+    rejection_rate: number
+  }
+  effort: {
+    mean_duration_seconds: number | null
+    median_duration_seconds: number | null
+    mean_edit_count: number | null
+    mean_interaction_rounds: number | null
+    duration_samples: number
+    edit_count_samples: number
+    interaction_round_samples: number
+  }
+  signal_roles: Record<MiiragOutcome, string>
+  recent: MiiragFeedbackAnalyticsRecord[]
 }

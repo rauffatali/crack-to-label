@@ -1,10 +1,13 @@
 import axios from 'axios'
 import type {
+  MiiragAdaptationHandoff,
   MiiragDashboardResponse,
+  MiiragFeedbackAnalytics,
   MiiragJob,
   MiiragModelVersion,
   MiiragProjectConfigPatch,
   MiiragProjectConfigResponse,
+  MiiragTrainerRunListResponse,
 } from '../types/miirag'
 
 function resolveApiBase(): string {
@@ -57,6 +60,7 @@ export async function getMiiragJobs(): Promise<MiiragJob[]> {
   return data.jobs
 }
 
+/** Legacy project jobs kept for old scripts; new Human Loop UI delegates training to Trainer. */
 export async function startMiiragPrepare(): Promise<MiiragJob> {
   const { data } = await http.post<MiiragJob>('/miirag/jobs/prepare', {
     verify_files: false,
@@ -83,10 +87,51 @@ export async function startMiiragEvaluateCandidate(candidateVersion?: string): P
   return data
 }
 
+export async function getMiiragTrainerRuns(): Promise<MiiragTrainerRunListResponse> {
+  const { data } = await http.get<MiiragTrainerRunListResponse>('/miirag/trainer-runs')
+  return data
+}
+
+export async function adoptMiiragBaselineFromTrainer(
+  runId: string,
+  versionId?: string,
+): Promise<MiiragModelVersion> {
+  const { data } = await http.post<MiiragModelVersion>('/miirag/models/baseline/from-trainer', {
+    run_id: runId,
+    version_id: versionId || null,
+  })
+  return data
+}
+
+export async function prepareMiiragAdaptation(): Promise<MiiragAdaptationHandoff> {
+  const { data } = await http.post<MiiragAdaptationHandoff>('/miirag/adaptation/prepare', {})
+  return data
+}
+
+export async function adoptMiiragCandidateFromTrainer(
+  runId: string,
+  handoffId: string,
+): Promise<MiiragModelVersion> {
+  const { data } = await http.post<MiiragModelVersion>('/miirag/models/candidate/from-trainer', {
+    run_id: runId,
+    handoff_id: handoffId,
+  })
+  return data
+}
+
+export async function getMiiragFeedbackAnalytics(
+  modelVersion: string,
+): Promise<MiiragFeedbackAnalytics> {
+  const { data } = await http.get<MiiragFeedbackAnalytics>(
+    `/miirag/feedback/${encodeURIComponent(modelVersion)}/analytics`,
+  )
+  return data
+}
+
 export async function promoteMiiragCandidate(candidateVersion: string): Promise<MiiragModelVersion> {
   const { data } = await http.post<MiiragModelVersion>(
     `/miirag/models/${encodeURIComponent(candidateVersion)}/promote`,
-    { reason: 'Promoted from MIIRAG experiment dashboard after persisted passing evaluation' },
+    { reason: 'Promoted from MIIRAG Human Loop after persisted passing evaluation and human review' },
   )
   return data
 }
@@ -94,7 +139,7 @@ export async function promoteMiiragCandidate(candidateVersion: string): Promise<
 export async function rejectMiiragCandidate(candidateVersion: string): Promise<MiiragModelVersion> {
   const { data } = await http.post<MiiragModelVersion>(
     `/miirag/models/${encodeURIComponent(candidateVersion)}/reject`,
-    { reason: 'Rejected from MIIRAG experiment dashboard after evaluation/manual review' },
+    { reason: 'Rejected from MIIRAG Human Loop after evaluation/manual review' },
   )
   return data
 }
@@ -104,7 +149,7 @@ export async function rollbackMiiragModel(targetVersion: string): Promise<Miirag
     '/miirag/models/yolo-segmentation/rollback',
     {
       target_version: targetVersion,
-      reason: 'Rollback requested from MIIRAG experiment dashboard',
+      reason: 'Rollback requested from MIIRAG Human Loop',
     },
   )
   return data
@@ -157,13 +202,6 @@ async function getAIRuntimeConfig(): Promise<AIRuntimeConfig | null> {
   return data.config ?? null
 }
 
-/**
- * Make the persistent MIIRAG registry state and the process-local AI runner agree.
- *
- * A backend restart keeps the active registry entry on disk but clears the model
- * runner from memory. This helper restores that exact active checkpoint and waits
- * until the asynchronous AI loader has finished. It is safe to call repeatedly.
- */
 export async function ensureActiveMiiragModelLoaded(
   timeoutMs = 5 * 60_000,
 ): Promise<MiiragActiveRestoreResult> {

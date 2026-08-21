@@ -38,6 +38,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     miirag_active_model,
     miirag_jobs,
     miirag_project,
+    miirag_trainer_bridge,
     settings,
     trainer,
     trainer_checkpoint_dispatch,
@@ -47,10 +48,6 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
 )
 from gui.web.backend.miirag_capture import MIIRAGCaptureMiddleware  # noqa: E402
 
-# ---------------------------------------------------------------------------
-# Logging configuration
-# ---------------------------------------------------------------------------
-
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)-8s  %(name)s – %(message)s",
@@ -58,10 +55,6 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 BACKEND_INSTANCE_ID = uuid.uuid4().hex
-
-# ---------------------------------------------------------------------------
-# FastAPI application
-# ---------------------------------------------------------------------------
 
 app = FastAPI(
     title="Crack-to-Label Web API",
@@ -76,23 +69,16 @@ app = FastAPI(
     openapi_url="/api/openapi.json",
 )
 
-# ---------------------------------------------------------------------------
-# Middleware
-# ---------------------------------------------------------------------------
-
 # MIIRAG observes the existing prediction/save routes without changing their
-# request/response contracts. Capture is opt-in through the Human Loop config
-# and is best-effort, so annotation work never fails because feedback logging
-# fails.
+# request/response contracts. Capture is opt-in through the Human Loop config.
 app.add_middleware(MIIRAGCaptureMiddleware)
 
-# CORS – allow the Vite dev server and common localhost origins
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
-        "http://localhost:5173",  # Vite default
-        "http://localhost:3000",  # CRA / other dev servers
-        "http://localhost:7878",  # Same-origin when serving the SPA
+        "http://localhost:5173",
+        "http://localhost:3000",
+        "http://localhost:7878",
         "http://127.0.0.1:5173",
         "http://127.0.0.1:3000",
         "http://127.0.0.1:7878",
@@ -102,25 +88,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ---------------------------------------------------------------------------
-# Mount API routers
-# ---------------------------------------------------------------------------
-
-# HTTP routers (all under /api/*)
+# HTTP routers (all under /api/*). Task-aware Trainer routes are intentionally
+# mounted before the legacy Trainer router. MIIRAG's bridge is mounted after
+# Trainer so it can consume the same verified local execution services without
+# introducing a second training implementation.
 app.include_router(dataset.router)
 app.include_router(images.router)
-app.include_router(
-    annotations.router
-)  # uses prefix-free paths like /api/images/{id}/annotations
+app.include_router(annotations.router)
 app.include_router(ai.router)
 app.include_router(settings.router)
 app.include_router(export.router)
 app.include_router(collector.router)
-# Task-aware checkpoint routes come first because the Phase 1 acquisition
-# schema was Detection-only. Source-readiness dispatch reuses expensive source
-# scans for paging/subset selection. Snapshot execution dispatch makes READY
-# immutable snapshots authoritative for real-training parameters/checkpoints,
-# then task dispatch overrides the remaining Detection-specific internals.
 app.include_router(trainer_checkpoint_dispatch.router)
 app.include_router(trainer_readiness_dispatch.router)
 app.include_router(trainer_snapshot_execution_dispatch.router)
@@ -129,6 +107,7 @@ app.include_router(trainer.router)
 app.include_router(miirag.router)
 app.include_router(miirag_project.router)
 app.include_router(miirag_jobs.router)
+app.include_router(miirag_trainer_bridge.router)
 app.include_router(miirag_active_model.router, prefix="/api/miirag")
 
 app.include_router(ai.ws_router)
@@ -149,24 +128,14 @@ def shutdown_trainer_execution_workers() -> None:
     trainer_checkpoint_dispatch.shutdown_checkpoint_acquisition()
     trainer.shutdown_local_execution()
 
-# ---------------------------------------------------------------------------
-# Health check
-# ---------------------------------------------------------------------------
-
 
 @app.get("/api/health", tags=["meta"])
 def health() -> dict:
-    """Lightweight liveness probe."""
     return {
         "status": "ok",
         "version": "1.0.0",
         "backend_instance_id": BACKEND_INSTANCE_ID,
     }
-
-
-# ---------------------------------------------------------------------------
-# Global exception handler – return JSON for unhandled 500s
-# ---------------------------------------------------------------------------
 
 
 @app.exception_handler(Exception)
@@ -178,34 +147,20 @@ async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONR
     )
 
 
-# ---------------------------------------------------------------------------
-# Serve the compiled React / Vue frontend SPA (optional)
-#
-# When the frontend is built (``npm run build`` → dist/) we mount its assets
-# and fall back to index.html for any non-API route so client-side routing
-# works correctly.
-# ---------------------------------------------------------------------------
-
 FRONTEND_DIST = Path(__file__).parent.parent / "frontend" / "dist"
 
 if FRONTEND_DIST.exists():
     logger.info("Serving frontend SPA from: %s", FRONTEND_DIST)
-
     assets_dir = FRONTEND_DIST / "assets"
     if assets_dir.exists():
-        app.mount(
-            "/assets",
-            StaticFiles(directory=str(assets_dir)),
-            name="assets",
-        )
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str) -> FileResponse:
-        """Single-page app fallback (serve index.html for non-API routes)."""
         index_html = FRONTEND_DIST / "index.html"
         if index_html.exists():
             return FileResponse(str(index_html))
-        return FileResponse(str(FRONTEND_DIST / "index.html"))  # will 404 naturally
+        return FileResponse(str(FRONTEND_DIST / "index.html"))
 else:
     logger.info(
         "Frontend dist not found at '%s' – API-only mode active. "
@@ -213,9 +168,6 @@ else:
         FRONTEND_DIST,
     )
 
-# ---------------------------------------------------------------------------
-# Development entry-point
-# ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
     import uvicorn
@@ -229,6 +181,5 @@ if __name__ == "__main__":
         host="127.0.0.1",
         port=7878,
         reload=True,
-        reload_dirs=[str(PROJECT_ROOT)],
         log_level="info",
     )

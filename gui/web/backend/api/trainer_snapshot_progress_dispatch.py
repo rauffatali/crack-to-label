@@ -32,6 +32,7 @@ from ..schemas import (
 )
 from . import trainer as legacy
 from . import trainer_preparation_progress as preparation_progress
+from . import trainer_snapshot_fast_io
 from . import trainer_task_dispatch as task_dispatch
 
 
@@ -156,6 +157,12 @@ def trainer_materialize_snapshot_with_progress(
                 "SPECIFICATION_STALE",
                 "The saved finalized specification does not match this snapshot request.",
             )
+
+        # Stage files are temporary and are fully SHA-256 verified before READY.
+        # Install staging-only I/O optimizations before the materializer is used:
+        # source bytes are still hashed while copying, but we avoid an immediate
+        # second destination read and hundreds of per-file Windows fsync calls.
+        trainer_snapshot_fast_io.install_snapshot_fast_io()
 
         # submit() writes the durable registry record before returning. No second
         # full dataset planner is run here. The worker begins staging/copying and

@@ -56,7 +56,7 @@ function activityDescriptor(url: string, method: string): ActivityDescriptor | n
   }
 
   if (url.startsWith('/trainer/snapshot-specification/validate')) {
-    return { label: 'Preparing training data', mode: 'blocking' }
+    return { label: 'Preparing training data', mode: 'inline' }
   }
   if (url === '/trainer/snapshots/materialize' && upperMethod === 'POST') {
     return { label: 'Creating training snapshot', mode: 'inline' }

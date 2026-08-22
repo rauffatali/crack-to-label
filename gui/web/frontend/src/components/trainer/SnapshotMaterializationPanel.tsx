@@ -140,9 +140,9 @@ export default function SnapshotMaterializationPanel({
         {!currentSnapshot && eligible && plan && storage && (
           <>
             <div className="mt-4 rounded-md border border-emerald-800/60 bg-emerald-950/15 p-3 text-sm text-emerald-100">
-              <p className="font-medium">Current specification finalized</p>
+              <p className="font-medium">Ready to create snapshot</p>
               <p className="mt-1 text-xs text-gray-300">
-                Your current plan is frozen and ready. Create the immutable snapshot to make it the current training artifact.
+                The current specification is frozen. Create its immutable snapshot to prepare this exact configuration for training.
               </p>
             </div>
             <dl className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">

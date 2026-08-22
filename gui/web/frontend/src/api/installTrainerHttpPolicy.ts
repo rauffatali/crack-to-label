@@ -8,6 +8,7 @@ type TrainerActivityDetail = {
   id: string
   phase: 'start' | 'end'
   label: string
+  mode?: 'blocking' | 'inline'
 }
 
 type ActivityAwareRequest = {
@@ -16,45 +17,49 @@ type ActivityAwareRequest = {
   timeout?: number
   __trainerActivityId?: string
   __trainerActivityLabel?: string
+  __trainerActivityMode?: 'blocking' | 'inline'
+}
+
+type ActivityDescriptor = {
+  label: string
+  mode: 'blocking' | 'inline'
 }
 
 /**
- * Return a label only for explicit lifecycle mutations that should temporarily
- * block conflicting user actions. Passive Trainer recalculations intentionally
- * return null: they already expose local loading/planning state inside their
- * panels and must not interrupt normal form editing with a global overlay.
+ * Explicit lifecycle mutations use a blocking activity. Passive recalculations
+ * stay inline so normal form editing is not interrupted. Split planning is
+ * still surfaced as an inline activity because wizard navigation must wait for
+ * the current plan even though users may continue editing its fields.
  */
-function activityLabel(url: string, method: string): string | null {
+function activityDescriptor(url: string, method: string): ActivityDescriptor | null {
   const upperMethod = method.toUpperCase()
 
-  // Do NOT globally block for automatic/background Trainer work such as:
-  // readiness checks, compatibility checks, draft validation, checkpoint list
-  // refreshes, split planning, recommendation recalculation, or training
-  // preflight. These requests can fire whenever a user edits a field.
+  if (url.startsWith('/trainer/split/plan')) {
+    return { label: 'Updating split plan', mode: 'inline' }
+  }
 
   // Explicit Trainer commit actions.
   if (url.startsWith('/trainer/snapshot-specification/validate')) {
-    return 'Finalizing snapshot specification'
+    return { label: 'Finalizing snapshot specification', mode: 'blocking' }
   }
   if (url === '/trainer/snapshots/materialize' && upperMethod === 'POST') {
-    return 'Creating immutable snapshot'
+    return { label: 'Creating immutable snapshot', mode: 'blocking' }
   }
   if (url.includes('/verify') && url.startsWith('/trainer/snapshots/')) {
-    return 'Verifying snapshot integrity'
+    return { label: 'Verifying snapshot integrity', mode: 'blocking' }
   }
 
-  // Human Loop write operations use the same blocking interaction contract:
-  // one in-flight lifecycle mutation at a time while backend state is changing.
-  if (upperMethod === 'PUT' && url === '/miirag/project-config') return 'Saving Human Loop policy'
-  if (upperMethod === 'POST' && url === '/miirag/adaptation/prepare') return 'Freezing feedback for V1'
-  if (upperMethod === 'POST' && url === '/miirag/models/baseline/from-trainer') return 'Registering baseline model'
-  if (upperMethod === 'POST' && url === '/miirag/models/candidate/from-trainer') return 'Attaching V1 candidate'
-  if (upperMethod === 'POST' && url === '/miirag/jobs/evaluate-candidate') return 'Starting V0 vs V1 evaluation'
-  if (upperMethod === 'POST' && /\/miirag\/models\/[^/]+\/preview-load$/.test(url)) return 'Loading V1 preview'
-  if (upperMethod === 'POST' && /\/miirag\/models\/[^/]+\/promote$/.test(url)) return 'Promoting V1'
-  if (upperMethod === 'POST' && /\/miirag\/models\/[^/]+\/reject$/.test(url)) return 'Keeping current model'
-  if (upperMethod === 'POST' && url === '/miirag/models/yolo-segmentation/rollback') return 'Rolling back active model'
-  if (upperMethod === 'POST' && url === '/miirag/models/active/load') return 'Loading active Human Loop model'
+  // Human Loop write operations use the same blocking interaction contract.
+  if (upperMethod === 'PUT' && url === '/miirag/project-config') return { label: 'Saving Human Loop policy', mode: 'blocking' }
+  if (upperMethod === 'POST' && url === '/miirag/adaptation/prepare') return { label: 'Freezing feedback for V1', mode: 'blocking' }
+  if (upperMethod === 'POST' && url === '/miirag/models/baseline/from-trainer') return { label: 'Registering baseline model', mode: 'blocking' }
+  if (upperMethod === 'POST' && url === '/miirag/models/candidate/from-trainer') return { label: 'Attaching V1 candidate', mode: 'blocking' }
+  if (upperMethod === 'POST' && url === '/miirag/jobs/evaluate-candidate') return { label: 'Starting V0 vs V1 evaluation', mode: 'blocking' }
+  if (upperMethod === 'POST' && /\/miirag\/models\/[^/]+\/preview-load$/.test(url)) return { label: 'Loading V1 preview', mode: 'blocking' }
+  if (upperMethod === 'POST' && /\/miirag\/models\/[^/]+\/promote$/.test(url)) return { label: 'Promoting V1', mode: 'blocking' }
+  if (upperMethod === 'POST' && /\/miirag\/models\/[^/]+\/reject$/.test(url)) return { label: 'Keeping current model', mode: 'blocking' }
+  if (upperMethod === 'POST' && url === '/miirag/models/yolo-segmentation/rollback') return { label: 'Rolling back active model', mode: 'blocking' }
+  if (upperMethod === 'POST' && url === '/miirag/models/active/load') return { label: 'Loading active Human Loop model', mode: 'blocking' }
   return null
 }
 
@@ -70,15 +75,10 @@ function finishActivity(config: unknown): void {
     id: request.__trainerActivityId,
     phase: 'end',
     label: request.__trainerActivityLabel,
+    mode: request.__trainerActivityMode ?? 'blocking',
   })
 }
 
-// Trainer operations can legitimately take longer on CPU-only machines when
-// they vectorize masks, hash checkpoints, or inspect large snapshots. Keep the
-// normal API timeout unchanged for the rest of the application and only raise
-// the budget for /trainer/* requests created through the shared Axios client.
-// Only explicit lifecycle commits emit the shared blocking activity event;
-// automatic recalculation remains non-modal and is represented locally.
 axios.create = ((config) => {
   const instance = originalCreate(config)
   instance.interceptors.request.use((request) => {
@@ -86,15 +86,16 @@ axios.create = ((config) => {
       if (request.url.startsWith('/trainer/')) {
         request.timeout = Math.max(Number(request.timeout ?? 0), TRAINER_TIMEOUT_MS)
       }
-      const label = activityLabel(request.url, String(request.method ?? 'GET'))
-      if (label) {
+      const activity = activityDescriptor(request.url, String(request.method ?? 'GET'))
+      if (activity) {
         const activityId = typeof crypto !== 'undefined' && 'randomUUID' in crypto
           ? crypto.randomUUID()
           : `trainer-${Date.now()}-${Math.random().toString(16).slice(2)}`
         const activityRequest = request as ActivityAwareRequest
         activityRequest.__trainerActivityId = activityId
-        activityRequest.__trainerActivityLabel = label
-        dispatchActivity({ id: activityId, phase: 'start', label })
+        activityRequest.__trainerActivityLabel = activity.label
+        activityRequest.__trainerActivityMode = activity.mode
+        dispatchActivity({ id: activityId, phase: 'start', label: activity.label, mode: activity.mode })
       }
     }
     return request

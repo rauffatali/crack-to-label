@@ -140,10 +140,6 @@ export default function SnapshotMaterializationPanel({
     && plan.specification.integrity.specification_digest === finalizedDigest,
   )
 
-  // A snapshot is considered part of the *current* workflow only when the
-  // current split/specification is itself eligible and the immutable snapshot
-  // was created from that exact specification. Otherwise it remains available
-  // as historical context without competing visually with the current draft.
   const snapshotMatchesCurrentSpecification = Boolean(
     snapshot
     && eligible
@@ -165,21 +161,19 @@ export default function SnapshotMaterializationPanel({
       ? Math.min(100, Math.round((currentSnapshot.completed_files / currentSnapshot.total_files) * 100))
       : 0
 
-  // Progressive disclosure: before the current split/specification is ready,
-  // do not show the active Immutable Snapshot workflow. A preserved older
-  // snapshot may still be shown separately as historical context.
   const showCurrentWorkflow = eligible || Boolean(currentSnapshot)
   if (!showCurrentWorkflow && !previousSnapshot) return null
 
   return (
     <div className="space-y-4">
-      {previousSnapshot && <PreviousSnapshotSummary snapshot={previousSnapshot} />}
-
       {showCurrentWorkflow && (
         <section className="panel p-4" aria-labelledby="immutable-snapshot-heading">
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <h2 id="immutable-snapshot-heading" className="text-lg font-semibold text-gray-100">
+              <div className="text-[11px] font-semibold uppercase tracking-[0.16em] text-emerald-300">
+                Current workflow
+              </div>
+              <h2 id="immutable-snapshot-heading" className="mt-1 text-lg font-semibold text-gray-100">
                 Immutable snapshot
               </h2>
               <p className="mt-1 text-sm text-gray-400">
@@ -202,9 +196,9 @@ export default function SnapshotMaterializationPanel({
           {!currentSnapshot && eligible && plan && storage && (
             <>
               <div className="mt-4 rounded-md border border-emerald-800/60 bg-emerald-950/15 p-3 text-sm text-emerald-100">
-                <p className="font-medium">Current split and specification are ready</p>
+                <p className="font-medium">Current specification finalized</p>
                 <p className="mt-1 text-xs text-gray-300">
-                  The snapshot step is now available for the configuration you just reviewed.
+                  Your current plan is frozen and ready. Create the immutable snapshot to make it the current training artifact.
                 </p>
               </div>
               <dl className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
@@ -237,9 +231,7 @@ export default function SnapshotMaterializationPanel({
 
           {currentSnapshot && active && (
             <div className="mt-4" role="status" aria-live="polite">
-              <h3 className="text-base font-semibold text-gray-100">
-                Creating immutable snapshot
-              </h3>
+              <h3 className="text-base font-semibold text-gray-100">Creating immutable snapshot</h3>
               <p className="mt-1 text-sm text-gray-300">{displayIdentifier(currentSnapshot.current_stage)}</p>
               <div
                 className="mt-3 h-2 overflow-hidden rounded-full bg-gray-700"
@@ -252,35 +244,16 @@ export default function SnapshotMaterializationPanel({
                 <div className="h-full bg-blue-500 transition-[width]" style={{ width: `${progressPercent}%` }} />
               </div>
               <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
-                <div>
-                  <dt className="text-xs text-gray-500">Files</dt>
-                  <dd>{currentSnapshot.completed_files.toLocaleString()} / {currentSnapshot.total_files.toLocaleString()}</dd>
-                </div>
-                <div>
-                  <dt className="text-xs text-gray-500">Copied data</dt>
-                  <dd>{formatBytes(currentSnapshot.completed_bytes)} / {formatBytes(currentSnapshot.total_bytes)}</dd>
-                </div>
-                <div>
-                  <dt className="text-xs text-gray-500">Current split</dt>
-                  <dd>{currentSnapshot.current_split ? displayIdentifier(currentSnapshot.current_split) : '—'}</dd>
-                </div>
-                <div>
-                  <dt className="text-xs text-gray-500">Estimated remaining</dt>
-                  <dd>{formatDuration(currentSnapshot.estimated_remaining_seconds)}</dd>
-                </div>
+                <div><dt className="text-xs text-gray-500">Files</dt><dd>{currentSnapshot.completed_files.toLocaleString()} / {currentSnapshot.total_files.toLocaleString()}</dd></div>
+                <div><dt className="text-xs text-gray-500">Copied data</dt><dd>{formatBytes(currentSnapshot.completed_bytes)} / {formatBytes(currentSnapshot.total_bytes)}</dd></div>
+                <div><dt className="text-xs text-gray-500">Current split</dt><dd>{currentSnapshot.current_split ? displayIdentifier(currentSnapshot.current_split) : '—'}</dd></div>
+                <div><dt className="text-xs text-gray-500">Estimated remaining</dt><dd>{formatDuration(currentSnapshot.estimated_remaining_seconds)}</dd></div>
               </dl>
               {currentSnapshot.current_candidate_display_name && (
-                <p className="mt-2 truncate text-xs text-gray-400">
-                  Current candidate: {currentSnapshot.current_candidate_display_name}
-                </p>
+                <p className="mt-2 truncate text-xs text-gray-400">Current candidate: {currentSnapshot.current_candidate_display_name}</p>
               )}
               {currentSnapshot.cancellable && (
-                <button
-                  type="button"
-                  className="btn-secondary mt-4"
-                  disabled={busy || currentSnapshot.state === 'CANCELLING'}
-                  onClick={onCancel}
-                >
+                <button type="button" className="btn-secondary mt-4" disabled={busy || currentSnapshot.state === 'CANCELLING'} onClick={onCancel}>
                   {currentSnapshot.state === 'CANCELLING' ? 'Cancelling…' : 'Cancel'}
                 </button>
               )}
@@ -289,10 +262,9 @@ export default function SnapshotMaterializationPanel({
 
           {currentSnapshot && ready && (
             <div className="mt-4 rounded-md border border-green-700/60 bg-green-900/20 p-3">
-              <h3 className="font-semibold text-green-100">Snapshot ready</h3>
+              <h3 className="font-semibold text-green-100">Current snapshot ready</h3>
               <p className="mt-1 text-xs text-green-200">
-                This snapshot is immutable. Real training uses the model, checkpoint, split and parameters frozen here;
-                changes made in a new draft do not alter this snapshot.
+                This is the immutable artifact for the current configuration. Real training will use the model, checkpoint, split and parameters frozen here.
               </p>
               <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
                 <div><dt className="text-xs text-green-300/70">Snapshot ID</dt><dd className="break-all">{currentSnapshot.snapshot_id}</dd></div>
@@ -329,21 +301,13 @@ export default function SnapshotMaterializationPanel({
 
           {currentSnapshot && !active && !ready && (
             <div className="mt-4 rounded-md border border-amber-700/60 bg-amber-950/20 p-3" role="alert">
-              <h3 className="font-semibold text-amber-100">
-                Snapshot {displayIdentifier(currentSnapshot.state)}
-              </h3>
-              <p className="mt-1 text-sm text-amber-100">
-                {currentSnapshot.failure_message ?? 'The snapshot was not promoted and no partial snapshot is ready.'}
-              </p>
+              <h3 className="font-semibold text-amber-100">Snapshot {displayIdentifier(currentSnapshot.state)}</h3>
+              <p className="mt-1 text-sm text-amber-100">{currentSnapshot.failure_message ?? 'The snapshot was not promoted and no partial snapshot is ready.'}</p>
               {currentSnapshot.residual_staging && (
-                <p className="mt-1 text-xs text-amber-200">
-                  Residual staging was reported and requires a safe retry or later cleanup.
-                </p>
+                <p className="mt-1 text-xs text-amber-200">Residual staging was reported and requires a safe retry or later cleanup.</p>
               )}
               {retryable && (
-                <button type="button" className="btn-secondary mt-3" disabled={busy} onClick={onRetry}>
-                  Retry materialization
-                </button>
+                <button type="button" className="btn-secondary mt-3" disabled={busy} onClick={onRetry}>Retry materialization</button>
               )}
             </div>
           )}
@@ -362,12 +326,9 @@ export default function SnapshotMaterializationPanel({
                 aria-labelledby="snapshot-confirm-heading"
                 className="w-full max-w-lg rounded-lg border border-gray-600 bg-gray-800 p-5 shadow-2xl"
               >
-                <h3 id="snapshot-confirm-heading" className="text-lg font-semibold text-gray-100">
-                  Create immutable snapshot?
-                </h3>
+                <h3 id="snapshot-confirm-heading" className="text-lg font-semibold text-gray-100">Create immutable snapshot?</h3>
                 <p className="mt-2 text-sm text-gray-300">
-                  This physically copies {plan.specification.included_candidate_ids.length.toLocaleString()} images
-                  into app-managed training storage.
+                  This physically copies {plan.specification.included_candidate_ids.length.toLocaleString()} images into app-managed training storage.
                 </p>
                 <ul className="mt-3 space-y-1 text-sm text-gray-300">
                   <li>{plan.split_summary.training_images.toLocaleString()} training images</li>
@@ -377,9 +338,7 @@ export default function SnapshotMaterializationPanel({
                   <li>No model will be loaded and no training will begin.</li>
                 </ul>
                 <div className="mt-5 flex justify-end gap-2">
-                  <button type="button" className="btn-secondary" onClick={() => setConfirming(false)}>
-                    Back
-                  </button>
+                  <button type="button" className="btn-secondary" onClick={() => setConfirming(false)}>Back</button>
                   <button
                     type="button"
                     className="btn-primary"
@@ -397,6 +356,8 @@ export default function SnapshotMaterializationPanel({
           )}
         </section>
       )}
+
+      {previousSnapshot && <PreviousSnapshotSummary snapshot={previousSnapshot} />}
     </div>
   )
 }

@@ -206,28 +206,45 @@ function WizardIdentity({ modelName, setModelName, purpose, setPurpose, onContin
   )
 }
 
-function TrainingProgressRail({ step, onStepChange }: { step: WizardStep; onStepChange: (step: WizardStep) => void }) {
-  const progress = step * 20
+function TrainingProgressRail({ step, furthestStep, onStepChange }: {
+  step: WizardStep
+  furthestStep: WizardStep
+  onStepChange: (step: WizardStep) => void
+}) {
+  const progress = furthestStep * 20
   const current = STEPS.find((item) => item.id === step) ?? STEPS[0]
   return (
     <div className="sticky top-0 z-40 -mx-3 mb-5 border-y border-gray-700/80 bg-gray-900/95 px-3 py-3 shadow-xl backdrop-blur sm:-mx-5 sm:px-5">
       <div className="mx-auto max-w-[1280px]">
         <div className="mb-2 flex items-center justify-between gap-3 text-xs">
-          <div className="min-w-0"><span className="font-semibold text-gray-100">Step {step} of 5 · {current.label}</span><span className="ml-2 hidden text-gray-500 md:inline">{current.helper}</span></div>
-          <span className="shrink-0 font-medium text-blue-300">{progress}%</span>
+          <div className="min-w-0">
+            <span className="font-semibold text-gray-100">Viewing step {step} of 5 · {current.label}</span>
+            <span className="ml-2 hidden text-gray-500 md:inline">{current.helper}</span>
+          </div>
+          <span className="shrink-0 font-medium text-blue-300">Reached {furthestStep}/5 · {progress}%</span>
         </div>
-        <div className="h-1.5 overflow-hidden rounded-full bg-gray-800" aria-hidden="true"><div className="h-full rounded-full bg-blue-500 transition-[width] duration-500" style={{ width: `${progress}%` }} /></div>
+        <div className="h-1.5 overflow-hidden rounded-full bg-gray-800" aria-label={`Training setup reached step ${furthestStep} of 5`}>
+          <div className="h-full rounded-full bg-blue-500 transition-[width] duration-500" style={{ width: `${progress}%` }} />
+        </div>
         <ol className="mt-2 flex gap-1 overflow-x-auto pb-1" aria-label="Training progress">
           {STEPS.map((item) => {
-            const complete = item.id < step
+            const reached = item.id <= furthestStep
+            const complete = item.id < furthestStep
             const active = item.id === step
             return (
               <li key={item.id} className="min-w-[7.5rem] flex-1">
-                <button type="button" disabled={item.id > step} onClick={() => { if (item.id <= step) onStepChange(item.id) }} className={[
-                  'flex min-h-9 w-full items-center gap-2 rounded-lg px-2.5 text-left text-xs transition',
-                  active ? 'bg-blue-600 text-white shadow-sm' : complete ? 'bg-gray-800 text-gray-200 hover:bg-gray-700' : 'text-gray-600',
-                ].join(' ')} aria-current={active ? 'step' : undefined}>
-                  <span className={['flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-bold', active ? 'bg-white/15' : complete ? 'bg-emerald-900/60 text-emerald-300' : 'bg-gray-800'].join(' ')}>{complete ? '✓' : item.id}</span>
+                <button
+                  type="button"
+                  disabled={!reached}
+                  onClick={() => { if (reached) onStepChange(item.id) }}
+                  className={[
+                    'flex min-h-9 w-full items-center gap-2 rounded-lg px-2.5 text-left text-xs transition',
+                    active ? 'bg-blue-600 text-white shadow-sm' : complete ? 'bg-gray-800 text-gray-200 hover:bg-gray-700' : reached ? 'bg-gray-800/70 text-gray-200 hover:bg-gray-700' : 'text-gray-600',
+                  ].join(' ')}
+                  aria-current={active ? 'step' : undefined}
+                  title={reached ? `Open ${item.label}` : `${item.label} has not been reached yet`}
+                >
+                  <span className={['flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-bold', active ? 'bg-white/15' : complete ? 'bg-emerald-900/60 text-emerald-300' : reached ? 'bg-blue-950/60 text-blue-300' : 'bg-gray-800'].join(' ')}>{complete ? '✓' : item.id}</span>
                   <span className="truncate font-medium">{item.short}</span>
                 </button>
               </li>
@@ -274,6 +291,7 @@ function GuidedLegacyTrainer({ step, currentSnapshotReady, specificationFinalize
 export default function TrainerPageV2() {
   const [mode, setMode] = useState<TrainerMode>('library')
   const [step, setStep] = useState<WizardStep>(1)
+  const [furthestStep, setFurthestStep] = useState<WizardStep>(1)
   const [modelName, setModelName] = useState('')
   const [purpose, setPurpose] = useState<TrainingPurpose>('baseline')
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(false)
@@ -290,6 +308,15 @@ export default function TrainerPageV2() {
   const inlineMessage = inlineActivity?.label ?? null
   const inlineStartedAt = inlineActivity?.startedAt ?? null
   const creatingSnapshot = inlineMessage === 'Creating training snapshot'
+
+  const advanceToStep = (target: WizardStep) => {
+    setFurthestStep((current) => Math.max(current, target) as WizardStep)
+    setStep(target)
+  }
+
+  const openReachedStep = (target: WizardStep) => {
+    if (target <= furthestStep) setStep(target)
+  }
 
   useEffect(() => {
     if (!inlineBusy) return
@@ -310,6 +337,8 @@ export default function TrainerPageV2() {
             setFinalizedSpecificationId(null)
             setCurrentSnapshotId(null)
             setCurrentSnapshotReady(false)
+            setFurthestStep((currentFurthest) => Math.min(currentFurthest, 4) as WizardStep)
+            setStep((currentStep) => currentStep === 5 ? 4 : currentStep)
           }
         } else {
           next.delete(detail.id)
@@ -345,7 +374,7 @@ export default function TrainerPageV2() {
   }, [])
 
   useEffect(() => {
-    if (step === 4 && currentSnapshotReady && !inlineBusy) setStep(5)
+    if (step === 4 && currentSnapshotReady && !inlineBusy) advanceToStep(5)
   }, [currentSnapshotReady, inlineBusy, step])
 
   useEffect(() => {
@@ -361,6 +390,7 @@ export default function TrainerPageV2() {
     setFinalizedSpecificationId(null)
     setCurrentSnapshotId(null)
     setCurrentSnapshotReady(false)
+    setFurthestStep(1)
     setShowAdvancedSettings(false)
     setShowQuickCheck(false)
   }
@@ -368,6 +398,7 @@ export default function TrainerPageV2() {
   const startNewTraining = () => {
     setMode('wizard')
     setStep(1)
+    setFurthestStep(1)
     setModelName('')
     setPurpose('baseline')
     resetWorkflowMilestones()
@@ -376,6 +407,7 @@ export default function TrainerPageV2() {
   const leaveWizard = () => {
     setMode('library')
     setStep(1)
+    setFurthestStep(1)
     resetWorkflowMilestones()
   }
 
@@ -389,9 +421,9 @@ export default function TrainerPageV2() {
 
         {mode === 'library' ? <div className="mt-5"><ModelLibrary onStartTraining={startNewTraining} /></div> : (
           <div className="mt-5">
-            <TrainingProgressRail step={step} onStepChange={setStep} />
+            <TrainingProgressRail step={step} furthestStep={furthestStep} onStepChange={openReachedStep} />
 
-            {step === 1 ? <WizardIdentity modelName={modelName} setModelName={setModelName} purpose={purpose} setPurpose={setPurpose} onContinue={() => setStep(2)} /> : <>
+            {step === 1 ? <WizardIdentity modelName={modelName} setModelName={setModelName} purpose={purpose} setPurpose={setPurpose} onContinue={() => advanceToStep(2)} /> : <>
               <div className="mb-4 rounded-xl border border-blue-800/50 bg-blue-950/20 p-3 sm:p-4"><div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"><div><p className="text-sm font-semibold text-blue-100">{STEPS.find((item) => item.id === step)?.label}</p><p className="mt-0.5 text-xs leading-5 text-gray-400">{STEPS.find((item) => item.id === step)?.helper}</p></div><div className="rounded-lg border border-gray-700 bg-gray-900/50 px-3 py-2 text-xs text-gray-300"><span className="font-medium text-gray-100">{modelName}</span><span className="mx-2 text-gray-600">·</span>{PURPOSE_LABELS[purpose]}</div></div></div>
 
               {step === 3 && (
@@ -422,7 +454,7 @@ export default function TrainerPageV2() {
                   {step === 4 ? (
                     <div className="rounded-lg border border-gray-700 bg-gray-800/80 px-3 py-2 text-xs text-gray-400">{currentSnapshotReady ? 'Opening Train…' : finalizedSpecificationId ? 'Create the snapshot above' : 'Finish preparation above'}</div>
                   ) : step < 5 ? (
-                    <button type="button" className="btn-primary min-h-11 px-5" disabled={!canContinue} onClick={() => setStep((step + 1) as WizardStep)}>{inlineBusy ? 'Updating…' : 'Continue →'}</button>
+                    <button type="button" className="btn-primary min-h-11 px-5" disabled={!canContinue} onClick={() => advanceToStep((step + 1) as WizardStep)}>{inlineBusy ? 'Updating…' : 'Continue →'}</button>
                   ) : (
                     <button type="button" className="btn-secondary min-h-11 px-4" onClick={leaveWizard}>Back to models</button>
                   )}

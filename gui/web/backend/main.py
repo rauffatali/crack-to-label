@@ -42,6 +42,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     settings,
     trainer,
     trainer_checkpoint_dispatch,
+    trainer_fast_finalize_dispatch,
     trainer_preparation_progress,
     trainer_readiness_dispatch,
     trainer_snapshot_execution_dispatch,
@@ -91,9 +92,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# HTTP routers (all under /api/*). Progress-aware preparation routes are mounted
-# before task-aware/legacy Trainer routes so the same public endpoints can expose
-# live image/stage progress without changing the planning response contract.
+# HTTP routers (all under /api/*). The cached split/finalize router is mounted
+# before the generic progress routes so Finalize can reuse the exact plan already
+# prepared instead of rescanning the full dataset a second time.
 app.include_router(dataset.router)
 app.include_router(images.router)
 app.include_router(annotations.router)
@@ -104,6 +105,7 @@ app.include_router(collector.router)
 app.include_router(trainer_checkpoint_dispatch.router)
 app.include_router(trainer_readiness_dispatch.router)
 app.include_router(trainer_snapshot_execution_dispatch.router)
+app.include_router(trainer_fast_finalize_dispatch.router)
 app.include_router(trainer_preparation_progress.router)
 app.include_router(trainer_snapshot_progress_dispatch.router)
 app.include_router(trainer_ux_diagnostics.router)

@@ -18,23 +18,33 @@ type ActivityAwareRequest = {
   __trainerActivityLabel?: string
 }
 
+/**
+ * Return a label only for explicit lifecycle mutations that should temporarily
+ * block conflicting user actions. Passive Trainer recalculations intentionally
+ * return null: they already expose local loading/planning state inside their
+ * panels and must not interrupt normal form editing with a global overlay.
+ */
 function activityLabel(url: string, method: string): string | null {
   const upperMethod = method.toUpperCase()
-  if (url.startsWith('/trainer/readiness/selection')) return 'Selecting training candidates'
-  if (url.startsWith('/trainer/readiness')) return 'Checking training-data readiness'
-  if (url.startsWith('/trainer/compatibility')) return 'Checking model compatibility'
-  if (url.startsWith('/trainer/draft/validate')) return 'Validating training draft'
-  if (url.startsWith('/trainer/base-checkpoint/validate')) return 'Verifying local checkpoint'
-  if (url === '/trainer/base-checkpoints' && upperMethod === 'GET') return 'Refreshing local checkpoints'
-  if (url.startsWith('/trainer/split/plan')) return 'Planning train/validation split'
-  if (url.startsWith('/trainer/snapshot-specification/validate')) return 'Finalizing snapshot specification'
-  if (url === '/trainer/snapshots/materialize' && upperMethod === 'POST') return 'Creating immutable snapshot'
-  if (url.includes('/verify') && url.startsWith('/trainer/snapshots/')) return 'Verifying snapshot integrity'
-  if (url.startsWith('/trainer/local-training-preflight')) return 'Checking training environment'
 
-  // Human Loop write operations use the same blocking interaction contract as
-  // Trainer: one in-flight lifecycle mutation at a time, with conflicting UI
-  // navigation paused until the backend has committed the new state.
+  // Do NOT globally block for automatic/background Trainer work such as:
+  // readiness checks, compatibility checks, draft validation, checkpoint list
+  // refreshes, split planning, recommendation recalculation, or training
+  // preflight. These requests can fire whenever a user edits a field.
+
+  // Explicit Trainer commit actions.
+  if (url.startsWith('/trainer/snapshot-specification/validate')) {
+    return 'Finalizing snapshot specification'
+  }
+  if (url === '/trainer/snapshots/materialize' && upperMethod === 'POST') {
+    return 'Creating immutable snapshot'
+  }
+  if (url.includes('/verify') && url.startsWith('/trainer/snapshots/')) {
+    return 'Verifying snapshot integrity'
+  }
+
+  // Human Loop write operations use the same blocking interaction contract:
+  // one in-flight lifecycle mutation at a time while backend state is changing.
   if (upperMethod === 'PUT' && url === '/miirag/project-config') return 'Saving Human Loop policy'
   if (upperMethod === 'POST' && url === '/miirag/adaptation/prepare') return 'Freezing feedback for V1'
   if (upperMethod === 'POST' && url === '/miirag/models/baseline/from-trainer') return 'Registering baseline model'
@@ -67,9 +77,8 @@ function finishActivity(config: unknown): void {
 // they vectorize masks, hash checkpoints, or inspect large snapshots. Keep the
 // normal API timeout unchanged for the rest of the application and only raise
 // the budget for /trainer/* requests created through the shared Axios client.
-// Long, user-triggered lifecycle operations emit one shared activity event so
-// the UI presents a consistent blocking state instead of leaving conflicting
-// navigation/actions clickable while backend state is changing.
+// Only explicit lifecycle commits emit the shared blocking activity event;
+// automatic recalculation remains non-modal and is represented locally.
 axios.create = ((config) => {
   const instance = originalCreate(config)
   instance.interceptors.request.use((request) => {

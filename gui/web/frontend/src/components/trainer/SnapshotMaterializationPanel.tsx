@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
 import type {
   TrainingSnapshotPlanResponse,
@@ -102,6 +102,38 @@ export default function SnapshotMaterializationPanel({
       ? Math.min(100, Math.round((currentSnapshot.completed_files / currentSnapshot.total_files) * 100))
       : 0
 
+  // Re-announce the current lineage to the outer wizard whenever this panel can
+  // prove that a materialized snapshot belongs to the current finalized plan.
+  // This covers both normal completion and snapshots restored from storage after
+  // a long-running request, browser refresh, or frontend restart.
+  useEffect(() => {
+    if (!currentSnapshot || !plan || !eligible || typeof window === 'undefined') return
+    const specificationId = plan.specification.specification_id
+    const specificationDigest = plan.specification.integrity.specification_digest
+
+    window.dispatchEvent(new CustomEvent('trainer-workflow', {
+      detail: {
+        type: 'specification-finalized',
+        specificationId,
+        specificationDigest,
+      },
+    }))
+    window.dispatchEvent(new CustomEvent('trainer-workflow', {
+      detail: {
+        type: 'snapshot-state',
+        snapshotId: currentSnapshot.snapshot_id,
+        specificationId,
+        state: currentSnapshot.state,
+      },
+    }))
+  }, [
+    currentSnapshot?.snapshot_id,
+    currentSnapshot?.state,
+    eligible,
+    plan?.specification.specification_id,
+    plan?.specification.integrity.specification_digest,
+  ])
+
   const showCurrentWorkflow = eligible || Boolean(currentSnapshot)
   if (!showCurrentWorkflow) return null
 
@@ -133,7 +165,7 @@ export default function SnapshotMaterializationPanel({
             <div className="mt-4 rounded-md border border-emerald-800/60 bg-emerald-950/15 p-3 text-sm text-emerald-100">
               <p className="font-medium">Ready to create training snapshot</p>
               <p className="mt-1 text-xs text-gray-300">
-                This keeps the current  train/validation split and annotations fixed for this model.
+                This keeps the current train/validation split and annotations fixed for this model.
               </p>
             </div>
             <dl className="mt-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">

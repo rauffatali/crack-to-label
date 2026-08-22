@@ -1,0 +1,427 @@
+"""Safe contract between MIIRAG Human Loop and the standalone Trainer.
+
+MIIRAG never executes model training here. It prepares feedback/lineage, makes
+an integrity-addressed parent checkpoint available to Trainer, and adopts only
+completed Trainer runs whose artifacts have been verified by Trainer itself.
+Adopted checkpoints are copied into the dataset-scoped MIIRAG workspace before
+registration so inference, rollback and dataset isolation share one trust boundary.
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+from statistics import median
+from typing import Any
+from uuid import uuid4
+
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel
+
+from core.miirag.lifecycle import ModelVersionEntry, ModelVersionStatus
+from core.miirag.project_adaptation import prepare_configured_adaptation
+from core.miirag.project_config import resolve_project_config
+from core.miirag.service import HumanLoopService
+from core.models.weights import get_weights_dir
+from core.trainer.checkpoints import CheckpointReferenceError
+from core.trainer.segmentation_checkpoints import (
+    SEGMENTATION_FAMILY_ID,
+    install_miirag_parent_checkpoint,
+)
+from core.trainer.local_execution import COMPLETED, REAL_EXECUTION_MODE, LocalExecutionError
+from . import trainer_task_dispatch
+
+
+router = APIRouter(prefix="/api/miirag", tags=["miirag-trainer-bridge"])
+_SAFE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+class AdoptTrainerRunPayload(BaseModel):
+    run_id: str
+    version_id: str | None = None
+
+
+class PrepareAdaptationPayload(BaseModel):
+    candidate_version: str | None = None
+    batch_id: str | None = None
+
+
+class AdoptCandidatePayload(BaseModel):
+    run_id: str
+    handoff_id: str
+
+
+def _safe(value: str, fallback: str) -> str:
+    cleaned = _SAFE.sub("-", str(value or "").strip()).strip("-._")
+    return cleaned or fallback
+
+
+def _configured_dataset() -> Path:
+    config = resolve_project_config()
+    raw = str(dict(config.get("dataset") or {}).get("path", "") or "").strip()
+    if not raw:
+        raise HTTPException(status_code=409, detail="No MIIRAG dataset is configured.")
+    path = Path(raw).expanduser().resolve()
+    if not path.is_dir():
+        raise HTTPException(status_code=409, detail="The configured MIIRAG dataset is unavailable.")
+    return path
+
+
+def _service(dataset: Path | None = None) -> HumanLoopService:
+    root = dataset or _configured_dataset()
+    return HumanLoopService(root / "output" / "miirag")
+
+
+def _run_service():
+    trainer_task_dispatch.initialize_task_aware_services()
+    return trainer_task_dispatch._task_run_service()
+
+
+def _verified_training_run(run_id: str) -> tuple[dict[str, Any], dict[str, Any], Path]:
+    service = _run_service()
+    try:
+        run = service.registry.get_run(run_id)
+    except LocalExecutionError as exc:
+        raise HTTPException(status_code=404, detail=exc.safe_message) from exc
+    if run.get("status") != COMPLETED:
+        raise HTTPException(status_code=409, detail="Only a completed Trainer run can be adopted by MIIRAG.")
+    if run.get("execution_mode") != REAL_EXECUTION_MODE:
+        raise HTTPException(status_code=409, detail="The selected Trainer run did not perform real model training.")
+    if run.get("model_family_id") != SEGMENTATION_FAMILY_ID:
+        raise HTTPException(status_code=409, detail="MIIRAG currently adopts YOLO11 Segmentation Trainer runs only.")
+    attempt_id = str(run.get("current_attempt_id") or "")
+    if not attempt_id:
+        raise HTTPException(status_code=409, detail="The completed Trainer run has no verified attempt.")
+    try:
+        verified = service.verify_artifacts(run_id, attempt_id)
+        artifact_root = service._attempt_dir(run_id, attempt_id) / "artifacts"
+        checkpoint = artifact_root / "checkpoints" / "best.pt"
+        if not checkpoint.is_file():
+            checkpoint = artifact_root / "checkpoints" / "last.pt"
+        if not checkpoint.is_file() or checkpoint.stat().st_size <= 0:
+            raise LocalExecutionError("TRAINER_CHECKPOINT_MISSING", "The verified Trainer checkpoint is unavailable.")
+    except LocalExecutionError as exc:
+        raise HTTPException(status_code=409, detail=exc.safe_message) from exc
+    return run, dict(verified.get("report") or {}), checkpoint.resolve()
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _materialize_checkpoint(service: HumanLoopService, source: Path, version_id: str) -> tuple[Path, str]:
+    """Copy a verified Trainer artifact into dataset-scoped MIIRAG model storage."""
+    source = source.expanduser().resolve()
+    if not source.is_file() or source.stat().st_size <= 0:
+        raise HTTPException(status_code=409, detail="The verified Trainer checkpoint is unavailable.")
+    source_digest = _sha256(source)
+    destination = service.root / "models" / _safe(version_id, "model") / "weights" / "best.pt"
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        if destination.is_file() and _sha256(destination) == source_digest:
+            return destination.resolve(), source_digest
+        raise HTTPException(status_code=409, detail="A different checkpoint already exists for this MIIRAG model version.")
+    temporary = destination.with_suffix(".pt.tmp")
+    try:
+        shutil.copy2(source, temporary)
+        if _sha256(temporary) != source_digest:
+            raise OSError("Checkpoint digest changed while materializing the MIIRAG model artifact.")
+        temporary.replace(destination)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+    return destination.resolve(), source_digest
+
+
+def _float_metrics(run: dict[str, Any], report: dict[str, Any]) -> dict[str, float]:
+    merged: dict[str, Any] = {}
+    for candidate in (
+        run.get("latest_metrics"),
+        report.get("final_metrics"),
+        report.get("best_validation_result"),
+        report.get("best_metrics"),
+    ):
+        if isinstance(candidate, dict):
+            merged.update(candidate)
+    output: dict[str, float] = {}
+    for key, value in merged.items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            output[str(key)] = float(value)
+    best = run.get("best_metric")
+    if isinstance(best, (int, float)):
+        output.setdefault("best_metric", float(best))
+    return output
+
+
+def _model_size(run: dict[str, Any]) -> str:
+    parameters = dict(run.get("parameters") or {})
+    value = str(parameters.get("model_size", "nano") or "nano").casefold()
+    return value if value in {"nano", "small", "medium"} else "nano"
+
+
+def _trainer_run_summary(run: dict[str, Any], registered: dict[str, str]) -> dict[str, Any]:
+    parameters = dict(run.get("parameters") or {})
+    return {
+        "run_id": run.get("run_id"),
+        "display_name": run.get("display_name"),
+        "snapshot_id": run.get("snapshot_id"),
+        "status": run.get("status"),
+        "completed_at": run.get("completed_at"),
+        "model_family_id": run.get("model_family_id"),
+        "model_size": parameters.get("model_size"),
+        "epochs": parameters.get("epochs"),
+        "image_size": parameters.get("image_size"),
+        "batch_size": parameters.get("batch_size"),
+        "device": parameters.get("device"),
+        "best_metric": run.get("best_metric"),
+        "checkpoint_state": run.get("checkpoint_state"),
+        "registered_version": registered.get(str(run.get("run_id") or "")),
+    }
+
+
+def _registered_trainer_runs(service: HumanLoopService) -> dict[str, str]:
+    output: dict[str, str] = {}
+    for entry in service.model_registry.versions():
+        run_id = str(entry.metadata.get("trainer_run_id", "") or "")
+        if run_id:
+            output[run_id] = entry.version_id
+    return output
+
+
+@router.get("/trainer-runs")
+def list_trainer_runs() -> dict[str, Any]:
+    human = _service()
+    registered = _registered_trainer_runs(human)
+    service = _run_service()
+    service.reconcile_all()
+    runs = [
+        run for run in service.registry.list_runs([COMPLETED])
+        if run.get("execution_mode") == REAL_EXECUTION_MODE
+        and run.get("model_family_id") == SEGMENTATION_FAMILY_ID
+    ]
+    return {"runs": [_trainer_run_summary(run, registered) for run in runs]}
+
+
+@router.post("/models/baseline/from-trainer")
+def adopt_baseline_from_trainer(body: AdoptTrainerRunPayload) -> dict[str, Any]:
+    service = _service()
+    if service.model_registry.active("yolo-segmentation") is not None:
+        raise HTTPException(status_code=409, detail="A MIIRAG baseline is already active. Resolve that lifecycle before adopting another baseline.")
+    run, report, checkpoint = _verified_training_run(body.run_id)
+    existing = _registered_trainer_runs(service).get(body.run_id)
+    if existing:
+        return service.model_registry.get(existing).to_dict()
+    version_id = _safe(body.version_id or f"trainer-{body.run_id[-8:]}-v0", "trainer-v0")
+    managed_checkpoint, digest = _materialize_checkpoint(service, checkpoint, version_id)
+    adapter = service.adapter_registry.adapter_for("yolo-segmentation")
+    entry = ModelVersionEntry(
+        version_id=version_id,
+        model_family="yolo-segmentation",
+        adapter_id=adapter.adapter_id,
+        checkpoint_path=str(managed_checkpoint),
+        parent_version=None,
+        created_at=datetime.now(timezone.utc),
+        status=ModelVersionStatus.ACTIVE,
+        metrics=_float_metrics(run, report),
+        metadata={
+            "baseline": True,
+            "role": "baseline",
+            "training_owner": "standalone-trainer",
+            "trainer_run_id": body.run_id,
+            "trainer_snapshot_id": run.get("snapshot_id"),
+            "trainer_model_family_id": run.get("model_family_id"),
+            "model_size": _model_size(run),
+            "training_parameters": dict(run.get("parameters") or {}),
+            "checkpoint_sha256": digest,
+            "trainer_artifact_source": str(checkpoint),
+            "source": "trainer-adoption",
+        },
+    )
+    try:
+        service.model_registry.register(entry)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return entry.to_dict()
+
+
+@router.post("/adaptation/prepare")
+def prepare_trainer_adaptation(body: PrepareAdaptationPayload) -> dict[str, Any]:
+    try:
+        prepared = prepare_configured_adaptation(candidate_version=body.candidate_version, batch_id=body.batch_id)
+        service = _service()
+        active = service.model_registry.get(prepared.parent_version)
+        model_size = str(active.metadata.get("model_size", "nano") or "nano").casefold()
+        if model_size not in {"nano", "small", "medium"}:
+            model_size = "nano"
+        parent_reference = install_miirag_parent_checkpoint(
+            weights_root=get_weights_dir(), source_path=prepared.parent_checkpoint, model_size=model_size,
+        )
+    except (ValueError, FileNotFoundError, NotADirectoryError, CheckpointReferenceError) as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    handoff_id = f"handoff-{uuid4().hex[:12]}"
+    handoff = {
+        "schema_version": 1,
+        "handoff_id": handoff_id,
+        "purpose": "human-loop-adaptation",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+        "source_dataset_path": str(_configured_dataset()),
+        "training_dataset_path": str(prepared.feedback_dataset),
+        "parent_version": prepared.parent_version,
+        "parent_checkpoint_registry_id": parent_reference.registry_id,
+        "parent_checkpoint_sha256": parent_reference.sha256,
+        "model_family_id": SEGMENTATION_FAMILY_ID,
+        "model_size": model_size,
+        "candidate_version": prepared.candidate_version,
+        "batch_id": prepared.batch_id,
+        "train_count": prepared.train_count,
+        "validation_count": prepared.validation_count,
+        "feedback_outcomes": prepared.feedback_outcomes,
+        "experiment_snapshot": str(prepared.experiment_snapshot),
+        "feedback_split": str(prepared.feedback_split),
+        "status": "prepared",
+    }
+    handoff_dir = service.root / "trainer_handoffs"
+    handoff_dir.mkdir(parents=True, exist_ok=True)
+    path = handoff_dir / f"{handoff_id}.json"
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(handoff, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.replace(path)
+    return handoff
+
+
+def _load_handoff(handoff_id: str) -> tuple[dict[str, Any], HumanLoopService]:
+    safe_id = _safe(handoff_id, "invalid")
+    service = _service(_configured_dataset())
+    path = service.root / "trainer_handoffs" / f"{safe_id}.json"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="The Human Loop Trainer hand-off was not found.")
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=409, detail="The Human Loop Trainer hand-off is unreadable.") from exc
+    if payload.get("handoff_id") != handoff_id:
+        raise HTTPException(status_code=409, detail="The Human Loop Trainer hand-off identity is invalid.")
+    return payload, service
+
+
+@router.post("/models/candidate/from-trainer")
+def adopt_candidate_from_trainer(body: AdoptCandidatePayload) -> dict[str, Any]:
+    handoff, service = _load_handoff(body.handoff_id)
+    active = service.model_registry.active("yolo-segmentation")
+    if active is None or active.version_id != handoff.get("parent_version"):
+        raise HTTPException(status_code=409, detail="The active MIIRAG model changed after this adaptation hand-off was prepared.")
+    run, report, checkpoint = _verified_training_run(body.run_id)
+    if run.get("checkpoint_reference_id") != handoff.get("parent_checkpoint_registry_id"):
+        raise HTTPException(status_code=409, detail="This Trainer run was not initialized from the exact MIIRAG parent checkpoint frozen in the hand-off.")
+    existing = _registered_trainer_runs(service).get(body.run_id)
+    if existing:
+        return service.model_registry.get(existing).to_dict()
+    version_id = _safe(str(handoff.get("candidate_version") or ""), f"{active.version_id}-adapt")
+    managed_checkpoint, digest = _materialize_checkpoint(service, checkpoint, version_id)
+    adapter = service.adapter_registry.adapter_for("yolo-segmentation")
+    entry = ModelVersionEntry(
+        version_id=version_id,
+        model_family="yolo-segmentation",
+        adapter_id=adapter.adapter_id,
+        checkpoint_path=str(managed_checkpoint),
+        parent_version=active.version_id,
+        created_at=datetime.now(timezone.utc),
+        status=ModelVersionStatus.CANDIDATE,
+        metrics=_float_metrics(run, report),
+        metadata={
+            "baseline": False,
+            "role": "candidate",
+            "training_owner": "standalone-trainer",
+            "trainer_run_id": body.run_id,
+            "trainer_snapshot_id": run.get("snapshot_id"),
+            "training_parameters": dict(run.get("parameters") or {}),
+            "model_size": _model_size(run),
+            "checkpoint_sha256": digest,
+            "trainer_artifact_source": str(checkpoint),
+            "feedback_batch_id": handoff.get("batch_id"),
+            "experiment_snapshot": handoff.get("experiment_snapshot"),
+            "feedback_split": handoff.get("feedback_split"),
+            "feedback_outcomes": handoff.get("feedback_outcomes"),
+            "handoff_id": body.handoff_id,
+        },
+    )
+    try:
+        service.model_registry.register(entry)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    handoff["status"] = "candidate_registered"
+    handoff["trainer_run_id"] = body.run_id
+    handoff["candidate_registered_at"] = datetime.now(timezone.utc).isoformat()
+    path = service.root / "trainer_handoffs" / f"{body.handoff_id}.json"
+    temporary = path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(handoff, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.replace(path)
+    return entry.to_dict()
+
+
+@router.get("/feedback/{model_version}/analytics")
+def feedback_analytics(model_version: str) -> dict[str, Any]:
+    service = _service()
+    records = service.feedback_store.records(model_version)
+    outcomes = {"accepted": 0, "corrected": 0, "redrawn": 0, "rejected": 0}
+    durations: list[float] = []
+    edits: list[int] = []
+    rounds: list[int] = []
+    recent: list[dict[str, Any]] = []
+    config = service.load_config()
+    for record in records:
+        outcomes[record.outcome.value] = outcomes.get(record.outcome.value, 0) + 1
+        durations.append(record.duration_seconds)
+        if record.edit_count is not None:
+            edits.append(record.edit_count)
+        if record.interaction_rounds is not None:
+            rounds.append(record.interaction_rounds)
+        recent.append({
+            "feedback_session_id": record.feedback_session_id,
+            "image_id": record.image_id,
+            "outcome": record.outcome.value,
+            "duration_seconds": record.duration_seconds,
+            "edit_count": record.edit_count,
+            "interaction_rounds": record.interaction_rounds,
+            "eligible_for_supervised_batch": record.is_training_eligible(config),
+            "completed_at": record.completed_at.isoformat(),
+        })
+    total = len(records)
+    def ratio(name: str) -> float:
+        return outcomes.get(name, 0) / total if total else 0.0
+    return {
+        "model_version": model_version,
+        "total_records": total,
+        "outcomes": outcomes,
+        "rates": {
+            "acceptance_rate": ratio("accepted"),
+            "correction_rate": ratio("corrected"),
+            "redraw_rate": ratio("redrawn"),
+            "rejection_rate": ratio("rejected"),
+        },
+        "effort": {
+            "mean_duration_seconds": sum(durations) / len(durations) if durations else None,
+            "median_duration_seconds": median(durations) if durations else None,
+            "mean_edit_count": sum(edits) / len(edits) if edits else None,
+            "mean_interaction_rounds": sum(rounds) / len(rounds) if rounds else None,
+            "duration_samples": len(durations),
+            "edit_count_samples": len(edits),
+            "interaction_round_samples": len(rounds),
+        },
+        "signal_roles": {
+            "accepted": "supervised_geometry",
+            "corrected": "supervised_geometry_and_correction",
+            "redrawn": "supervised_geometry_and_strong_correction",
+            "rejected": "negative_preference_error_signal",
+        },
+        "recent": list(reversed(recent[-50:])),
+    }

@@ -64,6 +64,16 @@ function stageHint(operation: string | null, stage: string | null): string {
   return 'The backend is preparing the next training step.'
 }
 
+function findValidationButton(): HTMLButtonElement | null {
+  const buttons = Array.from(document.querySelectorAll<HTMLButtonElement>('button'))
+  return buttons.find((button) => {
+    const label = button.textContent?.trim()
+    return label === 'Refresh validation'
+      || label === 'Validate training draft'
+      || label === 'Validation in progress…'
+  }) ?? null
+}
+
 export default function TrainerPreparationProgress() {
   const [progress, setProgress] = useState<PreparationProgress | null>(null)
   const [now, setNow] = useState(() => Date.now())
@@ -110,6 +120,44 @@ export default function TrainerPreparationProgress() {
       document.documentElement.classList.remove('trainer-preparation-progress-active')
     }
   }, [progress?.active])
+
+  useEffect(() => {
+    const splitActive = Boolean(
+      progress?.active && progress.operation === 'Preparing training split',
+    )
+    if (!splitActive) return
+
+    let button: HTMLButtonElement | null = null
+    let originalDisabled = false
+    let originalLabel = ''
+
+    const lock = () => {
+      const candidate = findValidationButton()
+      if (!candidate) return
+      if (button !== candidate) {
+        button = candidate
+        originalDisabled = candidate.disabled
+        originalLabel = candidate.textContent?.trim() ?? 'Refresh validation'
+      }
+      candidate.disabled = true
+      candidate.setAttribute('aria-disabled', 'true')
+      candidate.setAttribute('aria-busy', 'true')
+      candidate.textContent = 'Validation in progress…'
+    }
+
+    lock()
+    const observer = new MutationObserver(lock)
+    observer.observe(document.body, { childList: true, subtree: true })
+
+    return () => {
+      observer.disconnect()
+      if (!button || !button.isConnected) return
+      button.disabled = originalDisabled
+      button.removeAttribute('aria-busy')
+      if (!originalDisabled) button.removeAttribute('aria-disabled')
+      button.textContent = originalLabel || 'Refresh validation'
+    }
+  }, [progress?.active, progress?.operation])
 
   const fraction = useMemo(() => {
     if (!progress?.active || progress.total == null || progress.total <= 0 || progress.processed == null) return null

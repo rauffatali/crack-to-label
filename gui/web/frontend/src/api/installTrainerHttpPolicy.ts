@@ -2,6 +2,7 @@ import axios from 'axios'
 
 const TRAINER_TIMEOUT_MS = 5 * 60_000
 const SPLIT_PLANNING_TIMEOUT_MS = 30 * 60_000
+const SNAPSHOT_FINALIZATION_TIMEOUT_MS = 30 * 60_000
 const TRAINER_ACTIVITY_EVENT = 'trainer-activity'
 const TRAINER_WORKFLOW_EVENT = 'trainer-workflow'
 const originalCreate = axios.create.bind(axios)
@@ -134,7 +135,9 @@ axios.create = ((config) => {
       if (request.url.startsWith('/trainer/')) {
         const trainerBudget = request.url.startsWith('/trainer/split/plan')
           ? SPLIT_PLANNING_TIMEOUT_MS
-          : TRAINER_TIMEOUT_MS
+          : request.url.startsWith('/trainer/snapshot-specification/validate')
+            ? SNAPSHOT_FINALIZATION_TIMEOUT_MS
+            : TRAINER_TIMEOUT_MS
         request.timeout = Math.max(Number(request.timeout ?? 0), trainerBudget)
       }
       const activity = activityDescriptor(request.url, String(request.method ?? 'GET'))

@@ -1,13 +1,13 @@
-"""Progress-aware snapshot materialization entrypoint.
+"""Recoverable snapshot materialization entrypoint.
 
-The finalized specification is persisted by the finalization endpoint. Snapshot
-creation therefore does not repeat the expensive full-data validation inside the
-HTTP request. The durable snapshot record is created immediately and the worker
-performs the mandatory live revalidation in the background, where progress can be
-polled and recovered after a browser refresh.
+The expensive dataset traversal happens while preparing the training specification.
+Snapshot creation must not repeat that full traversal before copying. The finalized
+specification already contains the exact candidate/file digests produced during
+Configure, and the materializer verifies source image bytes against those digests
+while it physically copies them into the snapshot.
 
-Snapshot materialization is also idempotent by specification digest. If the exact
-snapshot already exists, Trainer recovers it before doing any new CPU-heavy work.
+Snapshot materialization is idempotent by specification digest. If the exact
+snapshot already exists, Trainer recovers it before doing any new work.
 """
 
 from __future__ import annotations
@@ -81,6 +81,21 @@ def _recover_exact_snapshot(body: TrainingSnapshotMaterializeRequest) -> dict | 
     return service.registry.public_record(existing)
 
 
+def _finalized_preview(specification: dict) -> dict:
+    """Return the already-reviewed frozen specification without rescanning sources.
+
+    The materializer still enforces source safety during copy: each source image is
+    SHA-256 hashed as its bytes are copied and must match the digest frozen during
+    Configure. Candidate availability/geometry is also rebuilt while annotations
+    are emitted, and the completed snapshot receives its normal integrity pass.
+    """
+    return {
+        "specification": specification,
+        "specification_state": "valid",
+        "ready_for_materialization": True,
+    }
+
+
 @router.post(
     "/snapshots/materialize",
     response_model=TrainingSnapshotRecord,
@@ -89,7 +104,7 @@ def _recover_exact_snapshot(body: TrainingSnapshotMaterializeRequest) -> dict | 
 def trainer_materialize_snapshot_with_progress(
     body: TrainingSnapshotMaterializeRequest,
 ) -> TrainingSnapshotRecord:
-    """Recover an exact snapshot or create a durable job immediately."""
+    """Recover an exact snapshot or start copy-time verification immediately."""
     plan_body = TrainingSnapshotPlanRequest.model_validate(
         {
             **body.model_dump(),
@@ -142,20 +157,16 @@ def trainer_materialize_snapshot_with_progress(
                 "The saved finalized specification does not match this snapshot request.",
             )
 
-        # submit() writes the durable registry record before returning. From this
-        # point onward browser refreshes can always rediscover the operation.
+        # submit() writes the durable registry record before returning. No second
+        # full dataset planner is run here. The worker begins staging/copying and
+        # verifies the source image digest in the same physical read used to copy it.
         record = task_dispatch._task_materializer().submit(
             finalized_specification=specification,
             planning_request=plan_body.model_dump(mode="json"),
             context_provider=lambda: task_dispatch._materialization_context(
                 body.annotation_source
             ),
-            # The safety revalidation still happens, but now inside the durable
-            # worker. Instrument it so the UI can show real image X / Y progress.
-            revalidate=lambda: preparation_progress._instrumented_planner(
-                plan_body,
-                "Checking snapshot data",
-            ),
+            revalidate=lambda: _finalized_preview(specification),
         )
         return TrainingSnapshotRecord.model_validate(record)
     except HTTPException:

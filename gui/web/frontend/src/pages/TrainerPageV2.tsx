@@ -2,6 +2,10 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link } from 'react-router-dom'
 
 import { api } from '../api/client'
+import {
+  TRAINER_ACTIVITY_EVENT,
+  type TrainerActivityDetail,
+} from '../api/installTrainerHttpPolicy'
 import type { TrainingRunRecord } from '../types'
 import LegacyTrainerPage from './TrainerPage'
 
@@ -327,6 +331,25 @@ export default function TrainerPageV2() {
   const [step, setStep] = useState<WizardStep>(1)
   const [modelName, setModelName] = useState('')
   const [purpose, setPurpose] = useState<TrainingPurpose>('baseline')
+  const [inlineActivities, setInlineActivities] = useState<Map<string, string>>(new Map())
+
+  const inlineBusy = inlineActivities.size > 0
+  const inlineMessage = Array.from(inlineActivities.values()).at(-1) ?? null
+
+  useEffect(() => {
+    const onActivity = (event: Event) => {
+      const detail = (event as CustomEvent<TrainerActivityDetail>).detail
+      if (!detail?.id || detail.mode !== 'inline') return
+      setInlineActivities((current) => {
+        const next = new Map(current)
+        if (detail.phase === 'start') next.set(detail.id, detail.label)
+        else next.delete(detail.id)
+        return next
+      })
+    }
+    window.addEventListener(TRAINER_ACTIVITY_EVENT, onActivity)
+    return () => window.removeEventListener(TRAINER_ACTIVITY_EVENT, onActivity)
+  }, [])
 
   useEffect(() => {
     if (mode !== 'wizard') return
@@ -347,12 +370,14 @@ export default function TrainerPageV2() {
     setStep(1)
     setModelName('')
     setPurpose('baseline')
+    setInlineActivities(new Map())
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
   const leaveWizard = () => {
     setMode('library')
     setStep(1)
+    setInlineActivities(new Map())
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
@@ -441,19 +466,27 @@ export default function TrainerPageV2() {
 
                 <GuidedLegacyTrainer step={step} />
 
-                <div className="sticky bottom-3 z-30 mt-5 flex items-center justify-between gap-3 rounded-xl border border-gray-700 bg-gray-900/95 p-3 shadow-2xl backdrop-blur">
-                  <button type="button" className="btn-secondary min-h-11 px-4" onClick={() => setStep((Math.max(1, step - 1)) as WizardStep)}>
-                    ← Back
-                  </button>
-                  {step < 5 ? (
-                    <button type="button" className="btn-primary min-h-11 px-5" onClick={() => setStep((step + 1) as WizardStep)}>
-                      Continue →
-                    </button>
-                  ) : (
-                    <button type="button" className="btn-secondary min-h-11 px-4" onClick={leaveWizard}>
-                      Back to models
-                    </button>
+                <div className="sticky bottom-3 z-30 mt-5 rounded-xl border border-gray-700 bg-gray-900/95 p-3 shadow-2xl backdrop-blur">
+                  {inlineBusy && (
+                    <div className="mb-3 flex items-center gap-2 rounded-lg border border-blue-800/60 bg-blue-950/25 px-3 py-2 text-xs text-blue-100" role="status" aria-live="polite">
+                      <span aria-hidden="true" className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-blue-300/25 border-t-blue-300" />
+                      <span><strong>{inlineMessage ?? 'Updating configuration'}…</strong> You can keep editing. Continue unlocks when the updated plan is ready.</span>
+                    </div>
                   )}
+                  <div className="flex items-center justify-between gap-3">
+                    <button type="button" className="btn-secondary min-h-11 px-4" onClick={() => setStep((Math.max(1, step - 1)) as WizardStep)}>
+                      ← Back
+                    </button>
+                    {step < 5 ? (
+                      <button type="button" className="btn-primary min-h-11 px-5" disabled={inlineBusy} onClick={() => setStep((step + 1) as WizardStep)}>
+                        {inlineBusy ? 'Updating…' : 'Continue →'}
+                      </button>
+                    ) : (
+                      <button type="button" className="btn-secondary min-h-11 px-4" onClick={leaveWizard}>
+                        Back to models
+                      </button>
+                    )}
+                  </div>
                 </div>
               </>
             )}

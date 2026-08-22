@@ -46,7 +46,12 @@ def _semantic_request(body: TrainingSnapshotPlanRequest) -> dict[str, Any]:
 
 
 def _semantic_key(body: TrainingSnapshotPlanRequest) -> str:
-    return json.dumps(_semantic_request(body), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return json.dumps(
+        _semantic_request(body),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
 
 
 def remember_prepared_plan(
@@ -74,6 +79,16 @@ def lookup_prepared_plan(body: TrainingSnapshotPlanRequest) -> TrainingSnapshotP
     if not cached or cached.get("digest") != expected:
         return None
     return TrainingSnapshotPlanResponse.model_validate(cached["response"])
+
+
+@router.post("/split/plan", response_model=TrainingSnapshotPlanResponse)
+def trainer_prepare_split_once(
+    body: TrainingSnapshotPlanRequest,
+) -> TrainingSnapshotPlanResponse:
+    """Perform the one expensive preparation scan and remember its exact result."""
+    result = preparation_progress._run(body, "Preparing training split")
+    remember_prepared_plan(body, result)
+    return result
 
 
 @router.post("/snapshot-specification/validate", response_model=TrainingSnapshotPlanResponse)

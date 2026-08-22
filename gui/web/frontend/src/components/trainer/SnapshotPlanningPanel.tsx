@@ -1,3 +1,5 @@
+import { useEffect } from 'react'
+
 import type {
   TrainingBaseCheckpointAcquisition,
   TrainingBaseCheckpointReference,
@@ -105,7 +107,33 @@ export default function SnapshotPlanningPanel({
   ) | undefined
   const authoritativeManifest = splitSummary?.authoritative_manifest
   const frozenSplitActive = Boolean(authoritativeManifest)
-  const specificationFinalized = Boolean(finalizedDigest && !finalizedStaleReason)
+  const specificationFinalized = Boolean(
+    plan
+    && finalizedDigest
+    && !finalizedStaleReason
+    && plan.specification.integrity.specification_digest === finalizedDigest,
+  )
+
+  // The legacy Trainer owns the authoritative finalized digest. Re-announce it
+  // whenever the currently rendered plan still matches that digest so the
+  // guided wrapper can recover after HMR, a harmless split refresh, or a missed
+  // workflow event without making the user repeat finalization.
+  useEffect(() => {
+    if (!specificationFinalized || !plan || typeof window === 'undefined') return
+    const specificationId = plan.specification.specification_id
+    const specificationDigest = plan.specification.integrity.specification_digest
+    window.dispatchEvent(new CustomEvent('trainer-workflow', {
+      detail: {
+        type: 'specification-finalized',
+        specificationId,
+        specificationDigest,
+      },
+    }))
+  }, [
+    specificationFinalized,
+    plan?.specification.specification_id,
+    plan?.specification.integrity.specification_digest,
+  ])
 
   return (
     <section className="panel p-4" aria-labelledby="snapshot-plan-heading">

@@ -1,6 +1,7 @@
 import axios from 'axios'
 
 const TRAINER_TIMEOUT_MS = 5 * 60_000
+const SPLIT_PLANNING_TIMEOUT_MS = 30 * 60_000
 const TRAINER_ACTIVITY_EVENT = 'trainer-activity'
 const originalCreate = axios.create.bind(axios)
 
@@ -84,7 +85,10 @@ axios.create = ((config) => {
   instance.interceptors.request.use((request) => {
     if (typeof request.url === 'string') {
       if (request.url.startsWith('/trainer/')) {
-        request.timeout = Math.max(Number(request.timeout ?? 0), TRAINER_TIMEOUT_MS)
+        const trainerBudget = request.url.startsWith('/trainer/split/plan')
+          ? SPLIT_PLANNING_TIMEOUT_MS
+          : TRAINER_TIMEOUT_MS
+        request.timeout = Math.max(Number(request.timeout ?? 0), trainerBudget)
       }
       const activity = activityDescriptor(request.url, String(request.method ?? 'GET'))
       if (activity) {

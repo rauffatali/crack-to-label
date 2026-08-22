@@ -3,6 +3,7 @@ import axios from 'axios'
 const TRAINER_TIMEOUT_MS = 5 * 60_000
 const SPLIT_PLANNING_TIMEOUT_MS = 30 * 60_000
 const TRAINER_ACTIVITY_EVENT = 'trainer-activity'
+const TRAINER_WORKFLOW_EVENT = 'trainer-workflow'
 const originalCreate = axios.create.bind(axios)
 
 type TrainerActivityDetail = {
@@ -11,6 +12,19 @@ type TrainerActivityDetail = {
   label: string
   mode?: 'blocking' | 'inline'
 }
+
+type TrainerWorkflowDetail =
+  | {
+      type: 'specification-finalized'
+      specificationId: string
+      specificationDigest: string
+    }
+  | {
+      type: 'snapshot-state'
+      snapshotId: string
+      specificationId: string
+      state: string
+    }
 
 type ActivityAwareRequest = {
   url?: string
@@ -69,6 +83,39 @@ function dispatchActivity(detail: TrainerActivityDetail): void {
   window.dispatchEvent(new CustomEvent<TrainerActivityDetail>(TRAINER_ACTIVITY_EVENT, { detail }))
 }
 
+function dispatchWorkflow(detail: TrainerWorkflowDetail): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent<TrainerWorkflowDetail>(TRAINER_WORKFLOW_EVENT, { detail }))
+}
+
+function dispatchWorkflowFromResponse(url: string | undefined, data: unknown): void {
+  if (!url || !data || typeof data !== 'object') return
+  const record = data as Record<string, unknown>
+
+  if (url.startsWith('/trainer/snapshot-specification/validate')) {
+    if (record.specification_state !== 'valid') return
+    const specification = record.specification as Record<string, unknown> | undefined
+    const integrity = specification?.integrity as Record<string, unknown> | undefined
+    const specificationId = String(specification?.specification_id ?? '')
+    const specificationDigest = String(integrity?.specification_digest ?? '')
+    if (specificationId && specificationDigest) {
+      dispatchWorkflow({ type: 'specification-finalized', specificationId, specificationDigest })
+    }
+    return
+  }
+
+  const isSnapshotMutation = url === '/trainer/snapshots/materialize'
+  const isSnapshotRead = /^\/trainer\/snapshots\/[^/]+$/.test(url)
+  if (!isSnapshotMutation && !isSnapshotRead) return
+
+  const snapshotId = String(record.snapshot_id ?? '')
+  const specificationId = String(record.specification_id ?? '')
+  const state = String(record.state ?? '')
+  if (snapshotId && specificationId && state) {
+    dispatchWorkflow({ type: 'snapshot-state', snapshotId, specificationId, state })
+  }
+}
+
 function finishActivity(config: unknown): void {
   const request = config as ActivityAwareRequest | undefined
   if (!request?.__trainerActivityId || !request.__trainerActivityLabel) return
@@ -107,6 +154,7 @@ axios.create = ((config) => {
   instance.interceptors.response.use(
     (response) => {
       finishActivity(response.config)
+      dispatchWorkflowFromResponse(response.config?.url, response.data)
       return response
     },
     (error) => {
@@ -117,5 +165,5 @@ axios.create = ((config) => {
   return instance
 }) as typeof axios.create
 
-export { TRAINER_ACTIVITY_EVENT }
-export type { TrainerActivityDetail }
+export { TRAINER_ACTIVITY_EVENT, TRAINER_WORKFLOW_EVENT }
+export type { TrainerActivityDetail, TrainerWorkflowDetail }

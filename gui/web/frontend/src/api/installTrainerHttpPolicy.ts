@@ -3,6 +3,7 @@ import axios from 'axios'
 const TRAINER_TIMEOUT_MS = 5 * 60_000
 const SPLIT_PLANNING_TIMEOUT_MS = 30 * 60_000
 const SNAPSHOT_FINALIZATION_TIMEOUT_MS = 30 * 60_000
+const SNAPSHOT_MATERIALIZATION_TIMEOUT_MS = 2 * 60 * 60_000
 const TRAINER_ACTIVITY_EVENT = 'trainer-activity'
 const TRAINER_WORKFLOW_EVENT = 'trainer-workflow'
 const originalCreate = axios.create.bind(axios)
@@ -42,30 +43,26 @@ type ActivityDescriptor = {
 }
 
 /**
- * Explicit lifecycle mutations use a blocking activity. Passive recalculations
- * stay inline so normal form editing is not interrupted. Split planning is
- * still surfaced as an inline activity because wizard navigation must wait for
- * the current plan even though users may continue editing its fields.
+ * Passive recalculations and long-running preparation stay inline so the app
+ * does not look frozen. Short explicit lifecycle mutations remain blocking.
  */
 function activityDescriptor(url: string, method: string): ActivityDescriptor | null {
   const upperMethod = method.toUpperCase()
 
   if (url.startsWith('/trainer/split/plan')) {
-    return { label: 'Updating split plan', mode: 'inline' }
+    return { label: 'Updating training split', mode: 'inline' }
   }
 
-  // Explicit Trainer commit actions.
   if (url.startsWith('/trainer/snapshot-specification/validate')) {
-    return { label: 'Finalizing snapshot specification', mode: 'blocking' }
+    return { label: 'Preparing training data', mode: 'blocking' }
   }
   if (url === '/trainer/snapshots/materialize' && upperMethod === 'POST') {
-    return { label: 'Creating immutable snapshot', mode: 'blocking' }
+    return { label: 'Creating training snapshot', mode: 'inline' }
   }
   if (url.includes('/verify') && url.startsWith('/trainer/snapshots/')) {
-    return { label: 'Verifying snapshot integrity', mode: 'blocking' }
+    return { label: 'Checking training snapshot', mode: 'blocking' }
   }
 
-  // Human Loop write operations use the same blocking interaction contract.
   if (upperMethod === 'PUT' && url === '/miirag/project-config') return { label: 'Saving Human Loop policy', mode: 'blocking' }
   if (upperMethod === 'POST' && url === '/miirag/adaptation/prepare') return { label: 'Freezing feedback for V1', mode: 'blocking' }
   if (upperMethod === 'POST' && url === '/miirag/models/baseline/from-trainer') return { label: 'Registering baseline model', mode: 'blocking' }
@@ -126,8 +123,8 @@ function rejectedFinalizationMessage(url: string | undefined, data: unknown): st
   const first = reasons[0] as Record<string, unknown> | undefined
   const detail = String(first?.message ?? '').trim()
   return detail
-    ? `Snapshot specification was not finalized: ${detail}`
-    : 'Snapshot specification was not finalized because the current plan changed or is no longer valid. Review the current split plan and finalize it again.'
+    ? `Training data could not be prepared: ${detail}`
+    : 'Training data could not be prepared because the current plan changed. Review the split and try again.'
 }
 
 function finishActivity(config: unknown): void {
@@ -150,7 +147,9 @@ axios.create = ((config) => {
           ? SPLIT_PLANNING_TIMEOUT_MS
           : request.url.startsWith('/trainer/snapshot-specification/validate')
             ? SNAPSHOT_FINALIZATION_TIMEOUT_MS
-            : TRAINER_TIMEOUT_MS
+            : request.url === '/trainer/snapshots/materialize'
+              ? SNAPSHOT_MATERIALIZATION_TIMEOUT_MS
+              : TRAINER_TIMEOUT_MS
         request.timeout = Math.max(Number(request.timeout ?? 0), trainerBudget)
       }
       const activity = activityDescriptor(request.url, String(request.method ?? 'GET'))

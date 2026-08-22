@@ -60,7 +60,7 @@ export async function getMiiragJobs(): Promise<MiiragJob[]> {
   return data.jobs
 }
 
-/** Legacy project jobs kept for old scripts; new Human Loop UI delegates training to Trainer. */
+/** Legacy project jobs kept for scripts/tests. New Human Loop UI delegates training to Trainer. */
 export async function startMiiragPrepare(): Promise<MiiragJob> {
   const { data } = await http.post<MiiragJob>('/miirag/jobs/prepare', {
     verify_files: false,
@@ -162,6 +162,14 @@ export async function loadActiveMiiragModel(): Promise<Record<string, unknown>> 
   return data
 }
 
+export async function previewMiiragCandidate(candidateVersion: string): Promise<Record<string, unknown>> {
+  const { data } = await http.post<Record<string, unknown>>(
+    `/miirag/models/${encodeURIComponent(candidateVersion)}/preview-load`,
+    {},
+  )
+  return data
+}
+
 type AIRuntimeStatus = {
   loaded: boolean
   loading: boolean
@@ -233,17 +241,13 @@ export async function ensureActiveMiiragModelLoaded(
   while (Date.now() < deadline) {
     await new Promise((resolve) => window.setTimeout(resolve, 400))
     status = await getAIRuntimeStatus()
-
     if (status.error_code && !status.loading) {
       throw new Error(status.message || `AI model load failed (${status.error_code}).`)
     }
-
     if (status.loaded && !status.loading) {
       config = await getAIRuntimeConfig()
       if (!sameCheckpointPath(config?.custom_path, checkpoint)) {
-        throw new Error(
-          'AI runtime finished loading a checkpoint that does not match the active MIIRAG model.',
-        )
+        throw new Error('AI runtime finished loading a checkpoint that does not match the active MIIRAG model.')
       }
       return {
         active_version: active.version_id,
@@ -252,6 +256,5 @@ export async function ensureActiveMiiragModelLoaded(
       }
     }
   }
-
   throw new Error(`Timed out while restoring active MIIRAG model '${active.version_id}'.`)
 }

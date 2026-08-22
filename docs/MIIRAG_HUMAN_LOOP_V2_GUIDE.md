@@ -30,7 +30,8 @@ Python 3.12 can be managed by `uv`.
 cd $HOME\Documents
 git clone https://github.com/NTinkicht/crack-to-label_Team3.git
 cd crack-to-label_Team3
-git checkout feature/miirag-human-loop-v2
+git checkout miirag-trainer-integration
+git pull origin miirag-trainer-integration
 ```
 
 ### Install uv
@@ -118,7 +119,7 @@ For a quick CPU smoke test, use a small subset, YOLO11 Nano, a small image size 
 4. Click **Use as V0** on the desired run.
 5. Confirm the choice.
 
-MIIRAG registers the verified Trainer checkpoint as the active baseline and loads it through the original Crack-to-Label inference runner.
+MIIRAG materializes the verified Trainer checkpoint inside the dataset-scoped MIIRAG workspace, registers it as the active baseline, and loads it through the original Crack-to-Label inference runner.
 
 ## 6. Configure Human Loop policy
 

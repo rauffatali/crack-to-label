@@ -280,6 +280,10 @@ export default function TrainerPageV2() {
       const detail = (event as CustomEvent<TrainerWorkflowDetail>).detail
       if (!detail) return
       if (detail.type === 'specification-finalized') {
+        // Finalization is a hard workflow boundary. Any split-planning activity
+        // still present at this point belongs to the earlier draft calculation
+        // and must not keep the wizard in a stale "Updating" state.
+        setInlineActivities(new Map())
         setFinalizedSpecificationId(detail.specificationId)
         setCurrentSnapshotId(null)
         setCurrentSnapshotReady(false)
@@ -349,9 +353,9 @@ export default function TrainerPageV2() {
               <GuidedLegacyTrainer step={step} currentSnapshotReady={currentSnapshotReady} />
               <div className="sticky bottom-3 z-30 mt-5 rounded-xl border border-gray-700 bg-gray-900/95 p-3 shadow-2xl backdrop-blur">
                 {inlineBusy && <div className="mb-3 flex items-center gap-2 rounded-lg border border-blue-800/60 bg-blue-950/25 px-3 py-2 text-xs text-blue-100" role="status" aria-live="polite"><span aria-hidden="true" className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-blue-300/25 border-t-blue-300" /><span><strong>{inlineMessage ?? 'Updating configuration'}…</strong> You can keep editing. Continue unlocks when the updated plan is ready.</span></div>}
-                {step === 4 && !inlineBusy && finalizedSpecificationId && !currentSnapshotReady && <div className="mb-3 rounded-lg border border-amber-800/60 bg-amber-950/20 px-3 py-2 text-xs text-amber-100" role="status"><strong>Specification finalized.</strong> Create the immutable snapshot for this configuration above. Continue unlocks only when that new snapshot reaches Ready.</div>}
+                {step === 4 && !inlineBusy && finalizedSpecificationId && !currentSnapshotReady && <div className="mb-3 rounded-lg border border-amber-800/60 bg-amber-950/20 px-3 py-2 text-xs text-amber-100" role="status"><strong>Ready to create snapshot.</strong> Create the immutable snapshot for this configuration above. Continue unlocks when that snapshot reaches Ready.</div>}
                 {step === 4 && currentSnapshotReady && <div className="mb-3 rounded-lg border border-green-800/60 bg-green-950/20 px-3 py-2 text-xs text-green-100" role="status"><strong>Current snapshot ready.</strong> {currentSnapshotId ? `Snapshot ${currentSnapshotId} belongs to this configuration.` : 'The current immutable snapshot is ready.'}</div>}
-                <div className="flex items-center justify-between gap-3"><button type="button" className="btn-secondary min-h-11 px-4" onClick={() => setStep((Math.max(1, step - 1)) as WizardStep)}>← Back</button>{step < 5 ? <button type="button" className="btn-primary min-h-11 px-5" disabled={!canContinue} onClick={() => setStep((step + 1) as WizardStep)}>{inlineBusy ? 'Updating…' : step === 4 && !currentSnapshotReady ? 'Create current snapshot first' : 'Continue →'}</button> : <button type="button" className="btn-secondary min-h-11 px-4" onClick={leaveWizard}>Back to models</button>}</div>
+                <div className="flex items-center justify-between gap-3"><button type="button" className="btn-secondary min-h-11 px-4" onClick={() => setStep((Math.max(1, step - 1)) as WizardStep)}>← Back</button>{step < 5 ? <button type="button" className="btn-primary min-h-11 px-5" disabled={!canContinue} onClick={() => setStep((step + 1) as WizardStep)}>{inlineBusy ? 'Updating…' : step === 4 && !currentSnapshotReady ? 'Create snapshot above to continue' : 'Continue →'}</button> : <button type="button" className="btn-secondary min-h-11 px-4" onClick={leaveWizard}>Back to models</button>}</div>
               </div>
             </>}
           </div>

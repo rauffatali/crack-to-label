@@ -44,6 +44,17 @@ type ActivityDescriptor = {
   mode: 'blocking' | 'inline'
 }
 
+type FinalizedSpecification = {
+  specificationId: string
+  specificationDigest: string
+}
+
+// The guided Trainer can legitimately trigger a background split refresh after
+// finalization. Keep the last explicit finalization in this HTTP policy so a
+// recomputation of the exact same specification can restore the wizard state
+// instead of being mistaken for a configuration change.
+let lastFinalizedSpecification: FinalizedSpecification | null = null
+
 /**
  * Passive recalculations and long-running preparation stay inline so the app
  * does not look frozen. Short explicit lifecycle mutations remain blocking.
@@ -88,18 +99,42 @@ function dispatchWorkflow(detail: TrainerWorkflowDetail): void {
   window.dispatchEvent(new CustomEvent<TrainerWorkflowDetail>(TRAINER_WORKFLOW_EVENT, { detail }))
 }
 
+function specificationIdentity(data: unknown): FinalizedSpecification | null {
+  if (!data || typeof data !== 'object') return null
+  const record = data as Record<string, unknown>
+  if (record.specification_state !== 'valid') return null
+  const specification = record.specification as Record<string, unknown> | undefined
+  const integrity = specification?.integrity as Record<string, unknown> | undefined
+  const specificationId = String(specification?.specification_id ?? '')
+  const specificationDigest = String(integrity?.specification_digest ?? '')
+  return specificationId && specificationDigest
+    ? { specificationId, specificationDigest }
+    : null
+}
+
 function dispatchWorkflowFromResponse(url: string | undefined, data: unknown): void {
   if (!url || !data || typeof data !== 'object') return
   const record = data as Record<string, unknown>
 
   if (url.startsWith('/trainer/snapshot-specification/validate')) {
-    if (record.specification_state !== 'valid') return
-    const specification = record.specification as Record<string, unknown> | undefined
-    const integrity = specification?.integrity as Record<string, unknown> | undefined
-    const specificationId = String(specification?.specification_id ?? '')
-    const specificationDigest = String(integrity?.specification_digest ?? '')
-    if (specificationId && specificationDigest) {
-      dispatchWorkflow({ type: 'specification-finalized', specificationId, specificationDigest })
+    const identity = specificationIdentity(data)
+    if (!identity) return
+    lastFinalizedSpecification = identity
+    dispatchWorkflow({ type: 'specification-finalized', ...identity })
+    return
+  }
+
+  if (url.startsWith('/trainer/split/plan')) {
+    const identity = specificationIdentity(data)
+    if (
+      identity
+      && lastFinalizedSpecification
+      && identity.specificationDigest === lastFinalizedSpecification.specificationDigest
+      && identity.specificationId === lastFinalizedSpecification.specificationId
+    ) {
+      // A harmless refresh of the same finalized plan must not strand the
+      // wizard back on the split panel. Re-announce the explicit finalization.
+      dispatchWorkflow({ type: 'specification-finalized', ...lastFinalizedSpecification })
     }
     return
   }

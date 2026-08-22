@@ -8,12 +8,12 @@ import {
   type TrainerActivityDetail,
   type TrainerWorkflowDetail,
 } from '../api/installTrainerHttpPolicy'
+import { formatElapsed, formatRelativeTime, formatTimestamp } from '../lib/timePresentation'
 import type { TrainingRunRecord } from '../types'
 import LegacyTrainerPage from './TrainerPage'
 
 type TrainerMode = 'library' | 'wizard'
 type TrainingPurpose = 'baseline' | 'miirag-v1' | 'experiment'
-
 type WizardStep = 1 | 2 | 3 | 4 | 5
 
 const ACTIVE = new Set([
@@ -68,10 +68,7 @@ function ModelLibrary({ onStartTraining }: { onStartTraining: () => void }) {
       setRuns(response.runs)
       setError(null)
     } catch (caught: unknown) {
-      setError(
-        (caught as { friendlyMessage?: string }).friendlyMessage
-        ?? 'Training runs could not be loaded.',
-      )
+      setError((caught as { friendlyMessage?: string }).friendlyMessage ?? 'Training runs could not be loaded.')
     } finally {
       setLoading(false)
     }
@@ -93,6 +90,9 @@ function ModelLibrary({ onStartTraining }: { onStartTraining: () => void }) {
 
   const completedModels = runs.filter((run) => run.status === 'COMPLETED' && !run.dry_run).length
   const activeRuns = runs.filter((run) => ACTIVE.has(run.status)).length
+  const latestCompleted = runs
+    .filter((run) => run.completed_at)
+    .sort((a, b) => Date.parse(b.completed_at!) - Date.parse(a.completed_at!))[0]?.completed_at ?? null
 
   return (
     <>
@@ -104,58 +104,37 @@ function ModelLibrary({ onStartTraining }: { onStartTraining: () => void }) {
             <p className="mt-1 max-w-2xl text-sm leading-6 text-gray-400">
               Find the model you already trained first. Open a card only when you need its technical details.
             </p>
+            {latestCompleted && <p className="mt-1 text-xs text-gray-500" title={latestCompleted}>Latest completion: {formatTimestamp(latestCompleted)} · {formatRelativeTime(latestCompleted)}</p>}
           </div>
-          <button type="button" className="btn-primary min-h-11 shrink-0 px-4" onClick={onStartTraining}>
-            + Start new training
-          </button>
+          <button type="button" className="btn-primary min-h-11 shrink-0 px-4" onClick={onStartTraining}>+ Start new training</button>
         </div>
 
         <div className="mt-5 grid grid-cols-2 gap-3 sm:max-w-md">
-          <div className="rounded-xl border border-gray-700 bg-gray-900/45 p-3">
-            <div className="text-2xl font-semibold text-gray-100">{completedModels}</div>
-            <div className="mt-1 text-xs text-gray-500">Completed models</div>
-          </div>
-          <div className="rounded-xl border border-gray-700 bg-gray-900/45 p-3">
-            <div className="text-2xl font-semibold text-gray-100">{activeRuns}</div>
-            <div className="mt-1 text-xs text-gray-500">Running now</div>
-          </div>
+          <div className="rounded-xl border border-gray-700 bg-gray-900/45 p-3"><div className="text-2xl font-semibold text-gray-100">{completedModels}</div><div className="mt-1 text-xs text-gray-500">Completed models</div></div>
+          <div className="rounded-xl border border-gray-700 bg-gray-900/45 p-3"><div className="text-2xl font-semibold text-gray-100">{activeRuns}</div><div className="mt-1 text-xs text-gray-500">Running now</div></div>
         </div>
       </section>
 
       <section className="mt-4 rounded-2xl border border-gray-700/80 bg-gray-800/55 p-3 sm:p-4">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <div className="flex gap-1 overflow-x-auto pb-1" role="group" aria-label="Filter training runs">
-            {([
-              ['all', 'All'], ['completed', 'Models'], ['active', 'Running'], ['failed', 'Needs attention'],
-            ] as const).map(([id, text]) => (
-              <button
-                key={id}
-                type="button"
-                onClick={() => setFilter(id)}
-                className={[
-                  'min-h-10 whitespace-nowrap rounded-lg px-3 text-sm font-medium transition',
-                  filter === id ? 'bg-blue-600 text-white' : 'text-gray-300 hover:bg-gray-700',
-                ].join(' ')}
-              >
-                {text}
-              </button>
+            {([['all', 'All'], ['completed', 'Models'], ['active', 'Running'], ['failed', 'Needs attention']] as const).map(([id, text]) => (
+              <button key={id} type="button" onClick={() => setFilter(id)} className={[
+                'min-h-10 whitespace-nowrap rounded-lg px-3 text-sm font-medium transition',
+                filter === id ? 'bg-blue-600 text-white' : 'text-gray-300 hover:bg-gray-700',
+              ].join(' ')}>{text}</button>
             ))}
           </div>
-          <button type="button" className="btn-ghost min-h-10 px-3 text-sm" onClick={() => { void refresh() }}>
-            Refresh
-          </button>
+          <button type="button" className="btn-ghost min-h-10 px-3 text-sm" onClick={() => { void refresh() }}>Refresh</button>
         </div>
 
         {error && <p className="mt-4 text-sm text-red-300" role="alert">{error}</p>}
         {loading && <p className="mt-5 text-sm text-gray-400" role="status">Loading models…</p>}
-
         {!loading && visibleRuns.length === 0 && (
           <div className="mt-4 rounded-xl border border-dashed border-gray-700 p-6 text-center sm:p-8">
             <h3 className="font-medium text-gray-200">No matching models yet</h3>
             <p className="mt-1 text-sm text-gray-500">Start a training when you are ready.</p>
-            <button type="button" className="btn-primary mt-4 min-h-11" onClick={onStartTraining}>
-              Start new training
-            </button>
+            <button type="button" className="btn-primary mt-4 min-h-11" onClick={onStartTraining}>Start new training</button>
           </div>
         )}
 
@@ -163,54 +142,29 @@ function ModelLibrary({ onStartTraining }: { onStartTraining: () => void }) {
           {visibleRuns.map((run) => {
             const expanded = expandedRunId === run.run_id
             const isModel = run.status === 'COMPLETED' && !run.dry_run
+            const lifecycleTime = ACTIVE.has(run.status) ? run.started_at : run.completed_at ?? run.updated_at
             return (
               <article key={run.run_id} className="min-w-0 rounded-xl border border-gray-700 bg-gray-900/45 p-4 transition hover:border-gray-600">
-                <button
-                  type="button"
-                  className="w-full text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400 rounded-lg"
-                  aria-expanded={expanded}
-                  onClick={() => setExpandedRunId(expanded ? null : run.run_id)}
-                >
+                <button type="button" className="w-full rounded-lg text-left focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-400" aria-expanded={expanded} onClick={() => setExpandedRunId(expanded ? null : run.run_id)}>
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
-                        <h3 className="break-words text-base font-semibold text-gray-100 sm:text-lg">
-                          {run.display_name}
-                        </h3>
-                        {isModel && (
-                          <span className="rounded-full border border-cyan-700/60 bg-cyan-950/25 px-2 py-0.5 text-[11px] font-medium text-cyan-200">
-                            Trained model
-                          </span>
-                        )}
+                        <h3 className="break-words text-base font-semibold text-gray-100 sm:text-lg">{run.display_name}</h3>
+                        {isModel && <span className="rounded-full border border-cyan-700/60 bg-cyan-950/25 px-2 py-0.5 text-[11px] font-medium text-cyan-200">Trained model</span>}
                       </div>
-                      <p className="mt-1 text-xs text-gray-500">
-                        {label(run.model_family_id)} · {new Date(run.created_at).toLocaleString()}
-                      </p>
+                      <p className="mt-1 text-xs text-gray-500" title={run.created_at}>{label(run.model_family_id)} · Created {formatTimestamp(run.created_at)}</p>
+                      {lifecycleTime && <p className="mt-1 text-xs text-gray-500" title={lifecycleTime}>{ACTIVE.has(run.status) ? `Running ${formatElapsed(run.started_at, null)} · started ${formatRelativeTime(run.started_at)}` : `${label(run.status)} ${formatRelativeTime(lifecycleTime)}`}</p>}
                     </div>
-                    <span className={`shrink-0 rounded-full border px-2.5 py-1 text-xs ${statusClasses(run.status)}`}>
-                      {label(run.status)}
-                    </span>
+                    <span className={`shrink-0 rounded-full border px-2.5 py-1 text-xs ${statusClasses(run.status)}`}>{label(run.status)}</span>
                   </div>
 
                   <div className="mt-4 grid grid-cols-2 gap-3 text-sm sm:grid-cols-3">
-                    <div>
-                      <div className="text-xs text-gray-500">Type</div>
-                      <div className="mt-0.5 text-gray-200">{run.dry_run ? 'Dry run' : 'Training'}</div>
-                    </div>
-                    <div>
-                      <div className="text-xs text-gray-500">{metricName(run)}</div>
-                      <div className="mt-0.5 text-gray-200">{run.best_metric == null ? '—' : run.best_metric.toFixed(4)}</div>
-                    </div>
-                    <div className="col-span-2 sm:col-span-1">
-                      <div className="text-xs text-gray-500">Checkpoint</div>
-                      <div className="mt-0.5 text-gray-200">{run.dry_run ? 'Not applicable' : label(run.checkpoint_state)}</div>
-                    </div>
+                    <div><div className="text-xs text-gray-500">Type</div><div className="mt-0.5 text-gray-200">{run.dry_run ? 'Dry run' : 'Training'}</div></div>
+                    <div><div className="text-xs text-gray-500">{metricName(run)}</div><div className="mt-0.5 text-gray-200">{run.best_metric == null ? '—' : run.best_metric.toFixed(4)}</div></div>
+                    <div className="col-span-2 sm:col-span-1"><div className="text-xs text-gray-500">Checkpoint</div><div className="mt-0.5 text-gray-200">{run.dry_run ? 'Not applicable' : label(run.checkpoint_state)}</div></div>
                   </div>
 
-                  <div className="mt-4 flex items-center justify-between border-t border-gray-800 pt-3 text-xs">
-                    <span className="truncate pr-3 text-gray-600">{run.run_id}</span>
-                    <span className="shrink-0 font-medium text-blue-300">{expanded ? 'Hide details' : 'View details'} {expanded ? '↑' : '↓'}</span>
-                  </div>
+                  <div className="mt-4 flex items-center justify-between border-t border-gray-800 pt-3 text-xs"><span className="truncate pr-3 text-gray-600">{run.run_id}</span><span className="shrink-0 font-medium text-blue-300">{expanded ? 'Hide details' : 'View details'} {expanded ? '↑' : '↓'}</span></div>
                 </button>
 
                 {expanded && (
@@ -222,10 +176,13 @@ function ModelLibrary({ onStartTraining }: { onStartTraining: () => void }) {
                       <div><dt className="text-xs text-gray-500">Epoch</dt><dd className="mt-0.5 text-gray-300">{run.dry_run ? 'Not applicable' : `${run.current_epoch ?? '—'} / ${run.total_epochs ?? '—'}`}</dd></div>
                       <div><dt className="text-xs text-gray-500">Model size</dt><dd className="mt-0.5 text-gray-300">{String(run.parameters.model_size ?? '—')}</dd></div>
                       <div><dt className="text-xs text-gray-500">Attempts</dt><dd className="mt-0.5 text-gray-300">{run.attempts.length}</dd></div>
+                      <div><dt className="text-xs text-gray-500">Created</dt><dd className="mt-0.5 text-gray-300" title={run.created_at}>{formatTimestamp(run.created_at)}</dd></div>
+                      <div><dt className="text-xs text-gray-500">Started</dt><dd className="mt-0.5 text-gray-300" title={run.started_at ?? undefined}>{formatTimestamp(run.started_at)}</dd></div>
+                      <div><dt className="text-xs text-gray-500">Completed</dt><dd className="mt-0.5 text-gray-300" title={run.completed_at ?? undefined}>{formatTimestamp(run.completed_at)}</dd></div>
+                      <div><dt className="text-xs text-gray-500">Duration</dt><dd className="mt-0.5 text-gray-300">{formatElapsed(run.started_at, run.completed_at)}</dd></div>
+                      <div><dt className="text-xs text-gray-500">Last update</dt><dd className="mt-0.5 text-gray-300" title={run.updated_at}>{formatTimestamp(run.updated_at)}</dd></div>
                     </dl>
-                    <p className="mt-4 rounded-lg bg-gray-950/35 p-3 text-sm leading-6 text-gray-400">
-                      {run.safe_error_message ?? run.latest_safe_message ?? 'No additional run message.'}
-                    </p>
+                    <p className="mt-4 rounded-lg bg-gray-950/35 p-3 text-sm leading-6 text-gray-400">{run.safe_error_message ?? run.latest_safe_message ?? 'No additional run message.'}</p>
                   </div>
                 )}
               </article>
@@ -237,13 +194,7 @@ function ModelLibrary({ onStartTraining }: { onStartTraining: () => void }) {
   )
 }
 
-function WizardIdentity({
-  modelName,
-  setModelName,
-  purpose,
-  setPurpose,
-  onContinue,
-}: {
+function WizardIdentity({ modelName, setModelName, purpose, setPurpose, onContinue }: {
   modelName: string
   setModelName: (value: string) => void
   purpose: TrainingPurpose
@@ -256,63 +207,16 @@ function WizardIdentity({
       <div className="max-w-2xl">
         <p className="text-xs font-semibold uppercase tracking-[0.18em] text-blue-300">Step 1</p>
         <h2 className="mt-1 text-xl font-semibold text-gray-100 sm:text-2xl">Name this model before you train it</h2>
-        <p className="mt-2 text-sm leading-6 text-gray-400">
-          This is the name you will recognize later in Trainer and MIIRAG Human Loop. Technical checkpoint names remain available in details.
-        </p>
-
-        <label className="mt-6 block">
-          <span className="text-sm font-medium text-gray-200">Model display name</span>
-          <input
-            autoFocus
-            className="input mt-2 min-h-12 w-full text-base"
-            maxLength={120}
-            placeholder="Example: EDM Crack Baseline V0"
-            value={modelName}
-            onChange={(event) => setModelName(event.target.value)}
-          />
-          <span className="mt-1.5 block text-xs text-gray-500">Use a clear name that describes the dataset and purpose.</span>
-        </label>
-
-        <fieldset className="mt-6">
-          <legend className="text-sm font-medium text-gray-200">Training purpose</legend>
-          <div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">
-            {(Object.keys(PURPOSE_LABELS) as TrainingPurpose[]).map((value) => (
-              <label
-                key={value}
-                className={[
-                  'cursor-pointer rounded-xl border p-3 transition',
-                  purpose === value ? 'border-blue-500 bg-blue-950/30 ring-1 ring-blue-500/40' : 'border-gray-700 bg-gray-900/35 hover:border-gray-600',
-                ].join(' ')}
-              >
-                <input className="sr-only" type="radio" name="purpose" checked={purpose === value} onChange={() => setPurpose(value)} />
-                <span className="block text-sm font-medium text-gray-100">{PURPOSE_LABELS[value]}</span>
-                <span className="mt-1 block text-xs leading-5 text-gray-500">
-                  {value === 'baseline' && 'Create a new reference model such as V0.'}
-                  {value === 'miirag-v1' && 'Train a candidate from a Human Loop handoff.'}
-                  {value === 'experiment' && 'Keep an exploratory run clearly separated.'}
-                </span>
-              </label>
-            ))}
-          </div>
-        </fieldset>
-
-        <div className="mt-7 flex justify-end">
-          <button type="button" className="btn-primary min-h-11 px-5" disabled={!valid} onClick={onContinue}>
-            Continue to model selection →
-          </button>
-        </div>
+        <p className="mt-2 text-sm leading-6 text-gray-400">This is the name you will recognize later in Trainer and MIIRAG Human Loop. Technical checkpoint names remain available in details.</p>
+        <label className="mt-6 block"><span className="text-sm font-medium text-gray-200">Model display name</span><input autoFocus className="input mt-2 min-h-12 w-full text-base" maxLength={120} placeholder="Example: EDM Crack Baseline V0" value={modelName} onChange={(event) => setModelName(event.target.value)} /><span className="mt-1.5 block text-xs text-gray-500">Use a clear name that describes the dataset and purpose.</span></label>
+        <fieldset className="mt-6"><legend className="text-sm font-medium text-gray-200">Training purpose</legend><div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">{(Object.keys(PURPOSE_LABELS) as TrainingPurpose[]).map((value) => <label key={value} className={['cursor-pointer rounded-xl border p-3 transition', purpose === value ? 'border-blue-500 bg-blue-950/30 ring-1 ring-blue-500/40' : 'border-gray-700 bg-gray-900/35 hover:border-gray-600'].join(' ')}><input className="sr-only" type="radio" name="purpose" checked={purpose === value} onChange={() => setPurpose(value)} /><span className="block text-sm font-medium text-gray-100">{PURPOSE_LABELS[value]}</span><span className="mt-1 block text-xs leading-5 text-gray-500">{value === 'baseline' && 'Create a new reference model such as V0.'}{value === 'miirag-v1' && 'Train a candidate from a Human Loop handoff.'}{value === 'experiment' && 'Keep an exploratory run clearly separated.'}</span></label>)}</div></fieldset>
+        <div className="mt-7 flex justify-end"><button type="button" className="btn-primary min-h-11 px-5" disabled={!valid} onClick={onContinue}>Continue to model selection →</button></div>
       </div>
     </section>
   )
 }
 
-function GuidedLegacyTrainer({
-  step,
-  currentSnapshotReady,
-}: {
-  step: WizardStep
-  currentSnapshotReady: boolean
-}) {
+function GuidedLegacyTrainer({ step, currentSnapshotReady }: { step: WizardStep; currentSnapshotReady: boolean }) {
   return (
     <div className={`legacy-trainer-shell trainer-stage-${step} ${currentSnapshotReady ? 'trainer-current-snapshot-ready' : ''}`}>
       <style>{`
@@ -394,15 +298,8 @@ export default function TrainerPageV2() {
   useEffect(() => {
     if (mode !== 'wizard') return
     const originalCreateTrainingRun = api.createTrainingRun
-    api.createTrainingRun = ((payload: Parameters<typeof originalCreateTrainingRun>[0]) => (
-      originalCreateTrainingRun({
-        ...payload,
-        display_name: modelName.trim() || undefined,
-      })
-    )) as typeof api.createTrainingRun
-    return () => {
-      api.createTrainingRun = originalCreateTrainingRun
-    }
+    api.createTrainingRun = ((payload: Parameters<typeof originalCreateTrainingRun>[0]) => originalCreateTrainingRun({ ...payload, display_name: modelName.trim() || undefined })) as typeof api.createTrainingRun
+    return () => { api.createTrainingRun = originalCreateTrainingRun }
   }, [mode, modelName])
 
   const resetWorkflowMilestones = () => {
@@ -428,134 +325,35 @@ export default function TrainerPageV2() {
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
-  const canContinue = step === 4
-    ? currentSnapshotReady && !inlineBusy
-    : !inlineBusy
+  const canContinue = step === 4 ? currentSnapshotReady && !inlineBusy : !inlineBusy
 
   return (
     <div className="min-h-[100dvh] overflow-x-hidden bg-gray-900 px-3 py-4 text-gray-200 sm:px-5 sm:py-6">
       <main className="mx-auto max-w-[1280px] pb-10">
-        <nav className="flex flex-wrap items-center gap-2" aria-label="Primary pages">
-          <Link to="/annotate" className="btn-secondary min-h-10 px-3 text-sm">← Annotator</Link>
-          <Link to="/miirag" className="btn-ghost min-h-10 px-3 text-sm text-gray-400">MIIRAG Human Loop</Link>
-          <Link to="/setup" className="btn-ghost min-h-10 px-3 text-sm text-gray-500">Setup</Link>
-        </nav>
+        <nav className="flex flex-wrap items-center gap-2" aria-label="Primary pages"><Link to="/annotate" className="btn-secondary min-h-10 px-3 text-sm">← Annotator</Link><Link to="/miirag" className="btn-ghost min-h-10 px-3 text-sm text-gray-400">MIIRAG Human Loop</Link><Link to="/setup" className="btn-ghost min-h-10 px-3 text-sm text-gray-500">Setup</Link></nav>
+        <header className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between"><div><h1 className="text-2xl font-semibold text-gray-100 sm:text-3xl">Trainer</h1><p className="mt-1 max-w-3xl text-sm leading-6 text-gray-400">{mode === 'library' ? 'Your models first. Technical training details stay one click away.' : `New training · ${PURPOSE_LABELS[purpose]}${modelName.trim() ? ` · ${modelName.trim()}` : ''}`}</p></div>{mode === 'wizard' && <button type="button" className="btn-ghost min-h-10 self-start px-3 text-sm sm:self-auto" onClick={leaveWizard}>Cancel training setup</button>}</header>
 
-        <header className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
-          <div>
-            <h1 className="text-2xl font-semibold text-gray-100 sm:text-3xl">Trainer</h1>
-            <p className="mt-1 max-w-3xl text-sm leading-6 text-gray-400">
-              {mode === 'library'
-                ? 'Your models first. Technical training details stay one click away.'
-                : `New training · ${PURPOSE_LABELS[purpose]}${modelName.trim() ? ` · ${modelName.trim()}` : ''}`}
-            </p>
-          </div>
-          {mode === 'wizard' && (
-            <button type="button" className="btn-ghost min-h-10 self-start px-3 text-sm sm:self-auto" onClick={leaveWizard}>
-              Cancel training setup
-            </button>
-          )}
-        </header>
-
-        {mode === 'library' ? (
-          <div className="mt-5">
-            <ModelLibrary onStartTraining={startNewTraining} />
-          </div>
-        ) : (
+        {mode === 'library' ? <div className="mt-5"><ModelLibrary onStartTraining={startNewTraining} /></div> : (
           <div className="mt-5">
             <ol className="mb-5 grid grid-cols-5 gap-1 rounded-xl border border-gray-700 bg-gray-800/70 p-1 sm:gap-2 sm:p-2" aria-label="Training wizard progress">
               {STEPS.map((item) => {
                 const current = item.id === step
                 const complete = item.id < step
                 const lockedBySnapshot = item.id === 5 && !currentSnapshotReady
-                return (
-                  <li key={item.id}>
-                    <button
-                      type="button"
-                      disabled={item.id > step || lockedBySnapshot}
-                      onClick={() => { if (item.id <= step && !lockedBySnapshot) setStep(item.id) }}
-                      className={[
-                        'flex min-h-12 w-full flex-col items-center justify-center rounded-lg px-1 py-2 text-center transition sm:min-h-14 sm:px-2',
-                        current ? 'bg-blue-600 text-white' : complete ? 'bg-gray-700 text-gray-100 hover:bg-gray-600' : 'text-gray-600',
-                      ].join(' ')}
-                      aria-current={current ? 'step' : undefined}
-                    >
-                      <span className="text-[10px] font-semibold sm:text-xs">{item.id}</span>
-                      <span className="mt-0.5 text-[10px] font-medium leading-tight sm:text-xs">{item.short}</span>
-                    </button>
-                  </li>
-                )
+                return <li key={item.id}><button type="button" disabled={item.id > step || lockedBySnapshot} onClick={() => { if (item.id <= step && !lockedBySnapshot) setStep(item.id) }} className={['flex min-h-12 w-full flex-col items-center justify-center rounded-lg px-1 py-2 text-center transition sm:min-h-14 sm:px-2', current ? 'bg-blue-600 text-white' : complete ? 'bg-gray-700 text-gray-100 hover:bg-gray-600' : 'text-gray-600'].join(' ')} aria-current={current ? 'step' : undefined}><span className="text-[10px] font-semibold sm:text-xs">{item.id}</span><span className="mt-0.5 text-[10px] font-medium leading-tight sm:text-xs">{item.short}</span></button></li>
               })}
             </ol>
 
-            {step === 1 ? (
-              <WizardIdentity
-                modelName={modelName}
-                setModelName={setModelName}
-                purpose={purpose}
-                setPurpose={setPurpose}
-                onContinue={() => setStep(2)}
-              />
-            ) : (
-              <>
-                <div className="mb-4 rounded-xl border border-blue-800/50 bg-blue-950/20 p-3 sm:p-4">
-                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                    <div>
-                      <p className="text-sm font-semibold text-blue-100">{STEPS.find((item) => item.id === step)?.label}</p>
-                      <p className="mt-0.5 text-xs leading-5 text-gray-400">
-                        {step === 2 && 'Choose the training model family. The rest of the workflow stays hidden until you are ready.'}
-                        {step === 3 && 'Select the training data, review the recommended configuration, then validate the draft.'}
-                        {step === 4 && 'Finalize the current specification, create its immutable snapshot, and wait until that snapshot is ready.'}
-                        {step === 5 && 'Run the final preflight and start training. Progress and curves appear here.'}
-                      </p>
-                    </div>
-                    <div className="rounded-lg border border-gray-700 bg-gray-900/50 px-3 py-2 text-xs text-gray-300">
-                      <span className="font-medium text-gray-100">{modelName}</span>
-                      <span className="mx-2 text-gray-600">·</span>{PURPOSE_LABELS[purpose]}
-                    </div>
-                  </div>
-                </div>
-
-                <GuidedLegacyTrainer step={step} currentSnapshotReady={currentSnapshotReady} />
-
-                <div className="sticky bottom-3 z-30 mt-5 rounded-xl border border-gray-700 bg-gray-900/95 p-3 shadow-2xl backdrop-blur">
-                  {inlineBusy && (
-                    <div className="mb-3 flex items-center gap-2 rounded-lg border border-blue-800/60 bg-blue-950/25 px-3 py-2 text-xs text-blue-100" role="status" aria-live="polite">
-                      <span aria-hidden="true" className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-blue-300/25 border-t-blue-300" />
-                      <span><strong>{inlineMessage ?? 'Updating configuration'}…</strong> You can keep editing. Continue unlocks when the updated plan is ready.</span>
-                    </div>
-                  )}
-                  {step === 4 && !inlineBusy && finalizedSpecificationId && !currentSnapshotReady && (
-                    <div className="mb-3 rounded-lg border border-amber-800/60 bg-amber-950/20 px-3 py-2 text-xs text-amber-100" role="status">
-                      <strong>Specification finalized.</strong> Create the immutable snapshot for this configuration above. Continue unlocks only when that new snapshot reaches Ready.
-                    </div>
-                  )}
-                  {step === 4 && currentSnapshotReady && (
-                    <div className="mb-3 rounded-lg border border-green-800/60 bg-green-950/20 px-3 py-2 text-xs text-green-100" role="status">
-                      <strong>Current snapshot ready.</strong> {currentSnapshotId ? `Snapshot ${currentSnapshotId} belongs to this configuration.` : 'The current immutable snapshot is ready.'}
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between gap-3">
-                    <button type="button" className="btn-secondary min-h-11 px-4" onClick={() => setStep((Math.max(1, step - 1)) as WizardStep)}>
-                      ← Back
-                    </button>
-                    {step < 5 ? (
-                      <button type="button" className="btn-primary min-h-11 px-5" disabled={!canContinue} onClick={() => setStep((step + 1) as WizardStep)}>
-                        {inlineBusy
-                          ? 'Updating…'
-                          : step === 4 && !currentSnapshotReady
-                            ? 'Create current snapshot first'
-                            : 'Continue →'}
-                      </button>
-                    ) : (
-                      <button type="button" className="btn-secondary min-h-11 px-4" onClick={leaveWizard}>
-                        Back to models
-                      </button>
-                    )}
-                  </div>
-                </div>
-              </>
-            )}
+            {step === 1 ? <WizardIdentity modelName={modelName} setModelName={setModelName} purpose={purpose} setPurpose={setPurpose} onContinue={() => setStep(2)} /> : <>
+              <div className="mb-4 rounded-xl border border-blue-800/50 bg-blue-950/20 p-3 sm:p-4"><div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"><div><p className="text-sm font-semibold text-blue-100">{STEPS.find((item) => item.id === step)?.label}</p><p className="mt-0.5 text-xs leading-5 text-gray-400">{step === 2 && 'Choose the training model family. The rest of the workflow stays hidden until you are ready.'}{step === 3 && 'Select the training data, review the recommended configuration, then validate the draft.'}{step === 4 && 'Finalize the current specification, create its immutable snapshot, and wait until that snapshot is ready.'}{step === 5 && 'Run the final preflight and start training. Progress and curves appear here.'}</p></div><div className="rounded-lg border border-gray-700 bg-gray-900/50 px-3 py-2 text-xs text-gray-300"><span className="font-medium text-gray-100">{modelName}</span><span className="mx-2 text-gray-600">·</span>{PURPOSE_LABELS[purpose]}</div></div></div>
+              <GuidedLegacyTrainer step={step} currentSnapshotReady={currentSnapshotReady} />
+              <div className="sticky bottom-3 z-30 mt-5 rounded-xl border border-gray-700 bg-gray-900/95 p-3 shadow-2xl backdrop-blur">
+                {inlineBusy && <div className="mb-3 flex items-center gap-2 rounded-lg border border-blue-800/60 bg-blue-950/25 px-3 py-2 text-xs text-blue-100" role="status" aria-live="polite"><span aria-hidden="true" className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-blue-300/25 border-t-blue-300" /><span><strong>{inlineMessage ?? 'Updating configuration'}…</strong> You can keep editing. Continue unlocks when the updated plan is ready.</span></div>}
+                {step === 4 && !inlineBusy && finalizedSpecificationId && !currentSnapshotReady && <div className="mb-3 rounded-lg border border-amber-800/60 bg-amber-950/20 px-3 py-2 text-xs text-amber-100" role="status"><strong>Specification finalized.</strong> Create the immutable snapshot for this configuration above. Continue unlocks only when that new snapshot reaches Ready.</div>}
+                {step === 4 && currentSnapshotReady && <div className="mb-3 rounded-lg border border-green-800/60 bg-green-950/20 px-3 py-2 text-xs text-green-100" role="status"><strong>Current snapshot ready.</strong> {currentSnapshotId ? `Snapshot ${currentSnapshotId} belongs to this configuration.` : 'The current immutable snapshot is ready.'}</div>}
+                <div className="flex items-center justify-between gap-3"><button type="button" className="btn-secondary min-h-11 px-4" onClick={() => setStep((Math.max(1, step - 1)) as WizardStep)}>← Back</button>{step < 5 ? <button type="button" className="btn-primary min-h-11 px-5" disabled={!canContinue} onClick={() => setStep((step + 1) as WizardStep)}>{inlineBusy ? 'Updating…' : step === 4 && !currentSnapshotReady ? 'Create current snapshot first' : 'Continue →'}</button> : <button type="button" className="btn-secondary min-h-11 px-4" onClick={leaveWizard}>Back to models</button>}</div>
+              </div>
+            </>}
           </div>
         )}
       </main>

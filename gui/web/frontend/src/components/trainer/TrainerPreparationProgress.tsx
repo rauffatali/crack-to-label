@@ -33,6 +33,37 @@ function elapsed(value: string | null, now: number): string {
   return `${remainder}s`
 }
 
+function stageHint(operation: string | null, stage: string | null): string {
+  if (operation === 'Preparing training snapshot') {
+    if (stage === 'Checking images and annotations') {
+      return 'Checking each selected image and annotation before any files are copied.'
+    }
+    if (stage === 'Building train/validation split') {
+      return 'Confirming the exact training and validation membership.'
+    }
+    if (stage === 'Checking class coverage') {
+      return 'Making sure the selected data still contains the expected classes.'
+    }
+    if (stage === 'Checking model files') {
+      return 'Confirming the selected base model is still available and compatible.'
+    }
+    if (stage === 'Checking available storage') {
+      return 'Confirming there is enough free space to create the fixed training copy.'
+    }
+    if (stage === 'Final checks') {
+      return 'Finishing safety checks before the snapshot worker starts copying data.'
+    }
+    return 'Rechecking the frozen training plan before the snapshot worker starts.'
+  }
+  if (operation === 'Preparing training split') {
+    return 'Checking the selected images and building the train/validation split.'
+  }
+  if (operation === 'Finalizing training data') {
+    return 'Rechecking the current plan before it is frozen for snapshot creation.'
+  }
+  return 'The backend is preparing the next training step.'
+}
+
 export default function TrainerPreparationProgress() {
   const [progress, setProgress] = useState<PreparationProgress | null>(null)
   const [now, setNow] = useState(() => Date.now())
@@ -103,7 +134,8 @@ export default function TrainerPreparationProgress() {
           <div className="flex items-start justify-between gap-3">
             <div>
               <h3 className="text-sm font-semibold text-gray-100">{progress.operation ?? 'Preparing training data'}</h3>
-              <p className="mt-1 text-xs text-gray-300">{progress.stage ?? 'Working…'}</p>
+              <p className="mt-1 text-xs font-medium text-blue-200">{progress.stage ?? 'Working…'}</p>
+              <p className="mt-1 text-[11px] leading-4 text-gray-400">{stageHint(progress.operation, progress.stage)}</p>
             </div>
             {percent != null && <span className="shrink-0 text-sm font-semibold text-blue-200">{percent}%</span>}
           </div>
@@ -127,7 +159,7 @@ export default function TrainerPreparationProgress() {
             <span>{elapsed(progress.started_at, now)} elapsed</span>
           </div>
           <p className="mt-2 text-[11px] leading-4 text-gray-500">
-            You can leave this section visible while the backend continues working.
+            The percentage is based on real processed images whenever an image total is available.
           </p>
         </div>
       </div>

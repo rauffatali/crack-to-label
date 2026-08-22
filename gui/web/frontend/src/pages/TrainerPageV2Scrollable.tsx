@@ -1,3 +1,4 @@
+import TrainerPreparationProgress from '../components/trainer/TrainerPreparationProgress'
 import TrainerPageV2 from './TrainerPageV2'
 
 export default function TrainerPageV2Scrollable() {
@@ -30,7 +31,16 @@ export default function TrainerPageV2Scrollable() {
           > .sticky.bottom-3 [role="status"] {
           display: none !important;
         }
+
+        /* The dedicated progress HUD carries real backend counters/timing for
+           split/finalization. Hide the older generic inline spinner while it
+           is active so users see one consistent source of truth. */
+        .trainer-preparation-progress-active
+          .trainer-scroll-frame .sticky.bottom-3 [role="status"][aria-live="polite"] {
+          display: none !important;
+        }
       `}</style>
+      <TrainerPreparationProgress />
       <TrainerPageV2 />
     </div>
   )

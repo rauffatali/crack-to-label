@@ -105,6 +105,7 @@ export default function SnapshotPlanningPanel({
   ) | undefined
   const authoritativeManifest = splitSummary?.authoritative_manifest
   const frozenSplitActive = Boolean(authoritativeManifest)
+  const specificationFinalized = Boolean(finalizedDigest && !finalizedStaleReason)
 
   return (
     <section className="panel p-4" aria-labelledby="snapshot-plan-heading">
@@ -446,19 +447,21 @@ export default function SnapshotPlanningPanel({
                 </div>
               )}
 
-              <div className="mt-4 flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={!plan.ready_for_materialization || finalizing || planning}
-                  onClick={onFinalize}
-                >
-                  {finalizing ? 'Finalizing specification…' : 'Finalize snapshot specification'}
-                </button>
-                <p className="text-xs text-gray-400">
-                  This freezes an in-memory value only. It does not copy data or start training.
-                </p>
-              </div>
+              {!specificationFinalized && (
+                <div className="mt-4 flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={!plan.ready_for_materialization || finalizing || planning}
+                    onClick={onFinalize}
+                  >
+                    {finalizing ? 'Finalizing specification…' : 'Finalize snapshot specification'}
+                  </button>
+                  <p className="text-xs text-gray-400">
+                    This freezes an in-memory value only. It does not copy data or start training.
+                  </p>
+                </div>
+              )}
             </>
           )}
 

@@ -15,6 +15,7 @@ import LegacyTrainerPage from './TrainerPage'
 type TrainerMode = 'library' | 'wizard'
 type TrainingPurpose = 'baseline' | 'miirag-v1' | 'experiment'
 type WizardStep = 1 | 2 | 3 | 4 | 5
+type InlineActivity = { label: string; startedAt: string }
 
 const ACTIVE = new Set([
   'VALIDATING', 'QUEUED', 'STARTING', 'RUNNING',
@@ -41,6 +42,13 @@ function label(value: string): string {
     .filter(Boolean)
     .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
     .join(' ')
+}
+
+function operationStartTime(value: string | null): string {
+  if (!value) return '—'
+  const parsed = new Date(value)
+  if (Number.isNaN(parsed.getTime())) return '—'
+  return parsed.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
 }
 
 function metricName(run: TrainingRunRecord): string {
@@ -236,14 +244,23 @@ export default function TrainerPageV2() {
   const [purpose, setPurpose] = useState<TrainingPurpose>('baseline')
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(false)
   const [showQuickCheck, setShowQuickCheck] = useState(false)
-  const [inlineActivities, setInlineActivities] = useState<Map<string, string>>(new Map())
+  const [inlineActivities, setInlineActivities] = useState<Map<string, InlineActivity>>(new Map())
   const [finalizedSpecificationId, setFinalizedSpecificationId] = useState<string | null>(null)
   const [currentSnapshotId, setCurrentSnapshotId] = useState<string | null>(null)
   const [currentSnapshotReady, setCurrentSnapshotReady] = useState(false)
+  const [, setClockTick] = useState(0)
 
   const inlineBusy = inlineActivities.size > 0
-  const inlineMessage = Array.from(inlineActivities.values()).at(-1) ?? null
+  const inlineActivity = Array.from(inlineActivities.values()).at(-1) ?? null
+  const inlineMessage = inlineActivity?.label ?? null
+  const inlineStartedAt = inlineActivity?.startedAt ?? null
   const creatingSnapshot = inlineMessage === 'Creating training snapshot'
+
+  useEffect(() => {
+    if (!inlineBusy) return
+    const timer = window.setInterval(() => setClockTick((value) => value + 1), 1000)
+    return () => window.clearInterval(timer)
+  }, [inlineBusy])
 
   useEffect(() => {
     const onActivity = (event: Event) => {
@@ -252,7 +269,10 @@ export default function TrainerPageV2() {
       setInlineActivities((current) => {
         const next = new Map(current)
         if (detail.phase === 'start') {
-          next.set(detail.id, detail.label)
+          next.set(detail.id, {
+            label: detail.label,
+            startedAt: detail.startedAt ?? new Date().toISOString(),
+          })
           if (detail.label === 'Updating split plan' || detail.label === 'Updating training split') {
             setFinalizedSpecificationId(null)
             setCurrentSnapshotId(null)
@@ -363,7 +383,7 @@ export default function TrainerPageV2() {
 
               <GuidedLegacyTrainer step={step} currentSnapshotReady={currentSnapshotReady} showAdvancedSettings={showAdvancedSettings} showQuickCheck={showQuickCheck} />
               <div className="sticky bottom-3 z-30 mt-5 rounded-xl border border-gray-700 bg-gray-900/95 p-3 shadow-2xl backdrop-blur">
-                {inlineBusy && <div className="mb-3 flex items-center gap-2 rounded-lg border border-blue-800/60 bg-blue-950/25 px-3 py-2 text-xs text-blue-100" role="status" aria-live="polite"><span aria-hidden="true" className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-blue-300/25 border-t-blue-300" /><span><strong>{inlineMessage ?? 'Preparing training'}…</strong> {creatingSnapshot ? 'The backend is preparing the files. Continue unlocks automatically when it is ready.' : 'You can keep editing. Continue unlocks when this update is ready.'}</span></div>}
+                {inlineBusy && <div className="mb-3 flex items-center gap-2 rounded-lg border border-blue-800/60 bg-blue-950/25 px-3 py-2 text-xs text-blue-100" role="status" aria-live="polite"><span aria-hidden="true" className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-blue-300/25 border-t-blue-300" /><span><strong>{inlineMessage ?? 'Preparing training'}…</strong> {creatingSnapshot ? 'The backend is preparing the files. Continue unlocks automatically when it is ready.' : 'You can keep editing. Continue unlocks when this update is ready.'}{inlineStartedAt && <span className="ml-2 whitespace-nowrap text-blue-200/80">Started at {operationStartTime(inlineStartedAt)} · {formatElapsed(inlineStartedAt, null)} elapsed</span>}</span></div>}
                 {step === 4 && !inlineBusy && finalizedSpecificationId && !currentSnapshotReady && <div className="mb-3 rounded-lg border border-amber-800/60 bg-amber-950/20 px-3 py-2 text-xs text-amber-100" role="status"><strong>Ready to create training snapshot.</strong> Create it above to continue.</div>}
                 {step === 4 && currentSnapshotReady && <div className="mb-3 rounded-lg border border-green-800/60 bg-green-950/20 px-3 py-2 text-xs text-green-100" role="status"><strong>Training snapshot ready.</strong> Your fixed training data is ready to use.</div>}
                 <div className="flex items-center justify-between gap-3"><button type="button" className="btn-secondary min-h-11 px-4" onClick={() => setStep((Math.max(1, step - 1)) as WizardStep)}>← Back</button>{step < 5 ? <button type="button" className="btn-primary min-h-11 px-5" disabled={!canContinue} onClick={() => setStep((step + 1) as WizardStep)}>{inlineBusy ? (creatingSnapshot ? 'Creating snapshot…' : 'Updating…') : step === 4 && !currentSnapshotReady ? 'Create snapshot above to continue' : 'Continue →'}</button> : <button type="button" className="btn-secondary min-h-11 px-4" onClick={leaveWizard}>Back to models</button>}</div>

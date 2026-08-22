@@ -18,6 +18,15 @@ const ACTIVE_STATES = new Set([
   'CANCELLING',
 ])
 
+const SNAPSHOT_STAGES = [
+  { key: 'REVALIDATING', label: 'Check data' },
+  { key: 'STAGING', label: 'Prepare' },
+  { key: 'COPYING_IMAGES', label: 'Copy data' },
+  { key: 'WRITING_MANIFESTS', label: 'Write metadata' },
+  { key: 'VERIFYING', label: 'Verify' },
+  { key: 'PROMOTING', label: 'Finalize' },
+] as const
+
 function displayIdentifier(value: string): string {
   return value
     .split(/[-_]/)
@@ -53,6 +62,29 @@ function formatClockTime(value: string | null): string {
   const parsed = new Date(value)
   if (Number.isNaN(parsed.getTime())) return '—'
   return parsed.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
+
+function normalizedStage(state: string): string {
+  if (state === 'WRITING_ANNOTATIONS') return 'COPYING_IMAGES'
+  return state
+}
+
+function stageIndex(state: string): number {
+  const normalized = normalizedStage(state)
+  return SNAPSHOT_STAGES.findIndex((stage) => stage.key === normalized)
+}
+
+function stageDescription(state: string): string {
+  switch (normalizedStage(state)) {
+    case 'REVALIDATING': return 'Checking that the selected data still matches the finalized plan.'
+    case 'STAGING': return 'Preparing protected storage for this training snapshot.'
+    case 'COPYING_IMAGES': return 'Copying training data and writing its annotations.'
+    case 'WRITING_MANIFESTS': return 'Data copy is complete. Writing metadata and recomputing integrity information.'
+    case 'VERIFYING': return 'Checking the completed snapshot file by file before it can be used.'
+    case 'PROMOTING': return 'Finalizing the verified snapshot and making it available to Trainer.'
+    case 'CANCELLING': return 'Stopping snapshot creation safely.'
+    default: return 'Preparing the training snapshot.'
+  }
 }
 
 export default function SnapshotMaterializationPanel({
@@ -105,11 +137,20 @@ export default function SnapshotMaterializationPanel({
     ? ['FAILED', 'CANCELLED', 'INTERRUPTED'].includes(currentSnapshot.state)
     : false
   const storage = plan?.specification.estimated_storage
-  const progressPercent = currentSnapshot && currentSnapshot.total_bytes > 0
+  const copyProgressPercent = currentSnapshot && currentSnapshot.total_bytes > 0
     ? Math.min(100, Math.round((currentSnapshot.completed_bytes / currentSnapshot.total_bytes) * 100))
     : currentSnapshot && currentSnapshot.total_files > 0
       ? Math.min(100, Math.round((currentSnapshot.completed_files / currentSnapshot.total_files) * 100))
       : 0
+
+  const currentStageIndex = currentSnapshot ? stageIndex(currentSnapshot.state) : -1
+  const copyStageActive = currentSnapshot
+    ? ['COPYING_IMAGES', 'WRITING_ANNOTATIONS'].includes(currentSnapshot.state)
+    : false
+  const stageStartedAt = currentSnapshot?.updated_at ?? null
+  const stageElapsedSeconds = stageStartedAt
+    ? Math.max(0, (Date.now() - Date.parse(stageStartedAt)) / 1000)
+    : null
 
   useEffect(() => {
     if (busy && !currentSnapshot && !localStartedAt) setLocalStartedAt(new Date().toISOString())
@@ -122,10 +163,6 @@ export default function SnapshotMaterializationPanel({
     return () => window.clearInterval(timer)
   }, [busy, active])
 
-  // Re-announce the current lineage to the outer wizard whenever this panel can
-  // prove that a materialized snapshot belongs to the current finalized plan.
-  // This covers both normal completion and snapshots restored from storage after
-  // a long-running request, browser refresh, or frontend restart.
   useEffect(() => {
     if (!currentSnapshot || !plan || !eligible || typeof window === 'undefined') return
     const specificationId = plan.specification.specification_id
@@ -159,14 +196,21 @@ export default function SnapshotMaterializationPanel({
 
   const liveStartedAt = currentSnapshot?.started_at ?? localStartedAt
   const liveElapsedSeconds = currentSnapshot
-    ? currentSnapshot.elapsed_seconds
+    ? Math.max(currentSnapshot.elapsed_seconds, liveStartedAt ? (Date.now() - Date.parse(liveStartedAt)) / 1000 : 0)
     : liveStartedAt
       ? Math.max(0, (Date.now() - Date.parse(liveStartedAt)) / 1000)
       : null
 
   return (
     <div className="space-y-4">
-      <section className="panel p-4" aria-labelledby="training-snapshot-heading">
+      <style>{`
+        @keyframes trainerSnapshotSweep {
+          0% { transform: translateX(-120%); }
+          50% { transform: translateX(170%); }
+          100% { transform: translateX(170%); }
+        }
+      `}</style>
+      <section className={`panel p-4 ${active ? 'trainer-snapshot-active' : ''}`} aria-labelledby="training-snapshot-heading">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <div className="text-[11px] font-semibold uppercase tracking-[0.16em] text-emerald-300">Required preparation</div>
@@ -228,17 +272,66 @@ export default function SnapshotMaterializationPanel({
 
         {currentSnapshot && active && (
           <div className="mt-4" role="status" aria-live="polite">
-            <h3 className="text-base font-semibold text-gray-100">Creating training snapshot</h3>
-            <p className="mt-1 text-sm text-gray-300">{displayIdentifier(currentSnapshot.current_stage)}</p>
-            <p className="mt-1 text-xs text-gray-400">Started at {formatClockTime(currentSnapshot.started_at)} · {formatDuration(currentSnapshot.elapsed_seconds)} elapsed</p>
-            <div className="mt-3 h-2 overflow-hidden rounded-full bg-gray-700" role="progressbar" aria-label="Training snapshot progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progressPercent}>
-              <div className="h-full bg-blue-500 transition-[width]" style={{ width: `${progressPercent}%` }} />
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h3 className="text-base font-semibold text-gray-100">Creating training snapshot</h3>
+                <p className="mt-1 text-sm font-medium text-blue-200">
+                  {currentStageIndex >= 0 ? `Stage ${currentStageIndex + 1} of ${SNAPSHOT_STAGES.length} · ${SNAPSHOT_STAGES[currentStageIndex].label}` : displayIdentifier(currentSnapshot.current_stage)}
+                </p>
+                <p className="mt-1 text-xs leading-5 text-gray-400">{stageDescription(currentSnapshot.state)}</p>
+              </div>
+              <div className="text-right text-xs text-gray-400">
+                <div>Started at {formatClockTime(currentSnapshot.started_at)}</div>
+                <div className="mt-1">{formatDuration(liveElapsedSeconds)} total</div>
+                {!copyStageActive && currentSnapshot.state !== 'QUEUED' && (
+                  <div className="mt-1 text-blue-200">Current stage: {formatDuration(stageElapsedSeconds)}</div>
+                )}
+              </div>
             </div>
-            <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
-              <div><dt className="text-xs text-gray-500">Files</dt><dd>{currentSnapshot.completed_files.toLocaleString()} / {currentSnapshot.total_files.toLocaleString()}</dd></div>
+
+            <ol className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6" aria-label="Snapshot preparation stages">
+              {SNAPSHOT_STAGES.map((stage, index) => {
+                const completed = currentStageIndex > index
+                const current = currentStageIndex === index
+                return (
+                  <li key={stage.key} className={[
+                    'rounded-lg border px-2.5 py-2 text-xs transition',
+                    completed ? 'border-emerald-800/60 bg-emerald-950/20 text-emerald-200' : current ? 'border-blue-600/70 bg-blue-950/30 text-blue-100' : 'border-gray-700 bg-gray-900/30 text-gray-500',
+                  ].join(' ')}>
+                    <div className="flex items-center gap-2">
+                      <span className={[
+                        'flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-bold',
+                        completed ? 'bg-emerald-900/70 text-emerald-200' : current ? 'animate-pulse bg-blue-600 text-white' : 'bg-gray-800 text-gray-500',
+                      ].join(' ')}>{completed ? '✓' : index + 1}</span>
+                      <span className="font-medium">{stage.label}</span>
+                    </div>
+                  </li>
+                )
+              })}
+            </ol>
+
+            <div className="relative mt-4 h-2 overflow-hidden rounded-full bg-gray-700" role="progressbar" aria-label={copyStageActive ? 'Current data copy progress' : 'Current snapshot stage is active'} aria-valuemin={0} aria-valuemax={100} aria-valuenow={copyStageActive ? copyProgressPercent : undefined}>
+              {copyStageActive ? (
+                <div className="h-full bg-blue-500 transition-[width]" style={{ width: `${copyProgressPercent}%` }} />
+              ) : (
+                <>
+                  <div className="h-full bg-blue-950/80" />
+                  <div className="absolute inset-y-0 left-0 w-1/3 rounded-full bg-blue-400" style={{ animation: 'trainerSnapshotSweep 1.4s ease-in-out infinite' }} />
+                </>
+              )}
+            </div>
+            <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-gray-400">
+                {copyStageActive ? `${copyProgressPercent}% of data copied` : 'Working on this stage…'}
+              </span>
+              {currentStageIndex >= 0 && <span className="text-blue-200">Overall stage {currentStageIndex + 1} / {SNAPSHOT_STAGES.length}</span>}
+            </div>
+
+            <dl className="mt-4 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
+              <div><dt className="text-xs text-gray-500">Data files</dt><dd>{currentSnapshot.completed_files.toLocaleString()} / {currentSnapshot.total_files.toLocaleString()}</dd></div>
               <div><dt className="text-xs text-gray-500">Copied data</dt><dd>{formatBytes(currentSnapshot.completed_bytes)} / {formatBytes(currentSnapshot.total_bytes)}</dd></div>
-              <div><dt className="text-xs text-gray-500">Current split</dt><dd>{currentSnapshot.current_split ? displayIdentifier(currentSnapshot.current_split) : '—'}</dd></div>
-              <div><dt className="text-xs text-gray-500">Estimated remaining</dt><dd>{formatDuration(currentSnapshot.estimated_remaining_seconds)}</dd></div>
+              <div><dt className="text-xs text-gray-500">Current item</dt><dd>{currentSnapshot.current_candidate_display_name ?? (currentSnapshot.current_split ? displayIdentifier(currentSnapshot.current_split) : 'Stage-level work')}</dd></div>
+              <div><dt className="text-xs text-gray-500">Estimated remaining</dt><dd>{copyStageActive ? formatDuration(currentSnapshot.estimated_remaining_seconds) : 'Not estimated for this stage'}</dd></div>
             </dl>
             {currentSnapshot.cancellable && (
               <button type="button" className="btn-secondary mt-4" disabled={busy || currentSnapshot.state === 'CANCELLING'} onClick={onCancel}>

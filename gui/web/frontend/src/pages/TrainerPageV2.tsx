@@ -4,7 +4,9 @@ import { Link } from 'react-router-dom'
 import { api } from '../api/client'
 import {
   TRAINER_ACTIVITY_EVENT,
+  TRAINER_WORKFLOW_EVENT,
   type TrainerActivityDetail,
+  type TrainerWorkflowDetail,
 } from '../api/installTrainerHttpPolicy'
 import type { TrainingRunRecord } from '../types'
 import LegacyTrainerPage from './TrainerPage'
@@ -304,9 +306,15 @@ function WizardIdentity({
   )
 }
 
-function GuidedLegacyTrainer({ step }: { step: WizardStep }) {
+function GuidedLegacyTrainer({
+  step,
+  currentSnapshotReady,
+}: {
+  step: WizardStep
+  currentSnapshotReady: boolean
+}) {
   return (
-    <div className={`legacy-trainer-shell trainer-stage-${step}`}>
+    <div className={`legacy-trainer-shell trainer-stage-${step} ${currentSnapshotReady ? 'trainer-current-snapshot-ready' : ''}`}>
       <style>{`
         .legacy-trainer-shell > div { height: auto !important; min-height: 0 !important; overflow: visible !important; background: transparent !important; padding: 0 !important; }
         .legacy-trainer-shell > div > main { max-width: none !important; padding-bottom: 0 !important; }
@@ -318,7 +326,8 @@ function GuidedLegacyTrainer({ step }: { step: WizardStep }) {
         .trainer-stage-2 [role="tabpanel"] > .space-y-4 > *:nth-child(1) { display: block !important; }
         .trainer-stage-3 [role="tabpanel"] > .space-y-4 > *:nth-child(-n+3) { display: block !important; }
         .trainer-stage-4 [role="tabpanel"] > .space-y-4 > *:nth-child(-n+5) { display: block !important; }
-        .trainer-stage-5 [role="tabpanel"] > .space-y-4 > * { display: block !important; }
+        .trainer-stage-5.trainer-current-snapshot-ready [role="tabpanel"] > .space-y-4 > * { display: block !important; }
+        .trainer-stage-5:not(.trainer-current-snapshot-ready) [role="tabpanel"] > .space-y-4 > *:nth-child(-n+5) { display: block !important; }
         .legacy-trainer-shell .panel { border-radius: 0.85rem !important; }
       `}</style>
       <LegacyTrainerPage />
@@ -332,6 +341,9 @@ export default function TrainerPageV2() {
   const [modelName, setModelName] = useState('')
   const [purpose, setPurpose] = useState<TrainingPurpose>('baseline')
   const [inlineActivities, setInlineActivities] = useState<Map<string, string>>(new Map())
+  const [finalizedSpecificationId, setFinalizedSpecificationId] = useState<string | null>(null)
+  const [currentSnapshotId, setCurrentSnapshotId] = useState<string | null>(null)
+  const [currentSnapshotReady, setCurrentSnapshotReady] = useState(false)
 
   const inlineBusy = inlineActivities.size > 0
   const inlineMessage = Array.from(inlineActivities.values()).at(-1) ?? null
@@ -342,14 +354,42 @@ export default function TrainerPageV2() {
       if (!detail?.id || detail.mode !== 'inline') return
       setInlineActivities((current) => {
         const next = new Map(current)
-        if (detail.phase === 'start') next.set(detail.id, detail.label)
-        else next.delete(detail.id)
+        if (detail.phase === 'start') {
+          next.set(detail.id, detail.label)
+          if (detail.label === 'Updating split plan') {
+            setFinalizedSpecificationId(null)
+            setCurrentSnapshotId(null)
+            setCurrentSnapshotReady(false)
+          }
+        } else {
+          next.delete(detail.id)
+        }
         return next
       })
     }
     window.addEventListener(TRAINER_ACTIVITY_EVENT, onActivity)
     return () => window.removeEventListener(TRAINER_ACTIVITY_EVENT, onActivity)
   }, [])
+
+  useEffect(() => {
+    const onWorkflow = (event: Event) => {
+      const detail = (event as CustomEvent<TrainerWorkflowDetail>).detail
+      if (!detail) return
+      if (detail.type === 'specification-finalized') {
+        setFinalizedSpecificationId(detail.specificationId)
+        setCurrentSnapshotId(null)
+        setCurrentSnapshotReady(false)
+        return
+      }
+      if (detail.type === 'snapshot-state') {
+        if (!finalizedSpecificationId || detail.specificationId !== finalizedSpecificationId) return
+        setCurrentSnapshotId(detail.snapshotId)
+        setCurrentSnapshotReady(detail.state === 'READY')
+      }
+    }
+    window.addEventListener(TRAINER_WORKFLOW_EVENT, onWorkflow)
+    return () => window.removeEventListener(TRAINER_WORKFLOW_EVENT, onWorkflow)
+  }, [finalizedSpecificationId])
 
   useEffect(() => {
     if (mode !== 'wizard') return
@@ -365,21 +405,32 @@ export default function TrainerPageV2() {
     }
   }, [mode, modelName])
 
+  const resetWorkflowMilestones = () => {
+    setInlineActivities(new Map())
+    setFinalizedSpecificationId(null)
+    setCurrentSnapshotId(null)
+    setCurrentSnapshotReady(false)
+  }
+
   const startNewTraining = () => {
     setMode('wizard')
     setStep(1)
     setModelName('')
     setPurpose('baseline')
-    setInlineActivities(new Map())
+    resetWorkflowMilestones()
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
   const leaveWizard = () => {
     setMode('library')
     setStep(1)
-    setInlineActivities(new Map())
+    resetWorkflowMilestones()
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
+
+  const canContinue = step === 4
+    ? currentSnapshotReady && !inlineBusy
+    : !inlineBusy
 
   return (
     <div className="min-h-[100dvh] overflow-x-hidden bg-gray-900 px-3 py-4 text-gray-200 sm:px-5 sm:py-6">
@@ -416,12 +467,13 @@ export default function TrainerPageV2() {
               {STEPS.map((item) => {
                 const current = item.id === step
                 const complete = item.id < step
+                const lockedBySnapshot = item.id === 5 && !currentSnapshotReady
                 return (
                   <li key={item.id}>
                     <button
                       type="button"
-                      disabled={item.id > step}
-                      onClick={() => { if (item.id <= step) setStep(item.id) }}
+                      disabled={item.id > step || lockedBySnapshot}
+                      onClick={() => { if (item.id <= step && !lockedBySnapshot) setStep(item.id) }}
                       className={[
                         'flex min-h-12 w-full flex-col items-center justify-center rounded-lg px-1 py-2 text-center transition sm:min-h-14 sm:px-2',
                         current ? 'bg-blue-600 text-white' : complete ? 'bg-gray-700 text-gray-100 hover:bg-gray-600' : 'text-gray-600',
@@ -453,7 +505,7 @@ export default function TrainerPageV2() {
                       <p className="mt-0.5 text-xs leading-5 text-gray-400">
                         {step === 2 && 'Choose the training model family. The rest of the workflow stays hidden until you are ready.'}
                         {step === 3 && 'Select the training data, review the recommended configuration, then validate the draft.'}
-                        {step === 4 && 'Review split/checkpoint choices and create the immutable training snapshot.'}
+                        {step === 4 && 'Finalize the current specification, create its immutable snapshot, and wait until that snapshot is ready.'}
                         {step === 5 && 'Run the final preflight and start training. Progress and curves appear here.'}
                       </p>
                     </div>
@@ -464,7 +516,7 @@ export default function TrainerPageV2() {
                   </div>
                 </div>
 
-                <GuidedLegacyTrainer step={step} />
+                <GuidedLegacyTrainer step={step} currentSnapshotReady={currentSnapshotReady} />
 
                 <div className="sticky bottom-3 z-30 mt-5 rounded-xl border border-gray-700 bg-gray-900/95 p-3 shadow-2xl backdrop-blur">
                   {inlineBusy && (
@@ -473,13 +525,27 @@ export default function TrainerPageV2() {
                       <span><strong>{inlineMessage ?? 'Updating configuration'}…</strong> You can keep editing. Continue unlocks when the updated plan is ready.</span>
                     </div>
                   )}
+                  {step === 4 && !inlineBusy && finalizedSpecificationId && !currentSnapshotReady && (
+                    <div className="mb-3 rounded-lg border border-amber-800/60 bg-amber-950/20 px-3 py-2 text-xs text-amber-100" role="status">
+                      <strong>Specification finalized.</strong> Create the immutable snapshot for this configuration above. Continue unlocks only when that new snapshot reaches Ready.
+                    </div>
+                  )}
+                  {step === 4 && currentSnapshotReady && (
+                    <div className="mb-3 rounded-lg border border-green-800/60 bg-green-950/20 px-3 py-2 text-xs text-green-100" role="status">
+                      <strong>Current snapshot ready.</strong> {currentSnapshotId ? `Snapshot ${currentSnapshotId} belongs to this configuration.` : 'The current immutable snapshot is ready.'}
+                    </div>
+                  )}
                   <div className="flex items-center justify-between gap-3">
                     <button type="button" className="btn-secondary min-h-11 px-4" onClick={() => setStep((Math.max(1, step - 1)) as WizardStep)}>
                       ← Back
                     </button>
                     {step < 5 ? (
-                      <button type="button" className="btn-primary min-h-11 px-5" disabled={inlineBusy} onClick={() => setStep((step + 1) as WizardStep)}>
-                        {inlineBusy ? 'Updating…' : 'Continue →'}
+                      <button type="button" className="btn-primary min-h-11 px-5" disabled={!canContinue} onClick={() => setStep((step + 1) as WizardStep)}>
+                        {inlineBusy
+                          ? 'Updating…'
+                          : step === 4 && !currentSnapshotReady
+                            ? 'Create current snapshot first'
+                            : 'Continue →'}
                       </button>
                     ) : (
                       <button type="button" className="btn-secondary min-h-11 px-4" onClick={leaveWizard}>

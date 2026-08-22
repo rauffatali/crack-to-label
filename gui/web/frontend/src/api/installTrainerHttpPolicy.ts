@@ -117,6 +117,19 @@ function dispatchWorkflowFromResponse(url: string | undefined, data: unknown): v
   }
 }
 
+function rejectedFinalizationMessage(url: string | undefined, data: unknown): string | null {
+  if (!url?.startsWith('/trainer/snapshot-specification/validate')) return null
+  if (!data || typeof data !== 'object') return null
+  const record = data as Record<string, unknown>
+  if (record.specification_state === 'valid') return null
+  const reasons = Array.isArray(record.blocking_reasons) ? record.blocking_reasons : []
+  const first = reasons[0] as Record<string, unknown> | undefined
+  const detail = String(first?.message ?? '').trim()
+  return detail
+    ? `Snapshot specification was not finalized: ${detail}`
+    : 'Snapshot specification was not finalized because the current plan changed or is no longer valid. Review the current split plan and finalize it again.'
+}
+
 function finishActivity(config: unknown): void {
   const request = config as ActivityAwareRequest | undefined
   if (!request?.__trainerActivityId || !request.__trainerActivityLabel) return
@@ -157,6 +170,12 @@ axios.create = ((config) => {
   instance.interceptors.response.use(
     (response) => {
       finishActivity(response.config)
+      const rejectedMessage = rejectedFinalizationMessage(response.config?.url, response.data)
+      if (rejectedMessage) {
+        const error = new Error(rejectedMessage) as Error & { friendlyMessage?: string }
+        error.friendlyMessage = rejectedMessage
+        return Promise.reject(error)
+      }
       dispatchWorkflowFromResponse(response.config?.url, response.data)
       return response
     },

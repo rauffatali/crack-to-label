@@ -1,10 +1,10 @@
 """Progress-aware snapshot materialization entrypoint.
 
-Snapshot creation performs an expensive safety revalidation before the durable
-snapshot worker can be submitted. This route is mounted before the task-aware
-Trainer router and instruments that pre-copy validation with the existing
-Trainer preparation progress registry, so the frontend can report real
-image-by-image progress instead of showing only a timer.
+The finalized specification is persisted by the finalization endpoint. Snapshot
+creation therefore does not repeat the expensive full-data validation inside the
+HTTP request. The durable snapshot record is created immediately and the worker
+performs the mandatory live revalidation in the background, where progress can be
+polled and recovered after a browser refresh.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ router = APIRouter(prefix="/api/trainer", tags=["trainer"])
 def trainer_materialize_snapshot_with_progress(
     body: TrainingSnapshotMaterializeRequest,
 ) -> TrainingSnapshotRecord:
-    """Validate the frozen plan with real progress, then start the snapshot worker."""
+    """Create the durable snapshot job immediately, then revalidate in its worker."""
     plan_body = TrainingSnapshotPlanRequest.model_validate(
         {
             **body.model_dump(),
@@ -44,32 +44,62 @@ def trainer_materialize_snapshot_with_progress(
         }
     )
     try:
-        preview = preparation_progress._instrumented_planner(
-            plan_body,
-            "Preparing training snapshot",
-        )
-        specification = preview["specification"]
+        try:
+            specification = preparation_progress.load_finalized_specification(
+                body.specification_id,
+                body.specification_digest,
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "FINALIZED_SPECIFICATION_NOT_PERSISTED",
+                    "message": (
+                        "This finalized training plan predates the recoverable snapshot workflow. "
+                        "Finalize the current plan once more, then create the snapshot again."
+                    ),
+                },
+            ) from exc
+        except (ValueError, OSError) as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "FINALIZED_SPECIFICATION_INVALID",
+                    "message": "The saved finalized training plan is unavailable or inconsistent. Finalize it again.",
+                },
+            ) from exc
+
         if (
-            preview["specification_state"] != "valid"
-            or not preview["ready_for_materialization"]
-            or specification["specification_id"] != body.specification_id
-            or specification["integrity"]["specification_digest"]
+            specification.get("specification_id") != body.specification_id
+            or specification.get("integrity", {}).get("specification_digest")
             != body.specification_digest
+            or specification.get("model_family_id") != body.family_id
+            or specification.get("training_adapter_id") != body.adapter_id
+            or specification.get("annotation_source") != body.annotation_source
         ):
             raise SnapshotMaterializationError(
                 "SPECIFICATION_STALE",
-                "The finalized specification changed; regenerate it explicitly.",
+                "The saved finalized specification does not match this snapshot request.",
             )
 
+        # submit() writes the durable registry record before returning. From this
+        # point onward browser refreshes can always rediscover the operation.
         record = task_dispatch._task_materializer().submit(
             finalized_specification=specification,
             planning_request=plan_body.model_dump(mode="json"),
             context_provider=lambda: task_dispatch._materialization_context(
                 body.annotation_source
             ),
-            revalidate=lambda: task_dispatch._snapshot_plan_payload(plan_body),
+            # The safety revalidation still happens, but now inside the durable
+            # worker. Instrument it so the UI can show real image X / Y progress.
+            revalidate=lambda: preparation_progress._instrumented_planner(
+                plan_body,
+                "Checking snapshot data",
+            ),
         )
         return TrainingSnapshotRecord.model_validate(record)
+    except HTTPException:
+        raise
     except (SnapshotPlanningError, CheckpointReferenceError) as exc:
         raise HTTPException(
             status_code=409,

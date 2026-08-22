@@ -10,6 +10,26 @@ export default function TrainerPageV2Scrollable() {
         .trainer-scroll-frame > div {
           overflow-x: clip !important;
         }
+
+        /* The guided surface must target Trainer areas semantically, not by
+           fragile nth-child positions. Conditional preparation panels can
+           otherwise make the real training section disappear. */
+        .trainer-stage-5.trainer-current-snapshot-ready
+          [role="tabpanel"] > .space-y-4 > *:has(#local-training-heading) {
+          display: block !important;
+        }
+
+        .trainer-stage-5.trainer-current-snapshot-ready.show-quick-check
+          [role="tabpanel"] > .space-y-4 > *:has(#local-execution-heading) {
+          display: block !important;
+        }
+
+        /* Once Train is open, a late split-planning refresh is background
+           housekeeping. Do not surface it as the user's active task. */
+        div:has(> .legacy-trainer-shell.trainer-stage-5)
+          > .sticky.bottom-3 [role="status"] {
+          display: none !important;
+        }
       `}</style>
       <TrainerPageV2 />
     </div>

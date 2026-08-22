@@ -31,6 +31,20 @@ function activityLabel(url: string, method: string): string | null {
   if (url === '/trainer/snapshots/materialize' && upperMethod === 'POST') return 'Creating immutable snapshot'
   if (url.includes('/verify') && url.startsWith('/trainer/snapshots/')) return 'Verifying snapshot integrity'
   if (url.startsWith('/trainer/local-training-preflight')) return 'Checking training environment'
+
+  // Human Loop write operations use the same blocking interaction contract as
+  // Trainer: one in-flight lifecycle mutation at a time, with conflicting UI
+  // navigation paused until the backend has committed the new state.
+  if (upperMethod === 'PUT' && url === '/miirag/project-config') return 'Saving Human Loop policy'
+  if (upperMethod === 'POST' && url === '/miirag/adaptation/prepare') return 'Freezing feedback for V1'
+  if (upperMethod === 'POST' && url === '/miirag/models/baseline/from-trainer') return 'Registering baseline model'
+  if (upperMethod === 'POST' && url === '/miirag/models/candidate/from-trainer') return 'Attaching V1 candidate'
+  if (upperMethod === 'POST' && url === '/miirag/jobs/evaluate-candidate') return 'Starting V0 vs V1 evaluation'
+  if (upperMethod === 'POST' && /\/miirag\/models\/[^/]+\/preview-load$/.test(url)) return 'Loading V1 preview'
+  if (upperMethod === 'POST' && /\/miirag\/models\/[^/]+\/promote$/.test(url)) return 'Promoting V1'
+  if (upperMethod === 'POST' && /\/miirag\/models\/[^/]+\/reject$/.test(url)) return 'Keeping current model'
+  if (upperMethod === 'POST' && url === '/miirag/models/yolo-segmentation/rollback') return 'Rolling back active model'
+  if (upperMethod === 'POST' && url === '/miirag/models/active/load') return 'Loading active Human Loop model'
   return null
 }
 
@@ -53,13 +67,16 @@ function finishActivity(config: unknown): void {
 // they vectorize masks, hash checkpoints, or inspect large snapshots. Keep the
 // normal API timeout unchanged for the rest of the application and only raise
 // the budget for /trainer/* requests created through the shared Axios client.
-// Long, user-triggered Trainer operations also emit one shared activity event so
-// the UI can provide consistent feedback without duplicating loading panels.
+// Long, user-triggered lifecycle operations emit one shared activity event so
+// the UI presents a consistent blocking state instead of leaving conflicting
+// navigation/actions clickable while backend state is changing.
 axios.create = ((config) => {
   const instance = originalCreate(config)
   instance.interceptors.request.use((request) => {
-    if (typeof request.url === 'string' && request.url.startsWith('/trainer/')) {
-      request.timeout = Math.max(Number(request.timeout ?? 0), TRAINER_TIMEOUT_MS)
+    if (typeof request.url === 'string') {
+      if (request.url.startsWith('/trainer/')) {
+        request.timeout = Math.max(Number(request.timeout ?? 0), TRAINER_TIMEOUT_MS)
+      }
       const label = activityLabel(request.url, String(request.method ?? 'GET'))
       if (label) {
         const activityId = typeof crypto !== 'undefined' && 'randomUUID' in crypto

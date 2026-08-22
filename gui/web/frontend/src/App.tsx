@@ -19,11 +19,12 @@ type ConnectionState = 'connected' | 'disconnected' | 'checking'
 const STARTUP_READINESS_DEADLINE_MS = 90_000
 const STARTUP_HEALTH_POLL_MS = 500
 const STEADY_HEALTH_POLL_MS = 5_000
+const BACKEND_OUTAGE_WARNING_DELAY_MS = 12_000
 
 function ConnectionBadge({ state }: { state: ConnectionState }) {
   if (state === 'connected') return null
 
-  const label = state === 'checking' ? 'Connecting…' : 'Backend offline'
+  const label = state === 'checking' ? 'Backend busy…' : 'Backend offline'
   const cls =
     state === 'checking'
       ? 'bg-amber-900/80 border-amber-700 text-amber-200'
@@ -187,6 +188,13 @@ export default function App() {
   const setSettings = useStore((s) => s.setSettings)
   const settings = useStore((s) => s.settings)
 
+  const clearBackendConnectionWarnings = useCallback(() => {
+    const state = useStore.getState()
+    state.toasts
+      .filter((toast) => toast.message === 'Lost connection to backend')
+      .forEach((toast) => state.removeToast(toast.id))
+  }, [])
+
   const loadSettings = useCallback(async () => {
     try {
       const s = await api.getSettings()
@@ -202,6 +210,7 @@ export default function App() {
     let checking = false
     let routesExposed = false
     let wasConnected = false
+    let warningShown = false
     let observedInstanceId: string | null = null
     let outageStartedAt = Date.now()
 
@@ -215,11 +224,17 @@ export default function App() {
         const instanceId = health.backend_instance_id || `legacy:${health.version}`
         const firstReady = observedInstanceId === null
         const processChanged = !firstReady && observedInstanceId !== instanceId
+        const recoveredFromSustainedOutage = warningShown || !wasConnected
 
         setConnection('connected')
         setStartupTimedOut(false)
         setBackendInstanceId(instanceId)
         outageStartedAt = 0
+
+        if (warningShown) {
+          clearBackendConnectionWarnings()
+          warningShown = false
+        }
 
         if (firstReady || processChanged) {
           observedInstanceId = instanceId
@@ -236,7 +251,10 @@ export default function App() {
             routesExposed = true
             setSessionReady(true)
           }
-        } else if (!wasConnected) {
+          if (processChanged && recoveredFromSustainedOutage) {
+            addToast('Backend reconnected', 'success', 2500)
+          }
+        } else if (recoveredFromSustainedOutage) {
           addToast('Backend reconnected', 'success', 2500)
           void loadSettings()
         }
@@ -245,14 +263,22 @@ export default function App() {
       } catch {
         if (stopped) return
         if (!outageStartedAt) outageStartedAt = Date.now()
-        const timedOut = Date.now() - outageStartedAt >= STARTUP_READINESS_DEADLINE_MS
-        setConnection(timedOut ? 'disconnected' : 'checking')
-        setStartupTimedOut(timedOut)
-        if (wasConnected) {
+        const outageDuration = Date.now() - outageStartedAt
+        const startupTimedOutNow = !routesExposed && outageDuration >= STARTUP_READINESS_DEADLINE_MS
+        const sustainedRuntimeOutage = routesExposed && outageDuration >= BACKEND_OUTAGE_WARNING_DELAY_MS
+
+        setConnection(startupTimedOutNow || sustainedRuntimeOutage ? 'disconnected' : 'checking')
+        setStartupTimedOut(startupTimedOutNow)
+
+        if (sustainedRuntimeOutage && wasConnected && !warningShown) {
           addToast('Lost connection to backend', 'warning', 0)
+          warningShown = true
+          wasConnected = false
         }
-        wasConnected = false
-        nextDelay = timedOut ? STEADY_HEALTH_POLL_MS : STARTUP_HEALTH_POLL_MS
+
+        nextDelay = startupTimedOutNow || sustainedRuntimeOutage
+          ? STEADY_HEALTH_POLL_MS
+          : STARTUP_HEALTH_POLL_MS
       } finally {
         checking = false
         if (!stopped) {
@@ -266,7 +292,7 @@ export default function App() {
       stopped = true
       if (timer) clearTimeout(timer)
     }
-  }, [addToast, loadSettings])
+  }, [addToast, clearBackendConnectionWarnings, loadSettings])
 
   useEffect(() => {
     const onError = (e: ErrorEvent) => {

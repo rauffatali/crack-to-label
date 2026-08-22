@@ -26,7 +26,7 @@ export default function TrainerActivityOverlay() {
   const labels = useMemo(() => Array.from(new Set(active.values())), [active])
   if (labels.length === 0) return null
 
-  const label = labels.at(-1) ?? 'Trainer is working'
+  const label = labels.at(-1) ?? 'Processing'
   const extraCount = Math.max(0, labels.length - 1)
 
   return (
@@ -35,7 +35,7 @@ export default function TrainerActivityOverlay() {
       role="status"
       aria-live="polite"
       aria-busy="true"
-      aria-label={`${label}. Trainer controls are temporarily paused.`}
+      aria-label={`${label}. Controls are temporarily paused.`}
       onWheel={(event) => event.preventDefault()}
       onTouchMove={(event) => event.preventDefault()}
     >
@@ -48,7 +48,7 @@ export default function TrainerActivityOverlay() {
           <div className="min-w-0 flex-1">
             <p className="truncate text-sm font-semibold text-gray-100">{label}</p>
             <p className="mt-1 text-xs leading-5 text-gray-400">
-              Please wait for this step to finish. Trainer controls and wizard navigation are temporarily paused to prevent an inconsistent training state.
+              Please wait for this operation to finish. Conflicting controls and navigation are temporarily paused to prevent an inconsistent state.
               {extraCount > 0 ? ` ${extraCount} other operation${extraCount === 1 ? '' : 's'} also active.` : ''}
             </p>
           </div>

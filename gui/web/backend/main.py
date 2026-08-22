@@ -48,6 +48,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     trainer_snapshot_execution_dispatch,
     trainer_snapshot_progress_dispatch,
     trainer_split_checkpoint_guard,
+    trainer_split_singleflight,
     trainer_task_dispatch,
     trainer_ux_diagnostics,
 )
@@ -93,9 +94,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# HTTP routers (all under /api/*). Expensive split planning is guarded until a
-# required pretrained checkpoint has resolved, preventing the same dataset from
-# being scanned once without a checkpoint and then immediately scanned again.
+# HTTP routers (all under /api/*). Expensive split planning is single-flight and
+# guarded until a required pretrained checkpoint has resolved. Duplicate requests
+# therefore share the first result instead of resetting progress or rescanning data.
 # The cached Finalize route also reuses the exact prepared plan instead of
 # rescanning the dataset.
 app.include_router(dataset.router)
@@ -108,6 +109,7 @@ app.include_router(collector.router)
 app.include_router(trainer_checkpoint_dispatch.router)
 app.include_router(trainer_readiness_dispatch.router)
 app.include_router(trainer_snapshot_execution_dispatch.router)
+app.include_router(trainer_split_singleflight.router)
 app.include_router(trainer_split_checkpoint_guard.router)
 app.include_router(trainer_fast_finalize_dispatch.router)
 app.include_router(trainer_preparation_progress.router)

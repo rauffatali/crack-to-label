@@ -4,13 +4,21 @@ The existing planning functions are intentionally side-effect free and synchrono
 This adapter keeps that contract intact while exposing honest progress to the web UI.
 Image-by-image work reports a real processed/total counter; non-iterative work reports
 named stages without fabricating a percentage.
+
+Finalized specifications are persisted under the app-managed Trainer root. Snapshot
+materialization can therefore create its durable background job immediately instead
+of recomputing the entire specification inside the materialization HTTP request.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
 import threading
-from typing import Any, Callable
+import time
+from typing import Any, Callable, Mapping
 
 from fastapi import APIRouter, HTTPException
 
@@ -32,6 +40,7 @@ from . import trainer_task_dispatch as task_dispatch
 router = APIRouter(prefix="/api/trainer", tags=["trainer"])
 _PROGRESS_LOCK = threading.RLock()
 _PLANNING_LOCK = threading.RLock()
+_FINALIZED_STORE_LOCK = threading.RLock()
 
 _PROGRESS: dict[str, Any] = {
     "active": False,
@@ -110,6 +119,78 @@ def trainer_preparation_progress() -> dict[str, Any]:
         return dict(_PROGRESS)
 
 
+def _finalized_store_root() -> Path:
+    return legacy._training_root() / "finalized_specifications"
+
+
+def _safe_specification_name(specification_id: str) -> str:
+    value = str(specification_id)
+    prefix = "snapshot-spec-"
+    suffix = value.removeprefix(prefix)
+    if not value.startswith(prefix) or len(suffix) != 24 or any(
+        character not in "0123456789abcdef" for character in suffix
+    ):
+        raise ValueError("Invalid finalized specification identity.")
+    return value
+
+
+def store_finalized_specification(specification: Mapping[str, Any]) -> None:
+    """Persist the exact server-produced frozen specification atomically."""
+    specification_id = _safe_specification_name(str(specification.get("specification_id", "")))
+    digest = str(specification.get("integrity", {}).get("specification_digest", ""))
+    if not digest.startswith("sha256:") or len(digest) != 71:
+        raise ValueError("Invalid finalized specification digest.")
+    root = _finalized_store_root()
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"{specification_id}.json"
+    temp = root / f".{specification_id}.{threading.get_ident()}.tmp"
+    payload = {
+        "schema_version": 1,
+        "saved_at": _now(),
+        "specification_id": specification_id,
+        "specification_digest": digest,
+        "specification": dict(specification),
+    }
+    with _FINALIZED_STORE_LOCK:
+        try:
+            temp.write_text(
+                json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(temp, path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
+def load_finalized_specification(
+    specification_id: str,
+    specification_digest: str,
+) -> dict[str, Any]:
+    """Load only an exact ID+digest pair produced by the finalization endpoint."""
+    safe_id = _safe_specification_name(specification_id)
+    path = _finalized_store_root() / f"{safe_id}.json"
+    with _FINALIZED_STORE_LOCK:
+        if not path.is_file():
+            raise FileNotFoundError("Finalized specification is not available.")
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    if (
+        payload.get("schema_version") != 1
+        or payload.get("specification_id") != safe_id
+        or payload.get("specification_digest") != specification_digest
+    ):
+        raise ValueError("Finalized specification identity does not match the request.")
+    specification = payload.get("specification")
+    if not isinstance(specification, dict):
+        raise ValueError("Finalized specification record is invalid.")
+    if (
+        specification.get("specification_id") != safe_id
+        or specification.get("integrity", {}).get("specification_digest")
+        != specification_digest
+    ):
+        raise ValueError("Finalized specification contents do not match the request.")
+    return dict(specification)
+
+
 def _patch(module: Any, name: str, replacement: Any, originals: dict[str, Any]) -> None:
     if hasattr(module, name):
         originals[name] = getattr(module, name)
@@ -152,6 +233,20 @@ def _instrumented_planner(
     total = len(body.selected_candidate_ids)
     _begin(operation, total)
 
+    # OpenCV can otherwise consume every logical core during mask/contour work.
+    # Limit it only for the planning window, then restore its previous setting.
+    cv2_module: Any | None = None
+    previous_cv_threads: int | None = None
+    try:
+        import cv2 as _cv2  # type: ignore
+
+        cv2_module = _cv2
+        previous_cv_threads = int(_cv2.getNumThreads())
+        _cv2.setNumThreads(1)
+    except Exception:
+        cv2_module = None
+        previous_cv_threads = None
+
     # Planning mutates no dataset state, but temporary function instrumentation must
     # be serialized so two overlapping requests cannot observe each other's wrappers.
     with _PLANNING_LOCK:
@@ -177,6 +272,9 @@ def _instrumented_planner(
                     total=total,
                     current=(min(total, processed + 1) if processed < total else None),
                 )
+                # Cooperative yield keeps FastAPI health/progress requests responsive
+                # even on small CPU-only machines. The added wall time is negligible.
+                time.sleep(0.01)
                 return value
 
             _patch(module, candidate_name, candidate_wrapper, originals)
@@ -234,6 +332,11 @@ def _instrumented_planner(
         finally:
             for name, original in originals.items():
                 setattr(module, name, original)
+            if cv2_module is not None and previous_cv_threads is not None:
+                try:
+                    cv2_module.setNumThreads(previous_cv_threads)
+                except Exception:
+                    pass
 
 
 def _run(body: TrainingSnapshotPlanRequest, operation: str) -> TrainingSnapshotPlanResponse:
@@ -270,4 +373,14 @@ def trainer_finalize_with_progress(
             status_code=422,
             detail="The preview specification digest is required for finalization.",
         )
-    return _run(body, "Finalizing training data")
+    result = _run(body, "Finalizing training data")
+    if result.specification_state == "valid" and result.ready_for_materialization:
+        try:
+            store_finalized_specification(result.specification)
+        except Exception as exc:
+            legacy.logger.exception("Finalized Trainer specification could not be persisted")
+            raise HTTPException(
+                status_code=500,
+                detail="Training data was finalized but could not be saved safely. Please finalize again.",
+            ) from exc
+    return result

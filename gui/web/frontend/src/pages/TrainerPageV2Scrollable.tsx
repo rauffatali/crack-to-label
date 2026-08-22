@@ -185,6 +185,15 @@ export default function TrainerPageV2Scrollable() {
           display: none !important;
         }
 
+        /* During the expensive pre-copy validation, the fixed preparation HUD
+           has real image counters. Hide the snapshot panel's timer-only fallback
+           so the user sees one authoritative progress source. */
+        .trainer-preparation-progress-active
+          .legacy-trainer-shell.trainer-stage-4
+          section:has(#training-snapshot-heading) [role="status"] {
+          display: none !important;
+        }
+
         /* The snapshot panel owns status while its backend worker is active.
            Do not repeat an outdated create-snapshot instruction in the footer. */
         div:has(> .legacy-trainer-shell.trainer-stage-4 .trainer-snapshot-active)

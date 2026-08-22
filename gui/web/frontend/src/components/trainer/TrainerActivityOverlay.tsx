@@ -11,7 +11,7 @@ export default function TrainerActivityOverlay() {
   useEffect(() => {
     const onActivity = (event: Event) => {
       const detail = (event as CustomEvent<TrainerActivityDetail>).detail
-      if (!detail?.id) return
+      if (!detail?.id || detail.mode === 'inline') return
       setActive((current) => {
         const next = new Map(current)
         if (detail.phase === 'start') next.set(detail.id, detail.label)

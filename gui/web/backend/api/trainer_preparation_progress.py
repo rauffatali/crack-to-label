@@ -26,6 +26,7 @@ from core.models.weights import get_weights_dir
 from core.trainer import segmentation_snapshot_specification as segmentation_spec
 from core.trainer import snapshot_specification as detection_spec
 from core.trainer.checkpoints import CheckpointReferenceError
+from core.trainer.readiness import SOURCE_DATASET
 from core.trainer.snapshot_specification import SnapshotPlanningError
 from models.train.ultralytics import SEGMENTATION_FAMILY_ID
 
@@ -66,9 +67,9 @@ def _begin(operation: str, total: int) -> None:
         _PROGRESS.update(
             active=True,
             operation=operation,
-            stage="Scanning selected training data",
-            processed=0,
-            total=max(0, int(total)),
+            stage="Preparing validated dataset index",
+            processed=None,
+            total=None,
             current=None,
             started_at=now,
             updated_at=now,
@@ -231,7 +232,6 @@ def _instrumented_planner(
     )
     candidate_name = "_segmentation_candidate" if segmentation else "_planning_candidate"
     total = len(body.selected_candidate_ids)
-    _begin(operation, total)
 
     # OpenCV can otherwise consume every logical core during mask/contour work.
     # Limit it only for the planning window, then restore its previous setting.
@@ -247,12 +247,29 @@ def _instrumented_planner(
         cv2_module = None
         previous_cv_threads = None
 
-    # Planning mutates no dataset state, but temporary function instrumentation must
-    # be serialized so two overlapping requests cannot observe each other's wrappers.
+    # Temporary function instrumentation is serialized. The split single-flight
+    # route already prevents duplicate expensive requests; this lock only protects
+    # the temporary module patching below.
     with _PLANNING_LOCK:
+        _begin(operation, total)
         originals: dict[str, Any] = {}
         processed = 0
         try:
+            # Source readiness was already inspected while selecting/validating the
+            # dataset. Reuse that session cache instead of rebuilding the entire
+            # readiness report before image 1. Snapshot copy-time hashing remains
+            # the authoritative live-byte safety boundary.
+            if body.annotation_source == SOURCE_DATASET and hasattr(module, "build_readiness_report"):
+                from . import trainer_readiness_dispatch as readiness_dispatch
+
+                _stage("Reusing validated dataset index")
+                cached_report = readiness_dispatch._full_source_report()
+
+                def readiness_wrapper(*args: Any, **kwargs: Any) -> Any:
+                    return cached_report
+
+                _patch(module, "build_readiness_report", readiness_wrapper, originals)
+
             original_candidate = getattr(module, candidate_name)
 
             def candidate_wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -272,8 +289,8 @@ def _instrumented_planner(
                     total=total,
                     current=(min(total, processed + 1) if processed < total else None),
                 )
-                # Cooperative yield keeps FastAPI health/progress requests responsive
-                # even on small CPU-only machines. The added wall time is negligible.
+                # Cooperative yield keeps health/progress requests responsive on
+                # small CPU-only machines without materially extending the scan.
                 time.sleep(0.01)
                 return value
 

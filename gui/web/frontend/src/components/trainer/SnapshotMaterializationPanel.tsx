@@ -48,6 +48,13 @@ function formatDuration(seconds: number | null): string {
   return `${minutes}m ${remainder}s`
 }
 
+function formatClockTime(value: string | null): string {
+  if (!value) return '—'
+  const parsed = new Date(value)
+  if (Number.isNaN(parsed.getTime())) return '—'
+  return parsed.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+}
+
 export default function SnapshotMaterializationPanel({
   plan,
   finalizedDigest,
@@ -74,6 +81,8 @@ export default function SnapshotMaterializationPanel({
   onVerify: () => void
 }) {
   const [confirming, setConfirming] = useState(false)
+  const [localStartedAt, setLocalStartedAt] = useState<string | null>(null)
+  const [, setClockTick] = useState(0)
 
   const eligible = Boolean(
     plan?.ready_for_materialization
@@ -101,6 +110,17 @@ export default function SnapshotMaterializationPanel({
     : currentSnapshot && currentSnapshot.total_files > 0
       ? Math.min(100, Math.round((currentSnapshot.completed_files / currentSnapshot.total_files) * 100))
       : 0
+
+  useEffect(() => {
+    if (busy && !currentSnapshot && !localStartedAt) setLocalStartedAt(new Date().toISOString())
+    if (!busy && currentSnapshot) setLocalStartedAt(null)
+  }, [busy, currentSnapshot, localStartedAt])
+
+  useEffect(() => {
+    if (!(busy || active)) return
+    const timer = window.setInterval(() => setClockTick((value) => value + 1), 1000)
+    return () => window.clearInterval(timer)
+  }, [busy, active])
 
   // Re-announce the current lineage to the outer wizard whenever this panel can
   // prove that a materialized snapshot belongs to the current finalized plan.
@@ -136,6 +156,13 @@ export default function SnapshotMaterializationPanel({
 
   const showCurrentWorkflow = eligible || Boolean(currentSnapshot)
   if (!showCurrentWorkflow) return null
+
+  const liveStartedAt = currentSnapshot?.started_at ?? localStartedAt
+  const liveElapsedSeconds = currentSnapshot
+    ? currentSnapshot.elapsed_seconds
+    : liveStartedAt
+      ? Math.max(0, (Date.now() - Date.parse(liveStartedAt)) / 1000)
+      : null
 
   return (
     <div className="space-y-4">
@@ -195,6 +222,7 @@ export default function SnapshotMaterializationPanel({
           <div className="mt-4 rounded-md border border-blue-800/60 bg-blue-950/20 p-3 text-sm text-blue-100" role="status" aria-live="polite">
             <p className="font-medium">Creating training snapshot…</p>
             <p className="mt-1 text-xs text-gray-300">The backend is preparing the files. This can take several minutes on a CPU-only computer.</p>
+            {liveStartedAt && <p className="mt-2 text-xs text-blue-200">Started at {formatClockTime(liveStartedAt)} · {formatDuration(liveElapsedSeconds)} elapsed</p>}
           </div>
         )}
 
@@ -202,6 +230,7 @@ export default function SnapshotMaterializationPanel({
           <div className="mt-4" role="status" aria-live="polite">
             <h3 className="text-base font-semibold text-gray-100">Creating training snapshot</h3>
             <p className="mt-1 text-sm text-gray-300">{displayIdentifier(currentSnapshot.current_stage)}</p>
+            <p className="mt-1 text-xs text-gray-400">Started at {formatClockTime(currentSnapshot.started_at)} · {formatDuration(currentSnapshot.elapsed_seconds)} elapsed</p>
             <div className="mt-3 h-2 overflow-hidden rounded-full bg-gray-700" role="progressbar" aria-label="Training snapshot progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={progressPercent}>
               <div className="h-full bg-blue-500 transition-[width]" style={{ width: `${progressPercent}%` }} />
             </div>
@@ -223,6 +252,7 @@ export default function SnapshotMaterializationPanel({
           <div className="mt-4 rounded-md border border-green-700/60 bg-green-900/20 p-3">
             <h3 className="font-semibold text-green-100">Training snapshot ready</h3>
             <p className="mt-1 text-xs text-green-200">The exact training data is fixed and ready to use.</p>
+            <p className="mt-1 text-xs text-green-200/80">Prepared in {formatDuration(currentSnapshot.elapsed_seconds)} · completed at {formatClockTime(currentSnapshot.completed_at)}</p>
             <dl className="mt-3 grid gap-2 text-sm sm:grid-cols-2 lg:grid-cols-4">
               <div><dt className="text-xs text-green-300/70">Images</dt><dd>{currentSnapshot.candidate_count.toLocaleString()}</dd></div>
               <div><dt className="text-xs text-green-300/70">Training</dt><dd>{currentSnapshot.train_count.toLocaleString()}</dd></div>
@@ -238,6 +268,7 @@ export default function SnapshotMaterializationPanel({
                 <dt>Adapter</dt><dd>{currentSnapshot.training_adapter_id}</dd>
                 <dt>Integrity</dt><dd>{displayIdentifier(currentSnapshot.integrity_status)}</dd>
                 <dt>Content digest</dt><dd className="break-all">{currentSnapshot.content_digest ?? 'Unavailable'}</dd>
+                <dt>Started</dt><dd>{currentSnapshot.started_at}</dd>
                 <dt>Completed</dt><dd>{currentSnapshot.completed_at ?? 'Unavailable'}</dd>
               </dl>
             </details>

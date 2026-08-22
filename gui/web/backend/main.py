@@ -42,6 +42,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     settings,
     trainer,
     trainer_checkpoint_dispatch,
+    trainer_preparation_progress,
     trainer_readiness_dispatch,
     trainer_snapshot_execution_dispatch,
     trainer_task_dispatch,
@@ -88,10 +89,9 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# HTTP routers (all under /api/*). Task-aware Trainer routes are intentionally
-# mounted before the legacy Trainer router. MIIRAG's bridge is mounted after
-# Trainer so it can consume the same verified local execution services without
-# introducing a second training implementation.
+# HTTP routers (all under /api/*). Progress-aware preparation routes are mounted
+# before task-aware/legacy Trainer routes so the same public endpoints can expose
+# live image/stage progress without changing the planning response contract.
 app.include_router(dataset.router)
 app.include_router(images.router)
 app.include_router(annotations.router)
@@ -102,6 +102,7 @@ app.include_router(collector.router)
 app.include_router(trainer_checkpoint_dispatch.router)
 app.include_router(trainer_readiness_dispatch.router)
 app.include_router(trainer_snapshot_execution_dispatch.router)
+app.include_router(trainer_preparation_progress.router)
 app.include_router(trainer_task_dispatch.router)
 app.include_router(trainer.router)
 app.include_router(miirag.router)

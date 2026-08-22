@@ -5,6 +5,9 @@ creation therefore does not repeat the expensive full-data validation inside the
 HTTP request. The durable snapshot record is created immediately and the worker
 performs the mandatory live revalidation in the background, where progress can be
 polled and recovered after a browser refresh.
+
+Snapshot materialization is also idempotent by specification digest. If the exact
+snapshot already exists, Trainer recovers it before doing any new CPU-heavy work.
 """
 
 from __future__ import annotations
@@ -12,7 +15,14 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 
 from core.trainer.checkpoints import CheckpointReferenceError
-from core.trainer.snapshot_materialization import SnapshotMaterializationError
+from core.trainer.snapshot_materialization import (
+    ACTIVE_STATES,
+    READY,
+    SnapshotMaterializationError,
+    contained_path,
+    snapshot_id_for_digest,
+    verify_snapshot_directory,
+)
 from core.trainer.snapshot_specification import SnapshotPlanningError
 
 from ..schemas import (
@@ -28,6 +38,49 @@ from . import trainer_task_dispatch as task_dispatch
 router = APIRouter(prefix="/api/trainer", tags=["trainer"])
 
 
+def _recover_exact_snapshot(body: TrainingSnapshotMaterializeRequest) -> dict | None:
+    """Return the exact existing snapshot without recreating it when safe.
+
+    READY snapshots are integrity-checked before reuse. Active snapshots are
+    returned directly so a refreshed browser can reconnect to the same durable
+    operation instead of starting a duplicate worker.
+    """
+    service = task_dispatch._task_materializer()
+    snapshot_id = snapshot_id_for_digest(body.specification_digest)
+    existing = service.registry.get_internal(snapshot_id)
+    if existing is None:
+        return None
+
+    if (
+        existing.get("specification_id") != body.specification_id
+        or existing.get("specification_digest") != body.specification_digest
+        or existing.get("model_family_id") != body.family_id
+        or existing.get("training_adapter_id") != body.adapter_id
+        or existing.get("annotation_source") != body.annotation_source
+    ):
+        return None
+
+    state = str(existing.get("state") or "")
+    if state in ACTIVE_STATES:
+        return service.registry.public_record(existing)
+
+    if state != READY:
+        return None
+
+    snapshot_dir = contained_path(service.snapshots_root, snapshot_id, must_exist=True)
+    verification = verify_snapshot_directory(snapshot_dir)
+    if (
+        not verification.get("verified")
+        or verification.get("content_digest") != existing.get("content_digest")
+    ):
+        raise SnapshotMaterializationError(
+            "READY_SNAPSHOT_CORRUPT",
+            "The existing training snapshot failed its integrity check and cannot be reused.",
+        )
+
+    return service.registry.public_record(existing)
+
+
 @router.post(
     "/snapshots/materialize",
     response_model=TrainingSnapshotRecord,
@@ -36,7 +89,7 @@ router = APIRouter(prefix="/api/trainer", tags=["trainer"])
 def trainer_materialize_snapshot_with_progress(
     body: TrainingSnapshotMaterializeRequest,
 ) -> TrainingSnapshotRecord:
-    """Create the durable snapshot job immediately, then revalidate in its worker."""
+    """Recover an exact snapshot or create a durable job immediately."""
     plan_body = TrainingSnapshotPlanRequest.model_validate(
         {
             **body.model_dump(),
@@ -44,6 +97,13 @@ def trainer_materialize_snapshot_with_progress(
         }
     )
     try:
+        # First check the durable registry. This deliberately happens before
+        # loading the newly persisted finalization artifact so snapshots created
+        # by earlier Trainer versions can still be recovered and reused.
+        recovered = _recover_exact_snapshot(body)
+        if recovered is not None:
+            return TrainingSnapshotRecord.model_validate(recovered)
+
         try:
             specification = preparation_progress.load_finalized_specification(
                 body.specification_id,

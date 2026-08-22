@@ -13,6 +13,7 @@ type TrainerActivityDetail = {
   phase: 'start' | 'end'
   label: string
   mode?: 'blocking' | 'inline'
+  startedAt?: string
 }
 
 type TrainerWorkflowDetail =
@@ -35,6 +36,7 @@ type ActivityAwareRequest = {
   __trainerActivityId?: string
   __trainerActivityLabel?: string
   __trainerActivityMode?: 'blocking' | 'inline'
+  __trainerActivityStartedAt?: string
 }
 
 type ActivityDescriptor = {
@@ -135,6 +137,7 @@ function finishActivity(config: unknown): void {
     phase: 'end',
     label: request.__trainerActivityLabel,
     mode: request.__trainerActivityMode ?? 'blocking',
+    startedAt: request.__trainerActivityStartedAt,
   })
 }
 
@@ -157,11 +160,13 @@ axios.create = ((config) => {
         const activityId = typeof crypto !== 'undefined' && 'randomUUID' in crypto
           ? crypto.randomUUID()
           : `trainer-${Date.now()}-${Math.random().toString(16).slice(2)}`
+        const startedAt = new Date().toISOString()
         const activityRequest = request as ActivityAwareRequest
         activityRequest.__trainerActivityId = activityId
         activityRequest.__trainerActivityLabel = activity.label
         activityRequest.__trainerActivityMode = activity.mode
-        dispatchActivity({ id: activityId, phase: 'start', label: activity.label, mode: activity.mode })
+        activityRequest.__trainerActivityStartedAt = startedAt
+        dispatchActivity({ id: activityId, phase: 'start', label: activity.label, mode: activity.mode, startedAt })
       }
     }
     return request

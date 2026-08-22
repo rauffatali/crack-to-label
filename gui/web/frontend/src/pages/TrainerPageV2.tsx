@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
 
 import { api } from '../api/client'
@@ -28,12 +28,12 @@ const PURPOSE_LABELS: Record<TrainingPurpose, string> = {
   experiment: 'Experiment',
 }
 
-const STEPS: ReadonlyArray<{ id: WizardStep; label: string; short: string }> = [
-  { id: 1, label: 'Identity', short: 'Name' },
-  { id: 2, label: 'Model', short: 'Model' },
-  { id: 3, label: 'Data & settings', short: 'Configure' },
-  { id: 4, label: 'Prepare training', short: 'Prepare' },
-  { id: 5, label: 'Train', short: 'Train' },
+const STEPS: ReadonlyArray<{ id: WizardStep; label: string; short: string; helper: string }> = [
+  { id: 1, label: 'Name your model', short: 'Name', helper: 'Give this training a clear identity.' },
+  { id: 2, label: 'Choose model', short: 'Model', helper: 'Select what you want to train.' },
+  { id: 3, label: 'Data & settings', short: 'Configure', helper: 'Choose data and main training settings.' },
+  { id: 4, label: 'Prepare training', short: 'Prepare', helper: 'Freeze the split and training data.' },
+  { id: 5, label: 'Train model', short: 'Train', helper: 'Start training and follow progress.' },
 ]
 
 function label(value: string): string {
@@ -206,14 +206,48 @@ function WizardIdentity({ modelName, setModelName, purpose, setPurpose, onContin
   )
 }
 
-function GuidedLegacyTrainer({ step, currentSnapshotReady, showAdvancedSettings, showQuickCheck }: {
+function TrainingProgressRail({ step, onStepChange }: { step: WizardStep; onStepChange: (step: WizardStep) => void }) {
+  const progress = step * 20
+  const current = STEPS.find((item) => item.id === step) ?? STEPS[0]
+  return (
+    <div className="sticky top-0 z-40 -mx-3 mb-5 border-y border-gray-700/80 bg-gray-900/95 px-3 py-3 shadow-xl backdrop-blur sm:-mx-5 sm:px-5">
+      <div className="mx-auto max-w-[1280px]">
+        <div className="mb-2 flex items-center justify-between gap-3 text-xs">
+          <div className="min-w-0"><span className="font-semibold text-gray-100">Step {step} of 5 · {current.label}</span><span className="ml-2 hidden text-gray-500 md:inline">{current.helper}</span></div>
+          <span className="shrink-0 font-medium text-blue-300">{progress}%</span>
+        </div>
+        <div className="h-1.5 overflow-hidden rounded-full bg-gray-800" aria-hidden="true"><div className="h-full rounded-full bg-blue-500 transition-[width] duration-500" style={{ width: `${progress}%` }} /></div>
+        <ol className="mt-2 flex gap-1 overflow-x-auto pb-1" aria-label="Training progress">
+          {STEPS.map((item) => {
+            const complete = item.id < step
+            const active = item.id === step
+            return (
+              <li key={item.id} className="min-w-[7.5rem] flex-1">
+                <button type="button" disabled={item.id > step} onClick={() => { if (item.id <= step) onStepChange(item.id) }} className={[
+                  'flex min-h-9 w-full items-center gap-2 rounded-lg px-2.5 text-left text-xs transition',
+                  active ? 'bg-blue-600 text-white shadow-sm' : complete ? 'bg-gray-800 text-gray-200 hover:bg-gray-700' : 'text-gray-600',
+                ].join(' ')} aria-current={active ? 'step' : undefined}>
+                  <span className={['flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[10px] font-bold', active ? 'bg-white/15' : complete ? 'bg-emerald-900/60 text-emerald-300' : 'bg-gray-800'].join(' ')}>{complete ? '✓' : item.id}</span>
+                  <span className="truncate font-medium">{item.short}</span>
+                </button>
+              </li>
+            )
+          })}
+        </ol>
+      </div>
+    </div>
+  )
+}
+
+function GuidedLegacyTrainer({ step, currentSnapshotReady, specificationFinalized, showAdvancedSettings, showQuickCheck }: {
   step: WizardStep
   currentSnapshotReady: boolean
+  specificationFinalized: boolean
   showAdvancedSettings: boolean
   showQuickCheck: boolean
 }) {
   return (
-    <div className={`legacy-trainer-shell trainer-stage-${step} ${currentSnapshotReady ? 'trainer-current-snapshot-ready' : ''} ${showAdvancedSettings ? 'show-advanced-settings' : ''} ${showQuickCheck ? 'show-quick-check' : ''}`}>
+    <div className={`legacy-trainer-shell trainer-stage-${step} ${currentSnapshotReady ? 'trainer-current-snapshot-ready' : ''} ${specificationFinalized ? 'trainer-spec-finalized' : ''} ${showAdvancedSettings ? 'show-advanced-settings' : ''} ${showQuickCheck ? 'show-quick-check' : ''}`}>
       <style>{`
         .legacy-trainer-shell > div { height: auto !important; min-height: 0 !important; overflow: visible !important; background: transparent !important; padding: 0 !important; }
         .legacy-trainer-shell > div > main { max-width: none !important; padding-bottom: 0 !important; }
@@ -223,13 +257,13 @@ function GuidedLegacyTrainer({ step, currentSnapshotReady, showAdvancedSettings,
         .legacy-trainer-shell [role="tabpanel"] { outline: none !important; }
         .legacy-trainer-shell [role="tabpanel"] > .space-y-4 > * { display: none !important; }
         .trainer-stage-2 [role="tabpanel"] > .space-y-4 > *:nth-child(1) { display: block !important; }
-        .trainer-stage-3 [role="tabpanel"] > .space-y-4 > *:nth-child(-n+3) { display: block !important; }
+        .trainer-stage-3 [role="tabpanel"] > .space-y-4 > *:nth-child(2),
+        .trainer-stage-3 [role="tabpanel"] > .space-y-4 > *:nth-child(3) { display: block !important; }
         .trainer-stage-3:not(.show-advanced-settings) [role="tabpanel"] > .space-y-4 > *:nth-child(3) details { display: none !important; }
-        .trainer-stage-4 [role="tabpanel"] > .space-y-4 > *:nth-child(-n+5) { display: block !important; }
-        .trainer-stage-5.trainer-current-snapshot-ready [role="tabpanel"] > .space-y-4 > *:nth-child(5),
+        .trainer-stage-4:not(.trainer-spec-finalized) [role="tabpanel"] > .space-y-4 > *:nth-child(4) { display: block !important; }
+        .trainer-stage-4.trainer-spec-finalized [role="tabpanel"] > .space-y-4 > *:nth-child(5) { display: block !important; }
         .trainer-stage-5.trainer-current-snapshot-ready [role="tabpanel"] > .space-y-4 > *:nth-child(7) { display: block !important; }
         .trainer-stage-5.trainer-current-snapshot-ready.show-quick-check [role="tabpanel"] > .space-y-4 > *:nth-child(6) { display: block !important; }
-        .trainer-stage-5:not(.trainer-current-snapshot-ready) [role="tabpanel"] > .space-y-4 > *:nth-child(-n+5) { display: block !important; }
         .legacy-trainer-shell .panel { border-radius: 0.85rem !important; }
       `}</style>
       <LegacyTrainerPage />
@@ -246,6 +280,7 @@ export default function TrainerPageV2() {
   const [showQuickCheck, setShowQuickCheck] = useState(false)
   const [inlineActivities, setInlineActivities] = useState<Map<string, InlineActivity>>(new Map())
   const [finalizedSpecificationId, setFinalizedSpecificationId] = useState<string | null>(null)
+  const finalizedSpecificationIdRef = useRef<string | null>(null)
   const [currentSnapshotId, setCurrentSnapshotId] = useState<string | null>(null)
   const [currentSnapshotReady, setCurrentSnapshotReady] = useState(false)
   const [, setClockTick] = useState(0)
@@ -269,11 +304,9 @@ export default function TrainerPageV2() {
       setInlineActivities((current) => {
         const next = new Map(current)
         if (detail.phase === 'start') {
-          next.set(detail.id, {
-            label: detail.label,
-            startedAt: detail.startedAt ?? new Date().toISOString(),
-          })
+          next.set(detail.id, { label: detail.label, startedAt: detail.startedAt ?? new Date().toISOString() })
           if (detail.label === 'Updating split plan' || detail.label === 'Updating training split') {
+            finalizedSpecificationIdRef.current = null
             setFinalizedSpecificationId(null)
             setCurrentSnapshotId(null)
             setCurrentSnapshotReady(false)
@@ -294,20 +327,26 @@ export default function TrainerPageV2() {
       if (!detail) return
       if (detail.type === 'specification-finalized') {
         setInlineActivities(new Map())
+        finalizedSpecificationIdRef.current = detail.specificationId
         setFinalizedSpecificationId(detail.specificationId)
         setCurrentSnapshotId(null)
         setCurrentSnapshotReady(false)
         return
       }
       if (detail.type === 'snapshot-state') {
-        if (!finalizedSpecificationId || detail.specificationId !== finalizedSpecificationId) return
+        const expectedSpecificationId = finalizedSpecificationIdRef.current
+        if (!expectedSpecificationId || detail.specificationId !== expectedSpecificationId) return
         setCurrentSnapshotId(detail.snapshotId)
         setCurrentSnapshotReady(detail.state === 'READY')
       }
     }
     window.addEventListener(TRAINER_WORKFLOW_EVENT, onWorkflow)
     return () => window.removeEventListener(TRAINER_WORKFLOW_EVENT, onWorkflow)
-  }, [finalizedSpecificationId])
+  }, [])
+
+  useEffect(() => {
+    if (step === 4 && currentSnapshotReady && !inlineBusy) setStep(5)
+  }, [currentSnapshotReady, inlineBusy, step])
 
   useEffect(() => {
     if (mode !== 'wizard') return
@@ -318,6 +357,7 @@ export default function TrainerPageV2() {
 
   const resetWorkflowMilestones = () => {
     setInlineActivities(new Map())
+    finalizedSpecificationIdRef.current = null
     setFinalizedSpecificationId(null)
     setCurrentSnapshotId(null)
     setCurrentSnapshotReady(false)
@@ -331,17 +371,15 @@ export default function TrainerPageV2() {
     setModelName('')
     setPurpose('baseline')
     resetWorkflowMilestones()
-    window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
   const leaveWizard = () => {
     setMode('library')
     setStep(1)
     resetWorkflowMilestones()
-    window.scrollTo({ top: 0, behavior: 'smooth' })
   }
 
-  const canContinue = step === 4 ? currentSnapshotReady && !inlineBusy : !inlineBusy
+  const canContinue = !inlineBusy
 
   return (
     <div className="min-h-[100dvh] overflow-x-hidden bg-gray-900 px-3 py-4 text-gray-200 sm:px-5 sm:py-6">
@@ -351,17 +389,10 @@ export default function TrainerPageV2() {
 
         {mode === 'library' ? <div className="mt-5"><ModelLibrary onStartTraining={startNewTraining} /></div> : (
           <div className="mt-5">
-            <ol className="mb-5 grid grid-cols-5 gap-1 rounded-xl border border-gray-700 bg-gray-800/70 p-1 sm:gap-2 sm:p-2" aria-label="Training wizard progress">
-              {STEPS.map((item) => {
-                const current = item.id === step
-                const complete = item.id < step
-                const lockedBySnapshot = item.id === 5 && !currentSnapshotReady
-                return <li key={item.id}><button type="button" disabled={item.id > step || lockedBySnapshot} onClick={() => { if (item.id <= step && !lockedBySnapshot) setStep(item.id) }} className={['flex min-h-12 w-full flex-col items-center justify-center rounded-lg px-1 py-2 text-center transition sm:min-h-14 sm:px-2', current ? 'bg-blue-600 text-white' : complete ? 'bg-gray-700 text-gray-100 hover:bg-gray-600' : 'text-gray-600'].join(' ')} aria-current={current ? 'step' : undefined}><span className="text-[10px] font-semibold sm:text-xs">{item.id}</span><span className="mt-0.5 text-[10px] font-medium leading-tight sm:text-xs">{item.short}</span></button></li>
-              })}
-            </ol>
+            <TrainingProgressRail step={step} onStepChange={setStep} />
 
             {step === 1 ? <WizardIdentity modelName={modelName} setModelName={setModelName} purpose={purpose} setPurpose={setPurpose} onContinue={() => setStep(2)} /> : <>
-              <div className="mb-4 rounded-xl border border-blue-800/50 bg-blue-950/20 p-3 sm:p-4"><div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"><div><p className="text-sm font-semibold text-blue-100">{STEPS.find((item) => item.id === step)?.label}</p><p className="mt-0.5 text-xs leading-5 text-gray-400">{step === 2 && 'Choose the model you want to train.'}{step === 3 && 'Choose the data and main settings. Recommended values are already filled in.'}{step === 4 && 'Confirm the split and create the fixed training snapshot.'}{step === 5 && 'Start training. The quick setup check is optional.'}</p></div><div className="rounded-lg border border-gray-700 bg-gray-900/50 px-3 py-2 text-xs text-gray-300"><span className="font-medium text-gray-100">{modelName}</span><span className="mx-2 text-gray-600">·</span>{PURPOSE_LABELS[purpose]}</div></div></div>
+              <div className="mb-4 rounded-xl border border-blue-800/50 bg-blue-950/20 p-3 sm:p-4"><div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"><div><p className="text-sm font-semibold text-blue-100">{STEPS.find((item) => item.id === step)?.label}</p><p className="mt-0.5 text-xs leading-5 text-gray-400">{STEPS.find((item) => item.id === step)?.helper}</p></div><div className="rounded-lg border border-gray-700 bg-gray-900/50 px-3 py-2 text-xs text-gray-300"><span className="font-medium text-gray-100">{modelName}</span><span className="mx-2 text-gray-600">·</span>{PURPOSE_LABELS[purpose]}</div></div></div>
 
               {step === 3 && (
                 <div className="mb-4 rounded-xl border border-gray-700 bg-gray-800/55 p-3">
@@ -381,12 +412,21 @@ export default function TrainerPageV2() {
                 </div>
               )}
 
-              <GuidedLegacyTrainer step={step} currentSnapshotReady={currentSnapshotReady} showAdvancedSettings={showAdvancedSettings} showQuickCheck={showQuickCheck} />
+              <GuidedLegacyTrainer step={step} currentSnapshotReady={currentSnapshotReady} specificationFinalized={Boolean(finalizedSpecificationId)} showAdvancedSettings={showAdvancedSettings} showQuickCheck={showQuickCheck} />
               <div className="sticky bottom-3 z-30 mt-5 rounded-xl border border-gray-700 bg-gray-900/95 p-3 shadow-2xl backdrop-blur">
-                {inlineBusy && <div className="mb-3 flex items-center gap-2 rounded-lg border border-blue-800/60 bg-blue-950/25 px-3 py-2 text-xs text-blue-100" role="status" aria-live="polite"><span aria-hidden="true" className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-blue-300/25 border-t-blue-300" /><span><strong>{inlineMessage ?? 'Preparing training'}…</strong> {creatingSnapshot ? 'The backend is preparing the files. Continue unlocks automatically when it is ready.' : 'You can keep editing. Continue unlocks when this update is ready.'}{inlineStartedAt && <span className="ml-2 whitespace-nowrap text-blue-200/80">Started at {operationStartTime(inlineStartedAt)} · {formatElapsed(inlineStartedAt, null)} elapsed</span>}</span></div>}
-                {step === 4 && !inlineBusy && finalizedSpecificationId && !currentSnapshotReady && <div className="mb-3 rounded-lg border border-amber-800/60 bg-amber-950/20 px-3 py-2 text-xs text-amber-100" role="status"><strong>Ready to create training snapshot.</strong> Create it above to continue.</div>}
-                {step === 4 && currentSnapshotReady && <div className="mb-3 rounded-lg border border-green-800/60 bg-green-950/20 px-3 py-2 text-xs text-green-100" role="status"><strong>Training snapshot ready.</strong> Your fixed training data is ready to use.</div>}
-                <div className="flex items-center justify-between gap-3"><button type="button" className="btn-secondary min-h-11 px-4" onClick={() => setStep((Math.max(1, step - 1)) as WizardStep)}>← Back</button>{step < 5 ? <button type="button" className="btn-primary min-h-11 px-5" disabled={!canContinue} onClick={() => setStep((step + 1) as WizardStep)}>{inlineBusy ? (creatingSnapshot ? 'Creating snapshot…' : 'Updating…') : step === 4 && !currentSnapshotReady ? 'Create snapshot above to continue' : 'Continue →'}</button> : <button type="button" className="btn-secondary min-h-11 px-4" onClick={leaveWizard}>Back to models</button>}</div>
+                {inlineBusy && <div className="mb-3 flex items-center gap-2 rounded-lg border border-blue-800/60 bg-blue-950/25 px-3 py-2 text-xs text-blue-100" role="status" aria-live="polite"><span aria-hidden="true" className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-2 border-blue-300/25 border-t-blue-300" /><span><strong>{inlineMessage ?? 'Preparing training'}…</strong> {creatingSnapshot ? 'The backend is preparing the files. Training opens automatically when it is ready.' : 'You can keep editing. This step continues when the update is ready.'}{inlineStartedAt && <span className="ml-2 whitespace-nowrap text-blue-200/80">Started at {operationStartTime(inlineStartedAt)} · {formatElapsed(inlineStartedAt, null)} elapsed</span>}</span></div>}
+                {step === 4 && !inlineBusy && finalizedSpecificationId && !currentSnapshotReady && <div className="mb-3 rounded-lg border border-amber-800/60 bg-amber-950/20 px-3 py-2 text-xs text-amber-100" role="status"><strong>Training data is prepared.</strong> Create the training snapshot in the open section above. Train opens automatically when it is ready.</div>}
+                {step === 4 && currentSnapshotReady && <div className="mb-3 rounded-lg border border-green-800/60 bg-green-950/20 px-3 py-2 text-xs text-green-100" role="status"><strong>Training snapshot ready.</strong> Opening Train…</div>}
+                <div className="flex items-center justify-between gap-3">
+                  <button type="button" className="btn-secondary min-h-11 px-4" onClick={() => setStep((Math.max(1, step - 1)) as WizardStep)}>← Back</button>
+                  {step === 4 ? (
+                    <div className="rounded-lg border border-gray-700 bg-gray-800/80 px-3 py-2 text-xs text-gray-400">{currentSnapshotReady ? 'Opening Train…' : finalizedSpecificationId ? 'Create the snapshot above' : 'Finish preparation above'}</div>
+                  ) : step < 5 ? (
+                    <button type="button" className="btn-primary min-h-11 px-5" disabled={!canContinue} onClick={() => setStep((step + 1) as WizardStep)}>{inlineBusy ? 'Updating…' : 'Continue →'}</button>
+                  ) : (
+                    <button type="button" className="btn-secondary min-h-11 px-4" onClick={leaveWizard}>Back to models</button>
+                  )}
+                </div>
               </div>
             </>}
           </div>

@@ -131,31 +131,50 @@ export default function TrainerPreparationProgress() {
     let originalDisabled = false
     let originalLabel = ''
 
+    const restore = (candidate: HTMLButtonElement | null) => {
+      if (!candidate || !candidate.isConnected) return
+      candidate.disabled = originalDisabled
+      candidate.removeAttribute('aria-busy')
+      if (!originalDisabled) candidate.removeAttribute('aria-disabled')
+      candidate.textContent = originalLabel || 'Refresh validation'
+    }
+
     const lock = () => {
       const candidate = findValidationButton()
       if (!candidate) return
+
       if (button !== candidate) {
+        // React can replace the legacy button during a rerender. Restore an older
+        // still-mounted element before tracking the replacement.
+        restore(button)
         button = candidate
         originalDisabled = candidate.disabled
         originalLabel = candidate.textContent?.trim() ?? 'Refresh validation'
       }
-      candidate.disabled = true
-      candidate.setAttribute('aria-disabled', 'true')
-      candidate.setAttribute('aria-busy', 'true')
-      candidate.textContent = 'Validation in progress…'
+
+      // Keep this idempotent. Repeated synchronization must not continually mutate
+      // the DOM or consume the browser main thread during CPU-heavy preparation.
+      if (!candidate.disabled) candidate.disabled = true
+      if (candidate.getAttribute('aria-disabled') !== 'true') {
+        candidate.setAttribute('aria-disabled', 'true')
+      }
+      if (candidate.getAttribute('aria-busy') !== 'true') {
+        candidate.setAttribute('aria-busy', 'true')
+      }
+      if (candidate.textContent?.trim() !== 'Validation in progress…') {
+        candidate.textContent = 'Validation in progress…'
+      }
     }
 
     lock()
-    const observer = new MutationObserver(lock)
-    observer.observe(document.body, { childList: true, subtree: true })
+    // Do not use a MutationObserver here. The old observer watched document.body
+    // and then changed textContent from inside its own callback, creating a
+    // self-triggering mutation loop that could make Chrome report Page Unresponsive.
+    const timer = window.setInterval(lock, 750)
 
     return () => {
-      observer.disconnect()
-      if (!button || !button.isConnected) return
-      button.disabled = originalDisabled
-      button.removeAttribute('aria-busy')
-      if (!originalDisabled) button.removeAttribute('aria-disabled')
-      button.textContent = originalLabel || 'Refresh validation'
+      window.clearInterval(timer)
+      restore(button)
     }
   }, [progress?.active, progress?.operation])
 

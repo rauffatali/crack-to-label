@@ -105,6 +105,16 @@ export async function adoptMiiragBaselineFromTrainer(
 
 export async function prepareMiiragAdaptation(): Promise<MiiragAdaptationHandoff> {
   const { data } = await http.post<MiiragAdaptationHandoff>('/miirag/adaptation/prepare', {})
+  // The Human Loop handoff freezes a dedicated feedback dataset. Trainer must
+  // operate on that exact dataset rather than whichever project dataset happens
+  // to be loaded. The handoff is already durable before this switch, so a load
+  // failure is safely recoverable from /miirag/workflow-state on the next visit.
+  await http.post('/dataset/load', {
+    path: data.training_dataset_path,
+    skip_validation: true,
+  }, {
+    timeout: 30 * 60_000,
+  })
   return data
 }
 

@@ -21,6 +21,7 @@ interface TrainingDataPanelProps {
 }
 
 const PAGE_SIZE = 25
+const HANDOFF_STORAGE_KEY = 'miiragTrainerHandoff'
 const SOURCES: ReadonlyArray<{
   value: TrainingAnnotationSource
   label: string
@@ -28,6 +29,17 @@ const SOURCES: ReadonlyArray<{
   { value: 'app_output', label: 'App annotations' },
   { value: 'source_dataset', label: 'Source dataset' },
 ]
+
+function hasHumanLoopHandoff(): boolean {
+  try {
+    const raw = window.sessionStorage.getItem(HANDOFF_STORAGE_KEY)
+    if (!raw) return false
+    const parsed = JSON.parse(raw) as { handoff_id?: unknown; purpose?: unknown }
+    return typeof parsed?.handoff_id === 'string' && parsed.purpose === 'human-loop-adaptation'
+  } catch {
+    return false
+  }
+}
 
 function title(value: string): string {
   return value
@@ -110,7 +122,10 @@ export default function TrainingDataPanel({
   compatibilityById = new Map(),
   onContextChange,
 }: TrainingDataPanelProps) {
-  const [source, setSource] = useState<TrainingAnnotationSource>('app_output')
+  const humanLoopHandoff = useRef(hasHumanLoopHandoff()).current
+  const [source, setSource] = useState<TrainingAnnotationSource>(
+    humanLoopHandoff ? 'source_dataset' : 'app_output',
+  )
   const [pages, setPages] = useState<Record<TrainingAnnotationSource, number>>({
     app_output: 1,
     source_dataset: 1,
@@ -138,6 +153,7 @@ export default function TrainingDataPanel({
   })
   const requestId = useRef(0)
   const summaryRequestId = useRef(0)
+  const autoSelectedHandoff = useRef(false)
   const candidateViewport = useRef<HTMLDivElement | null>(null)
   const page = pages[source]
   const exactCount = exactCounts[source]
@@ -193,6 +209,34 @@ export default function TrainingDataPanel({
     void load()
     return () => { requestId.current += 1 }
   }, [load])
+
+  useEffect(() => {
+    if (
+      !humanLoopHandoff
+      || source !== 'source_dataset'
+      || !report
+      || report.eligible_images < 1
+      || autoSelectedHandoff.current
+    ) return
+    autoSelectedHandoff.current = true
+    setSelectionBusy(true)
+    void api.getTrainingSelection('source_dataset', 'all')
+      .then((response) => {
+        setSelected((current) => ({
+          ...current,
+          source_dataset: new Set(response.stable_ids),
+        }))
+        setSelectionMessage('Frozen Human Loop feedback selected automatically for this adaptation.')
+      })
+      .catch((caught: unknown) => {
+        autoSelectedHandoff.current = false
+        setSelectionMessage(
+          (caught as { friendlyMessage?: string })?.friendlyMessage
+          ?? 'Frozen Human Loop feedback could not be selected automatically.',
+        )
+      })
+      .finally(() => setSelectionBusy(false))
+  }, [humanLoopHandoff, report, source])
 
   useEffect(() => {
     candidateViewport.current?.scrollTo({ top: 0 })
@@ -311,18 +355,22 @@ export default function TrainingDataPanel({
       <div>
         <h2 id="trainer-readiness-heading" className="text-lg font-semibold text-gray-100">Training data</h2>
         <p className="mt-1 max-w-3xl text-sm text-gray-400">
-          App and source annotations remain separate. Final model-specific compatibility
-          will be checked before snapshot creation.
+          {humanLoopHandoff
+            ? 'This Human Loop adaptation is bound to its frozen feedback dataset. Source and membership are kept fixed to avoid training on the wrong review set.'
+            : 'App and source annotations remain separate. Final model-specific compatibility will be checked before snapshot creation.'}
         </p>
       </div>
 
       <fieldset className="mt-3 min-w-0">
         <legend className="sr-only">Annotation source</legend>
         <div className="grid w-full grid-cols-2 rounded-lg border border-gray-700 bg-gray-900 p-1 sm:inline-grid sm:w-auto sm:min-w-[24rem]">
-          {SOURCES.map(({ value, label }) => (
+          {SOURCES.map(({ value, label }) => {
+            const lockedOut = humanLoopHandoff && value !== 'source_dataset'
+            return (
             <button
               key={value}
               type="button"
+              disabled={lockedOut}
               aria-pressed={source === value}
               aria-label={`${label}, ${
                 candidateCounts[value] === null
@@ -332,8 +380,10 @@ export default function TrainingDataPanel({
               className={[
                 'flex min-w-0 items-center justify-center gap-2 rounded-md px-2.5 py-1.5 text-sm outline-none focus-visible:ring-2 focus-visible:ring-blue-400',
                 source === value ? 'bg-blue-600 text-white' : 'text-gray-300 hover:bg-gray-700',
+                lockedOut ? 'cursor-not-allowed opacity-40' : '',
               ].join(' ')}
               onClick={() => {
+                if (lockedOut) return
                 setSelectionMessage(null)
                 setSource(value)
               }}
@@ -349,7 +399,7 @@ export default function TrainingDataPanel({
                 {candidateCounts[value] ?? '…'}
               </span>
             </button>
-          ))}
+          )})}
         </div>
       </fieldset>
 
@@ -410,12 +460,13 @@ export default function TrainingDataPanel({
                         aria-label="Number of candidates to select"
                         aria-invalid={!selectFirstValid}
                         aria-describedby="trainer-select-first-available trainer-select-first-validation"
+                        disabled={humanLoopHandoff}
                       />
                       <span className="text-xs text-gray-400">images</span>
                       <button
                         type="submit"
                         className="btn-primary h-9 px-3 text-xs"
-                        disabled={selectionBusy || !selectFirstValid}
+                        disabled={humanLoopHandoff || selectionBusy || !selectFirstValid}
                       >
                         Apply
                       </button>
@@ -424,7 +475,7 @@ export default function TrainingDataPanel({
                     <button
                       type="button"
                       className="btn-secondary h-9 px-3 text-xs"
-                      disabled={selectionBusy}
+                      disabled={humanLoopHandoff || selectionBusy}
                       onClick={() => { void applySelection('all') }}
                     >
                       Select all
@@ -432,7 +483,7 @@ export default function TrainingDataPanel({
                     <button
                       type="button"
                       className="btn-ghost h-9 px-3 text-xs"
-                      disabled={selectionBusy || activeSelected.size === 0}
+                      disabled={humanLoopHandoff || selectionBusy || activeSelected.size === 0}
                       onClick={() => {
                         setSelected((current) => ({ ...current, [source]: new Set() }))
                         setSelectionMessage('Selection cleared for this annotation source.')
@@ -534,7 +585,7 @@ export default function TrainingDataPanel({
                     className="absolute left-3 top-3 z-10 h-4 w-4 shrink-0 rounded bg-gray-950/80"
                     aria-label={`Select ${identity.filename} in ${identity.context}`}
                     checked={activeSelected.has(item.stable_id)}
-                    disabled={!item.selectable}
+                    disabled={!item.selectable || humanLoopHandoff}
                     onChange={() => toggle(item)}
                   />
                   <span className="absolute right-3 top-3 z-10 max-w-[70%] truncate rounded-full bg-gray-950/85 px-2 py-0.5 text-[0.6875rem] text-gray-200">

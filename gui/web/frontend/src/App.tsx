@@ -2,12 +2,17 @@ import { useEffect, useState, useCallback } from 'react'
 import { Routes, Route, Navigate } from 'react-router-dom'
 import { useStore } from './store'
 import { api } from './api/client'
-import SetupPage from './pages/SetupPage'
+import {
+  BACKEND_API_SUCCESS_EVENT,
+  backendRecentlyResponsive,
+  type BackendApiSuccessDetail,
+} from './api/installTrainerHttpPolicy'
+import SetupEntryPage from './pages/SetupEntryPage'
+import HumanLoopEntryPage from './pages/HumanLoopEntryPage'
 import AnnotatorPage from './pages/AnnotatorPage'
 import CollectorPage from './pages/CollectorPage'
 import AnalyticsPage from './pages/AnalyticsPage'
-import TrainerPage from './pages/TrainerPage'
-import MiiragPage from './pages/MiiragPage'
+import TrainerPage from './pages/TrainerPageV2Scrollable'
 import { tryRestoreWebSession } from './lib/sessionRestore'
 import { formatShortcutLabel } from './lib/platform'
 import type { Toast } from './types'
@@ -19,11 +24,12 @@ type ConnectionState = 'connected' | 'disconnected' | 'checking'
 const STARTUP_READINESS_DEADLINE_MS = 90_000
 const STARTUP_HEALTH_POLL_MS = 500
 const STEADY_HEALTH_POLL_MS = 5_000
+const BACKEND_OUTAGE_WARNING_DELAY_MS = 12_000
 
 function ConnectionBadge({ state }: { state: ConnectionState }) {
   if (state === 'connected') return null
 
-  const label = state === 'checking' ? 'Connecting…' : 'Backend offline'
+  const label = state === 'checking' ? 'Backend busy…' : 'Backend offline'
   const cls =
     state === 'checking'
       ? 'bg-amber-900/80 border-amber-700 text-amber-200'
@@ -174,6 +180,8 @@ function ShortcutsHelp() {
 
 function RootRedirect() {
   const images = useStore((s) => s.images)
+  // Setup is the normal project entry. An already-restored annotation session
+  // is the one exception: return straight to the workbench without an extra click.
   return <Navigate to={images.length > 0 ? '/annotate' : '/setup'} replace />
 }
 
@@ -186,6 +194,13 @@ export default function App() {
   const addToast = useStore((s) => s.addToast)
   const setSettings = useStore((s) => s.setSettings)
   const settings = useStore((s) => s.settings)
+
+  const clearBackendConnectionWarnings = useCallback(() => {
+    const state = useStore.getState()
+    state.toasts
+      .filter((toast) => toast.message === 'Lost connection to backend')
+      .forEach((toast) => state.removeToast(toast.id))
+  }, [])
 
   const loadSettings = useCallback(async () => {
     try {
@@ -202,8 +217,25 @@ export default function App() {
     let checking = false
     let routesExposed = false
     let wasConnected = false
+    let warningShown = false
     let observedInstanceId: string | null = null
     let outageStartedAt = Date.now()
+
+    const markResponsiveFromApiTraffic = (event?: Event) => {
+      if (stopped || !routesExposed) return
+      const detail = (event as CustomEvent<BackendApiSuccessDetail> | undefined)?.detail
+      void detail
+      const recovered = warningShown || !wasConnected
+      setConnection('connected')
+      setStartupTimedOut(false)
+      outageStartedAt = 0
+      wasConnected = true
+      if (warningShown) {
+        clearBackendConnectionWarnings()
+        warningShown = false
+      }
+      if (recovered) addToast('Backend reconnected', 'success', 2500)
+    }
 
     const check = async () => {
       if (stopped || checking) return
@@ -215,11 +247,17 @@ export default function App() {
         const instanceId = health.backend_instance_id || `legacy:${health.version}`
         const firstReady = observedInstanceId === null
         const processChanged = !firstReady && observedInstanceId !== instanceId
+        const recoveredFromSustainedOutage = warningShown || !wasConnected
 
         setConnection('connected')
         setStartupTimedOut(false)
         setBackendInstanceId(instanceId)
         outageStartedAt = 0
+
+        if (warningShown) {
+          clearBackendConnectionWarnings()
+          warningShown = false
+        }
 
         if (firstReady || processChanged) {
           observedInstanceId = instanceId
@@ -236,7 +274,10 @@ export default function App() {
             routesExposed = true
             setSessionReady(true)
           }
-        } else if (!wasConnected) {
+          if (processChanged && recoveredFromSustainedOutage) {
+            addToast('Backend reconnected', 'success', 2500)
+          }
+        } else if (recoveredFromSustainedOutage) {
           addToast('Backend reconnected', 'success', 2500)
           void loadSettings()
         }
@@ -244,15 +285,33 @@ export default function App() {
         nextDelay = STEADY_HEALTH_POLL_MS
       } catch {
         if (stopped) return
-        if (!outageStartedAt) outageStartedAt = Date.now()
-        const timedOut = Date.now() - outageStartedAt >= STARTUP_READINESS_DEADLINE_MS
-        setConnection(timedOut ? 'disconnected' : 'checking')
-        setStartupTimedOut(timedOut)
-        if (wasConnected) {
-          addToast('Lost connection to backend', 'warning', 0)
+
+        // A successful real API response is stronger evidence than a delayed
+        // lightweight health probe. Never show the backend as offline while
+        // Trainer/API traffic is actively receiving successful responses.
+        if (routesExposed && backendRecentlyResponsive()) {
+          markResponsiveFromApiTraffic()
+          nextDelay = STEADY_HEALTH_POLL_MS
+          return
         }
-        wasConnected = false
-        nextDelay = timedOut ? STEADY_HEALTH_POLL_MS : STARTUP_HEALTH_POLL_MS
+
+        if (!outageStartedAt) outageStartedAt = Date.now()
+        const outageDuration = Date.now() - outageStartedAt
+        const startupTimedOutNow = !routesExposed && outageDuration >= STARTUP_READINESS_DEADLINE_MS
+        const sustainedRuntimeOutage = routesExposed && outageDuration >= BACKEND_OUTAGE_WARNING_DELAY_MS
+
+        setConnection(startupTimedOutNow || sustainedRuntimeOutage ? 'disconnected' : 'checking')
+        setStartupTimedOut(startupTimedOutNow)
+
+        if (sustainedRuntimeOutage && wasConnected && !warningShown) {
+          addToast('Lost connection to backend', 'warning', 0)
+          warningShown = true
+          wasConnected = false
+        }
+
+        nextDelay = startupTimedOutNow || sustainedRuntimeOutage
+          ? STEADY_HEALTH_POLL_MS
+          : STARTUP_HEALTH_POLL_MS
       } finally {
         checking = false
         if (!stopped) {
@@ -261,12 +320,14 @@ export default function App() {
       }
     }
 
+    window.addEventListener(BACKEND_API_SUCCESS_EVENT, markResponsiveFromApiTraffic)
     void check()
     return () => {
       stopped = true
+      window.removeEventListener(BACKEND_API_SUCCESS_EVENT, markResponsiveFromApiTraffic)
       if (timer) clearTimeout(timer)
     }
-  }, [addToast, loadSettings])
+  }, [addToast, clearBackendConnectionWarnings, loadSettings])
 
   useEffect(() => {
     const onError = (e: ErrorEvent) => {
@@ -327,7 +388,7 @@ export default function App() {
         <Route
           path="/setup"
           element={
-            <SetupPage
+            <SetupEntryPage
               backendReady={connection === 'connected'}
               backendInstanceId={backendInstanceId}
             />
@@ -337,7 +398,8 @@ export default function App() {
         <Route path="/collector" element={<CollectorPage />} />
         <Route path="/analytics" element={<AnalyticsPage />} />
         <Route path="/trainer" element={<TrainerPage />} />
-        <Route path="/miirag" element={<MiiragPage />} />
+        <Route path="/human-loop" element={<HumanLoopEntryPage />} />
+        <Route path="/miirag" element={<Navigate to="/human-loop" replace />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
 

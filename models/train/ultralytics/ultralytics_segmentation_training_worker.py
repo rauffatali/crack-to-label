@@ -20,6 +20,7 @@ from core.models.train.ultralytics.model_loading import (
     load_validated_ultralytics_checkpoint as _shared_model_loader,
 )
 from . import ultralytics_training_worker as _worker
+from .cpu_thread_budget import apply_training_thread_budget
 from .ultralytics_segmentation_training import (
     SEGMENTATION_REAL_WORKER_ENTRYPOINT_ID,
     validate_segmentation_execution_bundle,
@@ -154,6 +155,26 @@ def execute(
     bundle_path: Path,
     worker_token: str,
 ) -> int:
+    # Native BLAS/OpenMP caps were already passed in the Popen environment for
+    # CPU runs, before this module imported the shared worker.  Apply the
+    # matching PyTorch intra/inter-op limits only for CPU; CUDA/MPS retain their
+    # established runtime behavior.
+    bundle_preview = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
+    selected_device = str(
+        (bundle_preview.get("validated_parameters") or {}).get("device") or ""
+    ).strip().casefold()
+    cpu_budget = (
+        apply_training_thread_budget()
+        if selected_device == "cpu"
+        else {
+            "device": selected_device,
+            "training_threads": None,
+            "reserved_logical_cpus": None,
+            "torch_budget_applied": False,
+            "native_thread_caps": {},
+        }
+    )
+
     # Patch module globals only inside this isolated child process.  The parent
     # service never imports Ultralytics through this boundary.
     previous = {
@@ -163,6 +184,7 @@ def execute(
         "loader": _worker.load_validated_ultralytics_checkpoint,
         "metrics": _worker._metrics,
         "atomic_json": _worker._atomic_json,
+        "environment_fingerprint": _worker._environment_fingerprint,
     }
     deferred_exit: dict[str, Any] = {}
 
@@ -174,12 +196,18 @@ def execute(
             return
         previous["atomic_json"](candidate, value)
 
+    def environment_with_cpu_budget() -> dict[str, Any]:
+        value = dict(previous["environment_fingerprint"]())
+        value["cpu_thread_budget"] = dict(cpu_budget)
+        return value
+
     _worker.validate_real_execution_bundle = validate_segmentation_execution_bundle
     _worker.REAL_WORKER_ENTRYPOINT_ID = SEGMENTATION_REAL_WORKER_ENTRYPOINT_ID
     _worker.resolve_trusted_checkpoint_path = _segmentation_checkpoint_resolver
     _worker.load_validated_ultralytics_checkpoint = _segmentation_model_loader
     _worker._metrics = segmentation_metrics
     _worker._atomic_json = atomic_with_deferred_exit
+    _worker._environment_fingerprint = environment_with_cpu_budget
     code = 2
     try:
         code = int(
@@ -216,6 +244,7 @@ def execute(
         _worker.load_validated_ultralytics_checkpoint = previous["loader"]
         _worker._metrics = previous["metrics"]
         _worker._atomic_json = previous["atomic_json"]
+        _worker._environment_fingerprint = previous["environment_fingerprint"]
         if deferred_exit:
             exit_record = dict(deferred_exit["value"])
             exit_record["exit_code"] = int(code)

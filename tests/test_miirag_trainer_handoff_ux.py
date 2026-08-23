@@ -1,0 +1,72 @@
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FRONTEND = ROOT / "gui" / "web" / "frontend" / "src"
+
+
+def _read(relative: str) -> str:
+    return (FRONTEND / relative).read_text(encoding="utf-8")
+
+
+def test_adaptation_switches_backend_to_frozen_feedback_dataset_before_trainer():
+    api = _read("api/miirag.ts")
+    start = api.index("export async function prepareMiiragAdaptation")
+    section = api[start:api.index("export async function adoptMiiragCandidateFromTrainer", start)]
+    assert "data.training_dataset_path" in section
+    assert "'/dataset/load'" in section
+    assert "skip_validation: true" in section
+
+
+def test_handoff_locks_training_data_to_source_dataset_and_auto_selects_membership():
+    panel = _read("components/trainer/TrainingDataPanel.tsx")
+    wrapper = _read("pages/TrainerPageV2Scrollable.tsx")
+    assert "hasHumanLoopHandoff" in panel
+    assert "humanLoopHandoff ? 'source_dataset' : 'app_output'" in panel
+    assert "api.getTrainingSelection('source_dataset', 'all')" in panel
+    assert "Frozen Human Loop feedback selected automatically" in panel
+    assert "disabled={humanLoopHandoff || selectionBusy" in panel
+    assert 'human-loop-handoff-locked [data-testid="training-bulk-actions"]' in wrapper
+    assert 'human-loop-handoff-locked [data-testid="training-subset-actions"]' in wrapper
+
+
+def test_handoff_exposes_only_segmentation_family_and_exact_parent_checkpoint():
+    wrapper = _read("pages/TrainerPageV2Scrollable.tsx")
+    assert "HumanLoopTrainerPolicy" in wrapper
+    assert "family.family_id === 'yolo11-segmentation'" in wrapper
+    assert "handoff.parent_checkpoint_registry_id" in wrapper
+    assert "response.checkpoints.filter((item) => item.registry_id === parentId)" in wrapper
+    assert "getTrainerCapabilities = originalCapabilities" in wrapper
+    assert "getTrainingBaseCheckpoints = originalCheckpoints" in wrapper
+
+
+def test_handoff_cannot_escape_to_unrelated_existing_snapshot_workspace():
+    wrapper = _read("pages/TrainerPageV2Scrollable.tsx")
+    assert "!humanLoopHandoff && workspace === 'snapshots'" in wrapper
+    assert "Human Loop candidate training." in wrapper
+    assert "frozen feedback dataset" in wrapper
+    assert "exact parent checkpoint" in wrapper
+    assert "!humanLoopHandoff && hasRecoveryData" in wrapper
+
+
+def test_workflow_routes_candidate_training_with_handoff_identity():
+    workflow = (ROOT / "core" / "miirag" / "workflow_state.py").read_text(encoding="utf-8")
+    assert 'pending_handoff.get("handoff_id")' in workflow
+    assert 'f"/trainer?handoff={quote(handoff_id' in workflow
+
+
+def test_trainer_handoff_opens_directly_in_candidate_wizard_and_locks_purpose():
+    trainer = _read("pages/TrainerPageV2.tsx")
+    assert "readTrainerEntryIntent" in trainer
+    assert "params.get('handoff')" in trainer
+    assert "purpose: 'miirag-v1'" in trainer
+    assert "initialEntryIntent ? 'wizard' : 'library'" in trainer
+    assert "lockedPurpose={entryIntent?.handoffId ? 'miirag-v1' : null}" in trainer
+    assert "Human Loop candidate adaptation" in trainer
+    assert 'to="/human-loop"' in trainer
+
+
+def test_handoff_keeps_single_outer_trainer_scroll_owner():
+    wrapper = _read("pages/TrainerPageV2Scrollable.tsx")
+    assert "trainer-scroll-frame h-full min-h-0 overflow-y-auto" in wrapper
+    assert wrapper.count("trainer-scroll-frame h-full min-h-0 overflow-y-auto") == 1

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from PIL import Image
 
+import core.trainer.segmentation_geometry as geometry
 from core.trainer.planning import DERIVED_FROM_INSTANCE_MASK, DERIVED_FROM_POLYGON
 from core.trainer.segmentation_geometry import (
     SegmentationGeometryError,
@@ -19,6 +22,10 @@ from core.trainer.segmentation_geometry import (
 
 
 class SegmentationGeometryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        with geometry._VECTOR_CACHE_LOCK:
+            geometry._VECTOR_CACHE.clear()
+
     def test_binary_mask_becomes_polygons_not_boxes(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -43,6 +50,53 @@ class SegmentationGeometryTests(unittest.TestCase):
             second = vectorize_binary_mask(path, width=32, height=32)
         self.assertEqual(first, second)
 
+    def test_vectorization_cache_reuses_unchanged_mask(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mask.png"
+            mask = np.zeros((32, 32), dtype=np.uint8)
+            mask[8:24, 6:26] = 255
+            Image.fromarray(mask).save(path)
+            original = geometry._binary_foreground
+            calls = 0
+
+            def counted(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return original(*args, **kwargs)
+
+            with patch.object(geometry, "_binary_foreground", side_effect=counted):
+                first = vectorize_binary_mask(path, width=32, height=32)
+                second = vectorize_binary_mask(path, width=32, height=32)
+
+        self.assertEqual(first, second)
+        self.assertEqual(calls, 1)
+
+    def test_vectorization_cache_invalidates_when_mask_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mask.png"
+            first_mask = np.zeros((32, 32), dtype=np.uint8)
+            first_mask[4:12, 4:12] = 255
+            Image.fromarray(first_mask).save(path)
+            original = geometry._binary_foreground
+            calls = 0
+
+            def counted(*args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return original(*args, **kwargs)
+
+            with patch.object(geometry, "_binary_foreground", side_effect=counted):
+                first = vectorize_binary_mask(path, width=32, height=32)
+                before = path.stat().st_mtime_ns
+                second_mask = np.zeros((32, 32), dtype=np.uint8)
+                second_mask[16:28, 16:28] = 255
+                Image.fromarray(second_mask).save(path)
+                os.utime(path, ns=(before + 2_000_000_000, before + 2_000_000_000))
+                second = vectorize_binary_mask(path, width=32, height=32)
+
+        self.assertEqual(calls, 2)
+        self.assertNotEqual(first, second)
+
     def test_multivalue_mask_is_rejected_instead_of_thresholded(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "mask.png"
@@ -51,6 +105,15 @@ class SegmentationGeometryTests(unittest.TestCase):
             mask[5:8, 5:8] = 255
             Image.fromarray(mask).save(path)
             with self.assertRaisesRegex(SegmentationGeometryError, "not binary"):
+                vectorize_binary_mask(path, width=10, height=10)
+
+    def test_binary_mask_without_zero_background_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "mask.png"
+            mask = np.full((10, 10), 64, dtype=np.uint8)
+            mask[5:, :] = 255
+            Image.fromarray(mask).save(path)
+            with self.assertRaisesRegex(SegmentationGeometryError, "no zero-valued background"):
                 vectorize_binary_mask(path, width=10, height=10)
 
     def test_rgb_binary_mask_with_black_background_is_supported(self):

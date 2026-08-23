@@ -1,15 +1,16 @@
 """Fast, task-aware Trainer readiness routes for source datasets.
 
 Source-dataset readiness is comparatively expensive because masks and source
-annotations are inspected for every image.  The legacy selection endpoint
+annotations are inspected for every image. The legacy selection endpoint
 repeated the complete scan even immediately after the readiness page had just
-computed the same information.  On CPU-only Windows VMs this made selecting a
+computed the same information. On CPU-only Windows VMs this made selecting a
 small smoke subset feel hung.
 
-This router is mounted before the legacy Trainer router.  It keeps app-output
-behaviour unchanged and adds a short-lived in-memory cache only for immutable
-source-dataset readiness.  Snapshot planning/materialization still perform
-their own authoritative revalidation; this cache is UI acceleration only.
+This router is mounted before the legacy Trainer router. It keeps app-output
+behaviour unchanged and caches immutable source-dataset readiness for the full
+interactive setup window. Snapshot materialization still verifies source bytes
+against frozen digests, so this cache removes repeated UI planning scans without
+weakening the snapshot integrity boundary.
 """
 
 from __future__ import annotations
@@ -34,7 +35,11 @@ from . import trainer_task_dispatch as task_dispatch
 
 router = APIRouter(prefix="/api/trainer", tags=["trainer"])
 
-_CACHE_TTL_SECONDS = 60.0
+# A 60-second cache expired long before a 300-image segmentation preparation
+# completed, causing the same source readiness report to be rebuilt again during
+# split planning. Source-dataset readiness is immutable within the loaded Trainer
+# session; live bytes are still hashed/verified when the frozen snapshot is made.
+_CACHE_TTL_SECONDS = 60.0 * 60.0
 _CACHE_LOCK = threading.RLock()
 _CACHE: dict[tuple[str, tuple[str, ...], tuple[str, ...]], tuple[float, object]] = {}
 

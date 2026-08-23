@@ -1,3 +1,5 @@
+import { useEffect } from 'react'
+
 import type {
   TrainingBaseCheckpointAcquisition,
   TrainingBaseCheckpointReference,
@@ -105,6 +107,33 @@ export default function SnapshotPlanningPanel({
   ) | undefined
   const authoritativeManifest = splitSummary?.authoritative_manifest
   const frozenSplitActive = Boolean(authoritativeManifest)
+  const specificationFinalized = Boolean(
+    plan
+    && finalizedDigest
+    && !finalizedStaleReason
+    && plan.specification.integrity.specification_digest === finalizedDigest,
+  )
+
+  // The legacy Trainer owns the authoritative finalized digest. Re-announce it
+  // whenever the currently rendered plan still matches that digest so the
+  // guided wrapper can recover after HMR, a harmless split refresh, or a missed
+  // workflow event without making the user repeat finalization.
+  useEffect(() => {
+    if (!specificationFinalized || !plan || typeof window === 'undefined') return
+    const specificationId = plan.specification.specification_id
+    const specificationDigest = plan.specification.integrity.specification_digest
+    window.dispatchEvent(new CustomEvent('trainer-workflow', {
+      detail: {
+        type: 'specification-finalized',
+        specificationId,
+        specificationDigest,
+      },
+    }))
+  }, [
+    specificationFinalized,
+    plan?.specification.specification_id,
+    plan?.specification.integrity.specification_digest,
+  ])
 
   return (
     <section className="panel p-4" aria-labelledby="snapshot-plan-heading">
@@ -446,19 +475,21 @@ export default function SnapshotPlanningPanel({
                 </div>
               )}
 
-              <div className="mt-4 flex flex-wrap items-center gap-3">
-                <button
-                  type="button"
-                  className="btn-primary"
-                  disabled={!plan.ready_for_materialization || finalizing || planning}
-                  onClick={onFinalize}
-                >
-                  {finalizing ? 'Finalizing specification…' : 'Finalize snapshot specification'}
-                </button>
-                <p className="text-xs text-gray-400">
-                  This freezes an in-memory value only. It does not copy data or start training.
-                </p>
-              </div>
+              {!specificationFinalized && (
+                <div className="mt-4 flex flex-wrap items-center gap-3">
+                  <button
+                    type="button"
+                    className="btn-primary"
+                    disabled={!plan.ready_for_materialization || finalizing || planning}
+                    onClick={onFinalize}
+                  >
+                    {finalizing ? 'Finalizing specification…' : 'Finalize snapshot specification'}
+                  </button>
+                  <p className="text-xs text-gray-400">
+                    This freezes an in-memory value only. It does not copy data or start training.
+                  </p>
+                </div>
+              )}
             </>
           )}
 

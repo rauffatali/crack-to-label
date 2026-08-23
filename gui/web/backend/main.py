@@ -29,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 
 from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     ai,
+    ai_status_dispatch,
     annotations,
     collector,
     dataset,
@@ -36,17 +37,38 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     images,
     miirag,
     miirag_active_model,
+    miirag_baseline_adoption_dispatch,
     miirag_jobs,
     miirag_project,
+    miirag_review_session,
     miirag_trainer_bridge,
+    miirag_trainer_inventory,
+    miirag_workflow,
     settings,
     trainer,
     trainer_checkpoint_dispatch,
+    trainer_fast_finalize_dispatch,
+    trainer_preparation_progress,
     trainer_readiness_dispatch,
+    trainer_results,
+    trainer_run_restart_dispatch,
     trainer_snapshot_execution_dispatch,
+    trainer_snapshot_progress_dispatch,
+    trainer_snapshot_resume_dispatch,
+    trainer_split_checkpoint_guard,
+    trainer_split_singleflight,
     trainer_task_dispatch,
+    trainer_ux_diagnostics,
+)
+from core.trainer.completion_read_policy import (  # noqa: E402
+    install_passive_completed_run_policy,
 )
 from gui.web.backend.miirag_capture import MIIRAGCaptureMiddleware  # noqa: E402
+
+# Clean COMPLETED/COMPLETED Trainer pairs are read-only state. Install this
+# before any run service is constructed so ordinary polling never re-enters the
+# historical exit-zero repair path or appends/fsyncs duplicate diagnostics.
+install_passive_completed_run_policy()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -88,26 +110,49 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# HTTP routers (all under /api/*). Task-aware Trainer routes are intentionally
-# mounted before the legacy Trainer router. MIIRAG's bridge is mounted after
-# Trainer so it can consume the same verified local execution services without
-# introducing a second training implementation.
+# HTTP routers (all under /api/*). Expensive split planning is single-flight and
+# guarded until a required pretrained checkpoint has resolved. Duplicate requests
+# therefore share the first result instead of resetting progress or rescanning data.
+# The cached Finalize route also reuses the exact prepared plan instead of
+# rescanning the dataset.
 app.include_router(dataset.router)
 app.include_router(images.router)
 app.include_router(annotations.router)
+# Readiness flags are authoritative.  Mount this before the legacy AI router so
+# a stale transitional message (for example "Finalising…") cannot survive after
+# the runner is loaded and inference is already available.
+app.include_router(ai_status_dispatch.router)
 app.include_router(ai.router)
 app.include_router(settings.router)
 app.include_router(export.router)
 app.include_router(collector.router)
 app.include_router(trainer_checkpoint_dispatch.router)
 app.include_router(trainer_readiness_dispatch.router)
+app.include_router(trainer_snapshot_resume_dispatch.router)
 app.include_router(trainer_snapshot_execution_dispatch.router)
+app.include_router(trainer_run_restart_dispatch.router)
+app.include_router(trainer_split_singleflight.router)
+app.include_router(trainer_split_checkpoint_guard.router)
+app.include_router(trainer_fast_finalize_dispatch.router)
+app.include_router(trainer_preparation_progress.router)
+app.include_router(trainer_snapshot_progress_dispatch.router)
+app.include_router(trainer_ux_diagnostics.router)
+app.include_router(trainer_results.router)
 app.include_router(trainer_task_dispatch.router)
 app.include_router(trainer.router)
 app.include_router(miirag.router)
 app.include_router(miirag_project.router)
 app.include_router(miirag_jobs.router)
+# Inventory is mounted before the broader bridge because both expose the legacy
+# GET /api/miirag/trainer-runs path. The inventory route is a passive projection
+# of the exact durable Trainer registry; mutation/adoption routes remain bridge-owned.
+app.include_router(miirag_trainer_inventory.router)
+# Baseline adoption uses Setup's currently loaded dataset when Human Loop has not
+# been dataset-bound yet, then delegates to the verified bridge implementation.
+app.include_router(miirag_baseline_adoption_dispatch.router)
 app.include_router(miirag_trainer_bridge.router)
+app.include_router(miirag_review_session.router)
+app.include_router(miirag_workflow.router)
 app.include_router(miirag_active_model.router, prefix="/api/miirag")
 
 app.include_router(ai.ws_router)
@@ -119,7 +164,7 @@ app.include_router(collector.ws_router)
 @app.on_event("startup")
 def initialize_trainer_execution_registry() -> None:
     """Reconcile durable task-aware local Trainer runs before serving requests."""
-    trainer_task_dispatch.initialize_task_aware_services()
+    trainer_snapshot_resume_dispatch.initialize_resumable_snapshot_services()
 
 
 @app.on_event("shutdown")

@@ -25,6 +25,7 @@ from pydantic import BaseModel
 from core.miirag.lifecycle import ModelVersionEntry, ModelVersionStatus
 from core.miirag.project_adaptation import prepare_configured_adaptation
 from core.miirag.project_config import resolve_project_config
+from core.miirag.review_session import complete_review_session
 from core.miirag.service import HumanLoopService
 from core.models.weights import get_weights_dir
 from core.trainer.checkpoints import CheckpointReferenceError
@@ -295,6 +296,9 @@ def prepare_trainer_adaptation(body: PrepareAdaptationPayload) -> dict[str, Any]
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(json.dumps(handoff, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     temporary.replace(path)
+    # Only close the active review after the frozen feedback batch and Trainer
+    # handoff are durable. A failure above therefore leaves the review resumable.
+    complete_review_session(service.root, reason="feedback-batch-frozen")
     return handoff
 
 

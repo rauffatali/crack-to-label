@@ -19,6 +19,14 @@ class MiiragTrainerInventoryContractTests(unittest.TestCase):
         self.assertIn("service.public_run(raw)", source)
         self.assertNotIn("list_runs([COMPLETED])", source)
 
+    def test_inventory_does_not_require_human_loop_dataset_configuration(self) -> None:
+        source = INVENTORY.read_text(encoding="utf-8")
+        self.assertIn("def _registered_runs_if_configured", source)
+        self.assertIn("except HTTPException as exc", source)
+        self.assertIn("if exc.status_code == 409", source)
+        self.assertIn("return {}", source)
+        self.assertNotIn("human = miirag_trainer_bridge._service()\n    registered =", source)
+
     def test_inventory_route_precedes_legacy_bridge_route(self) -> None:
         source = MAIN.read_text(encoding="utf-8")
         inventory_mount = source.index("app.include_router(miirag_trainer_inventory.router)")

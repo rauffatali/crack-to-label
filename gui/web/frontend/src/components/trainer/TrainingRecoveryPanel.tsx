@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 
 import { api } from '../../api/client'
+import { TRAINER_RESYNC_EVENT } from '../../lib/trainerSync'
 import { useStore } from '../../store'
 import type {
   TrainingRealPreflightResponse,
@@ -70,6 +71,7 @@ export default function TrainingRecoveryPanel({ onRestarted }: { onRestarted: ()
     annotation_save_in_progress: saving,
     unresolved_preview: Boolean(preview),
   }), [dirty, saving, preview])
+  const safetyBlocked = dirty || saving || Boolean(preview)
 
   const refresh = async () => {
     try {
@@ -86,6 +88,11 @@ export default function TrainingRecoveryPanel({ onRestarted }: { onRestarted: ()
   }
 
   useEffect(() => { void refresh() }, [])
+  useEffect(() => {
+    const onResync = () => { void refresh() }
+    window.addEventListener(TRAINER_RESYNC_EVENT, onResync)
+    return () => window.removeEventListener(TRAINER_RESYNC_EVENT, onResync)
+  }, [])
 
   const readySnapshotIds = useMemo(() => new Set(
     snapshots
@@ -114,7 +121,7 @@ export default function TrainingRecoveryPanel({ onRestarted }: { onRestarted: ()
       setError('This run no longer has a valid checkpoint reference and cannot be restarted safely.')
       return
     }
-    if (dirty || saving || preview) {
+    if (safetyBlocked) {
       setError('Save or cancel annotation edits and previews before restarting training.')
       return
     }
@@ -183,6 +190,7 @@ export default function TrainingRecoveryPanel({ onRestarted }: { onRestarted: ()
           <button type="button" className="btn-ghost min-h-10 shrink-0 px-3 text-xs" onClick={() => { void refresh() }}>Refresh</button>
         </div>
 
+        {safetyBlocked && <p className="mt-3 rounded-lg border border-amber-800/60 bg-amber-950/20 p-3 text-xs text-amber-100">Save or cancel annotation edits and previews before restarting training.</p>}
         {message && <p className="mt-3 rounded-lg border border-emerald-800/60 bg-emerald-950/20 p-3 text-sm text-emerald-100" role="status">{message}</p>}
         {error && <p className="mt-3 rounded-lg border border-red-800/60 bg-red-950/20 p-3 text-sm text-red-200" role="alert">{error}</p>}
 
@@ -207,7 +215,8 @@ export default function TrainingRecoveryPanel({ onRestarted }: { onRestarted: ()
                     <button
                       type="button"
                       className="btn-primary min-h-10 shrink-0 px-3 text-sm"
-                      disabled={busy}
+                      disabled={busy || safetyBlocked}
+                      title={safetyBlocked ? 'Save or cancel annotation edits and previews first.' : undefined}
                       onClick={() => { void prepareRestart(run) }}
                     >
                       {busy ? 'Checking…' : 'Restart training'}
@@ -239,7 +248,7 @@ export default function TrainingRecoveryPanel({ onRestarted }: { onRestarted: ()
                       <button
                         type="button"
                         className="btn-primary min-h-10 px-3 text-sm"
-                        disabled={busy}
+                        disabled={busy || safetyBlocked}
                         onClick={() => { void confirmRestart(run) }}
                       >
                         {busy ? 'Restarting…' : `Restart attempt ${run.attempts.length + 1}`}

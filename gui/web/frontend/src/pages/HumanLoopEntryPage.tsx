@@ -35,7 +35,7 @@ export default function HumanLoopEntryPage() {
     if (!response.ok) throw new Error(`Workflow request failed (${response.status})`)
     const next = await response.json() as WorkflowResponse
     setWorkflow(next)
-    if (next.dataset_available) {
+    if (next.dataset_loaded) {
       const dashboard = await getMiiragDashboard()
       const policy = dashboard.human_loop ?? dashboard.project.resolved.human_loop
       setThreshold(policy.threshold || 50)
@@ -57,13 +57,13 @@ export default function HumanLoopEntryPage() {
   }, [])
 
   if (loading) return <div className="flex h-full items-center justify-center bg-gray-900 text-sm text-gray-400">Loading Human Loop…</div>
-  if (!workflow?.dataset_available) {
+  if (!workflow?.dataset_loaded) {
     return (
       <div className="flex h-full items-center justify-center bg-gray-900 p-6 text-gray-100">
         <section className="w-full max-w-xl rounded-2xl border border-gray-700 bg-gray-800/70 p-7">
           <div className="text-xs font-semibold uppercase tracking-[0.15em] text-blue-300">Human Loop</div>
           <h1 className="mt-2 text-2xl font-bold">Start from Setup</h1>
-          <p className="mt-3 text-sm leading-6 text-gray-400">Human Loop never owns a second dataset selector. Load and validate the project dataset in Setup first.</p>
+          <p className="mt-3 text-sm leading-6 text-gray-400">Human Loop never owns a second dataset selector. Load and validate the project dataset in Setup first, even if an older configured path still exists.</p>
           <button className="btn-primary mt-5 min-h-11" onClick={() => navigate('/setup')}>Open Setup →</button>
         </section>
       </div>

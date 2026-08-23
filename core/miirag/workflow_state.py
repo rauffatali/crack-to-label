@@ -1,7 +1,7 @@
 """Authoritative user-facing MIIRAG workflow state.
 
 The application has several work surfaces (Setup, Annotator, Trainer and Human
-Loop), but there must be only one lifecycle interpretation.  This module is
+Loop), but there must be only one lifecycle interpretation. This module is
 pure: callers provide durable facts and receive the state, recommended action
 and destination that every UI should render consistently.
 """
@@ -53,6 +53,7 @@ def decide_workflow_state(
     feedback_eligible: int = 0,
     feedback_threshold: int = 0,
     feedback_ready: bool = False,
+    review_session_active: bool = False,
     pending_handoff: Mapping[str, Any] | None = None,
     candidate_model_id: str | None = None,
     candidate_evaluated: bool = False,
@@ -60,10 +61,10 @@ def decide_workflow_state(
 ) -> WorkflowDecision:
     """Return the single recommended Human Loop lifecycle state.
 
-    Ordering matters. Candidate/evaluation facts outrank feedback because a
-    completed adaptation must be resolved before another feedback batch starts.
-    A persisted Trainer handoff outranks the feedback-ready state because that
-    feedback membership is already frozen and should never be frozen twice.
+    Candidate/evaluation facts outrank feedback. A persisted Trainer handoff
+    outranks feedback-ready because its membership is already frozen. An active
+    review session keeps the user in REVIEW_IN_PROGRESS even before the first
+    eligible feedback record is written.
     """
 
     if not human_loop_enabled:
@@ -73,7 +74,7 @@ def decide_workflow_state(
             "Human-feedback learning is not enabled for this project yet.",
             "configure_human_loop",
             "Set up Human Loop",
-            "/miirag?tab=settings",
+            "/human-loop",
         )
 
     if not active_model_id:
@@ -98,7 +99,7 @@ def decide_workflow_state(
             ),
             "decide_candidate",
             "Review candidate",
-            "/miirag?tab=overview",
+            "/human-loop",
         )
 
     if candidate_model_id:
@@ -108,7 +109,7 @@ def decide_workflow_state(
             "Training completed. Compare the candidate against its parent before any promotion decision.",
             "evaluate_candidate",
             "Evaluate candidate",
-            "/miirag?tab=overview",
+            "/human-loop",
         )
 
     if pending_handoff:
@@ -143,10 +144,10 @@ def decide_workflow_state(
             f"{feedback_eligible} eligible reviews are available. Freeze them only when you are ready to create the next candidate.",
             "prepare_adaptation",
             "Prepare next model",
-            "/miirag?tab=overview",
+            "/human-loop",
         )
 
-    if feedback_eligible > 0:
+    if review_session_active or feedback_eligible > 0:
         remaining = max(0, feedback_threshold - feedback_eligible)
         return WorkflowDecision(
             REVIEW_IN_PROGRESS,

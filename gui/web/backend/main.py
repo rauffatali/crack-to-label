@@ -57,7 +57,15 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     trainer_task_dispatch,
     trainer_ux_diagnostics,
 )
+from core.trainer.completion_read_policy import (  # noqa: E402
+    install_passive_completed_run_policy,
+)
 from gui.web.backend.miirag_capture import MIIRAGCaptureMiddleware  # noqa: E402
+
+# Clean COMPLETED/COMPLETED Trainer pairs are read-only state. Install this
+# before any run service is constructed so ordinary polling never re-enters the
+# historical exit-zero repair path or appends/fsyncs duplicate diagnostics.
+install_passive_completed_run_policy()
 
 logging.basicConfig(
     level=logging.INFO,

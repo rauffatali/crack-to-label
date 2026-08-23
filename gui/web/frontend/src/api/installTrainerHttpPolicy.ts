@@ -1,5 +1,7 @@
 import axios, { type AxiosResponse } from 'axios'
 
+import { requestTrainerResync } from '../lib/trainerSync'
+
 const TRAINER_TIMEOUT_MS = 5 * 60_000
 const SPLIT_PLANNING_TIMEOUT_MS = 30 * 60_000
 const SNAPSHOT_FINALIZATION_TIMEOUT_MS = 30 * 60_000
@@ -53,6 +55,7 @@ type FinalizedSpecification = {
 let lastFinalizedSpecification: FinalizedSpecification | null = null
 let lastSuccessfulApiAt = 0
 let lastVerifiedHealthResponse: AxiosResponse | null = null
+let backendConnectivityLost = false
 
 /**
  * Any real successful API response proves the backend process is serving work.
@@ -61,10 +64,19 @@ let lastVerifiedHealthResponse: AxiosResponse | null = null
  * the last verified health identity for a short grace period so one delayed
  * health probe cannot falsely flip the whole UI to "offline". If all API
  * traffic stops, the timestamp expires and the original error propagates.
+ *
+ * If a real outage was observed, the first successful response also asks every
+ * Trainer surface to refresh its durable run/snapshot state immediately. This
+ * closes the common case where training finishes while the browser was unable
+ * to poll the backend.
  */
 function recordBackendSuccess(response: AxiosResponse): void {
   lastSuccessfulApiAt = Date.now()
   if (response.config?.url === '/health') lastVerifiedHealthResponse = response
+  if (backendConnectivityLost) {
+    backendConnectivityLost = false
+    requestTrainerResync('backend-reconnected')
+  }
 }
 
 function recentApiActivityHealthFallback(error: unknown): AxiosResponse | null {
@@ -240,6 +252,10 @@ axios.create = ((config) => {
       finishActivity(error?.config)
       const fallback = recentApiActivityHealthFallback(error)
       if (fallback) return fallback
+      const failedUrl = String(error?.config?.url ?? '')
+      if (failedUrl === '/health' || failedUrl.startsWith('/trainer/')) {
+        backendConnectivityLost = true
+      }
       return Promise.reject(error)
     },
   )

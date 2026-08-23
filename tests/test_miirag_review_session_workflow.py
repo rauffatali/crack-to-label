@@ -91,3 +91,12 @@ def test_frontend_starts_review_session_before_opening_annotator():
     assert "/miirag/review-session/start" in card
     assert "await refresh()" in card
     assert "navigate('/annotate')" in card
+
+
+def test_annotator_capture_inherits_review_session_without_ui_contract_change():
+    root = Path(__file__).resolve().parents[1]
+    capture = (root / "gui" / "web" / "backend" / "miirag_capture.py").read_text(encoding="utf-8")
+    annotator = (root / "gui" / "web" / "frontend" / "src" / "pages" / "AnnotatorPage.tsx").read_text(encoding="utf-8")
+    assert "load_active_review_session" in capture
+    assert '"review_session_id": review_session_id' in capture
+    assert "review_session_id" not in annotator

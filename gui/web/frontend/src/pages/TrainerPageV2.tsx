@@ -299,7 +299,7 @@ export default function TrainerPageV2() {
   const [inlineActivities, setInlineActivities] = useState<Map<string, InlineActivity>>(new Map())
   const [finalizedSpecificationId, setFinalizedSpecificationId] = useState<string | null>(null)
   const finalizedSpecificationIdRef = useRef<string | null>(null)
-  const [currentSnapshotId, setCurrentSnapshotId] = useState<string | null>(null)
+  const [, setCurrentSnapshotId] = useState<string | null>(null)
   const [currentSnapshotReady, setCurrentSnapshotReady] = useState(false)
   const [, setClockTick] = useState(0)
 

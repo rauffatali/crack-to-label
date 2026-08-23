@@ -38,14 +38,27 @@ def test_first_mounted_split_route_is_async():
     """Inspect production route composition in a clean Python process."""
     probe = r'''
 import inspect
+from gui.web.backend.api import trainer_split_singleflight
 from gui.web.backend.main import app
+
+def describe(route):
+    return {
+        "path": getattr(route, "path", None),
+        "methods": sorted(getattr(route, "methods", set()) or []),
+        "endpoint": getattr(getattr(route, "endpoint", None), "__name__", None),
+        "type": type(route).__name__,
+    }
+
+router_routes = [describe(route) for route in trainer_split_singleflight.router.routes]
+app_routes = [describe(route) for route in app.routes]
 routes = [
     route
     for route in app.routes
     if getattr(route, "path", None) == "/api/trainer/split/plan"
     and "POST" in getattr(route, "methods", set())
 ]
-assert routes, "Trainer split route is not mounted"
+trainer_routes = [item for item in app_routes if "trainer" in str(item["path"]) or "split" in str(item["path"])]
+assert routes, f"Trainer split route is not mounted; compatibility_router={router_routes!r}; mounted_trainer_routes={trainer_routes!r}"
 assert inspect.iscoroutinefunction(routes[0].endpoint), (
     "The first mounted Trainer split route must be async; otherwise returning "
     "the authoritative coroutine prevents preparation/progress from starting."

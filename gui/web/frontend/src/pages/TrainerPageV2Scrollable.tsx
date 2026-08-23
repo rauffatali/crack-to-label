@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 
 import { api } from '../api/client'
 import {
@@ -7,9 +8,11 @@ import {
   type TrainerActivityDetail,
   type TrainerWorkflowDetail,
 } from '../api/installTrainerHttpPolicy'
+import TrainingResultsWorkspace from '../components/TrainingResultsWorkspace'
 import SnapshotWorkspace from '../components/trainer/SnapshotWorkspace'
 import TrainerPreparationProgress from '../components/trainer/TrainerPreparationProgress'
 import TrainingRecoveryPanel from '../components/trainer/TrainingRecoveryPanel'
+import { TRAINER_RESYNC_EVENT } from '../lib/trainerSync'
 import TrainerPageV2 from './TrainerPageV2'
 
 type FinalizedIdentity = {
@@ -24,6 +27,7 @@ type HumanLoopHandoff = {
 }
 
 const HANDOFF_STORAGE_KEY = 'miiragTrainerHandoff'
+const RETRYABLE_RUN_STATES = new Set(['FAILED', 'CANCELLED', 'INTERRUPTED', 'ORPHANED'])
 
 function readHumanLoopHandoff(): HumanLoopHandoff | null {
   try {
@@ -36,6 +40,14 @@ function readHumanLoopHandoff(): HumanLoopHandoff | null {
       || typeof value.parent_checkpoint_registry_id !== 'string'
     ) return null
     return value as HumanLoopHandoff
+  } catch {
+    return null
+  }
+}
+
+function readDirectRunId(): string | null {
+  try {
+    return new URLSearchParams(window.location.search).get('run')?.trim() || null
   } catch {
     return null
   }
@@ -233,9 +245,38 @@ function TrainerWorkflowReconciler() {
 }
 
 export default function TrainerPageV2Scrollable() {
+  const navigate = useNavigate()
   const humanLoopHandoff = readHumanLoopHandoff()
   const [workspace, setWorkspace] = useState<'trainer' | 'snapshots'>('trainer')
   const [trainerRevision, setTrainerRevision] = useState(0)
+  const [directRunId] = useState(() => readDirectRunId())
+  const [hasRecoveryData, setHasRecoveryData] = useState(false)
+
+  useEffect(() => {
+    if (humanLoopHandoff || directRunId) return
+    let active = true
+    const refresh = async () => {
+      try {
+        const [runResponse, snapshotResponse] = await Promise.all([
+          api.listTrainingRuns(),
+          api.listTrainingSnapshots(),
+        ])
+        if (!active) return
+        const hasRecoverableRun = runResponse.runs.some((run) => run.retryable && RETRYABLE_RUN_STATES.has(run.status))
+        setHasRecoveryData(snapshotResponse.snapshots.length > 0 || hasRecoverableRun)
+      } catch {
+        // The main Trainer remains usable; this optional recovery entry simply
+        // stays hidden until the backend can prove there is recovery data.
+      }
+    }
+    void refresh()
+    const onResync = () => { void refresh() }
+    window.addEventListener(TRAINER_RESYNC_EVENT, onResync)
+    return () => {
+      active = false
+      window.removeEventListener(TRAINER_RESYNC_EVENT, onResync)
+    }
+  }, [directRunId, humanLoopHandoff])
 
   return (
     <div className={`trainer-scroll-frame h-full min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain ${humanLoopHandoff ? 'human-loop-handoff-locked' : ''}`}>
@@ -287,7 +328,11 @@ export default function TrainerPageV2Scrollable() {
       `}</style>
 
       <HumanLoopTrainerPolicy />
-      {!humanLoopHandoff && workspace === 'snapshots' ? (
+      {directRunId ? (
+        <div className="mx-auto w-full max-w-[1280px] px-3 py-4 sm:px-5 sm:py-6">
+          <TrainingResultsWorkspace runId={directRunId} onClose={() => navigate('/trainer')} />
+        </div>
+      ) : !humanLoopHandoff && workspace === 'snapshots' ? (
         <SnapshotWorkspace onBack={() => setWorkspace('trainer')} />
       ) : (
         <>
@@ -303,7 +348,7 @@ export default function TrainerPageV2Scrollable() {
           <TrainerPreparationProgress />
           <TrainerPageV2 key={trainerRevision} />
 
-          {!humanLoopHandoff && (
+          {!humanLoopHandoff && hasRecoveryData && (
             <div className="mx-auto w-full max-w-[1280px] px-3 pb-8 sm:px-5">
               <details className="rounded-xl border border-gray-700/80 bg-gray-800/45">
                 <summary className="cursor-pointer list-none px-4 py-3 text-sm font-medium text-gray-300 hover:text-gray-100">

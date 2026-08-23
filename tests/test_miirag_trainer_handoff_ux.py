@@ -43,7 +43,9 @@ def test_handoff_exposes_only_segmentation_family_and_exact_parent_checkpoint():
 def test_handoff_cannot_escape_to_unrelated_existing_snapshot_workspace():
     wrapper = _read("pages/TrainerPageV2Scrollable.tsx")
     assert "!humanLoopHandoff && workspace === 'snapshots'" in wrapper
-    assert "Human Loop adaptation locked." in wrapper
+    assert "Human Loop candidate" in wrapper
+    assert "Dataset and parent model locked by Human Loop" in wrapper
+    assert "Recovery & prepared training data" in wrapper
 
 
 def test_workflow_routes_candidate_training_with_handoff_identity():

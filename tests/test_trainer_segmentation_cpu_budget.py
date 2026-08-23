@@ -19,35 +19,40 @@ from models.train.ultralytics.cpu_thread_budget import (
 
 
 class TrainerSegmentationCpuBudgetTests(unittest.TestCase):
-    def test_budget_reserves_two_threads_on_eight_thread_machine(self) -> None:
-        self.assertEqual(recommended_training_threads(8), 6)
+    def test_budget_reserves_one_thread_on_eight_thread_machine(self) -> None:
+        self.assertEqual(recommended_training_threads(8), 7)
 
     def test_budget_scales_conservatively_on_smaller_machines(self) -> None:
         self.assertEqual(recommended_training_threads(1), 1)
         self.assertEqual(recommended_training_threads(2), 2)
         self.assertEqual(recommended_training_threads(4), 3)
         self.assertEqual(recommended_training_threads(6), 4)
+        self.assertEqual(recommended_training_threads(7), 5)
 
-    def test_budget_caps_large_desktops_without_monopolizing_host(self) -> None:
-        self.assertEqual(recommended_training_threads(12), 8)
-        self.assertEqual(recommended_training_threads(32), 8)
+    def test_budget_uses_more_capable_desktops_without_monopolizing_host(self) -> None:
+        self.assertEqual(recommended_training_threads(12), 10)
+        self.assertEqual(recommended_training_threads(32), 10)
 
     def test_cpu_child_environment_contains_all_native_caps(self) -> None:
         environment = cpu_worker_environment(device="cpu", logical_cpus=8)
         self.assertEqual(set(environment), set(THREAD_ENV_KEYS))
-        self.assertTrue(all(value == "6" for value in environment.values()))
-        self.assertEqual(environment["VECLIB_MAXIMUM_THREADS"], "6")
+        self.assertTrue(all(value == "7" for value in environment.values()))
+        self.assertEqual(environment["VECLIB_MAXIMUM_THREADS"], "7")
         diagnostic = cpu_budget_diagnostics(
             device="cpu", logical_cpus=8, environment=environment
         )
-        self.assertEqual(diagnostic["training_threads"], 6)
-        self.assertEqual(diagnostic["reserved_logical_cpus"], 2)
+        self.assertEqual(diagnostic["training_threads"], 7)
+        self.assertEqual(diagnostic["reserved_logical_cpus"], 1)
         self.assertEqual(diagnostic["native_thread_caps"], environment)
 
     def test_non_cpu_devices_receive_no_native_thread_caps(self) -> None:
         self.assertEqual(cpu_worker_environment(device="cuda:0", logical_cpus=8), {})
         self.assertEqual(cpu_worker_environment(device="mps", logical_cpus=8), {})
-        self.assertIsNone(cpu_budget_diagnostics(device="cuda:0", logical_cpus=8)["training_threads"])
+        self.assertIsNone(
+            cpu_budget_diagnostics(device="cuda:0", logical_cpus=8)[
+                "training_threads"
+            ]
+        )
 
     def test_apply_sets_thread_environments_and_effective_torch_limits(self) -> None:
         calls: dict[str, int] = {}
@@ -62,13 +67,13 @@ class TrainerSegmentationCpuBudgetTests(unittest.TestCase):
             with patch.dict(sys.modules, {"torch": fake_torch}):
                 result = apply_training_thread_budget(logical_cpus=8)
             self.assertEqual(result["logical_cpus"], 8)
-            self.assertEqual(result["training_threads"], 6)
-            self.assertEqual(result["reserved_logical_cpus"], 2)
-            self.assertEqual(result["effective_torch_threads"], 6)
+            self.assertEqual(result["training_threads"], 7)
+            self.assertEqual(result["reserved_logical_cpus"], 1)
+            self.assertEqual(result["effective_torch_threads"], 7)
             self.assertEqual(result["effective_torch_interop_threads"], 2)
-            self.assertEqual(calls, {"intra": 6, "interop": 2})
+            self.assertEqual(calls, {"intra": 7, "interop": 2})
             for key in THREAD_ENV_KEYS:
-                self.assertEqual(os.environ.get(key), "6")
+                self.assertEqual(os.environ.get(key), "7")
         finally:
             for key, value in before.items():
                 if value is None:

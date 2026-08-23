@@ -3,7 +3,10 @@ import { useNavigate } from 'react-router-dom'
 
 import { getMiiragDashboard, miiragErrorMessage, updateMiiragProjectConfig } from '../api/miirag'
 import WorkflowStatusCard from '../components/miirag/WorkflowStatusCard'
+import type { MiiragAdaptationHandoff } from '../types/miirag'
 import MiiragPage from './MiiragPage'
+
+const HANDOFF_STORAGE_KEY = 'miiragTrainerHandoff'
 
 type WorkflowResponse = {
   state: string
@@ -11,6 +14,7 @@ type WorkflowResponse = {
   dataset_loaded: boolean
   dataset_path: string | null
   human_loop_enabled: boolean
+  pending_handoff?: MiiragAdaptationHandoff | null
 }
 
 function apiBase(): string {
@@ -19,6 +23,20 @@ function apiBase(): string {
   const envBase = (import.meta as unknown as { env?: { VITE_API_BASE?: unknown } })?.env?.VITE_API_BASE
   if (typeof envBase === 'string' && envBase.trim()) return envBase.trim()
   return '/api'
+}
+
+function synchronizeDurableHandoff(workflow: WorkflowResponse): void {
+  const handoff = workflow.pending_handoff
+  if (handoff?.handoff_id) {
+    window.sessionStorage.setItem(HANDOFF_STORAGE_KEY, JSON.stringify(handoff))
+    return
+  }
+  // The browser cache is only a compatibility bridge for the existing Human
+  // Loop page. Durable backend state remains authoritative and clears stale
+  // cached handoffs once the lifecycle has moved beyond candidate training.
+  if (workflow.state !== 'TRAINING_IN_PROGRESS') {
+    window.sessionStorage.removeItem(HANDOFF_STORAGE_KEY)
+  }
 }
 
 export default function HumanLoopEntryPage() {
@@ -34,6 +52,7 @@ export default function HumanLoopEntryPage() {
     const response = await fetch(`${apiBase()}/miirag/workflow-state`, { headers: { Accept: 'application/json' } })
     if (!response.ok) throw new Error(`Workflow request failed (${response.status})`)
     const next = await response.json() as WorkflowResponse
+    synchronizeDurableHandoff(next)
     setWorkflow(next)
     if (next.dataset_loaded) {
       const dashboard = await getMiiragDashboard()

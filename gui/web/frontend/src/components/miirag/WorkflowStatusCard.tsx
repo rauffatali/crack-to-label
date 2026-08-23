@@ -27,6 +27,7 @@ type WorkflowResponse = {
   candidate_model_id: string | null
   feedback_count: number
   feedback_target: number
+  review_session?: Record<string, unknown> | null
   training_run_id: string | null
   training_run_status: string | null
   pending_handoff: Record<string, unknown> | null
@@ -73,6 +74,8 @@ export default function WorkflowStatusCard({
   const [workflow, setWorkflow] = useState<WorkflowResponse | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(false)
+  const [actionBusy, setActionBusy] = useState(false)
+  const [actionError, setActionError] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
     try {
@@ -105,6 +108,33 @@ export default function WorkflowStatusCard({
     ? `${workflow.feedback_count} / ${workflow.feedback_target} reviews`
     : null
 
+  const runAction = async () => {
+    if (actionBusy) return
+    setActionError(null)
+    if (workflow.action !== 'start_review') {
+      navigate(workflow.destination)
+      return
+    }
+    setActionBusy(true)
+    try {
+      const response = await fetch(`${resolveApiBase()}/miirag/review-session/start`, {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: '{}',
+      })
+      if (!response.ok) {
+        const payload = await response.json().catch(() => null) as { detail?: unknown } | null
+        throw new Error(typeof payload?.detail === 'string' ? payload.detail : `Review session could not start (${response.status}).`)
+      }
+      await refresh()
+      navigate('/annotate')
+    } catch (caught) {
+      setActionError(caught instanceof Error ? caught.message : 'Review session could not start.')
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
   return (
     <section className={`min-w-0 rounded-xl border p-4 ${stateClasses(workflow.state)}`} aria-label="Project workflow status">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -119,16 +149,19 @@ export default function WorkflowStatusCard({
             <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs opacity-70">
               {workflow.active_model_id && <span>Active model: <strong className="font-medium">{workflow.active_model_id}</strong></span>}
               {feedbackText && <span>{feedbackText}</span>}
+              {workflow.review_session && <span>Review session active</span>}
               {workflow.training_run_status && <span>Training: {workflow.training_run_status.replaceAll('_', ' ').toLowerCase()}</span>}
             </div>
           )}
+          {actionError && <p className="mt-2 text-xs text-red-200">{actionError}</p>}
         </div>
         <button
           type="button"
           className="btn-primary min-h-11 shrink-0 px-4"
-          onClick={() => navigate(workflow.destination)}
+          disabled={actionBusy}
+          onClick={() => void runAction()}
         >
-          {workflow.action_label} →
+          {actionBusy ? 'Starting…' : `${workflow.action_label} →`}
         </button>
       </div>
     </section>

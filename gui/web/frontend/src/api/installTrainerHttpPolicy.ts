@@ -1,9 +1,10 @@
-import axios from 'axios'
+import axios, { type AxiosResponse } from 'axios'
 
 const TRAINER_TIMEOUT_MS = 5 * 60_000
 const SPLIT_PLANNING_TIMEOUT_MS = 30 * 60_000
 const SNAPSHOT_FINALIZATION_TIMEOUT_MS = 30 * 60_000
 const SNAPSHOT_MATERIALIZATION_TIMEOUT_MS = 2 * 60 * 60_000
+const BACKEND_API_ACTIVITY_GRACE_MS = 20_000
 const TRAINER_ACTIVITY_EVENT = 'trainer-activity'
 const TRAINER_WORKFLOW_EVENT = 'trainer-workflow'
 const originalCreate = axios.create.bind(axios)
@@ -49,11 +50,29 @@ type FinalizedSpecification = {
   specificationDigest: string
 }
 
-// The guided Trainer can legitimately trigger a background split refresh after
-// finalization. Keep the last explicit finalization in this HTTP policy so a
-// recomputation of the exact same specification can restore the wizard state
-// instead of being mistaken for a configuration change.
 let lastFinalizedSpecification: FinalizedSpecification | null = null
+let lastSuccessfulApiAt = 0
+let lastVerifiedHealthResponse: AxiosResponse | null = null
+
+/**
+ * Any real successful API response proves the backend process is serving work.
+ * During CPU-heavy local training, the lightweight /health request can be
+ * delayed even while Trainer polling continues to receive 200 responses. Keep
+ * the last verified health identity for a short grace period so one delayed
+ * health probe cannot falsely flip the whole UI to "offline". If all API
+ * traffic stops, the timestamp expires and the original error propagates.
+ */
+function recordBackendSuccess(response: AxiosResponse): void {
+  lastSuccessfulApiAt = Date.now()
+  if (response.config?.url === '/health') lastVerifiedHealthResponse = response
+}
+
+function recentApiActivityHealthFallback(error: unknown): AxiosResponse | null {
+  const candidate = error as { config?: { url?: string } } | undefined
+  if (candidate?.config?.url !== '/health' || !lastVerifiedHealthResponse) return null
+  if (Date.now() - lastSuccessfulApiAt > BACKEND_API_ACTIVITY_GRACE_MS) return null
+  return lastVerifiedHealthResponse
+}
 
 /**
  * Passive recalculations and long-running preparation stay inline so the app
@@ -132,8 +151,6 @@ function dispatchWorkflowFromResponse(url: string | undefined, data: unknown): v
       && identity.specificationDigest === lastFinalizedSpecification.specificationDigest
       && identity.specificationId === lastFinalizedSpecification.specificationId
     ) {
-      // A harmless refresh of the same finalized plan must not strand the
-      // wizard back on the split panel. Re-announce the explicit finalization.
       dispatchWorkflow({ type: 'specification-finalized', ...lastFinalizedSpecification })
     }
     return
@@ -208,6 +225,7 @@ axios.create = ((config) => {
   })
   instance.interceptors.response.use(
     (response) => {
+      recordBackendSuccess(response)
       finishActivity(response.config)
       const rejectedMessage = rejectedFinalizationMessage(response.config?.url, response.data)
       if (rejectedMessage) {
@@ -220,6 +238,8 @@ axios.create = ((config) => {
     },
     (error) => {
       finishActivity(error?.config)
+      const fallback = recentApiActivityHealthFallback(error)
+      if (fallback) return fallback
       return Promise.reject(error)
     },
   )

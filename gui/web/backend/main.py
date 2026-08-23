@@ -47,6 +47,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     trainer_fast_finalize_dispatch,
     trainer_preparation_progress,
     trainer_readiness_dispatch,
+    trainer_results,
     trainer_run_restart_dispatch,
     trainer_snapshot_execution_dispatch,
     trainer_snapshot_progress_dispatch,
@@ -121,6 +122,7 @@ app.include_router(trainer_fast_finalize_dispatch.router)
 app.include_router(trainer_preparation_progress.router)
 app.include_router(trainer_snapshot_progress_dispatch.router)
 app.include_router(trainer_ux_diagnostics.router)
+app.include_router(trainer_results.router)
 app.include_router(trainer_task_dispatch.router)
 app.include_router(trainer.router)
 app.include_router(miirag.router)

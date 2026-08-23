@@ -165,8 +165,12 @@ jobs:
       - name: Run MIIRAG unit tests
         run: python -m unittest discover -s tests/miirag -p "test_*.py" -v
 
-      - name: Run MIIRAG workflow UX contract tests
-        run: python -m pytest -q tests/test_miirag_*.py
+      - name: Run MIIRAG and pytest-style workflow regressions
+        run: >-
+          python -m pytest -q
+          tests/test_miirag_*.py
+          tests/test_trainer_progress_ui_regressions.py
+          tests/test_trainer_split_progress_regression.py
 
       - name: Step 2A segmentation planning
         continue-on-error: true
@@ -192,10 +196,6 @@ jobs:
         continue-on-error: true
         run: python tests/ci_trainer_module.py tests/test_trainer_segmentation_checkpoint_acquisition.py
 
-      # Temporary Step 2 diagnostics: isolate legacy areas so a stale Phase 1
-      # assumption is visible in the Actions summary even when framework logs
-      # are too large for the hosted log viewer. The authoritative full suite
-      # still follows and must pass before Step 2 is complete.
       - name: Legacy foundation and readiness regressions
         continue-on-error: true
         run: |

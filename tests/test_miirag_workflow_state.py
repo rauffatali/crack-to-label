@@ -15,7 +15,7 @@ def test_not_configured_owns_configuration_action():
     value = decide_workflow_state(human_loop_enabled=False, active_model_id=None)
     assert value.state == NOT_CONFIGURED
     assert value.action == "configure_human_loop"
-    assert value.destination.startswith("/miirag")
+    assert value.destination.startswith("/human-loop")
 
 
 def test_enabled_loop_without_model_needs_baseline():
@@ -32,6 +32,18 @@ def test_active_model_without_feedback_is_ready_for_review():
     )
     assert value.state == READY_FOR_REVIEW
     assert value.destination == "/annotate"
+
+
+def test_started_review_is_in_progress_before_first_feedback():
+    value = decide_workflow_state(
+        human_loop_enabled=True,
+        active_model_id="v0",
+        feedback_eligible=0,
+        feedback_threshold=50,
+        review_session_active=True,
+    )
+    assert value.state == REVIEW_IN_PROGRESS
+    assert value.action == "continue_review"
 
 
 def test_partial_feedback_is_review_in_progress():
@@ -53,9 +65,11 @@ def test_feedback_threshold_moves_to_feedback_ready():
         feedback_eligible=50,
         feedback_threshold=50,
         feedback_ready=True,
+        review_session_active=True,
     )
     assert value.state == FEEDBACK_READY
     assert value.action == "prepare_adaptation"
+    assert value.destination == "/human-loop"
 
 
 def test_persisted_handoff_outranks_feedback_ready():
@@ -96,6 +110,7 @@ def test_candidate_outranks_pending_feedback():
     )
     assert value.state == CANDIDATE_READY
     assert value.action == "evaluate_candidate"
+    assert value.destination == "/human-loop"
 
 
 def test_evaluated_candidate_requires_human_decision():
@@ -108,4 +123,5 @@ def test_evaluated_candidate_requires_human_decision():
     )
     assert value.state == DECISION_REQUIRED
     assert value.action == "decide_candidate"
+    assert value.destination == "/human-loop"
     assert "passed" in value.description.lower()

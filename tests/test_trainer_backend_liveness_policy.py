@@ -29,13 +29,15 @@ class TrainerBackendLivenessPolicyTests(unittest.TestCase):
         self.assertIn("setConnection('connected')", app)
         self.assertIn("backendRecentlyResponsive()", app)
 
-    def test_trainer_poll_reads_are_latest_only_and_cancel_is_not_an_outage(self):
+    def test_trainer_poll_reads_are_single_flight_and_duplicates_do_not_signal_outage(self):
         policy = POLICY.read_text(encoding="utf-8")
-        self.assertIn("trainerReadControllers", policy)
-        self.assertIn("previous.abort()", policy)
-        self.assertIn("beginLatestOnlyTrainerRead", policy)
+        self.assertIn("trainerReadsInFlight", policy)
+        self.assertIn("beginSingleFlightTrainerRead", policy)
+        self.assertIn("trainerReadsInFlight.has(key)", policy)
+        self.assertIn("Duplicate Trainer poll suppressed", policy)
+        self.assertIn("trainerReadsInFlight.add(key)", policy)
         self.assertIn("ERR_CANCELED", policy)
-        self.assertIn("return Promise.reject(error)", policy)
+        self.assertNotIn("previous.abort()", policy)
 
     def test_cached_health_does_not_replace_real_outage_detection(self):
         policy = POLICY.read_text(encoding="utf-8")

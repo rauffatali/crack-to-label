@@ -8,6 +8,7 @@ import {
   type TrainerActivityDetail,
   type TrainerWorkflowDetail,
 } from '../api/installTrainerHttpPolicy'
+import TrainingResultsWorkspace from '../components/TrainingResultsWorkspace'
 import { formatElapsed, formatRelativeTime, formatTimestamp } from '../lib/timePresentation'
 import type { TrainingRunRecord } from '../types'
 import LegacyTrainerPage from './TrainerPage'
@@ -105,6 +106,7 @@ function ModelLibrary({ onStartTraining }: { onStartTraining: () => void }) {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null)
+  const [resultsRunId, setResultsRunId] = useState<string | null>(null)
   const [filter, setFilter] = useState<'all' | 'completed' | 'active' | 'failed'>('all')
 
   const refresh = async () => {
@@ -139,6 +141,10 @@ function ModelLibrary({ onStartTraining }: { onStartTraining: () => void }) {
   const latestCompleted = runs
     .filter((run) => run.completed_at)
     .sort((a, b) => Date.parse(b.completed_at!) - Date.parse(a.completed_at!))[0]?.completed_at ?? null
+
+  if (resultsRunId) {
+    return <TrainingResultsWorkspace runId={resultsRunId} onClose={() => setResultsRunId(null)} />
+  }
 
   return (
     <>
@@ -195,6 +201,11 @@ function ModelLibrary({ onStartTraining }: { onStartTraining: () => void }) {
                   </div>
                   <div className="mt-4 flex items-center justify-between border-t border-gray-800 pt-3 text-xs"><span className="truncate pr-3 text-gray-600">{run.run_id}</span><span className="shrink-0 font-medium text-blue-300">{expanded ? 'Hide details' : 'View details'} {expanded ? '↑' : '↓'}</span></div>
                 </button>
+                {isModel && (
+                  <div className="mt-3 flex justify-end border-t border-gray-800 pt-3">
+                    <button type="button" className="btn-primary min-h-10 px-4 text-sm" onClick={() => setResultsRunId(run.run_id)}>Training results →</button>
+                  </div>
+                )}
                 {expanded && (
                   <div className="mt-4 border-t border-gray-700 pt-4">
                     <dl className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2">

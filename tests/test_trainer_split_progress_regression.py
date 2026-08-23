@@ -9,8 +9,8 @@ expensive planner more than once, or progress lifecycle state cannot complete.
 from __future__ import annotations
 
 import asyncio
-import importlib
-import inspect
+import subprocess
+import sys
 import time
 from types import SimpleNamespace
 
@@ -35,25 +35,30 @@ def _body(*, pretrained: bool = False):
 
 
 def test_first_mounted_split_route_is_async():
-    """The first FastAPI /split/plan route must await the async coordinator.
-
-    Some API tests intentionally replace process-global FastAPI/module state.
-    Rebuild the application module here so this route-order contract always
-    inspects the real startup composition rather than state left by another test.
-    """
-    from gui.web.backend import main as backend_main
-
-    app = importlib.reload(backend_main).app
-    routes = [
-        route
-        for route in app.routes
-        if getattr(route, "path", None) == "/api/trainer/split/plan"
-        and "POST" in getattr(route, "methods", set())
-    ]
-    assert routes, "Trainer split route is not mounted"
-    assert inspect.iscoroutinefunction(routes[0].endpoint), (
-        "The first mounted Trainer split route must be async; otherwise returning "
-        "the authoritative coroutine prevents preparation/progress from starting."
+    """Inspect production route composition in a clean Python process."""
+    probe = r'''
+import inspect
+from gui.web.backend.main import app
+routes = [
+    route
+    for route in app.routes
+    if getattr(route, "path", None) == "/api/trainer/split/plan"
+    and "POST" in getattr(route, "methods", set())
+]
+assert routes, "Trainer split route is not mounted"
+assert inspect.iscoroutinefunction(routes[0].endpoint), (
+    "The first mounted Trainer split route must be async; otherwise returning "
+    "the authoritative coroutine prevents preparation/progress from starting."
+)
+'''
+    completed = subprocess.run(
+        [sys.executable, "-c", probe],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, (
+        completed.stderr or completed.stdout or "Fresh-process split route probe failed."
     )
 
 

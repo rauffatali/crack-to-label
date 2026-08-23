@@ -20,20 +20,30 @@ def test_adaptation_switches_backend_to_frozen_feedback_dataset_before_trainer()
 
 def test_handoff_locks_training_data_to_source_dataset_and_auto_selects_membership():
     panel = _read("components/trainer/TrainingDataPanel.tsx")
+    wrapper = _read("pages/TrainerPageV2Scrollable.tsx")
     assert "hasHumanLoopHandoff" in panel
     assert "humanLoopHandoff ? 'source_dataset' : 'app_output'" in panel
     assert "api.getTrainingSelection('source_dataset', 'all')" in panel
     assert "Frozen Human Loop feedback selected automatically" in panel
     assert "disabled={humanLoopHandoff || selectionBusy" in panel
+    assert 'human-loop-handoff-locked [data-testid="training-bulk-actions"]' in wrapper
+    assert 'human-loop-handoff-locked [data-testid="training-subset-actions"]' in wrapper
 
 
-def test_handoff_prioritizes_exact_parent_checkpoint_without_mutating_registry():
+def test_handoff_exposes_only_segmentation_family_and_exact_parent_checkpoint():
     wrapper = _read("pages/TrainerPageV2Scrollable.tsx")
-    assert "HumanLoopCheckpointPolicy" in wrapper
+    assert "HumanLoopTrainerPolicy" in wrapper
+    assert "family.family_id === 'yolo11-segmentation'" in wrapper
     assert "handoff.parent_checkpoint_registry_id" in wrapper
-    assert "left.registry_id === parentId" in wrapper
-    assert "return { ...response, checkpoints }" in wrapper
-    assert "getTrainingBaseCheckpoints = original" in wrapper
+    assert "response.checkpoints.filter((item) => item.registry_id === parentId)" in wrapper
+    assert "getTrainerCapabilities = originalCapabilities" in wrapper
+    assert "getTrainingBaseCheckpoints = originalCheckpoints" in wrapper
+
+
+def test_handoff_cannot_escape_to_unrelated_existing_snapshot_workspace():
+    wrapper = _read("pages/TrainerPageV2Scrollable.tsx")
+    assert "!humanLoopHandoff && workspace === 'snapshots'" in wrapper
+    assert "Human Loop adaptation locked." in wrapper
 
 
 def test_workflow_routes_candidate_training_with_handoff_identity():

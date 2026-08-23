@@ -7,7 +7,6 @@ READY integrity and sealed training configuration.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any, Mapping
 
 from fastapi import APIRouter, HTTPException
@@ -20,7 +19,6 @@ from core.trainer.resumable_task_snapshot_materialization import (
 from core.trainer.snapshot_execution import load_snapshot_execution_configuration
 from core.trainer.snapshot_materialization import (
     ACTIVE_STATES,
-    CORRUPT,
     READY,
     SnapshotMaterializationError,
     contained_path,
@@ -44,28 +42,40 @@ def initialize_resumable_snapshot_services() -> None:
     training_key = str(training_root)
     with legacy._MATERIALIZERS_LOCK:
         materializer = legacy._MATERIALIZERS.get(snapshot_key)
-        if not isinstance(materializer, ResumableTaskAwareSnapshotMaterializationService):
+        replaced = not isinstance(materializer, ResumableTaskAwareSnapshotMaterializationService)
+        if replaced:
             if materializer is not None:
                 materializer.close(wait=True)
             materializer = ResumableTaskAwareSnapshotMaterializationService(snapshot_root)
             legacy._MATERIALIZERS[snapshot_key] = materializer
 
-        # A run service retains a registry object. Rebuild it if one was created
-        # before the resumable materializer so both services share one authority.
-        previous_run_service = legacy._RUN_SERVICES.pop(training_key, None)
-        if previous_run_service is not None:
-            previous_run_service.close()
-
-        legacy._RUN_SERVICES[training_key] = TaskAwareLocalRunService(
-            training_root,
-            materializer.registry,
-            weights_root=get_weights_dir(),
-            inference_state_provider=legacy._active_inference_summary,
-            inference_transition=lambda device, confirmed: legacy.get_session().transition_inference_for_training(
-                device, confirmed
-            ),
-            resource_release=lambda state: legacy.get_session().release_training_inference_block(dict(state)),
-        )
+            # A run service retains a registry object. Rebuild it only when the
+            # materializer itself changed; normal Snapshot Library polling must
+            # never disturb a running training service.
+            previous_run_service = legacy._RUN_SERVICES.pop(training_key, None)
+            if previous_run_service is not None:
+                previous_run_service.close()
+            legacy._RUN_SERVICES[training_key] = TaskAwareLocalRunService(
+                training_root,
+                materializer.registry,
+                weights_root=get_weights_dir(),
+                inference_state_provider=legacy._active_inference_summary,
+                inference_transition=lambda device, confirmed: legacy.get_session().transition_inference_for_training(
+                    device, confirmed
+                ),
+                resource_release=lambda state: legacy.get_session().release_training_inference_block(dict(state)),
+            )
+        elif training_key not in legacy._RUN_SERVICES:
+            legacy._RUN_SERVICES[training_key] = TaskAwareLocalRunService(
+                training_root,
+                materializer.registry,
+                weights_root=get_weights_dir(),
+                inference_state_provider=legacy._active_inference_summary,
+                inference_transition=lambda device, confirmed: legacy.get_session().transition_inference_for_training(
+                    device, confirmed
+                ),
+                resource_release=lambda state: legacy.get_session().release_training_inference_block(dict(state)),
+            )
 
 
 def _service() -> ResumableTaskAwareSnapshotMaterializationService:
@@ -92,14 +102,19 @@ def _safe_stage_label(record: Mapping[str, Any], resume_phase: str | None) -> st
     return state.replace("_", " ").strip().title()
 
 
-def _library_record(service: ResumableTaskAwareSnapshotMaterializationService, record: Mapping[str, Any]) -> dict[str, Any]:
+def _library_record(
+    service: ResumableTaskAwareSnapshotMaterializationService,
+    record: Mapping[str, Any],
+) -> dict[str, Any]:
     metadata = resumable_snapshot_metadata(service.snapshots_root, record)
     state = str(record.get("state") or "")
     ready = state == READY and record.get("integrity_status") == "verified"
     final_exists = False
     if ready:
         try:
-            final_exists = contained_path(service.snapshots_root, str(record["snapshot_id"])).is_dir()
+            final_exists = contained_path(
+                service.snapshots_root, str(record["snapshot_id"])
+            ).is_dir()
         except SnapshotMaterializationError:
             final_exists = False
     compatible = bool(ready and final_exists)
@@ -132,19 +147,28 @@ def _library_record(service: ResumableTaskAwareSnapshotMaterializationService, r
     }
 
 
-def _snapshot_details(service: ResumableTaskAwareSnapshotMaterializationService, record: Mapping[str, Any]) -> dict[str, Any]:
+def _snapshot_details(
+    service: ResumableTaskAwareSnapshotMaterializationService,
+    record: Mapping[str, Any],
+) -> dict[str, Any]:
     result = _library_record(service, record)
     specification = dict(record.get("finalized_specification") or {})
     result["parameters"] = dict(specification.get("parameters") or {})
     result["class_map"] = list(specification.get("class_map") or [])
-    result["base_checkpoint_reference"] = dict(specification.get("base_checkpoint_reference") or {})
-    result["representation_summary"] = dict(specification.get("representation_summary") or {})
+    result["base_checkpoint_reference"] = dict(
+        specification.get("base_checkpoint_reference") or {}
+    )
+    result["representation_summary"] = dict(
+        specification.get("representation_summary") or {}
+    )
     result["split_policy"] = dict(specification.get("split_policy") or {})
     result["execution_configuration"] = None
     result["verification"] = None
 
     if result["compatible_for_training"]:
-        snapshot_dir = contained_path(service.snapshots_root, str(record["snapshot_id"]), must_exist=True)
+        snapshot_dir = contained_path(
+            service.snapshots_root, str(record["snapshot_id"]), must_exist=True
+        )
         verification = verify_snapshot_directory(snapshot_dir)
         result["verification"] = {
             "verified": bool(verification["verified"]),
@@ -153,7 +177,10 @@ def _snapshot_details(service: ResumableTaskAwareSnapshotMaterializationService,
             "total_bytes": int(verification.get("total_bytes", 0)),
             "error": verification.get("error"),
         }
-        if verification["verified"] and verification.get("content_digest") == record.get("content_digest"):
+        if (
+            verification["verified"]
+            and verification.get("content_digest") == record.get("content_digest")
+        ):
             result["execution_configuration"] = load_snapshot_execution_configuration(
                 snapshot_dir=snapshot_dir,
                 snapshot_record=record,
@@ -171,7 +198,10 @@ def trainer_snapshot_library() -> dict[str, Any]:
     service = _service()
     records = service.registry.all_internal()
     records.sort(
-        key=lambda item: (str(item.get("updated_at", "")), str(item.get("snapshot_id", ""))),
+        key=lambda item: (
+            str(item.get("updated_at", "")),
+            str(item.get("snapshot_id", "")),
+        ),
         reverse=True,
     )
     return {
@@ -185,11 +215,17 @@ def trainer_snapshot_details(snapshot_id: str) -> dict[str, Any]:
     service = _service()
     record = service.registry.get_internal(snapshot_id)
     if record is None:
-        raise HTTPException(status_code=404, detail={"code": "SNAPSHOT_NOT_FOUND", "message": "The snapshot was not found."})
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "SNAPSHOT_NOT_FOUND", "message": "The snapshot was not found."},
+        )
     try:
         return _snapshot_details(service, record)
     except SnapshotMaterializationError as exc:
-        raise HTTPException(status_code=409, detail={"code": exc.code, "message": exc.safe_message}) from exc
+        raise HTTPException(
+            status_code=409,
+            detail={"code": exc.code, "message": exc.safe_message},
+        ) from exc
 
 
 @router.post("/snapshot-library/{snapshot_id}/pause")
@@ -199,10 +235,15 @@ def trainer_pause_snapshot(snapshot_id: str) -> dict[str, Any]:
         service.pause(snapshot_id)
         record = service.registry.get_internal(snapshot_id)
         if record is None:
-            raise SnapshotMaterializationError("SNAPSHOT_NOT_FOUND", "The snapshot was not found.")
+            raise SnapshotMaterializationError(
+                "SNAPSHOT_NOT_FOUND", "The snapshot was not found."
+            )
         return _library_record(service, record)
     except SnapshotMaterializationError as exc:
-        raise HTTPException(status_code=409, detail={"code": exc.code, "message": exc.safe_message}) from exc
+        raise HTTPException(
+            status_code=409,
+            detail={"code": exc.code, "message": exc.safe_message},
+        ) from exc
 
 
 @router.post("/snapshot-library/{snapshot_id}/resume")
@@ -210,12 +251,18 @@ def trainer_resume_snapshot(snapshot_id: str) -> dict[str, Any]:
     service = _service()
     record = service.registry.get_internal(snapshot_id)
     if record is None:
-        raise HTTPException(status_code=404, detail={"code": "SNAPSHOT_NOT_FOUND", "message": "The snapshot was not found."})
+        raise HTTPException(
+            status_code=404,
+            detail={"code": "SNAPSHOT_NOT_FOUND", "message": "The snapshot was not found."},
+        )
     request_payload = record.get("request")
     if not isinstance(request_payload, Mapping):
         raise HTTPException(
             status_code=409,
-            detail={"code": "SNAPSHOT_NOT_RESUMABLE", "message": "The saved snapshot has no resumable planning context."},
+            detail={
+                "code": "SNAPSHOT_NOT_RESUMABLE",
+                "message": "The saved snapshot has no resumable planning context.",
+            },
         )
     try:
         body = TrainingSnapshotPlanRequest.model_validate(dict(request_payload))
@@ -226,15 +273,23 @@ def trainer_resume_snapshot(snapshot_id: str) -> dict[str, Any]:
         )
         refreshed = service.registry.get_internal(snapshot_id)
         if refreshed is None:
-            raise SnapshotMaterializationError("SNAPSHOT_NOT_FOUND", "The snapshot was not found.")
+            raise SnapshotMaterializationError(
+                "SNAPSHOT_NOT_FOUND", "The snapshot was not found."
+            )
         return _library_record(service, refreshed)
     except SnapshotMaterializationError as exc:
-        raise HTTPException(status_code=409, detail={"code": exc.code, "message": exc.safe_message}) from exc
+        raise HTTPException(
+            status_code=409,
+            detail={"code": exc.code, "message": exc.safe_message},
+        ) from exc
     except HTTPException:
         raise
     except Exception as exc:
         legacy.logger.exception("Snapshot resume failed")
         raise HTTPException(
             status_code=409,
-            detail={"code": "SNAPSHOT_RESUME_FAILED", "message": "Snapshot preparation could not be resumed safely."},
+            detail={
+                "code": "SNAPSHOT_RESUME_FAILED",
+                "message": "Snapshot preparation could not be resumed safely.",
+            },
         ) from exc

@@ -247,6 +247,8 @@ class TaskAwareLocalRunService(LocalRunService):
         with self._lock:
             run = self.registry.get_run(run_id)
             attempt_before = self.registry.get_attempt(attempt_id)
+            if run.get("execution_mode") != REAL_EXECUTION_MODE:
+                return super()._finalize_exit(run_id, attempt_id, exit_code)
             if run.get("status") == COMPLETED:
                 # Parent completion is authoritative.  Repair only the exact
                 # successful current attempt; preserve genuine failed history.
@@ -323,7 +325,11 @@ class TaskAwareLocalRunService(LocalRunService):
                     COMPLETED,
                     source=source,
                     current_stage="completed",
-                    message="Training completed with verified checkpoints and metrics. No model was registered or activated.",
+                    message=(
+                        "Real worker import and model construction diagnostic completed. No training was performed."
+                        if self._is_diagnostic_attempt(run_id, attempt_id)
+                        else "Training completed with verified checkpoints and metrics. No model was registered or activated."
+                    ),
                 )
                 return completed
             except LocalExecutionError as exc:

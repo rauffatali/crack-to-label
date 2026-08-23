@@ -78,6 +78,26 @@ def _log(event: str, key: str, **extra: Any) -> None:
         legacy.logger.debug("Trainer split diagnostic write failed", exc_info=True)
 
 
+def _progress_watchdog(stop: threading.Event, key: str) -> None:
+    """Persist a bounded heartbeat so a future stall has an exact last-known stage."""
+    while not stop.wait(15.0):
+        try:
+            with preparation_progress._PROGRESS_LOCK:
+                state = dict(preparation_progress._PROGRESS)
+            _log(
+                "split-progress-heartbeat",
+                key,
+                operation=state.get("operation"),
+                stage=state.get("stage"),
+                processed=state.get("processed"),
+                total=state.get("total"),
+                active=state.get("active"),
+                success=state.get("success"),
+            )
+        except Exception:
+            legacy.logger.debug("Trainer split progress heartbeat failed", exc_info=True)
+
+
 def remember_prepared_plan(body: TrainingSnapshotPlanRequest, result: TrainingSnapshotPlanResponse) -> None:
     if result.specification_state != "valid" or not result.ready_for_materialization:
         return
@@ -115,7 +135,15 @@ def _prepare_and_remember(
     key: str,
 ) -> TrainingSnapshotPlanResponse:
     started = time.perf_counter()
+    stop_watchdog = threading.Event()
+    watchdog = threading.Thread(
+        target=_progress_watchdog,
+        args=(stop_watchdog, key),
+        name="trainer-split-diagnostics",
+        daemon=True,
+    )
     _log("split-planner-start", key, operation="Preparing training split", active=True)
+    watchdog.start()
     try:
         result = preparation_progress._run(body, "Preparing training split")
         remember_prepared_plan(body, result)
@@ -139,6 +167,9 @@ def _prepare_and_remember(
             error_type=type(exc).__name__,
         )
         raise
+    finally:
+        stop_watchdog.set()
+        watchdog.join(timeout=0.2)
 
 
 @router.post("/split/plan", response_model=TrainingSnapshotPlanResponse)

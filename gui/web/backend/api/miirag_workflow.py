@@ -11,7 +11,7 @@ from fastapi import APIRouter
 from core.miirag.project_config import resolve_project_config
 from core.miirag.service import HumanLoopService
 from core.miirag.workflow_state import decide_workflow_state
-from core.trainer.local_execution import LocalExecutionError
+from core.trainer.local_execution import LocalExecutionError, REAL_EXECUTION_MODE
 from . import trainer_task_dispatch
 from ..session import get_session
 
@@ -46,6 +46,50 @@ def _dataset_context() -> tuple[Path | None, bool]:
     return _configured_dataset(), False
 
 
+def _matching_trainer_run(handoff: dict[str, Any]) -> dict[str, Any] | None:
+    """Resolve a handoff to its Trainer run without browser/session state.
+
+    Older UI versions only kept the handoff in sessionStorage until candidate
+    adoption, so the durable handoff file may not yet contain trainer_run_id.
+    The parent checkpoint reference is immutable and unique to the adaptation;
+    use it plus creation time to recover the matching real training run.
+    """
+
+    try:
+        trainer_task_dispatch.initialize_task_aware_services()
+        registry = trainer_task_dispatch._task_run_service().registry
+    except Exception:
+        return None
+
+    explicit = str(handoff.get("trainer_run_id") or "").strip()
+    if explicit:
+        try:
+            return registry.get_run(explicit)
+        except (LocalExecutionError, OSError, ValueError):
+            return None
+
+    parent_reference = str(handoff.get("parent_checkpoint_registry_id") or "").strip()
+    if not parent_reference:
+        return None
+    created_at = str(handoff.get("created_at") or "")
+    candidates = []
+    try:
+        for run in registry.list_runs():
+            if run.get("execution_mode") != REAL_EXECUTION_MODE:
+                continue
+            if str(run.get("checkpoint_reference_id") or "") != parent_reference:
+                continue
+            if created_at and str(run.get("created_at") or "") < created_at:
+                continue
+            candidates.append(run)
+    except (LocalExecutionError, OSError, ValueError):
+        return None
+    if not candidates:
+        return None
+    candidates.sort(key=lambda run: str(run.get("created_at") or ""), reverse=True)
+    return candidates[0]
+
+
 def _latest_pending_handoff(service: HumanLoopService) -> dict[str, Any] | None:
     root = service.root / "trainer_handoffs"
     if not root.is_dir():
@@ -70,17 +114,13 @@ def _latest_pending_handoff(service: HumanLoopService) -> dict[str, Any] | None:
     )
     handoff = dict(candidates[0])
     handoff.pop("_path_mtime", None)
-    run_id = str(handoff.get("trainer_run_id") or "").strip()
-    if run_id:
-        try:
-            trainer_task_dispatch.initialize_task_aware_services()
-            run = trainer_task_dispatch._task_run_service().registry.get_run(run_id)
-            handoff["trainer_run_status"] = run.get("status")
-            handoff["trainer_run_retryable"] = bool(run.get("retryable"))
-            handoff["trainer_run_current_epoch"] = run.get("current_epoch")
-            handoff["trainer_run_total_epochs"] = run.get("total_epochs")
-        except (LocalExecutionError, OSError, ValueError):
-            handoff["trainer_run_status"] = "UNKNOWN"
+    run = _matching_trainer_run(handoff)
+    if run is not None:
+        handoff["trainer_run_id"] = run.get("run_id")
+        handoff["trainer_run_status"] = run.get("status")
+        handoff["trainer_run_retryable"] = bool(run.get("retryable"))
+        handoff["trainer_run_current_epoch"] = run.get("current_epoch")
+        handoff["trainer_run_total_epochs"] = run.get("total_epochs")
     return handoff
 
 

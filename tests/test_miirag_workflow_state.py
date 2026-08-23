@@ -15,7 +15,7 @@ def test_not_configured_owns_configuration_action():
     value = decide_workflow_state(human_loop_enabled=False, active_model_id=None)
     assert value.state == NOT_CONFIGURED
     assert value.action == "configure_human_loop"
-    assert value.destination.startswith("/human-loop")
+    assert value.destination.startswith("/miirag")
 
 
 def test_enabled_loop_without_model_needs_baseline():

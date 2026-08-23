@@ -19,6 +19,8 @@ from core.trainer.resumable_task_snapshot_materialization import (
 from core.trainer.snapshot_execution import load_snapshot_execution_configuration
 from core.trainer.snapshot_materialization import (
     ACTIVE_STATES,
+    FAILED,
+    INTERRUPTED,
     READY,
     SnapshotMaterializationError,
     contained_path,
@@ -33,6 +35,21 @@ from . import trainer_task_dispatch as task
 
 router = APIRouter(prefix="/api/trainer", tags=["trainer"])
 
+_UNSAFE_RESTART_CODES = frozenset({
+    "SPECIFICATION_STALE",
+    "SPECIFICATION_CHANGED_DURING_MATERIALIZATION",
+    "SOURCE_MUTATED_OR_DIGEST_MISMATCH",
+    "SOURCE_ANNOTATION_DIGEST_MISMATCH",
+    "CANDIDATE_CHANGED",
+    "CANDIDATE_INTEGRITY_MISSING",
+    "SEGMENTATION_GEOMETRY_INVALID",
+    "UNRESOLVED_LABEL",
+    "SNAPSHOT_ID_CONFLICT",
+    "REPARSE_POINT_REJECTED",
+    "RESUME_JOURNAL_INVALID",
+    "RESUME_SPECIFICATION_MISMATCH",
+})
+
 
 def initialize_resumable_snapshot_services() -> None:
     """Install the resumable subclass without changing public Trainer contracts."""
@@ -42,7 +59,9 @@ def initialize_resumable_snapshot_services() -> None:
     training_key = str(training_root)
     with legacy._MATERIALIZERS_LOCK:
         materializer = legacy._MATERIALIZERS.get(snapshot_key)
-        replaced = not isinstance(materializer, ResumableTaskAwareSnapshotMaterializationService)
+        replaced = not isinstance(
+            materializer, ResumableTaskAwareSnapshotMaterializationService
+        )
         if replaced:
             if materializer is not None:
                 materializer.close(wait=True)
@@ -63,7 +82,9 @@ def initialize_resumable_snapshot_services() -> None:
                 inference_transition=lambda device, confirmed: legacy.get_session().transition_inference_for_training(
                     device, confirmed
                 ),
-                resource_release=lambda state: legacy.get_session().release_training_inference_block(dict(state)),
+                resource_release=lambda state: legacy.get_session().release_training_inference_block(
+                    dict(state)
+                ),
             )
         elif training_key not in legacy._RUN_SERVICES:
             legacy._RUN_SERVICES[training_key] = TaskAwareLocalRunService(
@@ -74,7 +95,9 @@ def initialize_resumable_snapshot_services() -> None:
                 inference_transition=lambda device, confirmed: legacy.get_session().transition_inference_for_training(
                     device, confirmed
                 ),
-                resource_release=lambda state: legacy.get_session().release_training_inference_block(dict(state)),
+                resource_release=lambda state: legacy.get_session().release_training_inference_block(
+                    dict(state)
+                ),
             )
 
 
@@ -86,16 +109,30 @@ def _service() -> ResumableTaskAwareSnapshotMaterializationService:
     return service
 
 
+def _safe_restart_from_zero(record: Mapping[str, Any]) -> bool:
+    """Allow an interrupted early phase to continue even before a journal exists."""
+    state = str(record.get("state") or "")
+    if state not in {INTERRUPTED, FAILED}:
+        return False
+    if str(record.get("failure_code") or "") in _UNSAFE_RESTART_CODES:
+        return False
+    return isinstance(record.get("request"), Mapping) and isinstance(
+        record.get("finalized_specification"), Mapping
+    )
+
+
 def _safe_stage_label(record: Mapping[str, Any], resume_phase: str | None) -> str:
     state = str(record.get("state") or "")
     current = str(record.get("current_stage") or "")
     if state == READY:
         return "Ready to train"
+    if current == "pausing":
+        return "Pausing…"
     if current == "paused":
         return "Paused"
-    if state == "INTERRUPTED":
+    if state == INTERRUPTED:
         return "Interrupted"
-    if state == "FAILED" and resume_phase:
+    if state == FAILED and resume_phase:
         return "Needs attention · resumable"
     if current:
         return current.replace("_", " ").strip().title()
@@ -107,7 +144,9 @@ def _library_record(
     record: Mapping[str, Any],
 ) -> dict[str, Any]:
     metadata = resumable_snapshot_metadata(service.snapshots_root, record)
+    resumable = bool(metadata["resumable"] or _safe_restart_from_zero(record))
     state = str(record.get("state") or "")
+    current_stage = str(record.get("current_stage") or "")
     ready = state == READY and record.get("integrity_status") == "verified"
     final_exists = False
     if ready:
@@ -118,14 +157,20 @@ def _library_record(
         except SnapshotMaterializationError:
             final_exists = False
     compatible = bool(ready and final_exists)
-    if compatible:
+
+    # Make every state map to exactly one action. A cooperative pause request is
+    # a transition, not another opportunity to click Pause.
+    if current_stage == "pausing" or state == "CANCELLING":
+        primary_action = "none"
+    elif compatible:
         primary_action = "train"
-    elif metadata["resumable"]:
+    elif resumable:
         primary_action = "resume"
     elif state in ACTIVE_STATES:
         primary_action = "pause"
     else:
         primary_action = "none"
+
     total_candidates = max(0, int(record.get("candidate_count", 0)))
     completed_candidates = int(metadata.get("completed_candidates", 0))
     if ready:
@@ -137,8 +182,10 @@ def _library_record(
     )
     return {
         **service.registry.public_record(record),
-        "resumable": bool(metadata["resumable"]),
-        "resume_phase": metadata.get("resume_phase"),
+        "resumable": resumable,
+        "resume_phase": metadata.get("resume_phase") or (
+            "start" if resumable and not metadata["resumable"] else None
+        ),
         "completed_candidates": completed_candidates,
         "progress": progress,
         "compatible_for_training": compatible,
@@ -217,7 +264,10 @@ def trainer_snapshot_details(snapshot_id: str) -> dict[str, Any]:
     if record is None:
         raise HTTPException(
             status_code=404,
-            detail={"code": "SNAPSHOT_NOT_FOUND", "message": "The snapshot was not found."},
+            detail={
+                "code": "SNAPSHOT_NOT_FOUND",
+                "message": "The snapshot was not found.",
+            },
         )
     try:
         return _snapshot_details(service, record)
@@ -238,6 +288,11 @@ def trainer_pause_snapshot(snapshot_id: str) -> dict[str, Any]:
             raise SnapshotMaterializationError(
                 "SNAPSHOT_NOT_FOUND", "The snapshot was not found."
             )
+        legacy.logger.info(
+            "Trainer snapshot pause requested snapshot=%s stage=%s",
+            snapshot_id,
+            record.get("current_stage"),
+        )
         return _library_record(service, record)
     except SnapshotMaterializationError as exc:
         raise HTTPException(
@@ -253,10 +308,14 @@ def trainer_resume_snapshot(snapshot_id: str) -> dict[str, Any]:
     if record is None:
         raise HTTPException(
             status_code=404,
-            detail={"code": "SNAPSHOT_NOT_FOUND", "message": "The snapshot was not found."},
+            detail={
+                "code": "SNAPSHOT_NOT_FOUND",
+                "message": "The snapshot was not found.",
+            },
         )
     request_payload = record.get("request")
-    if not isinstance(request_payload, Mapping):
+    specification = record.get("finalized_specification")
+    if not isinstance(request_payload, Mapping) or not isinstance(specification, Mapping):
         raise HTTPException(
             status_code=409,
             detail={
@@ -266,16 +325,46 @@ def trainer_resume_snapshot(snapshot_id: str) -> dict[str, Any]:
         )
     try:
         body = TrainingSnapshotPlanRequest.model_validate(dict(request_payload))
-        service.resume(
-            snapshot_id,
-            context_provider=lambda: task._materialization_context(body.annotation_source),
-            revalidate=lambda: task._snapshot_plan_payload(body),
-        )
+        resumable = resumable_snapshot_metadata(service.snapshots_root, record)
+        if resumable["resumable"]:
+            service.resume(
+                snapshot_id,
+                context_provider=lambda: task._materialization_context(
+                    body.annotation_source
+                ),
+                revalidate=lambda: task._snapshot_plan_payload(body),
+            )
+            mode = "checkpoint"
+        elif _safe_restart_from_zero(record):
+            # The interruption happened before the first durable candidate
+            # boundary. Reuse the exact same snapshot identity/specification and
+            # continue from its initial safe boundary instead of forcing the
+            # user through the Trainer wizard again.
+            service.submit(
+                finalized_specification=dict(specification),
+                planning_request=body.model_dump(mode="json"),
+                context_provider=lambda: task._materialization_context(
+                    body.annotation_source
+                ),
+                revalidate=lambda: task._snapshot_plan_payload(body),
+            )
+            mode = "start"
+        else:
+            raise SnapshotMaterializationError(
+                "SNAPSHOT_NOT_RESUMABLE",
+                "This snapshot has no safe resumable preparation state.",
+            )
         refreshed = service.registry.get_internal(snapshot_id)
         if refreshed is None:
             raise SnapshotMaterializationError(
                 "SNAPSHOT_NOT_FOUND", "The snapshot was not found."
             )
+        legacy.logger.info(
+            "Trainer snapshot resumed snapshot=%s mode=%s completed_candidates=%s",
+            snapshot_id,
+            mode,
+            resumable.get("completed_candidates", 0),
+        )
         return _library_record(service, refreshed)
     except SnapshotMaterializationError as exc:
         raise HTTPException(

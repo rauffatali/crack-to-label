@@ -120,6 +120,15 @@ def decide_workflow_state(
             "CREATED", "VALIDATING", "QUEUED", "STARTING", "RUNNING",
             "COLLECTING_ARTIFACTS", "VERIFYING", "CANCELLING",
         }
+        if run_status == "COMPLETED":
+            return WorkflowDecision(
+                TRAINING_IN_PROGRESS,
+                "Register the trained candidate",
+                "Trainer finished successfully. Return to Human Loop to attach the verified run to this frozen feedback cycle before evaluation.",
+                "register_candidate",
+                "Return to Human Loop",
+                "/human-loop",
+            )
         if retryable:
             description = "Candidate training needs attention. The frozen feedback batch and snapshot can be reused."
             label = "Recover training"

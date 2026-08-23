@@ -9,6 +9,7 @@ import {
 } from '../api/installTrainerHttpPolicy'
 import SnapshotWorkspace from '../components/trainer/SnapshotWorkspace'
 import TrainerPreparationProgress from '../components/trainer/TrainerPreparationProgress'
+import TrainingRecoveryPanel from '../components/trainer/TrainingRecoveryPanel'
 import TrainerPageV2 from './TrainerPageV2'
 
 type FinalizedIdentity = {
@@ -160,6 +161,7 @@ function TrainerWorkflowReconciler() {
 
 export default function TrainerPageV2Scrollable() {
   const [workspace, setWorkspace] = useState<'trainer' | 'snapshots'>('trainer')
+  const [trainerRevision, setTrainerRevision] = useState(0)
 
   return (
     <div className="trainer-scroll-frame h-full min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain">
@@ -226,9 +228,10 @@ export default function TrainerPageV2Scrollable() {
               </button>
             </div>
           </div>
+          <TrainingRecoveryPanel onRestarted={() => setTrainerRevision((value) => value + 1)} />
           <TrainerWorkflowReconciler />
           <TrainerPreparationProgress />
-          <TrainerPageV2 />
+          <TrainerPageV2 key={trainerRevision} />
         </>
       )}
     </div>

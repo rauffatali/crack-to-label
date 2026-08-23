@@ -1,19 +1,18 @@
 """Single authoritative route for expensive Trainer split preparation and fast finalization.
 
-A training split is expensive for segmentation datasets because it scans the selected
-images/masks and builds the frozen specification. This module owns that lifecycle:
+A segmentation split can take minutes on CPU-only machines. This module owns the
+lifecycle while keeping the HTTP server responsive:
 
 1. wait until a required pretrained checkpoint identity is resolved;
-2. run only one identical split request at a time and share its result;
-3. cache the exact server-produced prepared plan;
-4. finalize that exact plan without rescanning the dataset.
-
-Keeping these responsibilities in one route avoids stacked /split/plan handlers and
-ensures the expensive scan happens once per unchanged request.
+2. run one identical split request in a background worker thread;
+3. let duplicate callers await that same asyncio task without occupying thread-pool workers;
+4. cache the exact server-produced prepared plan;
+5. finalize that exact plan without rescanning the dataset.
 """
 
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 import json
 import threading
@@ -25,20 +24,17 @@ from ..schemas import TrainingSnapshotPlanRequest, TrainingSnapshotPlanResponse
 from . import trainer as legacy
 from . import trainer_preparation_progress as preparation_progress
 
-
 router = APIRouter(prefix="/api/trainer", tags=["trainer"])
 _CACHE_LOCK = threading.RLock()
 _PREPARED: dict[str, dict[str, Any]] = {}
 
-# One CPU-heavy split planner at a time. Identical concurrent callers share the
-# exact result. Different requests wait without touching the shared progress HUD.
-_FLIGHT = threading.Condition(threading.RLock())
-_active_key: str | None = None
-_last_failed_key: str | None = None
+# Async endpoints execute on one event loop. Only the CPU-heavy owner task uses a
+# worker thread; duplicate HTTP callers await the same task and therefore do not
+# consume FastAPI/AnyIO thread-pool capacity while preparation is running.
+_INFLIGHT: dict[str, asyncio.Task[TrainingSnapshotPlanResponse]] = {}
 
 
 def _semantic_request(body: TrainingSnapshotPlanRequest) -> dict[str, Any]:
-    """Return only fields that define the prepared training specification."""
     return {
         "family_id": body.family_id,
         "adapter_id": body.adapter_id,
@@ -60,10 +56,7 @@ def _semantic_key(body: TrainingSnapshotPlanRequest) -> str:
     )
 
 
-def remember_prepared_plan(
-    body: TrainingSnapshotPlanRequest,
-    result: TrainingSnapshotPlanResponse,
-) -> None:
+def remember_prepared_plan(body: TrainingSnapshotPlanRequest, result: TrainingSnapshotPlanResponse) -> None:
     if result.specification_state != "valid" or not result.ready_for_materialization:
         return
     digest = str(result.specification.get("integrity", {}).get("specification_digest", ""))
@@ -95,14 +88,15 @@ def lookup_prepared_plan(body: TrainingSnapshotPlanRequest) -> TrainingSnapshotP
     return TrainingSnapshotPlanResponse.model_validate(cached["response"])
 
 
-@router.post("/split/plan", response_model=TrainingSnapshotPlanResponse)
-def trainer_prepare_split_once(
-    body: TrainingSnapshotPlanRequest,
-) -> TrainingSnapshotPlanResponse:
-    """Perform at most one expensive scan for an unchanged split request."""
-    global _active_key, _last_failed_key
+def _prepare_and_remember(body: TrainingSnapshotPlanRequest) -> TrainingSnapshotPlanResponse:
+    result = preparation_progress._run(body, "Preparing training split")
+    remember_prepared_plan(body, result)
+    return result
 
-    # Resolve checkpoint identity before starting progress or touching the dataset.
+
+@router.post("/split/plan", response_model=TrainingSnapshotPlanResponse)
+async def trainer_prepare_split_once(body: TrainingSnapshotPlanRequest) -> TrainingSnapshotPlanResponse:
+    """Perform one expensive scan while duplicate callers await it asynchronously."""
     pretrained = body.parameters.get("pretrained", True) is not False
     if pretrained and not body.base_checkpoint_registry_id:
         raise HTTPException(
@@ -116,55 +110,29 @@ def trainer_prepare_split_once(
             },
         )
 
-    key = _semantic_key(body)
-
-    # A completed identical request is immediately reusable. Membership pagination
-    # is not part of the scientific specification and the cached response is enough
-    # for the guided workflow's current request.
     cached = _cached_prepared_plan(body)
     if cached is not None:
         return cached
 
-    with _FLIGHT:
-        while _active_key is not None:
-            waiting_for_same = _active_key == key
-            _FLIGHT.wait(timeout=1.0)
-            cached = _cached_prepared_plan(body)
-            if cached is not None:
-                return cached
-            if waiting_for_same and _last_failed_key == key:
-                raise HTTPException(
-                    status_code=409,
-                    detail={
-                        "code": "SPLIT_PREPARATION_FAILED",
-                        "message": "The active training split preparation did not complete successfully.",
-                    },
-                )
-        cached = _cached_prepared_plan(body)
-        if cached is not None:
-            return cached
-        _active_key = key
-        _last_failed_key = None
+    key = _semantic_key(body)
+    task = _INFLIGHT.get(key)
+    if task is None or task.done():
+        task = asyncio.create_task(asyncio.to_thread(_prepare_and_remember, body))
+        _INFLIGHT[key] = task
 
-    try:
-        result = preparation_progress._run(body, "Preparing training split")
-        remember_prepared_plan(body, result)
-        with _FLIGHT:
-            _active_key = None
-            _FLIGHT.notify_all()
-        return result
-    except Exception:
-        with _FLIGHT:
-            _last_failed_key = key
-            _active_key = None
-            _FLIGHT.notify_all()
-        raise
+        def cleanup(completed: asyncio.Task[TrainingSnapshotPlanResponse], *, request_key: str = key) -> None:
+            if _INFLIGHT.get(request_key) is completed:
+                _INFLIGHT.pop(request_key, None)
+
+        task.add_done_callback(cleanup)
+
+    # Shield keeps one browser cancellation/refresh from cancelling the shared
+    # preparation task for every other caller.
+    return await asyncio.shield(task)
 
 
 @router.post("/snapshot-specification/validate", response_model=TrainingSnapshotPlanResponse)
-def trainer_finalize_prepared_specification(
-    body: TrainingSnapshotPlanRequest,
-) -> TrainingSnapshotPlanResponse:
+def trainer_finalize_prepared_specification(body: TrainingSnapshotPlanRequest) -> TrainingSnapshotPlanResponse:
     """Freeze the exact prepared plan without repeating its full dataset scan."""
     if not body.expected_specification_digest:
         raise HTTPException(

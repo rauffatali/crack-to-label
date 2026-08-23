@@ -47,7 +47,6 @@ type ActivityAwareRequest = {
   __trainerActivityMode?: 'blocking' | 'inline'
   __trainerActivityStartedAt?: string
   __trainerPollKey?: string
-  __trainerPollController?: AbortController
 }
 
 type ActivityDescriptor = {
@@ -64,7 +63,7 @@ let lastFinalizedSpecification: FinalizedSpecification | null = null
 let lastSuccessfulApiAt = 0
 let lastVerifiedHealthResponse: AxiosResponse | null = null
 let backendConnectivityLost = false
-const trainerReadControllers = new Map<string, AbortController>()
+const trainerReadsInFlight = new Set<string>()
 
 function trainerReadKey(url: string, method: string): string | null {
   if (method.toUpperCase() !== 'GET') return null
@@ -74,27 +73,27 @@ function trainerReadKey(url: string, method: string): string | null {
   return null
 }
 
-function beginLatestOnlyTrainerRead(request: ActivityAwareRequest & { signal?: AbortSignal }): void {
+/**
+ * Keep exactly one copy of each high-frequency Trainer read in flight.
+ * Under CPU pressure an individual request can take several seconds. Starting
+ * another copy every second would build an unbounded queue; aborting the older
+ * copy would instead starve slow responses. Preserve the first request and
+ * suppress only duplicate polls until that request settles.
+ */
+function beginSingleFlightTrainerRead(request: ActivityAwareRequest): void {
   const url = String(request.url ?? '')
   const key = trainerReadKey(url, String(request.method ?? 'GET'))
-  if (!key || typeof AbortController === 'undefined') return
-
-  const previous = trainerReadControllers.get(key)
-  if (previous) previous.abort()
-
-  const controller = new AbortController()
-  trainerReadControllers.set(key, controller)
-  request.signal = controller.signal
+  if (!key) return
+  if (trainerReadsInFlight.has(key)) {
+    throw new axios.CanceledError('Duplicate Trainer poll suppressed while the previous request is still in flight.')
+  }
+  trainerReadsInFlight.add(key)
   request.__trainerPollKey = key
-  request.__trainerPollController = controller
 }
 
-function finishLatestOnlyTrainerRead(config: unknown): void {
+function finishSingleFlightTrainerRead(config: unknown): void {
   const request = config as ActivityAwareRequest | undefined
-  if (!request?.__trainerPollKey || !request.__trainerPollController) return
-  if (trainerReadControllers.get(request.__trainerPollKey) === request.__trainerPollController) {
-    trainerReadControllers.delete(request.__trainerPollKey)
-  }
+  if (request?.__trainerPollKey) trainerReadsInFlight.delete(request.__trainerPollKey)
 }
 
 function dispatchBackendSuccess(url: string): void {
@@ -270,7 +269,7 @@ axios.create = ((config) => {
         request.timeout = Math.max(Number(request.timeout ?? 0), trainerBudget)
       }
 
-      beginLatestOnlyTrainerRead(request as ActivityAwareRequest & { signal?: AbortSignal })
+      beginSingleFlightTrainerRead(request as ActivityAwareRequest)
 
       const activity = activityDescriptor(request.url, String(request.method ?? 'GET'))
       if (activity) {
@@ -290,7 +289,7 @@ axios.create = ((config) => {
   })
   instance.interceptors.response.use(
     (response) => {
-      finishLatestOnlyTrainerRead(response.config)
+      finishSingleFlightTrainerRead(response.config)
       recordBackendSuccess(response)
       finishActivity(response.config)
       const rejectedMessage = rejectedFinalizationMessage(response.config?.url, response.data)
@@ -303,7 +302,7 @@ axios.create = ((config) => {
       return response
     },
     (error) => {
-      finishLatestOnlyTrainerRead(error?.config)
+      finishSingleFlightTrainerRead(error?.config)
       finishActivity(error?.config)
 
       if (String(error?.code ?? '').toUpperCase() === 'ERR_CANCELED') {

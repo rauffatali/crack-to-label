@@ -16,6 +16,7 @@ from core.trainer.resumable_task_snapshot_materialization import (
     ResumableTaskAwareSnapshotMaterializationService,
     resumable_snapshot_metadata,
 )
+from core.trainer.segmentation_checkpoints import SEGMENTATION_FAMILY_ID
 from core.trainer.snapshot_execution import load_snapshot_execution_configuration
 from core.trainer.snapshot_materialization import (
     ACTIVE_STATES,
@@ -109,8 +110,14 @@ def _service() -> ResumableTaskAwareSnapshotMaterializationService:
     return service
 
 
+def _is_resumable_family(record: Mapping[str, Any]) -> bool:
+    return str(record.get("model_family_id") or "") == SEGMENTATION_FAMILY_ID
+
+
 def _safe_restart_from_zero(record: Mapping[str, Any]) -> bool:
     """Allow an interrupted early phase to continue even before a journal exists."""
+    if not _is_resumable_family(record):
+        return False
     state = str(record.get("state") or "")
     if state not in {INTERRUPTED, FAILED}:
         return False
@@ -144,7 +151,10 @@ def _library_record(
     record: Mapping[str, Any],
 ) -> dict[str, Any]:
     metadata = resumable_snapshot_metadata(service.snapshots_root, record)
-    resumable = bool(metadata["resumable"] or _safe_restart_from_zero(record))
+    resumable = bool(
+        _is_resumable_family(record)
+        and (metadata["resumable"] or _safe_restart_from_zero(record))
+    )
     state = str(record.get("state") or "")
     current_stage = str(record.get("current_stage") or "")
     ready = state == READY and record.get("integrity_status") == "verified"
@@ -159,14 +169,15 @@ def _library_record(
     compatible = bool(ready and final_exists)
 
     # Make every state map to exactly one action. A cooperative pause request is
-    # a transition, not another opportunity to click Pause.
+    # a transition, not another opportunity to click Pause. Only segmentation
+    # materialization has durable item-level resume checkpoints today.
     if current_stage == "pausing" or state == "CANCELLING":
         primary_action = "none"
     elif compatible:
         primary_action = "train"
     elif resumable:
         primary_action = "resume"
-    elif state in ACTIVE_STATES:
+    elif state in ACTIVE_STATES and _is_resumable_family(record):
         primary_action = "pause"
     else:
         primary_action = "none"
@@ -281,6 +292,23 @@ def trainer_snapshot_details(snapshot_id: str) -> dict[str, Any]:
 @router.post("/snapshot-library/{snapshot_id}/pause")
 def trainer_pause_snapshot(snapshot_id: str) -> dict[str, Any]:
     service = _service()
+    record = service.registry.get_internal(snapshot_id)
+    if record is None:
+        raise HTTPException(
+            status_code=404,
+            detail={
+                "code": "SNAPSHOT_NOT_FOUND",
+                "message": "The snapshot was not found.",
+            },
+        )
+    if not _is_resumable_family(record):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "SNAPSHOT_PAUSE_UNSUPPORTED",
+                "message": "Durable pause/resume is available for segmentation snapshots only.",
+            },
+        )
     try:
         service.pause(snapshot_id)
         record = service.registry.get_internal(snapshot_id)
@@ -311,6 +339,14 @@ def trainer_resume_snapshot(snapshot_id: str) -> dict[str, Any]:
             detail={
                 "code": "SNAPSHOT_NOT_FOUND",
                 "message": "The snapshot was not found.",
+            },
+        )
+    if not _is_resumable_family(record):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "SNAPSHOT_RESUME_UNSUPPORTED",
+                "message": "Durable resume is available for segmentation snapshots only.",
             },
         )
     request_payload = record.get("request")

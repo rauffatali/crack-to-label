@@ -14,8 +14,10 @@ from __future__ import annotations
 
 import asyncio
 from copy import deepcopy
+import hashlib
 import json
 import threading
+import time
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -23,6 +25,7 @@ from fastapi import APIRouter, HTTPException
 from ..schemas import TrainingSnapshotPlanRequest, TrainingSnapshotPlanResponse
 from . import trainer as legacy
 from . import trainer_preparation_progress as preparation_progress
+from . import trainer_ux_diagnostics as diagnostics
 
 router = APIRouter(prefix="/api/trainer", tags=["trainer"])
 _CACHE_LOCK = threading.RLock()
@@ -54,6 +57,25 @@ def _semantic_key(body: TrainingSnapshotPlanRequest) -> str:
         separators=(",", ":"),
         ensure_ascii=False,
     )
+
+
+def _diagnostic_key(key: str) -> str:
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:16]
+
+
+def _log(event: str, key: str, **extra: Any) -> None:
+    try:
+        diagnostics.append_backend_diagnostic(
+            {
+                "event": event,
+                "source": "trainer-split",
+                "request_key": _diagnostic_key(key),
+                **extra,
+            }
+        )
+    except Exception:
+        # Diagnostics must never break Trainer execution.
+        legacy.logger.debug("Trainer split diagnostic write failed", exc_info=True)
 
 
 def remember_prepared_plan(body: TrainingSnapshotPlanRequest, result: TrainingSnapshotPlanResponse) -> None:
@@ -88,17 +110,46 @@ def lookup_prepared_plan(body: TrainingSnapshotPlanRequest) -> TrainingSnapshotP
     return TrainingSnapshotPlanResponse.model_validate(cached["response"])
 
 
-def _prepare_and_remember(body: TrainingSnapshotPlanRequest) -> TrainingSnapshotPlanResponse:
-    result = preparation_progress._run(body, "Preparing training split")
-    remember_prepared_plan(body, result)
-    return result
+def _prepare_and_remember(
+    body: TrainingSnapshotPlanRequest,
+    key: str,
+) -> TrainingSnapshotPlanResponse:
+    started = time.perf_counter()
+    _log("split-planner-start", key, operation="Preparing training split", active=True)
+    try:
+        result = preparation_progress._run(body, "Preparing training split")
+        remember_prepared_plan(body, result)
+        _log(
+            "split-planner-complete",
+            key,
+            operation="Preparing training split",
+            active=False,
+            success=True,
+            duration_ms=round((time.perf_counter() - started) * 1000),
+        )
+        return result
+    except Exception as exc:
+        _log(
+            "split-planner-failed",
+            key,
+            operation="Preparing training split",
+            active=False,
+            success=False,
+            duration_ms=round((time.perf_counter() - started) * 1000),
+            error_type=type(exc).__name__,
+        )
+        raise
 
 
 @router.post("/split/plan", response_model=TrainingSnapshotPlanResponse)
 async def trainer_prepare_split_once(body: TrainingSnapshotPlanRequest) -> TrainingSnapshotPlanResponse:
     """Perform one expensive scan while duplicate callers await it asynchronously."""
+    key = _semantic_key(body)
+    _log("split-request", key)
+
     pretrained = body.parameters.get("pretrained", True) is not False
     if pretrained and not body.base_checkpoint_registry_id:
+        _log("split-checkpoint-pending", key)
         raise HTTPException(
             status_code=409,
             detail={
@@ -112,19 +163,23 @@ async def trainer_prepare_split_once(body: TrainingSnapshotPlanRequest) -> Train
 
     cached = _cached_prepared_plan(body)
     if cached is not None:
+        _log("split-cache-hit", key)
         return cached
 
-    key = _semantic_key(body)
     task = _INFLIGHT.get(key)
     if task is None or task.done():
-        task = asyncio.create_task(asyncio.to_thread(_prepare_and_remember, body))
+        task = asyncio.create_task(asyncio.to_thread(_prepare_and_remember, body, key))
         _INFLIGHT[key] = task
+        _log("split-task-created", key)
 
         def cleanup(completed: asyncio.Task[TrainingSnapshotPlanResponse], *, request_key: str = key) -> None:
             if _INFLIGHT.get(request_key) is completed:
                 _INFLIGHT.pop(request_key, None)
+            _log("split-task-cleanup", request_key, success=not completed.cancelled() and completed.exception() is None)
 
         task.add_done_callback(cleanup)
+    else:
+        _log("split-task-joined", key)
 
     # Shield keeps one browser cancellation/refresh from cancelling the shared
     # preparation task for every other caller.

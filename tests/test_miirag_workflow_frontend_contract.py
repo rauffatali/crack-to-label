@@ -46,6 +46,13 @@ def test_human_loop_initializer_keeps_training_controls_out_of_human_loop():
     assert "image_size" not in page
 
 
+def test_enabled_human_loop_routes_to_authoritative_workspace_not_legacy_page():
+    page = _text("pages/HumanLoopEntryPage.tsx")
+    assert "HumanLoopWorkspacePage" in page
+    assert "if (workflow.human_loop_enabled) return <HumanLoopWorkspacePage />" in page
+    assert "MiiragPage" not in page
+
+
 def test_human_loop_restores_pending_trainer_handoff_from_durable_workflow_state():
     page = _text("pages/HumanLoopEntryPage.tsx")
     assert "pending_handoff?: MiiragAdaptationHandoff | null" in page
@@ -64,6 +71,7 @@ def test_human_loop_has_canonical_route_with_legacy_alias():
 def test_workflow_surfaces_do_not_add_full_viewport_scroll_hacks():
     setup = _text("pages/SetupEntryPage.tsx")
     human = _text("pages/HumanLoopEntryPage.tsx")
-    for text in (setup, human):
+    workspace = _text("pages/HumanLoopWorkspacePage.tsx")
+    for text in (setup, human, workspace):
         assert "100vh" not in text
         assert "h-screen" not in text

@@ -173,7 +173,7 @@ export default function WorkflowStatusCard({
               {workflow.active_model_id && <span>Active model: <strong className="font-medium">{workflow.active_model_id}</strong></span>}
               {feedbackText && <span>{feedbackText}</span>}
               {workflow.review_session && <span>Review session active</span>}
-              {workflow.training_run_status && <span>Training: {workflow.training_run_status.replaceAll('_', ' ').toLowerCase()}</span>}
+              {workflow.training_run_status && <span>Training: {workflow.training_run_status.replace(/_/g, ' ').toLowerCase()}</span>}
             </div>
           )}
           {actionError && <p className="mt-2 text-xs text-red-200">{actionError}</p>}

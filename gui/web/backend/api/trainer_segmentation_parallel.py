@@ -9,12 +9,13 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import os
-from typing import Callable, Sequence, TypeVar
+from typing import Callable, Sequence, TypeVar, cast
 
 
 T = TypeVar("T")
 R = TypeVar("R")
 _MAX_WORKERS = 4
+_UNSET = object()
 
 
 def recommended_worker_count(candidate_count: int, *, cpu_count: int | None = None) -> int:
@@ -53,7 +54,7 @@ def map_ordered_bounded(
                 on_complete()
         return tuple(results), workers
 
-    results: list[R | None] = [None] * len(ordered)
+    results: list[object] = [_UNSET] * len(ordered)
     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="trainer-seg-plan") as executor:
         futures = {
             executor.submit(worker, item): index
@@ -65,5 +66,6 @@ def map_ordered_bounded(
             if on_complete is not None:
                 on_complete()
 
-    # Every slot is filled before the executor exits successfully.
-    return tuple(result for result in results if result is not None), workers
+    if any(result is _UNSET for result in results):
+        raise RuntimeError("Bounded parallel execution completed with missing results.")
+    return cast(tuple[R, ...], tuple(results)), workers

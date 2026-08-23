@@ -7,7 +7,6 @@ import {
   type TrainerActivityDetail,
   type TrainerWorkflowDetail,
 } from '../api/installTrainerHttpPolicy'
-import WorkflowStatusCard from '../components/miirag/WorkflowStatusCard'
 import SnapshotWorkspace from '../components/trainer/SnapshotWorkspace'
 import TrainerPreparationProgress from '../components/trainer/TrainerPreparationProgress'
 import TrainingRecoveryPanel from '../components/trainer/TrainingRecoveryPanel'
@@ -292,34 +291,46 @@ export default function TrainerPageV2Scrollable() {
         <SnapshotWorkspace onBack={() => setWorkspace('trainer')} />
       ) : (
         <>
-          <div className="border-b border-gray-800 bg-gray-900 px-3 pt-3 sm:px-5">
-            <div className="mx-auto max-w-[1280px] space-y-3 pb-3">
-              <WorkflowStatusCard compact hideWhenUnavailable />
-              {humanLoopHandoff ? (
-                <div className="rounded-xl border border-blue-800/60 bg-blue-950/20 p-3 text-sm text-blue-100">
-                  <strong>Human Loop adaptation locked.</strong> Trainer is using the frozen feedback dataset, YOLO11 Segmentation, and the exact parent checkpoint from this handoff.
-                </div>
-              ) : (
-                <div className="flex flex-col gap-2 rounded-xl border border-gray-700 bg-gray-800/55 p-3 sm:flex-row sm:items-center sm:justify-between">
-                  <div className="min-w-0">
-                    <p className="text-sm font-medium text-gray-100">Already prepared training data?</p>
-                    <p className="mt-0.5 text-xs leading-5 text-gray-400">Resume an interrupted snapshot or train directly from a verified one.</p>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn-secondary min-h-11 shrink-0 px-4"
-                    onClick={() => setWorkspace('snapshots')}
-                  >
-                    Train from existing snapshot
-                  </button>
-                </div>
-              )}
+          {humanLoopHandoff && (
+            <div className="border-b border-blue-900/60 bg-blue-950/20 px-3 py-2.5 sm:px-5">
+              <div className="mx-auto max-w-[1280px] text-sm text-blue-100">
+                <strong>Human Loop candidate training.</strong> The frozen feedback dataset, YOLO11 Segmentation family, and exact parent checkpoint are locked for this handoff.
+              </div>
             </div>
-          </div>
-          <TrainingRecoveryPanel onRestarted={() => setTrainerRevision((value) => value + 1)} />
+          )}
+
           <TrainerWorkflowReconciler />
           <TrainerPreparationProgress />
           <TrainerPageV2 key={trainerRevision} />
+
+          {!humanLoopHandoff && (
+            <div className="mx-auto w-full max-w-[1280px] px-3 pb-8 sm:px-5">
+              <details className="rounded-xl border border-gray-700/80 bg-gray-800/45">
+                <summary className="cursor-pointer list-none px-4 py-3 text-sm font-medium text-gray-300 hover:text-gray-100">
+                  Recovery & prepared training data
+                  <span className="ml-2 text-xs font-normal text-gray-500">Open only when you need to resume previous work.</span>
+                </summary>
+                <div className="border-t border-gray-700/80 p-3 sm:p-4">
+                  <div className="flex flex-col gap-3 rounded-xl border border-gray-700 bg-gray-900/35 p-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium text-gray-100">Use an existing training snapshot</p>
+                      <p className="mt-0.5 text-xs leading-5 text-gray-400">Open a verified snapshot directly, or continue a preparation that was interrupted.</p>
+                    </div>
+                    <button
+                      type="button"
+                      className="btn-secondary min-h-11 shrink-0 px-4"
+                      onClick={() => setWorkspace('snapshots')}
+                    >
+                      Open snapshots
+                    </button>
+                  </div>
+                  <div className="mt-3">
+                    <TrainingRecoveryPanel onRestarted={() => setTrainerRevision((value) => value + 1)} />
+                  </div>
+                </div>
+              </details>
+            </div>
+          )}
         </>
       )}
     </div>

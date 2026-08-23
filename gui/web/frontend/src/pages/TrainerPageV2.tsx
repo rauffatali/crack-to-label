@@ -1,14 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useNavigate } from 'react-router-dom'
 
 import { api } from '../api/client'
 import {
+  BACKEND_API_SUCCESS_EVENT,
   TRAINER_ACTIVITY_EVENT,
   TRAINER_WORKFLOW_EVENT,
+  type BackendApiSuccessDetail,
   type TrainerActivityDetail,
   type TrainerWorkflowDetail,
 } from '../api/installTrainerHttpPolicy'
+import TrainingResultsWorkspace from '../components/TrainingResultsWorkspace'
 import { formatElapsed, formatRelativeTime, formatTimestamp } from '../lib/timePresentation'
+import { TRAINER_RESYNC_EVENT, requestTrainerResync } from '../lib/trainerSync'
+import { useStore } from '../store'
 import type { TrainingRunRecord } from '../types'
 import LegacyTrainerPage from './TrainerPage'
 
@@ -16,6 +21,11 @@ type TrainerMode = 'library' | 'wizard'
 type TrainingPurpose = 'baseline' | 'miirag-v1' | 'experiment'
 type WizardStep = 1 | 2 | 3 | 4 | 5
 type InlineActivity = { label: string; startedAt: string }
+type TrainerEntryIntent = {
+  purpose: TrainingPurpose
+  suggestedName: string
+  handoffId: string | null
+}
 
 const ACTIVE = new Set([
   'VALIDATING', 'QUEUED', 'STARTING', 'RUNNING',
@@ -35,6 +45,41 @@ const STEPS: ReadonlyArray<{ id: WizardStep; label: string; short: string; helpe
   { id: 4, label: 'Prepare training', short: 'Prepare', helper: 'Freeze the split and training data.' },
   { id: 5, label: 'Train model', short: 'Train', helper: 'Start training and follow progress.' },
 ]
+
+function readTrainerEntryIntent(): TrainerEntryIntent | null {
+  try {
+    const params = new URLSearchParams(window.location.search)
+    const handoffId = params.get('handoff')?.trim() || null
+    if (handoffId) {
+      let suggestedName = 'Human Loop candidate'
+      const raw = window.sessionStorage.getItem('miiragTrainerHandoff')
+      if (raw) {
+        const handoff = JSON.parse(raw) as { handoff_id?: unknown; candidate_version?: unknown }
+        if (
+          handoff.handoff_id === handoffId
+          && typeof handoff.candidate_version === 'string'
+          && handoff.candidate_version.trim()
+        ) {
+          suggestedName = handoff.candidate_version.trim()
+        }
+      }
+      return { purpose: 'miirag-v1', suggestedName, handoffId }
+    }
+    const requestedPurpose = params.get('purpose')
+    // A Human Loop adaptation may only be entered through a durable handoff.
+    // Never let a generic query parameter masquerade as V1 lineage.
+    if (requestedPurpose === 'baseline' || requestedPurpose === 'experiment') {
+      return {
+        purpose: requestedPurpose,
+        suggestedName: '',
+        handoffId: null,
+      }
+    }
+  } catch {
+    // A malformed optional route intent should never make Trainer unavailable.
+  }
+  return null
+}
 
 function label(value: string): string {
   return value
@@ -63,14 +108,18 @@ function statusClasses(status: string): string {
 }
 
 function ModelLibrary({ onStartTraining }: { onStartTraining: () => void }) {
+  const images = useStore((state) => state.images)
   const [runs, setRuns] = useState<TrainingRunRecord[]>([])
   const [loading, setLoading] = useState(true)
+  const [syncing, setSyncing] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [expandedRunId, setExpandedRunId] = useState<string | null>(null)
+  const [resultsRunId, setResultsRunId] = useState<string | null>(null)
   const [filter, setFilter] = useState<'all' | 'completed' | 'active' | 'failed'>('all')
 
-  const refresh = async () => {
-    setLoading(true)
+  const refresh = async (initial = false) => {
+    if (initial) setLoading(true)
+    else setSyncing(true)
     try {
       const response = await api.listTrainingRuns()
       setRuns(response.runs)
@@ -79,13 +128,19 @@ function ModelLibrary({ onStartTraining }: { onStartTraining: () => void }) {
       setError((caught as { friendlyMessage?: string }).friendlyMessage ?? 'Training runs could not be loaded.')
     } finally {
       setLoading(false)
+      setSyncing(false)
     }
   }
 
-  useEffect(() => { void refresh() }, [])
+  useEffect(() => { void refresh(true) }, [])
+  useEffect(() => {
+    const onResync = () => { void refresh(false) }
+    window.addEventListener(TRAINER_RESYNC_EVENT, onResync)
+    return () => window.removeEventListener(TRAINER_RESYNC_EVENT, onResync)
+  }, [])
   useEffect(() => {
     if (!runs.some((run) => ACTIVE.has(run.status))) return
-    const timer = window.setInterval(() => { void refresh() }, 1200)
+    const timer = window.setInterval(() => { void refresh(false) }, 1200)
     return () => window.clearInterval(timer)
   }, [runs])
 
@@ -101,6 +156,16 @@ function ModelLibrary({ onStartTraining }: { onStartTraining: () => void }) {
   const latestCompleted = runs
     .filter((run) => run.completed_at)
     .sort((a, b) => Date.parse(b.completed_at!) - Date.parse(a.completed_at!))[0]?.completed_at ?? null
+  const startBlocked = images.length === 0 || activeRuns > 0
+  const startBlockedReason = images.length === 0
+    ? 'Load a dataset in Setup before starting training.'
+    : activeRuns > 0
+      ? 'A local training run is already active. Open Running to follow it.'
+      : undefined
+
+  if (resultsRunId) {
+    return <TrainingResultsWorkspace runId={resultsRunId} onClose={() => setResultsRunId(null)} />
+  }
 
   return (
     <>
@@ -112,8 +177,9 @@ function ModelLibrary({ onStartTraining }: { onStartTraining: () => void }) {
             <p className="mt-1 max-w-2xl text-sm leading-6 text-gray-400">Find the model you already trained first. Open a card only when you need its technical details.</p>
             {latestCompleted && <p className="mt-1 text-xs text-gray-500" title={latestCompleted}>Latest completion: {formatTimestamp(latestCompleted)} · {formatRelativeTime(latestCompleted)}</p>}
           </div>
-          <button type="button" className="btn-primary min-h-11 shrink-0 px-4" onClick={onStartTraining}>+ Start new training</button>
+          <button type="button" className="btn-primary min-h-11 shrink-0 px-4" disabled={startBlocked} title={startBlockedReason} onClick={onStartTraining}>+ Start new training</button>
         </div>
+        {startBlockedReason && <p className="mt-3 text-xs text-amber-300">{startBlockedReason}</p>}
         <div className="mt-5 grid grid-cols-2 gap-3 sm:max-w-md">
           <div className="rounded-xl border border-gray-700 bg-gray-900/45 p-3"><div className="text-2xl font-semibold text-gray-100">{completedModels}</div><div className="mt-1 text-xs text-gray-500">Completed models</div></div>
           <div className="rounded-xl border border-gray-700 bg-gray-900/45 p-3"><div className="text-2xl font-semibold text-gray-100">{activeRuns}</div><div className="mt-1 text-xs text-gray-500">Running now</div></div>
@@ -127,17 +193,18 @@ function ModelLibrary({ onStartTraining }: { onStartTraining: () => void }) {
               <button key={id} type="button" onClick={() => setFilter(id)} className={['min-h-10 whitespace-nowrap rounded-lg px-3 text-sm font-medium transition', filter === id ? 'bg-blue-600 text-white' : 'text-gray-300 hover:bg-gray-700'].join(' ')}>{text}</button>
             ))}
           </div>
-          <button type="button" className="btn-ghost min-h-10 px-3 text-sm" onClick={() => { void refresh() }}>Refresh</button>
+          <button type="button" className="btn-ghost min-h-10 px-3 text-sm" disabled={syncing} onClick={() => { void refresh(false) }}>{syncing ? 'Syncing…' : 'Refresh'}</button>
         </div>
         {error && <p className="mt-4 text-sm text-red-300" role="alert">{error}</p>}
         {loading && <p className="mt-5 text-sm text-gray-400" role="status">Loading models…</p>}
         {!loading && visibleRuns.length === 0 && (
-          <div className="mt-4 rounded-xl border border-dashed border-gray-700 p-6 text-center sm:p-8"><h3 className="font-medium text-gray-200">No matching models yet</h3><p className="mt-1 text-sm text-gray-500">Start a training when you are ready.</p><button type="button" className="btn-primary mt-4 min-h-11" onClick={onStartTraining}>Start new training</button></div>
+          <div className="mt-4 rounded-xl border border-dashed border-gray-700 p-6 text-center sm:p-8"><h3 className="font-medium text-gray-200">No matching models yet</h3><p className="mt-1 text-sm text-gray-500">{startBlockedReason ?? 'Start a training when you are ready.'}</p><button type="button" className="btn-primary mt-4 min-h-11" disabled={startBlocked} title={startBlockedReason} onClick={onStartTraining}>Start new training</button></div>
         )}
         <div className="mt-4 grid grid-cols-1 gap-3 xl:grid-cols-2">
           {visibleRuns.map((run) => {
             const expanded = expandedRunId === run.run_id
             const isModel = run.status === 'COMPLETED' && !run.dry_run
+            const hasVerifiedResults = isModel && run.checkpoint_state === 'verified'
             const lifecycleTime = ACTIVE.has(run.status) ? run.started_at : run.completed_at ?? run.updated_at
             return (
               <article key={run.run_id} className="min-w-0 rounded-xl border border-gray-700 bg-gray-900/45 p-4 transition hover:border-gray-600">
@@ -157,6 +224,11 @@ function ModelLibrary({ onStartTraining }: { onStartTraining: () => void }) {
                   </div>
                   <div className="mt-4 flex items-center justify-between border-t border-gray-800 pt-3 text-xs"><span className="truncate pr-3 text-gray-600">{run.run_id}</span><span className="shrink-0 font-medium text-blue-300">{expanded ? 'Hide details' : 'View details'} {expanded ? '↑' : '↓'}</span></div>
                 </button>
+                {hasVerifiedResults && (
+                  <div className="mt-3 flex justify-end border-t border-gray-800 pt-3">
+                    <button type="button" className="btn-primary min-h-10 px-4 text-sm" onClick={() => setResultsRunId(run.run_id)}>Training results →</button>
+                  </div>
+                )}
                 {expanded && (
                   <div className="mt-4 border-t border-gray-700 pt-4">
                     <dl className="grid grid-cols-1 gap-3 text-sm sm:grid-cols-2">
@@ -184,22 +256,26 @@ function ModelLibrary({ onStartTraining }: { onStartTraining: () => void }) {
   )
 }
 
-function WizardIdentity({ modelName, setModelName, purpose, setPurpose, onContinue }: {
+function WizardIdentity({ modelName, setModelName, purpose, setPurpose, lockedPurpose = null, onContinue }: {
   modelName: string
   setModelName: (value: string) => void
   purpose: TrainingPurpose
   setPurpose: (value: TrainingPurpose) => void
+  lockedPurpose?: TrainingPurpose | null
   onContinue: () => void
 }) {
   const valid = modelName.trim().length >= 3
+  const options = lockedPurpose ? [lockedPurpose] : (Object.keys(PURPOSE_LABELS) as TrainingPurpose[])
   return (
     <section className="rounded-2xl border border-gray-700 bg-gray-800/70 p-4 sm:p-6">
       <div className="max-w-2xl">
         <p className="text-xs font-semibold uppercase tracking-[0.18em] text-blue-300">Step 1</p>
         <h2 className="mt-1 text-xl font-semibold text-gray-100 sm:text-2xl">Name this model before you train it</h2>
-        <p className="mt-2 text-sm leading-6 text-gray-400">This is the name you will recognize later in Trainer and MIIRAG Human Loop. Technical checkpoint names remain available in details.</p>
+        <p className="mt-2 text-sm leading-6 text-gray-400">This is the name you will recognize later in Trainer and MIRAG Human Loop. Technical checkpoint names remain available in details.</p>
         <label className="mt-6 block"><span className="text-sm font-medium text-gray-200">Model display name</span><input autoFocus className="input mt-2 min-h-12 w-full text-base" maxLength={120} placeholder="Example: EDM Crack Baseline V0" value={modelName} onChange={(event) => setModelName(event.target.value)} /><span className="mt-1.5 block text-xs text-gray-500">Use a clear name that describes the dataset and purpose.</span></label>
-        <fieldset className="mt-6"><legend className="text-sm font-medium text-gray-200">Training purpose</legend><div className="mt-2 grid grid-cols-1 gap-2 sm:grid-cols-3">{(Object.keys(PURPOSE_LABELS) as TrainingPurpose[]).map((value) => <label key={value} className={['cursor-pointer rounded-xl border p-3 transition', purpose === value ? 'border-blue-500 bg-blue-950/30 ring-1 ring-blue-500/40' : 'border-gray-700 bg-gray-900/35 hover:border-gray-600'].join(' ')}><input className="sr-only" type="radio" name="purpose" checked={purpose === value} onChange={() => setPurpose(value)} /><span className="block text-sm font-medium text-gray-100">{PURPOSE_LABELS[value]}</span><span className="mt-1 block text-xs leading-5 text-gray-500">{value === 'baseline' && 'Create a new reference model such as V0.'}{value === 'miirag-v1' && 'Train a candidate from a Human Loop handoff.'}{value === 'experiment' && 'Keep an exploratory run clearly separated.'}</span></label>)}</div></fieldset>
+        <fieldset className="mt-6"><legend className="text-sm font-medium text-gray-200">Training purpose</legend>{lockedPurpose && <p className="mt-1 text-xs text-blue-200">This candidate purpose is fixed by the Human Loop handoff. Baseline and Experiment are intentionally unavailable here.</p>}<div className={`mt-2 grid grid-cols-1 gap-2 ${lockedPurpose ? 'sm:max-w-md' : 'sm:grid-cols-3'}`}>{options.map((value) => (
+          <label key={value} className={['rounded-xl border p-3 transition', lockedPurpose ? 'cursor-default' : 'cursor-pointer', purpose === value ? 'border-blue-500 bg-blue-950/30 ring-1 ring-blue-500/40' : 'border-gray-700 bg-gray-900/35 hover:border-gray-600'].join(' ')}><input className="sr-only" type="radio" name="purpose" disabled={Boolean(lockedPurpose)} checked={purpose === value} onChange={() => { if (!lockedPurpose) setPurpose(value) }} /><span className="block text-sm font-medium text-gray-100">{PURPOSE_LABELS[value]}</span><span className="mt-1 block text-xs leading-5 text-gray-500">{value === 'baseline' && 'Create a new reference model such as V0.'}{value === 'miirag-v1' && 'Train the candidate from this exact Human Loop handoff.'}{value === 'experiment' && 'Keep an exploratory run clearly separated.'}</span></label>
+        ))}</div></fieldset>
         <div className="mt-7 flex justify-end"><button type="button" className="btn-primary min-h-11 px-5" disabled={!valid} onClick={onContinue}>Continue to model selection →</button></div>
       </div>
     </section>
@@ -289,11 +365,14 @@ function GuidedLegacyTrainer({ step, currentSnapshotReady, specificationFinalize
 }
 
 export default function TrainerPageV2() {
-  const [mode, setMode] = useState<TrainerMode>('library')
+  const navigate = useNavigate()
+  const initialEntryIntent = useMemo(() => readTrainerEntryIntent(), [])
+  const [entryIntent, setEntryIntent] = useState<TrainerEntryIntent | null>(initialEntryIntent)
+  const [mode, setMode] = useState<TrainerMode>(initialEntryIntent ? 'wizard' : 'library')
   const [step, setStep] = useState<WizardStep>(1)
   const [furthestStep, setFurthestStep] = useState<WizardStep>(1)
-  const [modelName, setModelName] = useState('')
-  const [purpose, setPurpose] = useState<TrainingPurpose>('baseline')
+  const [modelName, setModelName] = useState(initialEntryIntent?.suggestedName ?? '')
+  const [purpose, setPurpose] = useState<TrainingPurpose>(initialEntryIntent?.purpose ?? 'baseline')
   const [showAdvancedSettings, setShowAdvancedSettings] = useState(false)
   const [showQuickCheck, setShowQuickCheck] = useState(false)
   const [inlineActivities, setInlineActivities] = useState<Map<string, InlineActivity>>(new Map())
@@ -302,6 +381,8 @@ export default function TrainerPageV2() {
   const [, setCurrentSnapshotId] = useState<string | null>(null)
   const [currentSnapshotReady, setCurrentSnapshotReady] = useState(false)
   const [, setClockTick] = useState(0)
+  const [manualSyncState, setManualSyncState] = useState<'idle' | 'syncing' | 'synced'>('idle')
+  const manualSyncRequestedAtRef = useRef(0)
 
   const inlineBusy = inlineActivities.size > 0
   const inlineActivity = Array.from(inlineActivities.values()).at(-1) ?? null
@@ -323,6 +404,17 @@ export default function TrainerPageV2() {
     const timer = window.setInterval(() => setClockTick((value) => value + 1), 1000)
     return () => window.clearInterval(timer)
   }, [inlineBusy])
+
+  useEffect(() => {
+    const onBackendSuccess = (event: Event) => {
+      const detail = (event as CustomEvent<BackendApiSuccessDetail>).detail
+      if (manualSyncState !== 'syncing' || !detail?.at || detail.at < manualSyncRequestedAtRef.current) return
+      setManualSyncState('synced')
+      window.setTimeout(() => setManualSyncState('idle'), 1800)
+    }
+    window.addEventListener(BACKEND_API_SUCCESS_EVENT, onBackendSuccess)
+    return () => window.removeEventListener(BACKEND_API_SUCCESS_EVENT, onBackendSuccess)
+  }, [manualSyncState])
 
   useEffect(() => {
     const onActivity = (event: Event) => {
@@ -396,6 +488,7 @@ export default function TrainerPageV2() {
   }
 
   const startNewTraining = () => {
+    setEntryIntent(null)
     setMode('wizard')
     setStep(1)
     setFurthestStep(1)
@@ -405,10 +498,25 @@ export default function TrainerPageV2() {
   }
 
   const leaveWizard = () => {
+    setEntryIntent(null)
     setMode('library')
     setStep(1)
     setFurthestStep(1)
     resetWorkflowMilestones()
+  }
+
+  const exitWizard = () => {
+    if (entryIntent?.handoffId) {
+      navigate('/human-loop')
+      return
+    }
+    leaveWizard()
+  }
+
+  const syncWithBackend = () => {
+    manualSyncRequestedAtRef.current = Date.now()
+    setManualSyncState('syncing')
+    requestTrainerResync('manual')
   }
 
   const canContinue = !inlineBusy
@@ -416,21 +524,33 @@ export default function TrainerPageV2() {
   return (
     <div className="min-h-[100dvh] overflow-x-hidden bg-gray-900 px-3 py-4 text-gray-200 sm:px-5 sm:py-6">
       <main className="mx-auto max-w-[1280px] pb-10">
-        <nav className="flex flex-wrap items-center gap-2" aria-label="Primary pages"><Link to="/annotate" className="btn-secondary min-h-10 px-3 text-sm">← Annotator</Link><Link to="/miirag" className="btn-ghost min-h-10 px-3 text-sm text-gray-400">MIIRAG Human Loop</Link><Link to="/setup" className="btn-ghost min-h-10 px-3 text-sm text-gray-500">Setup</Link></nav>
-        <header className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between"><div><h1 className="text-2xl font-semibold text-gray-100 sm:text-3xl">Trainer</h1><p className="mt-1 max-w-3xl text-sm leading-6 text-gray-400">{mode === 'library' ? 'Your models first. Technical training details stay one click away.' : `New training · ${PURPOSE_LABELS[purpose]}${modelName.trim() ? ` · ${modelName.trim()}` : ''}`}</p></div>{mode === 'wizard' && <button type="button" className="btn-ghost min-h-10 self-start px-3 text-sm sm:self-auto" onClick={leaveWizard}>Cancel training setup</button>}</header>
+        <nav className="flex flex-wrap items-center gap-2" aria-label="Primary pages">
+          <Link to="/annotate" className="btn-secondary min-h-10 px-3 text-sm">← Annotator</Link>
+          <Link to="/human-loop" className="btn-ghost min-h-10 px-3 text-sm text-gray-400">Human Loop</Link>
+          <Link to="/setup" className="btn-ghost min-h-10 px-3 text-sm text-gray-500">Setup</Link>
+          <button type="button" className="btn-ghost ml-auto min-h-10 px-3 text-xs text-blue-300" disabled={manualSyncState === 'syncing'} onClick={syncWithBackend} title="Immediately reload Trainer run, event, snapshot and recovery state from the backend">{manualSyncState === 'syncing' ? '↻ Syncing…' : manualSyncState === 'synced' ? '✓ Synced' : '↻ Sync with backend'}</button>
+        </nav>
+        <header className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between"><div><h1 className="text-2xl font-semibold text-gray-100 sm:text-3xl">Trainer</h1><p className="mt-1 max-w-3xl text-sm leading-6 text-gray-400">{mode === 'library' ? 'Your models first. Technical training details stay one click away.' : `New training · ${PURPOSE_LABELS[purpose]}${modelName.trim() ? ` · ${modelName.trim()}` : ''}`}</p></div>{mode === 'wizard' && <button type="button" className="btn-ghost min-h-10 self-start px-3 text-sm sm:self-auto" disabled={inlineBusy} onClick={exitWizard}>{entryIntent?.handoffId ? 'Return to Human Loop' : 'Cancel training setup'}</button>}</header>
 
         {mode === 'library' ? <div className="mt-5"><ModelLibrary onStartTraining={startNewTraining} /></div> : (
           <div className="mt-5">
+            {entryIntent && (
+              <section className="mb-4 rounded-xl border border-blue-700/60 bg-blue-950/20 p-4">
+                <div className="text-[11px] font-semibold uppercase tracking-[0.15em] text-blue-300">Requested workflow</div>
+                <div className="mt-1 text-sm font-semibold text-blue-100">{entryIntent.handoffId ? 'Human Loop candidate adaptation' : PURPOSE_LABELS[entryIntent.purpose]}</div>
+                <p className="mt-1 text-xs leading-5 text-gray-400">{entryIntent.handoffId ? 'The frozen feedback dataset and exact parent checkpoint are carried into this training. The adaptation purpose is locked so this run cannot be mistaken for a baseline.' : 'Trainer opened directly from the current project workflow. You can still review the configuration before training.'}</p>
+              </section>
+            )}
             <TrainingProgressRail step={step} furthestStep={furthestStep} onStepChange={openReachedStep} />
 
-            {step === 1 ? <WizardIdentity modelName={modelName} setModelName={setModelName} purpose={purpose} setPurpose={setPurpose} onContinue={() => advanceToStep(2)} /> : <>
+            {step === 1 ? <WizardIdentity modelName={modelName} setModelName={setModelName} purpose={purpose} setPurpose={setPurpose} lockedPurpose={entryIntent?.handoffId ? 'miirag-v1' : null} onContinue={() => advanceToStep(2)} /> : <>
               <div className="mb-4 rounded-xl border border-blue-800/50 bg-blue-950/20 p-3 sm:p-4"><div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between"><div><p className="text-sm font-semibold text-blue-100">{STEPS.find((item) => item.id === step)?.label}</p><p className="mt-0.5 text-xs leading-5 text-gray-400">{STEPS.find((item) => item.id === step)?.helper}</p></div><div className="rounded-lg border border-gray-700 bg-gray-900/50 px-3 py-2 text-xs text-gray-300"><span className="font-medium text-gray-100">{modelName}</span><span className="mx-2 text-gray-600">·</span>{PURPOSE_LABELS[purpose]}</div></div></div>
 
               {step === 3 && (
                 <div className="mb-4 rounded-xl border border-gray-700 bg-gray-800/55 p-3">
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     <div><div className="text-sm font-medium text-gray-100">Advanced settings <span className="ml-1 rounded-full border border-gray-600 px-2 py-0.5 text-[10px] text-gray-400">Optional</span></div><p className="mt-1 text-xs text-gray-400">Skip this to use the recommended settings for this computer.</p></div>
-                    <div className="flex gap-2"><button type="button" className={!showAdvancedSettings ? 'btn-primary text-xs' : 'btn-secondary text-xs'} onClick={() => setShowAdvancedSettings(false)}>Use recommended</button><button type="button" className={showAdvancedSettings ? 'btn-primary text-xs' : 'btn-secondary text-xs'} onClick={() => setShowAdvancedSettings(true)}>Customize</button></div>
+                    <div className="flex gap-2"><button type="button" disabled={inlineBusy} className={!showAdvancedSettings ? 'btn-primary text-xs' : 'btn-secondary text-xs'} onClick={() => setShowAdvancedSettings(false)}>Use recommended</button><button type="button" disabled={inlineBusy} className={showAdvancedSettings ? 'btn-primary text-xs' : 'btn-secondary text-xs'} onClick={() => setShowAdvancedSettings(true)}>Customize</button></div>
                   </div>
                 </div>
               )}
@@ -439,7 +559,7 @@ export default function TrainerPageV2() {
                 <div className="mb-4 rounded-xl border border-gray-700 bg-gray-800/55 p-3">
                   <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
                     <div><div className="text-sm font-medium text-gray-100">Quick setup check <span className="ml-1 rounded-full border border-gray-600 px-2 py-0.5 text-[10px] text-gray-400">Optional</span></div><p className="mt-1 text-xs text-gray-400">Useful for the first training on a computer. It does not train the model.</p></div>
-                    <div className="flex gap-2"><button type="button" className={!showQuickCheck ? 'btn-primary text-xs' : 'btn-secondary text-xs'} onClick={() => setShowQuickCheck(false)}>Skip</button><button type="button" className={showQuickCheck ? 'btn-primary text-xs' : 'btn-secondary text-xs'} onClick={() => setShowQuickCheck(true)}>Show check</button></div>
+                    <div className="flex gap-2"><button type="button" disabled={inlineBusy} className={!showQuickCheck ? 'btn-primary text-xs' : 'btn-secondary text-xs'} onClick={() => setShowQuickCheck(false)}>Skip</button><button type="button" disabled={inlineBusy} className={showQuickCheck ? 'btn-primary text-xs' : 'btn-secondary text-xs'} onClick={() => setShowQuickCheck(true)}>Show check</button></div>
                   </div>
                 </div>
               )}
@@ -450,13 +570,13 @@ export default function TrainerPageV2() {
                 {step === 4 && !inlineBusy && finalizedSpecificationId && !currentSnapshotReady && <div className="mb-3 rounded-lg border border-amber-800/60 bg-amber-950/20 px-3 py-2 text-xs text-amber-100" role="status"><strong>Training data is prepared.</strong> Create the training snapshot in the open section above. Train opens automatically when it is ready.</div>}
                 {step === 4 && currentSnapshotReady && <div className="mb-3 rounded-lg border border-green-800/60 bg-green-950/20 px-3 py-2 text-xs text-green-100" role="status"><strong>Training snapshot ready.</strong> Opening Train…</div>}
                 <div className="flex items-center justify-between gap-3">
-                  <button type="button" className="btn-secondary min-h-11 px-4" onClick={() => setStep((Math.max(1, step - 1)) as WizardStep)}>← Back</button>
+                  <button type="button" className="btn-secondary min-h-11 px-4" disabled={inlineBusy} onClick={() => setStep((Math.max(1, step - 1)) as WizardStep)}>← Back</button>
                   {step === 4 ? (
                     <div className="rounded-lg border border-gray-700 bg-gray-800/80 px-3 py-2 text-xs text-gray-400">{currentSnapshotReady ? 'Opening Train…' : creatingSnapshot ? 'Preparing snapshot…' : finalizedSpecificationId ? 'Create the snapshot above' : 'Finish preparation above'}</div>
                   ) : step < 5 ? (
                     <button type="button" className="btn-primary min-h-11 px-5" disabled={!canContinue} onClick={() => advanceToStep((step + 1) as WizardStep)}>{inlineBusy ? 'Updating…' : 'Continue →'}</button>
                   ) : (
-                    <button type="button" className="btn-secondary min-h-11 px-4" onClick={leaveWizard}>Back to models</button>
+                    <button type="button" className="btn-secondary min-h-11 px-4" disabled={inlineBusy} onClick={exitWizard}>{entryIntent?.handoffId ? 'Return to Human Loop' : 'Back to models'}</button>
                   )}
                 </div>
               </div>

@@ -24,6 +24,7 @@ from typing import Any, Awaitable, Callable
 
 from core.miirag import FeedbackRecord, HumanLoopService
 from core.miirag.proposals import PendingProposal, PendingProposalStore, infer_feedback_outcome
+from core.miirag.review_session import load_active_review_session
 from core.miirag.runtime import (
     annotation_snapshot_from_payload,
     annotation_snapshot_from_state,
@@ -161,6 +162,10 @@ def _prepare_prediction_context(request_json: dict[str, Any]) -> dict[str, Any] 
     abs_path = str(dataset_path / images[image_index])
     app_state = getattr(session, "app_state", None)
     existing = None if app_state is None else app_state.annotations.get(abs_path)
+    review_session = load_active_review_session(service.root)
+    review_session_id = None
+    if review_session is not None and str(review_session.get("model_version") or "") == model_context.model_version:
+        review_session_id = str(review_session.get("review_session_id") or "") or None
 
     return {
         "service": service,
@@ -168,6 +173,7 @@ def _prepare_prediction_context(request_json: dict[str, Any]) -> dict[str, Any] 
         "model_context": model_context,
         "before_snapshot": annotation_snapshot_from_state(existing),
         "prompted": bool(request_json.get("prompt")),
+        "review_session_id": review_session_id,
     }
 
 
@@ -179,6 +185,7 @@ def _capture_prediction(
     model_context: Any,
     before_snapshot: Any,
     prompted: bool,
+    review_session_id: str | None,
 ) -> None:
     """Persist the latest non-empty trainable segmentation proposal for an image."""
 
@@ -202,6 +209,7 @@ def _capture_prediction(
             "weights": model_context.weights,
             "prompted": prompted,
             "capture_mode": "backend-route-observer",
+            "review_session_id": review_session_id,
         },
     )
     replaced = _proposal_store(service).put(proposal)

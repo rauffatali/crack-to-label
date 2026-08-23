@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react'
 
 import { api } from '../../api/client'
 import { formatRelativeTime, formatTimestamp } from '../../lib/timePresentation'
+import { TRAINER_RESYNC_EVENT } from '../../lib/trainerSync'
 import type {
   TrainingSnapshotRecord,
   TrainingSnapshotVerifyResponse,
@@ -9,7 +10,7 @@ import type {
 import LocalTrainingPanel from './LocalTrainingPanel'
 
 type SnapshotAction = 'train' | 'resume' | 'pause' | 'none'
-type TrainingPurpose = 'baseline' | 'miirag-v1' | 'experiment'
+type ReusedTrainingPurpose = 'baseline' | 'experiment'
 
 type SnapshotExecutionConfiguration = {
   schema_version: number
@@ -48,9 +49,8 @@ type SnapshotDetails = SnapshotLibraryRecord & {
   } | null
 }
 
-const PURPOSE_LABELS: Record<TrainingPurpose, string> = {
+const PURPOSE_LABELS: Record<ReusedTrainingPurpose, string> = {
   baseline: 'Baseline model',
-  'miirag-v1': 'MIIRAG V1 adaptation',
   experiment: 'Experiment',
 }
 
@@ -252,7 +252,7 @@ export default function SnapshotWorkspace({ onBack }: { onBack: () => void }) {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [modelName, setModelName] = useState('')
-  const [purpose, setPurpose] = useState<TrainingPurpose>('experiment')
+  const [purpose, setPurpose] = useState<ReusedTrainingPurpose>('experiment')
 
   const refreshLibrary = async (quiet = false) => {
     if (!quiet) setLoading(true)
@@ -287,6 +287,14 @@ export default function SnapshotWorkspace({ onBack }: { onBack: () => void }) {
   }
 
   useEffect(() => { void refreshLibrary() }, [])
+  useEffect(() => {
+    const onResync = () => {
+      void refreshLibrary(true)
+      if (selectedId) void loadDetails(selectedId).catch(() => undefined)
+    }
+    window.addEventListener(TRAINER_RESYNC_EVENT, onResync)
+    return () => window.removeEventListener(TRAINER_RESYNC_EVENT, onResync)
+  }, [selectedId])
 
   const hasActive = snapshots.some((snapshot) => ACTIVE_SNAPSHOT_STATES.has(snapshot.state))
   useEffect(() => {
@@ -387,6 +395,7 @@ export default function SnapshotWorkspace({ onBack }: { onBack: () => void }) {
       error: null,
       can_start_training: false,
     }
+    const modelNameValid = modelName.trim().length >= 3
 
     return (
       <div className="min-w-0 bg-gray-900 px-3 py-4 text-gray-200 sm:px-5 sm:py-6">
@@ -415,19 +424,20 @@ export default function SnapshotWorkspace({ onBack }: { onBack: () => void }) {
                   value={modelName}
                   onChange={(event) => setModelName(event.target.value)}
                 />
-                <span className="mt-1.5 block text-xs text-gray-500">This names the new run; the snapshot itself is not changed.</span>
+                <span className={`mt-1.5 block text-xs ${modelNameValid ? 'text-gray-500' : 'text-amber-300'}`}>{modelNameValid ? 'This names the new run; the snapshot itself is not changed.' : 'Enter at least 3 characters before starting training.'}</span>
               </label>
               <label>
                 <span className="text-sm font-medium text-gray-200">Training purpose</span>
                 <select
                   className="input mt-2 min-h-11 w-full"
                   value={purpose}
-                  onChange={(event) => setPurpose(event.target.value as TrainingPurpose)}
+                  onChange={(event) => setPurpose(event.target.value as ReusedTrainingPurpose)}
                 >
-                  {(Object.keys(PURPOSE_LABELS) as TrainingPurpose[]).map((value) => (
+                  {(Object.keys(PURPOSE_LABELS) as ReusedTrainingPurpose[]).map((value) => (
                     <option key={value} value={value}>{PURPOSE_LABELS[value]}</option>
                   ))}
                 </select>
+                <span className="mt-1.5 block text-xs text-gray-500">Human Loop V1 is intentionally unavailable here; V1 must come from its frozen Human Loop handoff.</span>
               </label>
             </div>
             <dl className="mt-4 grid grid-cols-2 gap-3 border-t border-gray-700 pt-4 text-sm sm:grid-cols-4">
@@ -445,6 +455,8 @@ export default function SnapshotWorkspace({ onBack }: { onBack: () => void }) {
               parameters={details.execution_configuration.parameters}
               checkpointReferenceId={details.execution_configuration.checkpoint_reference_id}
               classCount={details.class_map.length || null}
+              externalStartBlocked={!modelNameValid}
+              externalStartBlockMessage="Enter a model display name with at least 3 characters before starting training."
             />
           </div>
         </main>

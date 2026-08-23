@@ -1,11 +1,15 @@
-import axios from 'axios'
+import axios, { type AxiosResponse } from 'axios'
+
+import { requestTrainerResync } from '../lib/trainerSync'
 
 const TRAINER_TIMEOUT_MS = 5 * 60_000
 const SPLIT_PLANNING_TIMEOUT_MS = 30 * 60_000
 const SNAPSHOT_FINALIZATION_TIMEOUT_MS = 30 * 60_000
 const SNAPSHOT_MATERIALIZATION_TIMEOUT_MS = 2 * 60 * 60_000
+const BACKEND_API_ACTIVITY_GRACE_MS = 30_000
 const TRAINER_ACTIVITY_EVENT = 'trainer-activity'
 const TRAINER_WORKFLOW_EVENT = 'trainer-workflow'
+const BACKEND_API_SUCCESS_EVENT = 'backend-api-success'
 const originalCreate = axios.create.bind(axios)
 
 type TrainerActivityDetail = {
@@ -29,6 +33,11 @@ type TrainerWorkflowDetail =
       state: string
     }
 
+type BackendApiSuccessDetail = {
+  at: number
+  url: string
+}
+
 type ActivityAwareRequest = {
   url?: string
   method?: string
@@ -37,6 +46,7 @@ type ActivityAwareRequest = {
   __trainerActivityLabel?: string
   __trainerActivityMode?: 'blocking' | 'inline'
   __trainerActivityStartedAt?: string
+  __trainerPollKey?: string
 }
 
 type ActivityDescriptor = {
@@ -49,11 +59,81 @@ type FinalizedSpecification = {
   specificationDigest: string
 }
 
-// The guided Trainer can legitimately trigger a background split refresh after
-// finalization. Keep the last explicit finalization in this HTTP policy so a
-// recomputation of the exact same specification can restore the wizard state
-// instead of being mistaken for a configuration change.
 let lastFinalizedSpecification: FinalizedSpecification | null = null
+let lastSuccessfulApiAt = 0
+let lastVerifiedHealthResponse: AxiosResponse | null = null
+let backendConnectivityLost = false
+const trainerReadsInFlight = new Set<string>()
+
+function trainerReadKey(url: string, method: string): string | null {
+  if (method.toUpperCase() !== 'GET') return null
+  if (url === '/trainer/runs' || url === '/trainer/snapshots') return url
+  if (/^\/trainer\/runs\/[^/?]+(?:\?.*)?$/.test(url)) return url
+  if (/^\/trainer\/runs\/[^/?]+\/events(?:\?.*)?$/.test(url)) return url
+  return null
+}
+
+/**
+ * Keep exactly one copy of each high-frequency Trainer read in flight.
+ * Under CPU pressure an individual request can take several seconds. Starting
+ * another copy every second would build an unbounded queue; aborting the older
+ * copy would instead starve slow responses. Preserve the first request and
+ * suppress only duplicate polls until that request settles.
+ */
+function beginSingleFlightTrainerRead(request: ActivityAwareRequest): void {
+  const url = String(request.url ?? '')
+  const key = trainerReadKey(url, String(request.method ?? 'GET'))
+  if (!key) return
+  if (trainerReadsInFlight.has(key)) {
+    throw new axios.CanceledError('Duplicate Trainer poll suppressed while the previous request is still in flight.')
+  }
+  trainerReadsInFlight.add(key)
+  request.__trainerPollKey = key
+}
+
+function finishSingleFlightTrainerRead(config: unknown): void {
+  const request = config as ActivityAwareRequest | undefined
+  if (request?.__trainerPollKey) trainerReadsInFlight.delete(request.__trainerPollKey)
+}
+
+function dispatchBackendSuccess(url: string): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent<BackendApiSuccessDetail>(BACKEND_API_SUCCESS_EVENT, {
+    detail: { at: lastSuccessfulApiAt, url },
+  }))
+}
+
+/**
+ * Any real successful API response proves the backend process is serving work.
+ * During CPU-heavy local training, the lightweight /health request can be
+ * delayed even while Trainer polling continues to receive 200 responses.
+ * Successful API traffic therefore clears the global offline state immediately.
+ *
+ * If a real outage was observed, the first successful response also asks every
+ * Trainer surface to refresh its durable run/snapshot state immediately. This
+ * closes the common case where training finishes while the browser was unable
+ * to poll the backend.
+ */
+function recordBackendSuccess(response: AxiosResponse): void {
+  lastSuccessfulApiAt = Date.now()
+  if (response.config?.url === '/health') lastVerifiedHealthResponse = response
+  dispatchBackendSuccess(String(response.config?.url ?? ''))
+  if (backendConnectivityLost) {
+    backendConnectivityLost = false
+    requestTrainerResync('backend-reconnected')
+  }
+}
+
+function backendRecentlyResponsive(maxAgeMs = BACKEND_API_ACTIVITY_GRACE_MS): boolean {
+  return lastSuccessfulApiAt > 0 && Date.now() - lastSuccessfulApiAt <= maxAgeMs
+}
+
+function recentApiActivityHealthFallback(error: unknown): AxiosResponse | null {
+  const candidate = error as { config?: { url?: string } } | undefined
+  if (candidate?.config?.url !== '/health' || !lastVerifiedHealthResponse) return null
+  if (!backendRecentlyResponsive()) return null
+  return lastVerifiedHealthResponse
+}
 
 /**
  * Passive recalculations and long-running preparation stay inline so the app
@@ -132,8 +212,6 @@ function dispatchWorkflowFromResponse(url: string | undefined, data: unknown): v
       && identity.specificationDigest === lastFinalizedSpecification.specificationDigest
       && identity.specificationId === lastFinalizedSpecification.specificationId
     ) {
-      // A harmless refresh of the same finalized plan must not strand the
-      // wizard back on the split panel. Re-announce the explicit finalization.
       dispatchWorkflow({ type: 'specification-finalized', ...lastFinalizedSpecification })
     }
     return
@@ -190,6 +268,9 @@ axios.create = ((config) => {
               : TRAINER_TIMEOUT_MS
         request.timeout = Math.max(Number(request.timeout ?? 0), trainerBudget)
       }
+
+      beginSingleFlightTrainerRead(request as ActivityAwareRequest)
+
       const activity = activityDescriptor(request.url, String(request.method ?? 'GET'))
       if (activity) {
         const activityId = typeof crypto !== 'undefined' && 'randomUUID' in crypto
@@ -208,6 +289,8 @@ axios.create = ((config) => {
   })
   instance.interceptors.response.use(
     (response) => {
+      finishSingleFlightTrainerRead(response.config)
+      recordBackendSuccess(response)
       finishActivity(response.config)
       const rejectedMessage = rejectedFinalizationMessage(response.config?.url, response.data)
       if (rejectedMessage) {
@@ -219,12 +302,29 @@ axios.create = ((config) => {
       return response
     },
     (error) => {
+      finishSingleFlightTrainerRead(error?.config)
       finishActivity(error?.config)
+
+      if (String(error?.code ?? '').toUpperCase() === 'ERR_CANCELED') {
+        return Promise.reject(error)
+      }
+
+      const fallback = recentApiActivityHealthFallback(error)
+      if (fallback) return fallback
+      const failedUrl = String(error?.config?.url ?? '')
+      if (failedUrl === '/health' || failedUrl.startsWith('/trainer/')) {
+        backendConnectivityLost = true
+      }
       return Promise.reject(error)
     },
   )
   return instance
 }) as typeof axios.create
 
-export { TRAINER_ACTIVITY_EVENT, TRAINER_WORKFLOW_EVENT }
-export type { TrainerActivityDetail, TrainerWorkflowDetail }
+export {
+  BACKEND_API_SUCCESS_EVENT,
+  TRAINER_ACTIVITY_EVENT,
+  TRAINER_WORKFLOW_EVENT,
+  backendRecentlyResponsive,
+}
+export type { BackendApiSuccessDetail, TrainerActivityDetail, TrainerWorkflowDetail }

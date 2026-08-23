@@ -29,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 
 from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     ai,
+    ai_status_dispatch,
     annotations,
     collector,
     dataset,
@@ -36,15 +37,20 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     images,
     miirag,
     miirag_active_model,
+    miirag_baseline_adoption_dispatch,
     miirag_jobs,
     miirag_project,
+    miirag_review_session,
     miirag_trainer_bridge,
+    miirag_trainer_inventory,
+    miirag_workflow,
     settings,
     trainer,
     trainer_checkpoint_dispatch,
     trainer_fast_finalize_dispatch,
     trainer_preparation_progress,
     trainer_readiness_dispatch,
+    trainer_results,
     trainer_run_restart_dispatch,
     trainer_snapshot_execution_dispatch,
     trainer_snapshot_progress_dispatch,
@@ -54,7 +60,15 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     trainer_task_dispatch,
     trainer_ux_diagnostics,
 )
+from core.trainer.completion_read_policy import (  # noqa: E402
+    install_passive_completed_run_policy,
+)
 from gui.web.backend.miirag_capture import MIIRAGCaptureMiddleware  # noqa: E402
+
+# Clean COMPLETED/COMPLETED Trainer pairs are read-only state. Install this
+# before any run service is constructed so ordinary polling never re-enters the
+# historical exit-zero repair path or appends/fsyncs duplicate diagnostics.
+install_passive_completed_run_policy()
 
 logging.basicConfig(
     level=logging.INFO,
@@ -104,6 +118,10 @@ app.add_middleware(
 app.include_router(dataset.router)
 app.include_router(images.router)
 app.include_router(annotations.router)
+# Readiness flags are authoritative.  Mount this before the legacy AI router so
+# a stale transitional message (for example "Finalising…") cannot survive after
+# the runner is loaded and inference is already available.
+app.include_router(ai_status_dispatch.router)
 app.include_router(ai.router)
 app.include_router(settings.router)
 app.include_router(export.router)
@@ -119,12 +137,22 @@ app.include_router(trainer_fast_finalize_dispatch.router)
 app.include_router(trainer_preparation_progress.router)
 app.include_router(trainer_snapshot_progress_dispatch.router)
 app.include_router(trainer_ux_diagnostics.router)
+app.include_router(trainer_results.router)
 app.include_router(trainer_task_dispatch.router)
 app.include_router(trainer.router)
 app.include_router(miirag.router)
 app.include_router(miirag_project.router)
 app.include_router(miirag_jobs.router)
+# Inventory is mounted before the broader bridge because both expose the legacy
+# GET /api/miirag/trainer-runs path. The inventory route is a passive projection
+# of the exact durable Trainer registry; mutation/adoption routes remain bridge-owned.
+app.include_router(miirag_trainer_inventory.router)
+# Baseline adoption uses Setup's currently loaded dataset when Human Loop has not
+# been dataset-bound yet, then delegates to the verified bridge implementation.
+app.include_router(miirag_baseline_adoption_dispatch.router)
 app.include_router(miirag_trainer_bridge.router)
+app.include_router(miirag_review_session.router)
+app.include_router(miirag_workflow.router)
 app.include_router(miirag_active_model.router, prefix="/api/miirag")
 
 app.include_router(ai.ws_router)

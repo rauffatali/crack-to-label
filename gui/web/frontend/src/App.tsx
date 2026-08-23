@@ -2,12 +2,17 @@ import { useEffect, useState, useCallback } from 'react'
 import { Routes, Route, Navigate } from 'react-router-dom'
 import { useStore } from './store'
 import { api } from './api/client'
-import SetupPage from './pages/SetupPage'
+import {
+  BACKEND_API_SUCCESS_EVENT,
+  backendRecentlyResponsive,
+  type BackendApiSuccessDetail,
+} from './api/installTrainerHttpPolicy'
+import SetupEntryPage from './pages/SetupEntryPage'
+import HumanLoopEntryPage from './pages/HumanLoopEntryPage'
 import AnnotatorPage from './pages/AnnotatorPage'
 import CollectorPage from './pages/CollectorPage'
 import AnalyticsPage from './pages/AnalyticsPage'
 import TrainerPage from './pages/TrainerPageV2Scrollable'
-import MiiragPage from './pages/MiiragPage'
 import { tryRestoreWebSession } from './lib/sessionRestore'
 import { formatShortcutLabel } from './lib/platform'
 import type { Toast } from './types'
@@ -175,6 +180,8 @@ function ShortcutsHelp() {
 
 function RootRedirect() {
   const images = useStore((s) => s.images)
+  // Setup is the normal project entry. An already-restored annotation session
+  // is the one exception: return straight to the workbench without an extra click.
   return <Navigate to={images.length > 0 ? '/annotate' : '/setup'} replace />
 }
 
@@ -213,6 +220,22 @@ export default function App() {
     let warningShown = false
     let observedInstanceId: string | null = null
     let outageStartedAt = Date.now()
+
+    const markResponsiveFromApiTraffic = (event?: Event) => {
+      if (stopped || !routesExposed) return
+      const detail = (event as CustomEvent<BackendApiSuccessDetail> | undefined)?.detail
+      void detail
+      const recovered = warningShown || !wasConnected
+      setConnection('connected')
+      setStartupTimedOut(false)
+      outageStartedAt = 0
+      wasConnected = true
+      if (warningShown) {
+        clearBackendConnectionWarnings()
+        warningShown = false
+      }
+      if (recovered) addToast('Backend reconnected', 'success', 2500)
+    }
 
     const check = async () => {
       if (stopped || checking) return
@@ -262,6 +285,16 @@ export default function App() {
         nextDelay = STEADY_HEALTH_POLL_MS
       } catch {
         if (stopped) return
+
+        // A successful real API response is stronger evidence than a delayed
+        // lightweight health probe. Never show the backend as offline while
+        // Trainer/API traffic is actively receiving successful responses.
+        if (routesExposed && backendRecentlyResponsive()) {
+          markResponsiveFromApiTraffic()
+          nextDelay = STEADY_HEALTH_POLL_MS
+          return
+        }
+
         if (!outageStartedAt) outageStartedAt = Date.now()
         const outageDuration = Date.now() - outageStartedAt
         const startupTimedOutNow = !routesExposed && outageDuration >= STARTUP_READINESS_DEADLINE_MS
@@ -287,9 +320,11 @@ export default function App() {
       }
     }
 
+    window.addEventListener(BACKEND_API_SUCCESS_EVENT, markResponsiveFromApiTraffic)
     void check()
     return () => {
       stopped = true
+      window.removeEventListener(BACKEND_API_SUCCESS_EVENT, markResponsiveFromApiTraffic)
       if (timer) clearTimeout(timer)
     }
   }, [addToast, clearBackendConnectionWarnings, loadSettings])
@@ -353,7 +388,7 @@ export default function App() {
         <Route
           path="/setup"
           element={
-            <SetupPage
+            <SetupEntryPage
               backendReady={connection === 'connected'}
               backendInstanceId={backendInstanceId}
             />
@@ -363,7 +398,8 @@ export default function App() {
         <Route path="/collector" element={<CollectorPage />} />
         <Route path="/analytics" element={<AnalyticsPage />} />
         <Route path="/trainer" element={<TrainerPage />} />
-        <Route path="/miirag" element={<MiiragPage />} />
+        <Route path="/human-loop" element={<HumanLoopEntryPage />} />
+        <Route path="/miirag" element={<Navigate to="/human-loop" replace />} />
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>
 

@@ -1,9 +1,7 @@
 """Regression tests for the guided Trainer split/progress lifecycle.
 
-These tests intentionally exercise the mounted compatibility route as well as the
-single authoritative async coordinator. They protect against regressions where an
-async split handler is returned without awaiting it, duplicate requests launch the
-expensive planner more than once, or progress lifecycle state cannot complete.
+These tests protect the authoritative async split coordinator, route ordering,
+single-flight behavior, and honest progress lifecycle state.
 """
 
 from __future__ import annotations
@@ -11,7 +9,12 @@ from __future__ import annotations
 import asyncio
 import inspect
 import time
+from pathlib import Path
 from types import SimpleNamespace
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+MAIN_MODULE = REPO_ROOT / "gui" / "web" / "backend" / "main.py"
 
 
 def _body(*, pretrained: bool = False):
@@ -33,21 +36,30 @@ def _body(*, pretrained: bool = False):
     )
 
 
-def test_first_mounted_split_route_is_async():
-    """The first FastAPI /split/plan route must await the async coordinator."""
-    from gui.web.backend.main import app
+def test_first_mounted_split_route_is_async() -> None:
+    """The compatibility endpoint must be async and mounted before competitors."""
+    from gui.web.backend.api import trainer_split_singleflight as compatibility
 
-    routes = [
-        route
-        for route in app.routes
-        if getattr(route, "path", None) == "/api/trainer/split/plan"
-        and "POST" in getattr(route, "methods", set())
-    ]
-    assert routes, "Trainer split route is not mounted"
-    assert inspect.iscoroutinefunction(routes[0].endpoint), (
-        "The first mounted Trainer split route must be async; otherwise returning "
-        "the authoritative coroutine prevents preparation/progress from starting."
+    assert inspect.iscoroutinefunction(compatibility.trainer_split_plan_singleflight), (
+        "The compatibility split endpoint must stay async; returning an un-awaited "
+        "coroutine prevents preparation/progress from starting."
     )
+
+    source = MAIN_MODULE.read_text(encoding="utf-8")
+    compatibility_mount = source.index(
+        "app.include_router(trainer_split_singleflight.router)"
+    )
+    checkpoint_guard_mount = source.index(
+        "app.include_router(trainer_split_checkpoint_guard.router)"
+    )
+    authoritative_mount = source.index(
+        "app.include_router(trainer_fast_finalize_dispatch.router)"
+    )
+    legacy_mount = source.index("app.include_router(trainer.router)")
+
+    assert compatibility_mount < checkpoint_guard_mount
+    assert compatibility_mount < authoritative_mount
+    assert compatibility_mount < legacy_mount
 
 
 def test_compatibility_route_awaits_authoritative_handler(monkeypatch):

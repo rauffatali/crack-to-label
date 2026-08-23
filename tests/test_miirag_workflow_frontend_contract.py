@@ -22,7 +22,9 @@ def test_setup_hub_keeps_annotator_unchanged_and_offers_three_clear_paths():
     assert "Train a model" in page
     assert "Improve with Human Loop" in page
     assert "navigate('/annotate')" in page
-    assert "navigate('/trainer')" in page
+    assert "trainerDestination" in page
+    assert "navigate(trainerDestination)" in page
+    assert "workflow?.state === 'TRAINING_IN_PROGRESS'" in page
     assert "navigate('/human-loop')" in page
     assert "WorkflowStatusCard" in page
 

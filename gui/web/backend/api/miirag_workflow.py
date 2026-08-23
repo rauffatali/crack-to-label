@@ -9,6 +9,7 @@ from typing import Any
 from fastapi import APIRouter
 
 from core.miirag.project_config import resolve_project_config
+from core.miirag.review_session import load_active_review_session
 from core.miirag.service import HumanLoopService
 from core.miirag.workflow_state import decide_workflow_state
 from core.trainer.local_execution import LocalExecutionError, REAL_EXECUTION_MODE
@@ -47,13 +48,7 @@ def _dataset_context() -> tuple[Path | None, bool]:
 
 
 def _matching_trainer_run(handoff: dict[str, Any]) -> dict[str, Any] | None:
-    """Resolve a handoff to its Trainer run without browser/session state.
-
-    Older UI versions only kept the handoff in sessionStorage until candidate
-    adoption, so the durable handoff file may not yet contain trainer_run_id.
-    The parent checkpoint reference is immutable and unique to the adaptation;
-    use it plus creation time to recover the matching real training run.
-    """
+    """Resolve a handoff to its Trainer run without browser/session state."""
 
     try:
         trainer_task_dispatch.initialize_task_aware_services()
@@ -145,10 +140,7 @@ def _candidate_and_evaluation(service: HumanLoopService) -> tuple[Any | None, di
 def get_workflow_state() -> dict[str, Any]:
     dataset, dataset_loaded = _dataset_context()
     if dataset is None:
-        decision = decide_workflow_state(
-            human_loop_enabled=False,
-            active_model_id=None,
-        )
+        decision = decide_workflow_state(human_loop_enabled=False, active_model_id=None)
         return {
             "schema_version": 1,
             "dataset_available": False,
@@ -159,6 +151,7 @@ def get_workflow_state() -> dict[str, Any]:
             "candidate_model_id": None,
             "feedback_count": 0,
             "feedback_target": 0,
+            "review_session": None,
             "pending_handoff": None,
             "training_run_id": None,
             "training_run_status": None,
@@ -177,6 +170,9 @@ def get_workflow_state() -> dict[str, Any]:
             feedback = None
     handoff = _latest_pending_handoff(service)
     candidate, evaluation = _candidate_and_evaluation(service)
+    review_session = load_active_review_session(service.root)
+    if review_session is not None and active is not None and review_session.get("model_version") != active.version_id:
+        review_session = None
     evaluated = evaluation is not None
     passed = None if evaluation is None else bool(evaluation.get("passed"))
     feedback_count = int(getattr(feedback, "eligible_records", 0) or 0)
@@ -189,6 +185,7 @@ def get_workflow_state() -> dict[str, Any]:
         feedback_eligible=feedback_count,
         feedback_threshold=feedback_target,
         feedback_ready=feedback_ready,
+        review_session_active=review_session is not None,
         pending_handoff=handoff,
         candidate_model_id=None if candidate is None else candidate.version_id,
         candidate_evaluated=evaluated,
@@ -205,6 +202,7 @@ def get_workflow_state() -> dict[str, Any]:
         "candidate_model_id": None if candidate is None else candidate.version_id,
         "feedback_count": feedback_count,
         "feedback_target": feedback_target,
+        "review_session": review_session,
         "pending_handoff": handoff,
         "training_run_id": None if handoff is None else handoff.get("trainer_run_id"),
         "training_run_status": None if handoff is None else handoff.get("trainer_run_status"),

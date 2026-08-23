@@ -46,6 +46,15 @@ def test_human_loop_initializer_keeps_training_controls_out_of_human_loop():
     assert "image_size" not in page
 
 
+def test_human_loop_restores_pending_trainer_handoff_from_durable_workflow_state():
+    page = _text("pages/HumanLoopEntryPage.tsx")
+    assert "pending_handoff?: MiiragAdaptationHandoff | null" in page
+    assert "synchronizeDurableHandoff(next)" in page
+    assert "window.sessionStorage.setItem(HANDOFF_STORAGE_KEY" in page
+    assert "workflow.state !== 'TRAINING_IN_PROGRESS'" in page
+    assert "window.sessionStorage.removeItem(HANDOFF_STORAGE_KEY)" in page
+
+
 def test_human_loop_has_canonical_route_with_legacy_alias():
     app = _text("App.tsx")
     assert 'path="/human-loop"' in app

@@ -37,6 +37,7 @@ def _staging_atomic_write_json(path: Path, value: Any) -> tuple[int, str]:
     The payload digest is calculated from the bytes being written.  The complete
     staging tree is SHA-256 verified by verify_snapshot_directory() before it can be
     promoted to READY, so an immediate second disk read adds no integrity guarantee.
+    Resume journals live outside `.staging`, so their durability fsync remains intact.
     """
     if not _is_staging_path(path):
         return _ORIGINAL_ATOMIC_WRITE_JSON(path, value)
@@ -121,11 +122,29 @@ def _copy_image_verified_fast(
 
 
 def install_snapshot_fast_io() -> None:
-    """Install staging-only optimizations once for this backend process."""
+    """Install staging-only optimizations once for every snapshot execution path."""
     global _INSTALLED
     with _INSTALL_LOCK:
         if _INSTALLED:
             return
         materialization._atomic_write_json = _staging_atomic_write_json
         materialization._copy_image_verified = _copy_image_verified_fast
+
+        # Task-aware materializers import these helpers by value. Patch their
+        # module-local bindings too so segmentation and resumable segmentation
+        # retain the same fast staging path as the original materializer.
+        try:
+            from core.trainer import task_snapshot_materialization as task_materialization
+
+            task_materialization._atomic_write_json = _staging_atomic_write_json
+            task_materialization._copy_image_verified = _copy_image_verified_fast
+        except Exception:
+            pass
+        try:
+            from core.trainer import resumable_task_snapshot_materialization as resumable_materialization
+
+            resumable_materialization._atomic_write_json = _staging_atomic_write_json
+            resumable_materialization._copy_image_verified = _copy_image_verified_fast
+        except Exception:
+            pass
         _INSTALLED = True

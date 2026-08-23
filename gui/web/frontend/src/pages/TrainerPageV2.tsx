@@ -3,8 +3,10 @@ import { Link, useNavigate } from 'react-router-dom'
 
 import { api } from '../api/client'
 import {
+  BACKEND_API_SUCCESS_EVENT,
   TRAINER_ACTIVITY_EVENT,
   TRAINER_WORKFLOW_EVENT,
+  type BackendApiSuccessDetail,
   type TrainerActivityDetail,
   type TrainerWorkflowDetail,
 } from '../api/installTrainerHttpPolicy'
@@ -379,6 +381,8 @@ export default function TrainerPageV2() {
   const [, setCurrentSnapshotId] = useState<string | null>(null)
   const [currentSnapshotReady, setCurrentSnapshotReady] = useState(false)
   const [, setClockTick] = useState(0)
+  const [manualSyncState, setManualSyncState] = useState<'idle' | 'syncing' | 'synced'>('idle')
+  const manualSyncRequestedAtRef = useRef(0)
 
   const inlineBusy = inlineActivities.size > 0
   const inlineActivity = Array.from(inlineActivities.values()).at(-1) ?? null
@@ -400,6 +404,17 @@ export default function TrainerPageV2() {
     const timer = window.setInterval(() => setClockTick((value) => value + 1), 1000)
     return () => window.clearInterval(timer)
   }, [inlineBusy])
+
+  useEffect(() => {
+    const onBackendSuccess = (event: Event) => {
+      const detail = (event as CustomEvent<BackendApiSuccessDetail>).detail
+      if (manualSyncState !== 'syncing' || !detail?.at || detail.at < manualSyncRequestedAtRef.current) return
+      setManualSyncState('synced')
+      window.setTimeout(() => setManualSyncState('idle'), 1800)
+    }
+    window.addEventListener(BACKEND_API_SUCCESS_EVENT, onBackendSuccess)
+    return () => window.removeEventListener(BACKEND_API_SUCCESS_EVENT, onBackendSuccess)
+  }, [manualSyncState])
 
   useEffect(() => {
     const onActivity = (event: Event) => {
@@ -498,6 +513,12 @@ export default function TrainerPageV2() {
     leaveWizard()
   }
 
+  const syncWithBackend = () => {
+    manualSyncRequestedAtRef.current = Date.now()
+    setManualSyncState('syncing')
+    requestTrainerResync('manual')
+  }
+
   const canContinue = !inlineBusy
 
   return (
@@ -507,7 +528,7 @@ export default function TrainerPageV2() {
           <Link to="/annotate" className="btn-secondary min-h-10 px-3 text-sm">← Annotator</Link>
           <Link to="/human-loop" className="btn-ghost min-h-10 px-3 text-sm text-gray-400">Human Loop</Link>
           <Link to="/setup" className="btn-ghost min-h-10 px-3 text-sm text-gray-500">Setup</Link>
-          <button type="button" className="btn-ghost ml-auto min-h-10 px-3 text-xs text-blue-300" onClick={() => requestTrainerResync('manual')} title="Immediately reload Trainer run, event, snapshot and recovery state from the backend">↻ Sync with backend</button>
+          <button type="button" className="btn-ghost ml-auto min-h-10 px-3 text-xs text-blue-300" disabled={manualSyncState === 'syncing'} onClick={syncWithBackend} title="Immediately reload Trainer run, event, snapshot and recovery state from the backend">{manualSyncState === 'syncing' ? '↻ Syncing…' : manualSyncState === 'synced' ? '✓ Synced' : '↻ Sync with backend'}</button>
         </nav>
         <header className="mt-5 flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between"><div><h1 className="text-2xl font-semibold text-gray-100 sm:text-3xl">Trainer</h1><p className="mt-1 max-w-3xl text-sm leading-6 text-gray-400">{mode === 'library' ? 'Your models first. Technical training details stay one click away.' : `New training · ${PURPOSE_LABELS[purpose]}${modelName.trim() ? ` · ${modelName.trim()}` : ''}`}</p></div>{mode === 'wizard' && <button type="button" className="btn-ghost min-h-10 self-start px-3 text-sm sm:self-auto" disabled={inlineBusy} onClick={exitWizard}>{entryIntent?.handoffId ? 'Return to Human Loop' : 'Cancel training setup'}</button>}</header>
 

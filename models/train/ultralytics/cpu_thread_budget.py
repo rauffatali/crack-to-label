@@ -22,10 +22,28 @@ THREAD_ENV_KEYS = (
 
 
 def recommended_training_threads(logical_cpus: int | None = None) -> int:
-    """Return a conservative compute budget while preserving useful throughput."""
-    logical = max(1, int(logical_cpus if logical_cpus is not None else (os.cpu_count() or 1)))
-    reserve = 2 if logical >= 6 else 1 if logical >= 3 else 0
-    return max(1, min(8, logical - reserve))
+    """Return a responsive CPU budget without leaving capable hosts underused.
+
+    The original starvation fix reserved two logical CPUs and capped training at
+    eight threads.  Local validation showed the backend/browser remain healthy
+    with the worker isolated, while that policy can make 1024px CPU segmentation
+    unnecessarily slow.  Keep at least one logical CPU outside the worker on an
+    8-thread desktop, keep two reserved on 6-7 thread hosts, and cap larger hosts
+    at ten threads to avoid native-library oversubscription.
+    """
+    logical = max(
+        1,
+        int(logical_cpus if logical_cpus is not None else (os.cpu_count() or 1)),
+    )
+    if logical >= 8:
+        reserve = 1
+    elif logical >= 6:
+        reserve = 2
+    elif logical >= 3:
+        reserve = 1
+    else:
+        reserve = 0
+    return max(1, min(10, logical - reserve))
 
 
 def cpu_worker_environment(
@@ -53,7 +71,10 @@ def cpu_budget_diagnostics(
     environment: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Describe the resolved worker budget without importing a framework."""
-    logical = max(1, int(logical_cpus if logical_cpus is not None else (os.cpu_count() or 1)))
+    logical = max(
+        1,
+        int(logical_cpus if logical_cpus is not None else (os.cpu_count() or 1)),
+    )
     if str(device).strip().casefold() != "cpu":
         return {
             "device": str(device),
@@ -64,7 +85,9 @@ def cpu_budget_diagnostics(
             "process_affinity": None,
         }
     budget = recommended_training_threads(logical)
-    source = dict(environment or cpu_worker_environment(device="cpu", logical_cpus=logical))
+    source = dict(
+        environment or cpu_worker_environment(device="cpu", logical_cpus=logical)
+    )
     return {
         "device": "cpu",
         "logical_cpus": logical,
@@ -93,10 +116,17 @@ def apply_windows_cpu_affinity(
     """
     if os.name != "nt" or str(device).strip().casefold() != "cpu":
         return None
-    logical = max(1, int(logical_cpus if logical_cpus is not None else (os.cpu_count() or 1)))
+    logical = max(
+        1,
+        int(logical_cpus if logical_cpus is not None else (os.cpu_count() or 1)),
+    )
     budget = recommended_training_threads(logical)
     if budget >= logical:
-        return {"applied": False, "cpus": list(range(logical)), "reason": "full_host_budget"}
+        return {
+            "applied": False,
+            "cpus": list(range(logical)),
+            "reason": "full_host_budget",
+        }
     cpus = list(range(budget))
     try:
         import psutil  # type: ignore[import-not-found]
@@ -113,9 +143,14 @@ def apply_windows_cpu_affinity(
         }
 
 
-def apply_training_thread_budget(*, logical_cpus: int | None = None) -> dict[str, Any]:
+def apply_training_thread_budget(
+    *, logical_cpus: int | None = None
+) -> dict[str, Any]:
     """Apply CPU worker limits and return effective safe diagnostic metadata."""
-    logical = max(1, int(logical_cpus if logical_cpus is not None else (os.cpu_count() or 1)))
+    logical = max(
+        1,
+        int(logical_cpus if logical_cpus is not None else (os.cpu_count() or 1)),
+    )
     budget = recommended_training_threads(logical)
     value = str(budget)
     for key in THREAD_ENV_KEYS:
@@ -158,5 +193,7 @@ def apply_training_thread_budget(*, logical_cpus: int | None = None) -> dict[str
         "torch_budget_applied": torch_applied,
         "effective_torch_threads": effective_intra,
         "effective_torch_interop_threads": effective_interop,
-        "native_thread_caps": {key: os.environ.get(key) for key in THREAD_ENV_KEYS},
+        "native_thread_caps": {
+            key: os.environ.get(key) for key in THREAD_ENV_KEYS
+        },
     }

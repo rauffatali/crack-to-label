@@ -4,11 +4,17 @@ YOLO11 Detection continues through the proven LocalRunService implementation.
 YOLO11 Segmentation reuses the same authenticated monitor, exclusive lease,
 cancellation, reconciliation and resource-release machinery while substituting
 only its task-specific preflight, dataset exporter, bundle and worker module.
+
+This layer also owns the task-aware completion reconciliation contract.  A
+verified COMPLETED parent run is terminal: delayed monitor callbacks and startup
+reconciliation converge on the same successful current attempt instead of
+turning bookkeeping races into false training failures.
 """
 
 from __future__ import annotations
 
 import json
+import logging
 import os
 from pathlib import Path
 import secrets
@@ -17,11 +23,20 @@ import threading
 from typing import Any, Mapping
 
 from .local_execution import (
+    ACTIVE_RUN_STATES,
+    CANCELLED,
+    CANCELLING,
+    COLLECTING_ARTIFACTS,
+    COMPLETED,
     FAILED,
+    INTERRUPTED,
+    ORPHANED,
     QUEUED,
     REAL_EXECUTION_MODE,
+    RUNNING,
     STARTING,
     VALIDATING,
+    VERIFYING,
     LocalExecutionError,
     LocalRunService,
     _write_json_atomic,
@@ -34,6 +49,11 @@ from .segmentation_checkpoints import (
 )
 from .snapshot_materialization import contained_path
 from .worker_identity import launcher_identity
+from models.train.ultralytics.cpu_thread_budget import (
+    apply_windows_cpu_affinity,
+    cpu_budget_diagnostics,
+    cpu_worker_environment,
+)
 from models.train.ultralytics.ultralytics_segmentation_training import (
     build_segmentation_execution_bundle,
     prepare_ultralytics_segmentation_dataset,
@@ -42,8 +62,341 @@ from models.train.ultralytics.ultralytics_segmentation_training import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 class TaskAwareLocalRunService(LocalRunService):
     """Dispatch real local execution by frozen model family."""
+
+    def _finalization_diagnostic(
+        self,
+        run_id: str,
+        attempt_id: str,
+        *,
+        source: str,
+        requested_transition: str,
+        outcome: str,
+        current_state: str | None = None,
+    ) -> None:
+        """Persist a bounded append-only finalization decision for diagnosis."""
+        try:
+            attempt_dir = self._attempt_dir(run_id, attempt_id)
+            path = contained_path(attempt_dir, "finalization_diagnostics.jsonl")
+            record = {
+                "timestamp": utc_now(),
+                "run_id": run_id,
+                "attempt_id": attempt_id,
+                "current_run_state": current_state
+                or str(self.registry.get_run(run_id).get("status") or "unknown"),
+                "requested_transition": requested_transition,
+                "finalization_source": source,
+                "outcome": outcome,
+            }
+            payload = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            logger.info(
+                "Trainer finalization run_id=%s attempt_id=%s state=%s requested=%s source=%s outcome=%s",
+                run_id,
+                attempt_id,
+                record["current_run_state"],
+                requested_transition,
+                source,
+                outcome,
+            )
+        except Exception:
+            logger.debug("Trainer finalization diagnostic could not be persisted", exc_info=True)
+
+    def _repair_completed_attempt(
+        self,
+        run_id: str,
+        attempt_id: str,
+        *,
+        source: str,
+    ) -> dict[str, Any]:
+        """Repair only a contradictory *current* successful attempt.
+
+        Genuine historical/non-zero-exit failures are never rewritten.  The
+        repair is allowed only when the parent is already COMPLETED, this is its
+        current attempt, the recorded exit is zero (or absent), and the existing
+        completion artifacts still verify against the immutable snapshot.
+        """
+        run = self.registry.get_run(run_id)
+        if run.get("status") != COMPLETED or str(run.get("current_attempt_id") or "") != attempt_id:
+            return run
+        attempt = self.registry.get_attempt(attempt_id)
+        if attempt.get("status") == COMPLETED:
+            self._finalization_diagnostic(
+                run_id,
+                attempt_id,
+                source=source,
+                requested_transition=COMPLETED,
+                outcome="ignored_duplicate",
+                current_state=COMPLETED,
+            )
+            return run
+        exit_code = attempt.get("exit_code")
+        if exit_code not in (None, 0):
+            self._finalization_diagnostic(
+                run_id,
+                attempt_id,
+                source=source,
+                requested_transition=COMPLETED,
+                outcome="preserved_genuine_failure",
+                current_state=COMPLETED,
+            )
+            return run
+        try:
+            verification = self.verify_artifacts(run_id, attempt_id)
+        except Exception:
+            self._finalization_diagnostic(
+                run_id,
+                attempt_id,
+                source=source,
+                requested_transition=COMPLETED,
+                outcome="repair_skipped_unverified",
+                current_state=COMPLETED,
+            )
+            return run
+        self.registry.update_attempt(
+            attempt_id,
+            status=COMPLETED,
+            exit_code=0,
+            completed_at=attempt.get("completed_at") or utc_now(),
+            failure_code=None,
+            safe_failure_message=None,
+            failure_stage=None,
+            diagnostic_id=None,
+            artifact_manifest_digest=verification.get("artifact_manifest_digest"),
+        )
+        self._finalization_diagnostic(
+            run_id,
+            attempt_id,
+            source=source,
+            requested_transition=COMPLETED,
+            outcome="reconciled_success",
+            current_state=COMPLETED,
+        )
+        return self.registry.get_run(run_id)
+
+    def _completion_transition(
+        self,
+        run_id: str,
+        attempt_id: str,
+        new_status: str,
+        *,
+        source: str,
+        current_stage: str,
+        message: str,
+    ) -> tuple[dict[str, Any], bool]:
+        """Advance one success stage, accepting another finalizer being ahead."""
+        run = self.registry.get_run(run_id)
+        current = str(run.get("status") or "")
+        if current == COMPLETED:
+            return self._repair_completed_attempt(run_id, attempt_id, source=source), True
+        order = {RUNNING: 0, COLLECTING_ARTIFACTS: 1, VERIFYING: 2, COMPLETED: 3}
+        if current in order and new_status in order and order[current] >= order[new_status]:
+            return run, False
+        try:
+            result = self.registry.transition(
+                run_id,
+                new_status,
+                current_stage=current_stage,
+                message=message,
+            )
+            self._finalization_diagnostic(
+                run_id,
+                attempt_id,
+                source=source,
+                requested_transition=new_status,
+                outcome="applied",
+                current_state=current,
+            )
+            return result, result.get("status") == COMPLETED
+        except LocalExecutionError as exc:
+            if exc.code != "INVALID_RUN_TRANSITION":
+                raise
+            latest = self.registry.get_run(run_id)
+            latest_state = str(latest.get("status") or "")
+            if latest_state == COMPLETED:
+                self._finalization_diagnostic(
+                    run_id,
+                    attempt_id,
+                    source=source,
+                    requested_transition=new_status,
+                    outcome="reconciled_duplicate",
+                    current_state=latest_state,
+                )
+                return self._repair_completed_attempt(run_id, attempt_id, source=source), True
+            if latest_state in order and new_status in order and order[latest_state] >= order[new_status]:
+                self._finalization_diagnostic(
+                    run_id,
+                    attempt_id,
+                    source=source,
+                    requested_transition=new_status,
+                    outcome="ignored_already_advanced",
+                    current_state=latest_state,
+                )
+                return latest, False
+            raise
+
+    def _finalize_exit(self, run_id: str, attempt_id: str, exit_code: int) -> dict[str, Any]:
+        """Finalize a worker exit without allowing stale success callbacks to fail it."""
+        with self._lock:
+            run = self.registry.get_run(run_id)
+            attempt_before = self.registry.get_attempt(attempt_id)
+            if run.get("status") == COMPLETED:
+                # Parent completion is authoritative.  Repair only the exact
+                # successful current attempt; preserve genuine failed history.
+                return self._repair_completed_attempt(
+                    run_id, attempt_id, source="worker_completion_callback"
+                )
+            if run.get("status") == CANCELLING or exit_code != 0:
+                try:
+                    return super()._finalize_exit(run_id, attempt_id, exit_code)
+                except LocalExecutionError:
+                    latest = self.registry.get_run(run_id)
+                    if latest.get("status") == COMPLETED:
+                        # A concurrent successful reconciler won. If this
+                        # callback rewrote a previously successful current
+                        # attempt, restore that prior success evidence.
+                        if attempt_before.get("status") == COMPLETED or attempt_before.get("exit_code") in (None, 0):
+                            try:
+                                verification = self.verify_artifacts(run_id, attempt_id)
+                                self.registry.update_attempt(
+                                    attempt_id,
+                                    status=COMPLETED,
+                                    exit_code=0,
+                                    completed_at=attempt_before.get("completed_at") or utc_now(),
+                                    failure_code=None,
+                                    safe_failure_message=None,
+                                    failure_stage=None,
+                                    diagnostic_id=None,
+                                    artifact_manifest_digest=verification.get("artifact_manifest_digest"),
+                                )
+                            except Exception:
+                                pass
+                        return self.registry.get_run(run_id)
+                    raise
+
+            source = "worker_completion_callback"
+            try:
+                _run, completed_elsewhere = self._completion_transition(
+                    run_id,
+                    attempt_id,
+                    COLLECTING_ARTIFACTS,
+                    source=source,
+                    current_stage="collecting_artifacts",
+                    message="Collecting allowlisted checkpoints and metrics.",
+                )
+                if completed_elsewhere:
+                    return self.registry.get_run(run_id)
+                _run, completed_elsewhere = self._completion_transition(
+                    run_id,
+                    attempt_id,
+                    VERIFYING,
+                    source=source,
+                    current_stage="verifying_artifacts",
+                    message="Verifying training report, metrics, checkpoints, and snapshot immutability.",
+                )
+                if completed_elsewhere:
+                    return self.registry.get_run(run_id)
+                verification = self.verify_artifacts(run_id, attempt_id)
+                self.registry.update_attempt(
+                    attempt_id,
+                    status=COMPLETED,
+                    exit_code=0,
+                    completed_at=utc_now(),
+                    failure_code=None,
+                    safe_failure_message=None,
+                    failure_stage=None,
+                    diagnostic_id=None,
+                    artifact_manifest_digest=verification.get("artifact_manifest_digest"),
+                )
+                if not self._is_diagnostic_attempt(run_id, attempt_id):
+                    self._release_real_resources(run_id, attempt_id, "completed")
+                completed, _duplicate = self._completion_transition(
+                    run_id,
+                    attempt_id,
+                    COMPLETED,
+                    source=source,
+                    current_stage="completed",
+                    message="Training completed with verified checkpoints and metrics. No model was registered or activated.",
+                )
+                return completed
+            except LocalExecutionError as exc:
+                latest = self.registry.get_run(run_id)
+                if latest.get("status") == COMPLETED:
+                    return self._repair_completed_attempt(run_id, attempt_id, source=source)
+                self.registry.update_attempt(
+                    attempt_id,
+                    status=FAILED,
+                    exit_code=exit_code,
+                    completed_at=utc_now(),
+                    failure_code=exc.code,
+                    safe_failure_message=exc.safe_message,
+                )
+                failed = self.registry.transition(
+                    run_id,
+                    FAILED,
+                    current_stage="artifact_verification_failed",
+                    error_code=exc.code,
+                    error_message=exc.safe_message,
+                )
+                if not self._is_diagnostic_attempt(run_id, attempt_id):
+                    self._release_real_resources(run_id, attempt_id, "verification_failed")
+                return failed
+
+    def reconcile(self, run_id: str) -> dict[str, Any]:
+        """Reconcile active runs and repair old completed/failed bookkeeping races."""
+        with self._lock:
+            run = self.registry.get_run(run_id)
+            attempt_id = str(run.get("current_attempt_id") or "")
+            if run.get("status") == COMPLETED:
+                if attempt_id:
+                    return self._repair_completed_attempt(
+                        run_id, attempt_id, source="startup_reconciliation"
+                    )
+                return run
+            try:
+                result = super().reconcile(run_id)
+            except LocalExecutionError:
+                latest = self.registry.get_run(run_id)
+                if latest.get("status") == COMPLETED and attempt_id:
+                    return self._repair_completed_attempt(
+                        run_id, attempt_id, source="startup_reconciliation_race"
+                    )
+                raise
+            if result.get("status") == COMPLETED and attempt_id:
+                result = self._repair_completed_attempt(
+                    run_id, attempt_id, source="startup_reconciliation"
+                )
+            return result
+
+    def reconcile_all(self) -> list[dict[str, Any]]:
+        """Reconcile active runs plus contradictory completed current attempts."""
+        results: list[dict[str, Any]] = []
+        candidates = self.registry.list_runs(set(ACTIVE_RUN_STATES) | {COMPLETED})
+        for run in candidates:
+            if run.get("status") == COMPLETED:
+                attempt_id = str(run.get("current_attempt_id") or "")
+                if not attempt_id:
+                    continue
+                try:
+                    attempt = self.registry.get_attempt(attempt_id)
+                except LocalExecutionError:
+                    continue
+                if attempt.get("status") == COMPLETED:
+                    continue
+                if attempt.get("exit_code") not in (None, 0):
+                    continue
+            try:
+                results.append(self.reconcile(str(run["run_id"])))
+            except Exception:
+                logger.exception("Trainer startup reconciliation failed for %s", run.get("run_id"))
+        return results
 
     def _start_real_attempt(
         self,
@@ -301,22 +654,36 @@ class TaskAwareLocalRunService(LocalRunService):
                 "YOLO_CONFIG_DIR": str(framework_config),
                 "CUDA_VISIBLE_DEVICES": "",
             }
+            # Native numerical libraries read these variables during import.
+            # Resolve them in the backend and pass them in Popen's child env so
+            # the CPU worker can never initialize an unrestricted thread pool.
+            thread_environment = cpu_worker_environment(
+                device=str(parameters["device"])
+            )
+            environment.update(thread_environment)
+            cpu_diagnostics = cpu_budget_diagnostics(
+                device=str(parameters["device"]),
+                environment=thread_environment,
+            )
             worker_tmp, tmp_is_short_scratch = self._prepare_worker_tmp(
                 attempt_id, worker_temp
             )
             if tmp_is_short_scratch:
                 self._worker_tmp_paths[attempt_id] = worker_tmp
                 environment["TMP"] = str(worker_tmp)
-            _write_json_atomic(
-                contained_path(attempt_dir, "worker_environment.json"),
-                {
-                    "schema_version": 1,
-                    "attempt_id": attempt_id,
-                    "temp": str(worker_temp),
-                    "tmp": str(worker_tmp),
-                    "tmp_is_short_scratch": tmp_is_short_scratch,
-                },
+            worker_environment_path = contained_path(
+                attempt_dir, "worker_environment.json"
             )
+            worker_environment_record = {
+                "schema_version": 2,
+                "attempt_id": attempt_id,
+                "temp": str(worker_temp),
+                "tmp": str(worker_tmp),
+                "tmp_is_short_scratch": tmp_is_short_scratch,
+                "cpu_budget": cpu_diagnostics,
+                "thread_environment": thread_environment,
+            }
+            _write_json_atomic(worker_environment_path, worker_environment_record)
             if os.name == "nt":
                 home_drive = worker_home.drive
                 home_path = (
@@ -340,6 +707,19 @@ class TaskAwareLocalRunService(LocalRunService):
                 shell=False,
                 creationflags=flags,
             )
+            affinity = apply_windows_cpu_affinity(
+                process.pid,
+                device=str(parameters["device"]),
+            )
+            if affinity is not None:
+                worker_environment_record["cpu_budget"] = {
+                    **cpu_diagnostics,
+                    "process_affinity": affinity,
+                }
+                try:
+                    _write_json_atomic(worker_environment_path, worker_environment_record)
+                except Exception:
+                    pass
         except Exception as exc:
             try:
                 stdout_handle.close()  # type: ignore[possibly-undefined]

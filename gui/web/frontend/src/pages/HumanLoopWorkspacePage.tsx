@@ -23,6 +23,7 @@ import WorkflowStatusCard, {
   type WorkflowResponse,
 } from '../components/miirag/WorkflowStatusCard'
 import { formatElapsed, formatRelativeTime, formatTimestamp } from '../lib/timePresentation'
+import { TRAINER_RESYNC_EVENT } from '../lib/trainerSync'
 import { useStore } from '../store'
 import type {
   MiiragAdaptationHandoff,
@@ -40,6 +41,13 @@ type Tab = 'overview' | 'feedback' | 'models' | 'settings'
 const HANDOFF_STORAGE_KEY = 'miiragTrainerHandoff'
 const PREVIEW_STORAGE_KEY = 'miiragCandidatePreview'
 const OUTCOMES: MiiragOutcome[] = ['accepted', 'corrected', 'redrawn', 'rejected']
+const LOCKED_CYCLE_STATES = new Set([
+  'REVIEW_IN_PROGRESS',
+  'FEEDBACK_READY',
+  'TRAINING_IN_PROGRESS',
+  'CANDIDATE_READY',
+  'DECISION_REQUIRED',
+])
 const COPY: Record<MiiragOutcome, { label: string; role: string }> = {
   accepted: { label: 'Accepted', role: 'Validated geometry' },
   corrected: { label: 'Corrected', role: 'Geometry + correction evidence' },
@@ -95,7 +103,7 @@ function meta(model: MiiragModelVersion | null, key: string): string | null {
   return typeof value === 'string' && value.trim() ? value : null
 }
 
-function RunCard({ run, actionLabel, onAction, disabled }: { run: MiiragTrainerRunSummary; actionLabel?: string; onAction?: () => void; disabled?: boolean }) {
+function RunCard({ run, actionLabel, onAction, disabled, disabledReason }: { run: MiiragTrainerRunSummary; actionLabel?: string; onAction?: () => void; disabled?: boolean; disabledReason?: string }) {
   return (
     <article className="rounded-lg border border-gray-700 bg-gray-900/40 p-3">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
@@ -107,7 +115,7 @@ function RunCard({ run, actionLabel, onAction, disabled }: { run: MiiragTrainerR
         {run.registered_version
           ? <span className="self-start rounded-full border border-emerald-700 px-2 py-0.5 text-xs text-emerald-300">Registered</span>
           : actionLabel && onAction
-            ? <button className="btn-primary min-h-10 shrink-0 text-xs" disabled={disabled} onClick={onAction}>{actionLabel}</button>
+            ? <button className="btn-primary min-h-10 shrink-0 text-xs" disabled={disabled} title={disabled ? disabledReason : undefined} onClick={onAction}>{actionLabel}</button>
             : null}
       </div>
     </article>
@@ -172,6 +180,12 @@ export default function HumanLoopWorkspacePage() {
     return () => { mounted = false }
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
+  useEffect(() => {
+    const onResync = () => { void fetchState(false).catch(() => undefined) }
+    window.addEventListener(TRAINER_RESYNC_EVENT, onResync)
+    return () => window.removeEventListener(TRAINER_RESYNC_EVENT, onResync)
+  }, [fetchState])
+
   const runningJob = useMemo(() => jobs.find((job) => job.status === 'queued' || job.status === 'running') ?? null, [jobs])
   useEffect(() => {
     const timer = window.setInterval(() => void fetchState(false).catch(() => undefined), runningJob ? 1500 : 7000)
@@ -190,6 +204,15 @@ export default function HumanLoopWorkspacePage() {
     .map((record) => record.completed_at)
     .filter(Boolean)
     .sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null
+  const policyLocked = Boolean(workflow && LOCKED_CYCLE_STATES.has(workflow.state))
+  const lineageMutationLocked = Boolean(workflow && LOCKED_CYCLE_STATES.has(workflow.state))
+  const policyValid = Boolean(settings
+    && Number.isFinite(settings.threshold)
+    && settings.threshold >= 1
+    && Number.isFinite(settings.minimum_corrected)
+    && settings.minimum_corrected >= 0
+    && settings.minimum_corrected <= settings.threshold
+    && settings.eligible_outcomes.length > 0)
 
   const adoptBaseline = async (run: MiiragTrainerRunSummary) => {
     if (!window.confirm(`Use “${run.display_name}” as the Human Loop baseline?`)) return
@@ -241,7 +264,7 @@ export default function HumanLoopWorkspacePage() {
   }
 
   const evaluate = async () => {
-    if (!candidate) return
+    if (!candidate || runningJob) return
     setBusy(true)
     try {
       await startMiiragEvaluateCandidate(candidate.version_id)
@@ -291,6 +314,7 @@ export default function HumanLoopWorkspacePage() {
     try {
       await rejectMiiragCandidate(candidate.version_id)
       await loadActiveMiiragModel()
+      addToast('Candidate rejected. The current active model stays unchanged.', 'success', 3000)
       await fetchState(true)
     } catch (caught) {
       addToast(miiragErrorMessage(caught), 'error', 6000)
@@ -300,6 +324,7 @@ export default function HumanLoopWorkspacePage() {
   }
 
   const rollback = async (version: string) => {
+    if (lineageMutationLocked) return
     if (!window.confirm(`Roll back to ${version}?`)) return
     setBusy(true)
     try {
@@ -314,11 +339,7 @@ export default function HumanLoopWorkspacePage() {
   }
 
   const savePolicy = async () => {
-    if (!settings) return
-    if (settings.threshold < 1 || settings.minimum_corrected < 0 || settings.minimum_corrected > settings.threshold || settings.eligible_outcomes.length === 0) {
-      addToast('Check the Human Loop threshold and eligible outcomes.', 'error', 4000)
-      return
-    }
+    if (!settings || policyLocked || !policyValid) return
     setBusy(true)
     try {
       await updateMiiragProjectConfig({
@@ -350,7 +371,7 @@ export default function HumanLoopWorkspacePage() {
       }
       await adoptCandidate(run)
     },
-  }), [candidate, handoff, unregisteredRuns]) // eslint-disable-line react-hooks/exhaustive-deps
+  }), [candidate, handoff, unregisteredRuns, runningJob]) // eslint-disable-line react-hooks/exhaustive-deps
 
   if (loading && !dashboard) return <div className="flex h-full items-center justify-center bg-gray-900 text-gray-300">Loading Human Loop…</div>
   if (!dashboard || !settings) return <div className="h-full bg-gray-900 p-6 text-red-200">Human Loop could not load. {error}<button className="btn-secondary ml-3" onClick={() => void fetchState(true)}>Retry</button></div>
@@ -393,7 +414,7 @@ export default function HumanLoopWorkspacePage() {
                 ? unregisteredRuns.slice(0, 6).map((run) => <RunCard key={run.run_id} run={run} actionLabel="Use as V0" disabled={busy} onAction={() => void adoptBaseline(run)} />)
                 : <p className="text-sm text-gray-400">No completed unregistered segmentation model is available yet.</p>}
             </div>
-            <button className="btn-secondary mt-4" onClick={() => navigate('/trainer?purpose=baseline')}>Train a new baseline</button>
+            <button className="btn-secondary mt-4" disabled={busy} onClick={() => navigate('/trainer?purpose=baseline')}>Train a new baseline</button>
           </Section>}
 
           {handoff && !candidate && <Section title="Frozen Trainer handoff" description={`Feedback batch ${handoff.batch_id} is frozen from ${handoff.parent_version}. Only its exact Trainer run can become ${handoff.candidate_version}.`}>
@@ -405,12 +426,17 @@ export default function HumanLoopWorkspacePage() {
             <div className="mt-4">
               {exactHandoffRun
                 ? <RunCard run={exactHandoffRun} actionLabel="Attach as candidate" disabled={busy} onAction={() => void adoptCandidate(exactHandoffRun)} />
-                : <p className="text-sm text-gray-400">{workflow?.training_run_status === 'COMPLETED' ? 'Waiting for the verified completed run to appear…' : 'Finish or recover this candidate training in Trainer.'}</p>}
+                : workflow?.training_run_status === 'COMPLETED'
+                  ? <button className="btn-secondary" disabled title="Waiting for the verified completed run to appear">Attach as candidate · waiting for verified run</button>
+                  : <p className="text-sm text-gray-400">Finish or recover this candidate training in Trainer.</p>}
             </div>
           </Section>}
 
-          {candidate && !evaluation && <Section title="Candidate ready for evaluation" description="Training alone never activates a model. Evaluation compares the candidate against its parent on the frozen evaluation protocol.">
-            <button className="btn-primary" disabled={busy || Boolean(runningJob)} onClick={() => void evaluate()}>Evaluate candidate</button>
+          {candidate && !evaluation && <Section title="Candidate ready for evaluation" description="Training alone never activates a model. You can evaluate it against its parent, or reject it now and keep the current model.">
+            <div className="flex flex-wrap gap-2">
+              <button className="btn-primary" disabled={busy || Boolean(runningJob)} onClick={() => void evaluate()}>{runningJob ? 'Evaluating…' : 'Evaluate candidate'}</button>
+              <button className="btn-secondary" disabled={busy || Boolean(runningJob)} onClick={() => void reject()}>Reject candidate / keep current</button>
+            </div>
           </Section>}
 
           {candidate && evaluation && <Section title="Parent vs candidate" description={`Evaluated ${formatTimestamp(evaluation.evaluated_at)}. Promotion remains a separate human decision.`}>
@@ -421,8 +447,9 @@ export default function HumanLoopWorkspacePage() {
               </table>
             </div>
             <div className="mt-4 flex flex-wrap gap-2">
-              {evaluation.passed && <><button className="btn-secondary" disabled={busy} onClick={() => void preview()}>Preview in Annotator</button><button className="btn-primary" disabled={busy} onClick={() => void promote()}>Promote candidate</button></>}
-              <button className="btn-secondary" disabled={busy} onClick={() => void reject()}>Reject candidate / keep current</button>
+              <button className="btn-secondary" disabled={busy} onClick={() => void preview()}>Preview in Annotator</button>
+              {evaluation.passed && <button className="btn-primary" disabled={busy} onClick={() => void promote()}>Promote candidate</button>}
+              <button className={evaluation.passed ? 'btn-secondary' : 'btn-primary'} disabled={busy} onClick={() => void reject()}>{evaluation.passed ? 'Reject candidate / keep current' : 'Keep current model / reject candidate'}</button>
             </div>
           </Section>}
         </>}
@@ -441,19 +468,26 @@ export default function HumanLoopWorkspacePage() {
 
         {tab === 'models' && <>
           <Section title="Model lineage" description="Trainer owns training artifacts; Human Loop owns parentage, candidate state, promotion and rollback.">
-            <div className="space-y-3">{[...dashboard.models].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)).map((model) => <article key={model.version_id} className="rounded-lg border border-gray-700 bg-gray-900/40 p-4"><div className="flex flex-wrap items-start justify-between gap-3"><div><div className="font-semibold">{model.version_id}</div><div className="mt-1 text-xs text-gray-500">{model.parent_version ? `Parent: ${model.parent_version}` : 'Baseline'} · {model.model_family}</div><div className="mt-1 text-xs text-gray-500">Registered {formatTimestamp(model.created_at)}</div></div><span className="rounded-full border border-gray-600 px-2 py-0.5 text-xs">{model.status}</span></div><div className="mt-3 flex flex-wrap gap-2">{meta(model, 'trainer_run_id') && <button className="btn-secondary text-xs" onClick={() => navigate('/trainer')}>View Trainer</button>}{model.status === 'superseded' && <button className="btn-secondary text-xs" disabled={busy} onClick={() => void rollback(model.version_id)}>Rollback</button>}</div></article>)}</div>
+            <div className="space-y-3">{[...dashboard.models].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)).map((model) => {
+              const trainerRunId = meta(model, 'trainer_run_id')
+              return <article key={model.version_id} className="rounded-lg border border-gray-700 bg-gray-900/40 p-4"><div className="flex flex-wrap items-start justify-between gap-3"><div><div className="font-semibold">{model.version_id}</div><div className="mt-1 text-xs text-gray-500">{model.parent_version ? `Parent: ${model.parent_version}` : 'Baseline'} · {model.model_family}</div><div className="mt-1 text-xs text-gray-500">Registered {formatTimestamp(model.created_at)}</div></div><span className="rounded-full border border-gray-600 px-2 py-0.5 text-xs">{model.status}</span></div><div className="mt-3 flex flex-wrap gap-2">{trainerRunId && <button className="btn-secondary text-xs" onClick={() => navigate(`/trainer?run=${encodeURIComponent(trainerRunId)}`)}>View Trainer run</button>}{model.status === 'superseded' && <button className="btn-secondary text-xs" disabled={busy || lineageMutationLocked} title={lineageMutationLocked ? 'Finish the current Human Loop cycle before changing model lineage.' : undefined} onClick={() => void rollback(model.version_id)}>Rollback</button>}</div></article>
+            })}</div>
           </Section>
           {jobs.length > 0 && <Section title="Lifecycle job history"><div className="space-y-2">{[...jobs].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)).slice(0, 10).map((job) => <div key={job.job_id} className="rounded-lg border border-gray-700 bg-gray-900/40 p-3"><div className="flex items-start justify-between gap-3"><div><div className="font-medium">{job.kind}</div><div className="mt-1 text-xs text-gray-500">{job.started_at ? `${formatTimestamp(job.started_at)} · ${formatElapsed(job.started_at, job.finished_at)}` : formatTimestamp(job.created_at)}</div></div><span className="rounded-full border border-gray-600 px-2 py-0.5 text-xs">{job.status}</span></div></div>)}</div></Section>}
         </>}
 
         {tab === 'settings' && <Section title="Human Loop policy" description="Only feedback and promotion policy lives here. Model, checkpoint, split, epochs, batch, image size and device stay in Trainer.">
-          <div className="grid gap-4 sm:grid-cols-2">
-            <label><span className="mb-1 block text-xs font-medium">Feedback threshold</span><input type="number" min={1} className="input w-full" value={settings.threshold} onChange={(event) => { setSettings({ ...settings, threshold: Number(event.target.value) }); setSettingsDirty(true) }} /></label>
-            <label><span className="mb-1 block text-xs font-medium">Minimum corrected/redrawn</span><input type="number" min={0} className="input w-full" value={settings.minimum_corrected} onChange={(event) => { setSettings({ ...settings, minimum_corrected: Number(event.target.value) }); setSettingsDirty(true) }} /></label>
-          </div>
-          <div className="mt-5 grid gap-2 sm:grid-cols-3">{OUTCOMES.filter((outcome) => outcome !== 'rejected').map((outcome) => <label key={outcome} className="flex gap-3 rounded-lg border border-gray-700 bg-gray-900/40 p-3"><input type="checkbox" className="mt-0.5 h-4 w-4" checked={settings.eligible_outcomes.includes(outcome)} onChange={(event) => { const next = event.target.checked ? [...settings.eligible_outcomes, outcome] : settings.eligible_outcomes.filter((item) => item !== outcome); setSettings({ ...settings, eligible_outcomes: next }); setSettingsDirty(true) }} /><div><div className="text-sm font-medium">{COPY[outcome].label}</div><div className="mt-1 text-xs text-gray-500">{COPY[outcome].role}</div></div></label>)}</div>
-          <label className="mt-5 flex gap-3 rounded-lg border border-gray-700 bg-gray-900/40 p-3"><input type="checkbox" className="mt-0.5 h-4 w-4" checked={settings.manual_promotion} onChange={(event) => { setSettings({ ...settings, manual_promotion: event.target.checked }); setSettingsDirty(true) }} /><div><div className="text-sm font-medium">Require human promotion decision</div><div className="mt-1 text-xs text-gray-500">Passing evaluation never activates a candidate automatically.</div></div></label>
-          <div className="mt-5 flex items-center gap-3"><button className="btn-primary" disabled={!settingsDirty || busy} onClick={() => void savePolicy()}>{busy ? 'Saving…' : 'Save policy'}</button>{settingsDirty && <span className="text-xs text-amber-300">Unsaved changes</span>}</div>
+          {policyLocked && <div className="mb-4 rounded-lg border border-amber-800/60 bg-amber-950/20 p-3 text-sm text-amber-100">Policy is locked for the current review/candidate cycle. Finish the cycle before changing thresholds or feedback eligibility.</div>}
+          {!policyValid && !policyLocked && <div className="mb-4 rounded-lg border border-red-800/60 bg-red-950/20 p-3 text-sm text-red-200">Check the feedback threshold, corrected/redrawn minimum, and eligible outcomes before saving.</div>}
+          <fieldset disabled={policyLocked || busy} className={policyLocked ? 'opacity-60' : ''}>
+            <div className="grid gap-4 sm:grid-cols-2">
+              <label><span className="mb-1 block text-xs font-medium">Feedback threshold</span><input type="number" min={1} className="input w-full" value={settings.threshold} onChange={(event) => { setSettings({ ...settings, threshold: Number(event.target.value) }); setSettingsDirty(true) }} /></label>
+              <label><span className="mb-1 block text-xs font-medium">Minimum corrected/redrawn</span><input type="number" min={0} className="input w-full" value={settings.minimum_corrected} onChange={(event) => { setSettings({ ...settings, minimum_corrected: Number(event.target.value) }); setSettingsDirty(true) }} /></label>
+            </div>
+            <div className="mt-5 grid gap-2 sm:grid-cols-3">{OUTCOMES.filter((outcome) => outcome !== 'rejected').map((outcome) => <label key={outcome} className="flex gap-3 rounded-lg border border-gray-700 bg-gray-900/40 p-3"><input type="checkbox" className="mt-0.5 h-4 w-4" checked={settings.eligible_outcomes.includes(outcome)} onChange={(event) => { const next = event.target.checked ? [...settings.eligible_outcomes, outcome] : settings.eligible_outcomes.filter((item) => item !== outcome); setSettings({ ...settings, eligible_outcomes: next }); setSettingsDirty(true) }} /><div><div className="text-sm font-medium">{COPY[outcome].label}</div><div className="mt-1 text-xs text-gray-500">{COPY[outcome].role}</div></div></label>)}</div>
+            <label className="mt-5 flex gap-3 rounded-lg border border-gray-700 bg-gray-900/40 p-3"><input type="checkbox" className="mt-0.5 h-4 w-4" checked={settings.manual_promotion} onChange={(event) => { setSettings({ ...settings, manual_promotion: event.target.checked }); setSettingsDirty(true) }} /><div><div className="text-sm font-medium">Require human promotion decision</div><div className="mt-1 text-xs text-gray-500">Passing evaluation never activates a candidate automatically.</div></div></label>
+          </fieldset>
+          <div className="mt-5 flex items-center gap-3"><button className="btn-primary" disabled={!settingsDirty || busy || policyLocked || !policyValid} onClick={() => void savePolicy()}>{busy ? 'Saving…' : 'Save policy'}</button>{settingsDirty && !policyLocked && <span className="text-xs text-amber-300">Unsaved changes</span>}</div>
         </Section>}
       </main>
     </div>

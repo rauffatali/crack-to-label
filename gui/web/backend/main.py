@@ -39,6 +39,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     miirag_jobs,
     miirag_project,
     miirag_trainer_bridge,
+    miirag_workflow,
     settings,
     trainer,
     trainer_checkpoint_dispatch,
@@ -125,6 +126,7 @@ app.include_router(miirag.router)
 app.include_router(miirag_project.router)
 app.include_router(miirag_jobs.router)
 app.include_router(miirag_trainer_bridge.router)
+app.include_router(miirag_workflow.router)
 app.include_router(miirag_active_model.router, prefix="/api/miirag")
 
 app.include_router(ai.ws_router)

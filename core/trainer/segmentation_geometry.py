@@ -1,7 +1,7 @@
 """Deterministic, task-specific canonical geometry for Trainer segmentation.
 
 The detection snapshot contract predates segmentation and intentionally derives
-boxes from polygon inputs.  This module is a separate boundary for segmentation:
+boxes from polygon inputs. This module is a separate boundary for segmentation:
 polygons stay polygons, and supported binary masks are vectorized into polygons.
 No function in this module emits bounding boxes.
 """
@@ -11,6 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from pathlib import Path
+import threading
 from typing import Mapping, Sequence
 
 import cv2
@@ -38,6 +39,13 @@ class CanonicalSegmentationObject:
     polygon_xy_pixels: tuple[tuple[float, float], ...]
     provenance: str
     source_position: int
+
+
+_VECTOR_CACHE_LOCK = threading.RLock()
+_VECTOR_CACHE: dict[
+    tuple[str, int, int, int, int],
+    tuple[tuple[tuple[float, float], ...], ...],
+] = {}
 
 
 def polygon_area(points: Sequence[Sequence[float]]) -> float:
@@ -97,14 +105,24 @@ def _binary_foreground(mask_path: Path, *, expected_width: int, expected_height:
         raise SegmentationGeometryError("Binary mask dimensions do not match the source image.")
 
     if array.ndim == 2:
-        colors, counts = np.unique(array.reshape(-1), return_counts=True)
+        # np.unique sorts every pixel and was the dominant Python/NumPy cost on
+        # ordinary 8-bit binary masks. A 256-bin histogram preserves the exact
+        # strict-binary policy in linear time and with bounded memory.
+        if array.dtype == np.uint8:
+            histogram = np.bincount(array.reshape(-1), minlength=256)
+            colors = np.flatnonzero(histogram)
+        else:
+            colors = np.unique(array.reshape(-1))
         if len(colors) > 2:
             raise SegmentationGeometryError("Mask is not binary; multi-value masks are not silently thresholded.")
         if len(colors) == 1:
             value = int(colors[0])
-            return np.zeros((expected_height, expected_width), dtype=np.uint8) if value == 0 else np.ones((expected_height, expected_width), dtype=np.uint8)
-        zero_positions = np.where(colors == 0)[0]
-        if not len(zero_positions):
+            return (
+                np.zeros((expected_height, expected_width), dtype=np.uint8)
+                if value == 0
+                else np.ones((expected_height, expected_width), dtype=np.uint8)
+            )
+        if not np.any(colors == 0):
             raise SegmentationGeometryError("Binary mask background is ambiguous because no zero-valued background exists.")
         foreground = colors[colors != 0][0]
         return (array == foreground).astype(np.uint8)
@@ -114,14 +132,40 @@ def _binary_foreground(mask_path: Path, *, expected_width: int, expected_height:
             array = array[:, :, :3]
         if array.shape[2] != 3:
             raise SegmentationGeometryError("Unsupported binary-mask channel layout.")
+        # Packing RGB into one integer makes uniqueness substantially cheaper than
+        # np.unique(..., axis=0) while preserving exact color identity.
+        if array.dtype == np.uint8:
+            packed = (
+                (array[:, :, 0].astype(np.uint32) << 16)
+                | (array[:, :, 1].astype(np.uint32) << 8)
+                | array[:, :, 2].astype(np.uint32)
+            )
+            packed_colors = np.unique(packed.reshape(-1))
+            if len(packed_colors) > 2:
+                raise SegmentationGeometryError("Mask is not binary; multi-color masks are not silently thresholded.")
+            if len(packed_colors) == 1:
+                value = int(packed_colors[0])
+                return (
+                    np.zeros((expected_height, expected_width), dtype=np.uint8)
+                    if value == 0
+                    else np.ones((expected_height, expected_width), dtype=np.uint8)
+                )
+            if not np.any(packed_colors == 0):
+                raise SegmentationGeometryError("Binary mask background is ambiguous because no black background exists.")
+            foreground = packed_colors[packed_colors != 0][0]
+            return (packed == foreground).astype(np.uint8)
+
         flattened = array.reshape(-1, 3)
-        colors, counts = np.unique(flattened, axis=0, return_counts=True)
-        del counts
+        colors = np.unique(flattened, axis=0)
         if len(colors) > 2:
             raise SegmentationGeometryError("Mask is not binary; multi-color masks are not silently thresholded.")
         if len(colors) == 1:
             color = colors[0]
-            return np.zeros((expected_height, expected_width), dtype=np.uint8) if np.all(color == 0) else np.ones((expected_height, expected_width), dtype=np.uint8)
+            return (
+                np.zeros((expected_height, expected_width), dtype=np.uint8)
+                if np.all(color == 0)
+                else np.ones((expected_height, expected_width), dtype=np.uint8)
+            )
         zero_rows = [index for index, color in enumerate(colors) if np.all(color == 0)]
         if not zero_rows:
             raise SegmentationGeometryError("Binary mask background is ambiguous because no black background exists.")
@@ -137,36 +181,63 @@ def vectorize_binary_mask(
     width: int,
     height: int,
 ) -> tuple[tuple[tuple[float, float], ...], ...]:
+    path = Path(mask_path).resolve()
+    try:
+        stat = path.stat()
+    except OSError as exc:
+        raise SegmentationGeometryError("Binary mask could not be inspected.") from exc
+    cache_key = (
+        str(path),
+        int(stat.st_size),
+        int(stat.st_mtime_ns),
+        int(width),
+        int(height),
+    )
+    with _VECTOR_CACHE_LOCK:
+        cached = _VECTOR_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
     foreground = _binary_foreground(
-        Path(mask_path),
+        path,
         expected_width=width,
         expected_height=height,
     )
     if not foreground.any():
-        return ()
-    contours, _hierarchy = cv2.findContours(
-        foreground,
-        cv2.RETR_EXTERNAL,
-        cv2.CHAIN_APPROX_SIMPLE,
-    )
-    polygons: list[tuple[tuple[float, float], ...]] = []
-    for contour in contours:
-        points = contour.reshape(-1, 2).tolist()
-        if len(points) < 3:
-            continue
-        try:
-            polygon = _canonical_polygon(points, width=width, height=height)
-        except SegmentationGeometryError:
-            continue
-        polygons.append(polygon)
-    polygons.sort(
-        key=lambda polygon: (
-            polygon[0],
-            -round(polygon_area(polygon), 6),
-            polygon,
+        polygons: tuple[tuple[tuple[float, float], ...], ...] = ()
+    else:
+        contours, _hierarchy = cv2.findContours(
+            foreground,
+            cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE,
         )
-    )
-    return tuple(polygons)
+        built: list[tuple[tuple[float, float], ...]] = []
+        for contour in contours:
+            points = contour.reshape(-1, 2).tolist()
+            if len(points) < 3:
+                continue
+            try:
+                polygon = _canonical_polygon(points, width=width, height=height)
+            except SegmentationGeometryError:
+                continue
+            built.append(polygon)
+        built.sort(
+            key=lambda polygon: (
+                polygon[0],
+                -round(polygon_area(polygon), 6),
+                polygon,
+            )
+        )
+        polygons = tuple(built)
+
+    with _VECTOR_CACHE_LOCK:
+        # Bound stale entries for this same mask path while retaining unchanged
+        # geometry across Trainer planning/snapshot calls in the backend session.
+        for existing in tuple(_VECTOR_CACHE):
+            if existing[0] == cache_key[0] and existing != cache_key:
+                _VECTOR_CACHE.pop(existing, None)
+        _VECTOR_CACHE[cache_key] = polygons
+    return polygons
 
 
 def _annotation_files(
@@ -237,7 +308,11 @@ def load_segmentation_objects(
                 )
             )
     else:
-        resolved_classes = [str(label or "").strip() for label in class_labels if str(label or "").strip()]
+        resolved_classes = [
+            str(label or "").strip()
+            for label in class_labels
+            if str(label or "").strip()
+        ]
         if len(resolved_classes) != 1:
             raise SegmentationGeometryError("Binary masks require exactly one resolved foreground class.")
         polygons = vectorize_binary_mask(annotation_path, width=width, height=height)

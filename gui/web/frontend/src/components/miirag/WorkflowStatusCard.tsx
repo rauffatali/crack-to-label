@@ -11,7 +11,7 @@ type WorkflowState =
   | 'CANDIDATE_READY'
   | 'DECISION_REQUIRED'
 
-type WorkflowResponse = {
+export type WorkflowResponse = {
   schema_version: number
   state: WorkflowState
   title: string
@@ -32,6 +32,10 @@ type WorkflowResponse = {
   training_run_status: string | null
   pending_handoff: Record<string, unknown> | null
 }
+
+export type WorkflowActionHandler = (
+  workflow: WorkflowResponse,
+) => void | Promise<void>
 
 function resolveApiBase(): string {
   const injected = (globalThis as unknown as { window?: { ctl?: { apiBase?: unknown } } })?.window?.ctl?.apiBase
@@ -66,9 +70,13 @@ function humanStateLabel(state: WorkflowState): string {
 export default function WorkflowStatusCard({
   compact = false,
   hideWhenUnavailable = false,
+  actionHandlers = {},
+  onWorkflowChange,
 }: {
   compact?: boolean
   hideWhenUnavailable?: boolean
+  actionHandlers?: Readonly<Record<string, WorkflowActionHandler | undefined>>
+  onWorkflowChange?: (workflow: WorkflowResponse) => void
 }) {
   const navigate = useNavigate()
   const [workflow, setWorkflow] = useState<WorkflowResponse | null>(null)
@@ -83,14 +91,16 @@ export default function WorkflowStatusCard({
         headers: { Accept: 'application/json' },
       })
       if (!response.ok) throw new Error(`Workflow request failed (${response.status})`)
-      setWorkflow(await response.json() as WorkflowResponse)
+      const next = await response.json() as WorkflowResponse
+      setWorkflow(next)
+      onWorkflowChange?.(next)
       setError(false)
     } catch {
       setError(true)
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [onWorkflowChange])
 
   useEffect(() => {
     void refresh()
@@ -111,6 +121,19 @@ export default function WorkflowStatusCard({
   const runAction = async () => {
     if (actionBusy) return
     setActionError(null)
+    const ownerHandler = actionHandlers[workflow.action]
+    if (ownerHandler) {
+      setActionBusy(true)
+      try {
+        await ownerHandler(workflow)
+        await refresh()
+      } catch (caught) {
+        setActionError(caught instanceof Error ? caught.message : 'The workflow action could not be completed.')
+      } finally {
+        setActionBusy(false)
+      }
+      return
+    }
     if (workflow.action !== 'start_review') {
       navigate(workflow.destination)
       return
@@ -161,7 +184,7 @@ export default function WorkflowStatusCard({
           disabled={actionBusy}
           onClick={() => void runAction()}
         >
-          {actionBusy ? 'Starting…' : `${workflow.action_label} →`}
+          {actionBusy ? 'Working…' : `${workflow.action_label} →`}
         </button>
       </div>
     </section>

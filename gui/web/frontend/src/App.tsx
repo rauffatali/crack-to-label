@@ -2,6 +2,11 @@ import { useEffect, useState, useCallback } from 'react'
 import { Routes, Route, Navigate } from 'react-router-dom'
 import { useStore } from './store'
 import { api } from './api/client'
+import {
+  BACKEND_API_SUCCESS_EVENT,
+  backendRecentlyResponsive,
+  type BackendApiSuccessDetail,
+} from './api/installTrainerHttpPolicy'
 import SetupEntryPage from './pages/SetupEntryPage'
 import HumanLoopEntryPage from './pages/HumanLoopEntryPage'
 import AnnotatorPage from './pages/AnnotatorPage'
@@ -216,6 +221,22 @@ export default function App() {
     let observedInstanceId: string | null = null
     let outageStartedAt = Date.now()
 
+    const markResponsiveFromApiTraffic = (event?: Event) => {
+      if (stopped || !routesExposed) return
+      const detail = (event as CustomEvent<BackendApiSuccessDetail> | undefined)?.detail
+      void detail
+      const recovered = warningShown || !wasConnected
+      setConnection('connected')
+      setStartupTimedOut(false)
+      outageStartedAt = 0
+      wasConnected = true
+      if (warningShown) {
+        clearBackendConnectionWarnings()
+        warningShown = false
+      }
+      if (recovered) addToast('Backend reconnected', 'success', 2500)
+    }
+
     const check = async () => {
       if (stopped || checking) return
       checking = true
@@ -264,6 +285,16 @@ export default function App() {
         nextDelay = STEADY_HEALTH_POLL_MS
       } catch {
         if (stopped) return
+
+        // A successful real API response is stronger evidence than a delayed
+        // lightweight health probe. Never show the backend as offline while
+        // Trainer/API traffic is actively receiving successful responses.
+        if (routesExposed && backendRecentlyResponsive()) {
+          markResponsiveFromApiTraffic()
+          nextDelay = STEADY_HEALTH_POLL_MS
+          return
+        }
+
         if (!outageStartedAt) outageStartedAt = Date.now()
         const outageDuration = Date.now() - outageStartedAt
         const startupTimedOutNow = !routesExposed && outageDuration >= STARTUP_READINESS_DEADLINE_MS
@@ -289,9 +320,11 @@ export default function App() {
       }
     }
 
+    window.addEventListener(BACKEND_API_SUCCESS_EVENT, markResponsiveFromApiTraffic)
     void check()
     return () => {
       stopped = true
+      window.removeEventListener(BACKEND_API_SUCCESS_EVENT, markResponsiveFromApiTraffic)
       if (timer) clearTimeout(timer)
     }
   }, [addToast, clearBackendConnectionWarnings, loadSettings])

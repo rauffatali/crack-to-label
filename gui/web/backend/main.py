@@ -36,6 +36,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     images,
     miirag,
     miirag_active_model,
+    miirag_baseline_adoption_dispatch,
     miirag_jobs,
     miirag_project,
     miirag_review_session,
@@ -141,6 +142,9 @@ app.include_router(miirag_jobs.router)
 # GET /api/miirag/trainer-runs path. The inventory route is a passive projection
 # of the exact durable Trainer registry; mutation/adoption routes remain bridge-owned.
 app.include_router(miirag_trainer_inventory.router)
+# Baseline adoption uses Setup's currently loaded dataset when Human Loop has not
+# been dataset-bound yet, then delegates to the verified bridge implementation.
+app.include_router(miirag_baseline_adoption_dispatch.router)
 app.include_router(miirag_trainer_bridge.router)
 app.include_router(miirag_review_session.router)
 app.include_router(miirag_workflow.router)

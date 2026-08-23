@@ -16,8 +16,10 @@ dependencies = [
     "torch==2.8.0",
     "torchvision==0.23.0",
     "torchaudio==2.8.0",
+    # OpenCV 4.7 wheels used by this project are built against the NumPy 1.x ABI.
+    # Keep NumPy below 2 until OpenCV is deliberately upgraded and revalidated.
     "opencv-python==4.7.0.72",
-    "numpy>=1.24.4",
+    "numpy>=1.24.4,<2",
     "scipy>=1.12.0",
     "matplotlib==3.9.4",
     "Pillow==10.4.0",

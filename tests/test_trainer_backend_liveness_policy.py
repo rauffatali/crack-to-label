@@ -1,0 +1,32 @@
+from pathlib import Path
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+POLICY = ROOT / "gui" / "web" / "frontend" / "src" / "api" / "installTrainerHttpPolicy.ts"
+APP = ROOT / "gui" / "web" / "frontend" / "src" / "App.tsx"
+
+
+class TrainerBackendLivenessPolicyTests(unittest.TestCase):
+    def test_recent_real_api_success_can_cover_delayed_health_probe(self):
+        text = POLICY.read_text(encoding="utf-8")
+        self.assertIn("BACKEND_API_ACTIVITY_GRACE_MS", text)
+        self.assertIn("lastSuccessfulApiAt", text)
+        self.assertIn("lastVerifiedHealthResponse", text)
+        self.assertIn("recordBackendSuccess(response)", text)
+        self.assertIn("recentApiActivityHealthFallback(error)", text)
+        self.assertIn("candidate?.config?.url !== '/health'", text)
+        self.assertIn("Date.now() - lastSuccessfulApiAt > BACKEND_API_ACTIVITY_GRACE_MS", text)
+
+    def test_cached_health_does_not_replace_real_outage_detection(self):
+        policy = POLICY.read_text(encoding="utf-8")
+        app = APP.read_text(encoding="utf-8")
+        self.assertIn("if (fallback) return fallback", policy)
+        self.assertIn("return Promise.reject(error)", policy)
+        self.assertIn("BACKEND_OUTAGE_WARNING_DELAY_MS", app)
+        self.assertIn("Lost connection to backend", app)
+        self.assertIn("Backend busy…", app)
+
+
+if __name__ == "__main__":
+    unittest.main()

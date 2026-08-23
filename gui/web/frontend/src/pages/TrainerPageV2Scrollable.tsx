@@ -51,36 +51,49 @@ function writeUxDiagnostic(payload: Record<string, unknown>): void {
 }
 
 /**
- * A Human Loop adaptation is lineage-sensitive: the resulting run must point
- * to the exact parent checkpoint frozen in the handoff. The legacy Trainer
- * chooses the first compatible checkpoint, so while a handoff is active we
- * order only that trusted checkpoint first. No checkpoint content or registry
- * state is modified, and normal Trainer sessions keep their original ordering.
+ * Human Loop candidate training is lineage-sensitive. While its handoff is
+ * active, Trainer is restricted to YOLO11 Segmentation and the exact parent
+ * checkpoint frozen by Human Loop. Returning an empty checkpoint list when the
+ * parent is missing is intentional: fail closed instead of silently training
+ * from a different model. Normal Trainer sessions are unaffected.
  */
-function HumanLoopCheckpointPolicy() {
+function HumanLoopTrainerPolicy() {
   useLayoutEffect(() => {
     const handoff = readHumanLoopHandoff()
     if (!handoff) return
-    const original = api.getTrainingBaseCheckpoints
-    api.getTrainingBaseCheckpoints = (async (...args: Parameters<typeof original>) => {
-      const response = await original(...args)
-      if (args[0] !== 'yolo11-segmentation') return response
-      const parentId = handoff.parent_checkpoint_registry_id
-      const checkpoints = [...response.checkpoints].sort((left, right) => {
-        const leftParent = left.registry_id === parentId ? 0 : 1
-        const rightParent = right.registry_id === parentId ? 0 : 1
-        return leftParent - rightParent
+
+    const originalCapabilities = api.getTrainerCapabilities
+    const originalCheckpoints = api.getTrainingBaseCheckpoints
+
+    api.getTrainerCapabilities = (async (...args: Parameters<typeof originalCapabilities>) => {
+      const response = await originalCapabilities(...args)
+      const modelFamilies = response.model_families.filter((family) => family.family_id === 'yolo11-segmentation')
+      writeUxDiagnostic({
+        event: 'human-loop-model-family-policy',
+        handoff_id: handoff.handoff_id,
+        segmentation_family_found: modelFamilies.length === 1,
+        source: 'durable-human-loop-handoff',
       })
+      return { ...response, model_families: modelFamilies }
+    }) as typeof api.getTrainerCapabilities
+
+    api.getTrainingBaseCheckpoints = (async (...args: Parameters<typeof originalCheckpoints>) => {
+      const response = await originalCheckpoints(...args)
+      if (args[0] !== 'yolo11-segmentation') return { ...response, checkpoints: [] }
+      const parentId = handoff.parent_checkpoint_registry_id
+      const checkpoints = response.checkpoints.filter((item) => item.registry_id === parentId)
       writeUxDiagnostic({
         event: 'human-loop-parent-checkpoint-policy',
         handoff_id: handoff.handoff_id,
-        parent_checkpoint_found: checkpoints.some((item) => item.registry_id === parentId),
+        parent_checkpoint_found: checkpoints.length === 1,
         source: 'durable-human-loop-handoff',
       })
       return { ...response, checkpoints }
     }) as typeof api.getTrainingBaseCheckpoints
+
     return () => {
-      api.getTrainingBaseCheckpoints = original
+      api.getTrainerCapabilities = originalCapabilities
+      api.getTrainingBaseCheckpoints = originalCheckpoints
     }
   }, [])
   return null
@@ -221,11 +234,12 @@ function TrainerWorkflowReconciler() {
 }
 
 export default function TrainerPageV2Scrollable() {
+  const humanLoopHandoff = readHumanLoopHandoff()
   const [workspace, setWorkspace] = useState<'trainer' | 'snapshots'>('trainer')
   const [trainerRevision, setTrainerRevision] = useState(0)
 
   return (
-    <div className="trainer-scroll-frame h-full min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain">
+    <div className={`trainer-scroll-frame h-full min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain ${humanLoopHandoff ? 'human-loop-handoff-locked' : ''}`}>
       <style>{`
         .trainer-scroll-frame > div {
           overflow-x: clip !important;
@@ -251,46 +265,55 @@ export default function TrainerPageV2Scrollable() {
           display: none !important;
         }
 
-        /* During the expensive pre-copy validation, the fixed preparation HUD
-           has real image counters. Hide the snapshot panel's timer-only fallback
-           so the user sees one authoritative progress source. */
         .trainer-preparation-progress-active
           .legacy-trainer-shell.trainer-stage-4
           section:has(#training-snapshot-heading) [role="status"] {
           display: none !important;
         }
 
-        /* The snapshot panel owns status while its backend worker is active.
-           Do not repeat an outdated create-snapshot instruction in the footer. */
         div:has(> .legacy-trainer-shell.trainer-stage-4 .trainer-snapshot-active)
           > .sticky.bottom-3 [role="status"],
         div:has(> .legacy-trainer-shell.trainer-stage-4 .trainer-snapshot-active)
           > .sticky.bottom-3 > .flex.items-center.justify-between > div {
           display: none !important;
         }
+
+        /* Frozen Human Loop membership is immutable. The source selector and
+           individual checkboxes are already disabled by TrainingDataPanel; hide
+           the generic bulk mutation controls as a second fail-closed guard. */
+        .human-loop-handoff-locked [data-testid="training-bulk-actions"],
+        .human-loop-handoff-locked [data-testid="training-subset-actions"] {
+          display: none !important;
+        }
       `}</style>
 
-      <HumanLoopCheckpointPolicy />
-      {workspace === 'snapshots' ? (
+      <HumanLoopTrainerPolicy />
+      {!humanLoopHandoff && workspace === 'snapshots' ? (
         <SnapshotWorkspace onBack={() => setWorkspace('trainer')} />
       ) : (
         <>
           <div className="border-b border-gray-800 bg-gray-900 px-3 pt-3 sm:px-5">
             <div className="mx-auto max-w-[1280px] space-y-3 pb-3">
               <WorkflowStatusCard compact hideWhenUnavailable />
-              <div className="flex flex-col gap-2 rounded-xl border border-gray-700 bg-gray-800/55 p-3 sm:flex-row sm:items-center sm:justify-between">
-                <div className="min-w-0">
-                  <p className="text-sm font-medium text-gray-100">Already prepared training data?</p>
-                  <p className="mt-0.5 text-xs leading-5 text-gray-400">Resume an interrupted snapshot or train directly from a verified one.</p>
+              {humanLoopHandoff ? (
+                <div className="rounded-xl border border-blue-800/60 bg-blue-950/20 p-3 text-sm text-blue-100">
+                  <strong>Human Loop adaptation locked.</strong> Trainer is using the frozen feedback dataset, YOLO11 Segmentation, and the exact parent checkpoint from this handoff.
                 </div>
-                <button
-                  type="button"
-                  className="btn-secondary min-h-11 shrink-0 px-4"
-                  onClick={() => setWorkspace('snapshots')}
-                >
-                  Train from existing snapshot
-                </button>
-              </div>
+              ) : (
+                <div className="flex flex-col gap-2 rounded-xl border border-gray-700 bg-gray-800/55 p-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-gray-100">Already prepared training data?</p>
+                    <p className="mt-0.5 text-xs leading-5 text-gray-400">Resume an interrupted snapshot or train directly from a verified one.</p>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn-secondary min-h-11 shrink-0 px-4"
+                    onClick={() => setWorkspace('snapshots')}
+                  >
+                    Train from existing snapshot
+                  </button>
+                </div>
+              )}
             </div>
           </div>
           <TrainingRecoveryPanel onRestarted={() => setTrainerRevision((value) => value + 1)} />

@@ -18,8 +18,8 @@ router = APIRouter(prefix="/api/trainer", tags=["trainer"])
 
 
 @router.post("/split/plan", response_model=TrainingSnapshotPlanResponse)
-def trainer_split_plan_singleflight(
+async def trainer_split_plan_singleflight(
     body: TrainingSnapshotPlanRequest,
 ) -> TrainingSnapshotPlanResponse:
-    """Delegate to the single authoritative guarded/cached split coordinator."""
-    return authoritative.trainer_prepare_split_once(body)
+    """Delegate to and await the authoritative guarded/cached split coordinator."""
+    return await authoritative.trainer_prepare_split_once(body)

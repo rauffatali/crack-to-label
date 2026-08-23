@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 
 import { getMiiragDashboard, miiragErrorMessage, updateMiiragProjectConfig } from '../api/miirag'
-import WorkflowStatusCard from '../components/miirag/WorkflowStatusCard'
 import type { MiiragAdaptationHandoff } from '../types/miirag'
 import HumanLoopWorkspacePage from './HumanLoopWorkspacePage'
 
@@ -90,8 +89,10 @@ export default function HumanLoopEntryPage() {
 
   if (workflow.human_loop_enabled) return <HumanLoopWorkspacePage />
 
+  const thresholdValid = Number.isFinite(threshold) && threshold >= 1
+
   const enable = async () => {
-    if (!Number.isFinite(threshold) || threshold < 1) {
+    if (!thresholdValid) {
       setError('Feedback target must be at least 1 review.')
       return
     }
@@ -131,11 +132,11 @@ export default function HumanLoopEntryPage() {
         <section className="rounded-xl border border-gray-700 bg-gray-800/65 p-5">
           <div className="text-sm font-semibold">Starting point</div>
           <div className="mt-3 grid gap-3 sm:grid-cols-2">
-            <button type="button" onClick={() => setStartMode('existing')} className={`rounded-xl border p-4 text-left transition ${startMode === 'existing' ? 'border-blue-500 bg-blue-950/25 ring-1 ring-blue-500/30' : 'border-gray-700 bg-gray-900/40 hover:border-gray-600'}`}>
+            <button type="button" disabled={busy} onClick={() => setStartMode('existing')} className={`rounded-xl border p-4 text-left transition ${startMode === 'existing' ? 'border-blue-500 bg-blue-950/25 ring-1 ring-blue-500/30' : 'border-gray-700 bg-gray-900/40 hover:border-gray-600'} disabled:cursor-not-allowed disabled:opacity-60`}>
               <div className="font-medium">Use an existing trained model</div>
               <p className="mt-1 text-xs leading-5 text-gray-400">After setup, Human Loop will offer completed verified segmentation runs that can become V0.</p>
             </button>
-            <button type="button" onClick={() => setStartMode('train')} className={`rounded-xl border p-4 text-left transition ${startMode === 'train' ? 'border-blue-500 bg-blue-950/25 ring-1 ring-blue-500/30' : 'border-gray-700 bg-gray-900/40 hover:border-gray-600'}`}>
+            <button type="button" disabled={busy} onClick={() => setStartMode('train')} className={`rounded-xl border p-4 text-left transition ${startMode === 'train' ? 'border-blue-500 bg-blue-950/25 ring-1 ring-blue-500/30' : 'border-gray-700 bg-gray-900/40 hover:border-gray-600'} disabled:cursor-not-allowed disabled:opacity-60`}>
               <div className="font-medium">Train a new baseline first</div>
               <p className="mt-1 text-xs leading-5 text-gray-400">Continue directly to Trainer. Human Loop will adopt the verified run only after you explicitly choose it as the baseline.</p>
             </button>
@@ -146,9 +147,10 @@ export default function HumanLoopEntryPage() {
           <label className="block text-sm font-semibold" htmlFor="feedback-target">Feedback target</label>
           <p className="mt-1 text-xs text-gray-500">The loop recommends preparing the next model after this many eligible reviews. It never starts training automatically.</p>
           <div className="mt-3 flex max-w-sm items-center gap-3">
-            <input id="feedback-target" type="number" min={1} className="input w-32" value={threshold} onChange={(event) => setThreshold(Number(event.target.value))} />
+            <input id="feedback-target" type="number" min={1} className="input w-32" value={threshold} disabled={busy} onChange={(event) => setThreshold(Number(event.target.value))} />
             <span className="text-sm text-gray-400">reviewed images</span>
           </div>
+          {!thresholdValid && <p className="mt-2 text-xs text-amber-300">Enter a feedback target of at least 1 review.</p>}
         </section>
 
         <section className="rounded-xl border border-emerald-900/60 bg-emerald-950/15 p-4 text-sm text-gray-300">
@@ -158,11 +160,9 @@ export default function HumanLoopEntryPage() {
         {error && <div className="rounded-lg border border-red-800 bg-red-950/25 p-3 text-sm text-red-200">{error}</div>}
 
         <div className="flex flex-col-reverse gap-2 sm:flex-row sm:justify-between">
-          <button type="button" className="btn-secondary min-h-11" onClick={() => navigate('/setup')}>← Back to Setup</button>
-          <button type="button" className="btn-primary min-h-11 px-5" disabled={busy} onClick={() => void enable()}>{busy ? 'Saving…' : startMode === 'train' ? 'Enable Human Loop & open Trainer →' : 'Enable Human Loop →'}</button>
+          <button type="button" className="btn-secondary min-h-11" disabled={busy} onClick={() => navigate('/setup')}>← Back to Setup</button>
+          <button type="button" className="btn-primary min-h-11 px-5" disabled={busy || !thresholdValid} onClick={() => void enable()}>{busy ? 'Saving…' : startMode === 'train' ? 'Enable Human Loop & open Trainer →' : 'Enable Human Loop →'}</button>
         </div>
-
-        <WorkflowStatusCard compact />
       </main>
     </div>
   )

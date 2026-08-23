@@ -40,6 +40,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     miirag_project,
     miirag_review_session,
     miirag_trainer_bridge,
+    miirag_trainer_inventory,
     miirag_workflow,
     settings,
     trainer,
@@ -136,6 +137,10 @@ app.include_router(trainer.router)
 app.include_router(miirag.router)
 app.include_router(miirag_project.router)
 app.include_router(miirag_jobs.router)
+# Inventory is mounted before the broader bridge because both expose the legacy
+# GET /api/miirag/trainer-runs path. The inventory route is a passive projection
+# of the exact durable Trainer registry; mutation/adoption routes remain bridge-owned.
+app.include_router(miirag_trainer_inventory.router)
 app.include_router(miirag_trainer_bridge.router)
 app.include_router(miirag_review_session.router)
 app.include_router(miirag_workflow.router)

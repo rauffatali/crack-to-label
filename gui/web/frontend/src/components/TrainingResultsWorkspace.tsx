@@ -63,6 +63,10 @@ function friendlyError(value: unknown): string {
   return 'Training results could not be loaded.'
 }
 
+function humanizeKey(value: string): string {
+  return value.split('_').join(' ')
+}
+
 function formatMetric(value: number | null | undefined): string {
   return value == null || !Number.isFinite(value) ? '—' : value.toFixed(4)
 }
@@ -125,7 +129,7 @@ function TrendChart({ rows, keys, title }: { rows: TrendRow[]; keys: string[]; t
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 className="text-sm font-semibold text-gray-200">{title}</h4>
         <div className="flex flex-wrap gap-2 text-[10px] text-gray-400">
-          {series.map((item) => <span key={item.key}>{item.key.replaceAll('_', ' ')}</span>)}
+          {series.map((item) => <span key={item.key}>{humanizeKey(item.key)}</span>)}
         </div>
       </div>
       <svg viewBox="0 0 720 220" role="img" aria-label={`${title} by epoch`} className="mt-3 h-auto w-full text-violet-300">
@@ -259,7 +263,7 @@ export default function TrainingResultsWorkspace({ runId, onClose }: { runId: st
 
           {tab === 'configuration' && <>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
-              {Object.entries(results.configuration).map(([key, value]) => <div key={key} className="rounded-xl border border-gray-700 bg-gray-900/45 p-3"><div className="text-[11px] text-gray-500">{key.replaceAll('_', ' ')}</div><div className="mt-1 break-words text-sm text-gray-200">{String(value ?? '—')}</div></div>)}
+              {Object.entries(results.configuration).map(([key, value]) => <div key={key} className="rounded-xl border border-gray-700 bg-gray-900/45 p-3"><div className="text-[11px] text-gray-500">{humanizeKey(key)}</div><div className="mt-1 break-words text-sm text-gray-200">{String(value ?? '—')}</div></div>)}
             </div>
             {Object.keys(results.framework_args).length > 0 && <details className="rounded-xl border border-gray-700 bg-gray-900/35 p-4"><summary className="cursor-pointer text-sm font-medium text-gray-200">Framework args.yaml details</summary><div className="mt-3 grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">{Object.entries(results.framework_args).map(([key, value]) => <div key={key} className="rounded-lg bg-gray-950/40 p-2 text-xs"><span className="text-gray-500">{key}: </span><span className="break-words text-gray-300">{String(value ?? '—')}</span></div>)}</div></details>}
           </>}

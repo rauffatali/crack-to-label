@@ -6,9 +6,10 @@ const TRAINER_TIMEOUT_MS = 5 * 60_000
 const SPLIT_PLANNING_TIMEOUT_MS = 30 * 60_000
 const SNAPSHOT_FINALIZATION_TIMEOUT_MS = 30 * 60_000
 const SNAPSHOT_MATERIALIZATION_TIMEOUT_MS = 2 * 60 * 60_000
-const BACKEND_API_ACTIVITY_GRACE_MS = 20_000
+const BACKEND_API_ACTIVITY_GRACE_MS = 30_000
 const TRAINER_ACTIVITY_EVENT = 'trainer-activity'
 const TRAINER_WORKFLOW_EVENT = 'trainer-workflow'
+const BACKEND_API_SUCCESS_EVENT = 'backend-api-success'
 const originalCreate = axios.create.bind(axios)
 
 type TrainerActivityDetail = {
@@ -32,6 +33,11 @@ type TrainerWorkflowDetail =
       state: string
     }
 
+type BackendApiSuccessDetail = {
+  at: number
+  url: string
+}
+
 type ActivityAwareRequest = {
   url?: string
   method?: string
@@ -40,6 +46,8 @@ type ActivityAwareRequest = {
   __trainerActivityLabel?: string
   __trainerActivityMode?: 'blocking' | 'inline'
   __trainerActivityStartedAt?: string
+  __trainerPollKey?: string
+  __trainerPollController?: AbortController
 }
 
 type ActivityDescriptor = {
@@ -56,14 +64,51 @@ let lastFinalizedSpecification: FinalizedSpecification | null = null
 let lastSuccessfulApiAt = 0
 let lastVerifiedHealthResponse: AxiosResponse | null = null
 let backendConnectivityLost = false
+const trainerReadControllers = new Map<string, AbortController>()
+
+function trainerReadKey(url: string, method: string): string | null {
+  if (method.toUpperCase() !== 'GET') return null
+  if (url === '/trainer/runs' || url === '/trainer/snapshots') return url
+  if (/^\/trainer\/runs\/[^/?]+(?:\?.*)?$/.test(url)) return url
+  if (/^\/trainer\/runs\/[^/?]+\/events(?:\?.*)?$/.test(url)) return url
+  return null
+}
+
+function beginLatestOnlyTrainerRead(request: ActivityAwareRequest & { signal?: AbortSignal }): void {
+  const url = String(request.url ?? '')
+  const key = trainerReadKey(url, String(request.method ?? 'GET'))
+  if (!key || typeof AbortController === 'undefined') return
+
+  const previous = trainerReadControllers.get(key)
+  if (previous) previous.abort()
+
+  const controller = new AbortController()
+  trainerReadControllers.set(key, controller)
+  request.signal = controller.signal
+  request.__trainerPollKey = key
+  request.__trainerPollController = controller
+}
+
+function finishLatestOnlyTrainerRead(config: unknown): void {
+  const request = config as ActivityAwareRequest | undefined
+  if (!request?.__trainerPollKey || !request.__trainerPollController) return
+  if (trainerReadControllers.get(request.__trainerPollKey) === request.__trainerPollController) {
+    trainerReadControllers.delete(request.__trainerPollKey)
+  }
+}
+
+function dispatchBackendSuccess(url: string): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent<BackendApiSuccessDetail>(BACKEND_API_SUCCESS_EVENT, {
+    detail: { at: lastSuccessfulApiAt, url },
+  }))
+}
 
 /**
  * Any real successful API response proves the backend process is serving work.
  * During CPU-heavy local training, the lightweight /health request can be
- * delayed even while Trainer polling continues to receive 200 responses. Keep
- * the last verified health identity for a short grace period so one delayed
- * health probe cannot falsely flip the whole UI to "offline". If all API
- * traffic stops, the timestamp expires and the original error propagates.
+ * delayed even while Trainer polling continues to receive 200 responses.
+ * Successful API traffic therefore clears the global offline state immediately.
  *
  * If a real outage was observed, the first successful response also asks every
  * Trainer surface to refresh its durable run/snapshot state immediately. This
@@ -73,16 +118,21 @@ let backendConnectivityLost = false
 function recordBackendSuccess(response: AxiosResponse): void {
   lastSuccessfulApiAt = Date.now()
   if (response.config?.url === '/health') lastVerifiedHealthResponse = response
+  dispatchBackendSuccess(String(response.config?.url ?? ''))
   if (backendConnectivityLost) {
     backendConnectivityLost = false
     requestTrainerResync('backend-reconnected')
   }
 }
 
+function backendRecentlyResponsive(maxAgeMs = BACKEND_API_ACTIVITY_GRACE_MS): boolean {
+  return lastSuccessfulApiAt > 0 && Date.now() - lastSuccessfulApiAt <= maxAgeMs
+}
+
 function recentApiActivityHealthFallback(error: unknown): AxiosResponse | null {
   const candidate = error as { config?: { url?: string } } | undefined
   if (candidate?.config?.url !== '/health' || !lastVerifiedHealthResponse) return null
-  if (Date.now() - lastSuccessfulApiAt > BACKEND_API_ACTIVITY_GRACE_MS) return null
+  if (!backendRecentlyResponsive()) return null
   return lastVerifiedHealthResponse
 }
 
@@ -219,6 +269,9 @@ axios.create = ((config) => {
               : TRAINER_TIMEOUT_MS
         request.timeout = Math.max(Number(request.timeout ?? 0), trainerBudget)
       }
+
+      beginLatestOnlyTrainerRead(request as ActivityAwareRequest & { signal?: AbortSignal })
+
       const activity = activityDescriptor(request.url, String(request.method ?? 'GET'))
       if (activity) {
         const activityId = typeof crypto !== 'undefined' && 'randomUUID' in crypto
@@ -237,6 +290,7 @@ axios.create = ((config) => {
   })
   instance.interceptors.response.use(
     (response) => {
+      finishLatestOnlyTrainerRead(response.config)
       recordBackendSuccess(response)
       finishActivity(response.config)
       const rejectedMessage = rejectedFinalizationMessage(response.config?.url, response.data)
@@ -249,7 +303,13 @@ axios.create = ((config) => {
       return response
     },
     (error) => {
+      finishLatestOnlyTrainerRead(error?.config)
       finishActivity(error?.config)
+
+      if (String(error?.code ?? '').toUpperCase() === 'ERR_CANCELED') {
+        return Promise.reject(error)
+      }
+
       const fallback = recentApiActivityHealthFallback(error)
       if (fallback) return fallback
       const failedUrl = String(error?.config?.url ?? '')
@@ -262,5 +322,10 @@ axios.create = ((config) => {
   return instance
 }) as typeof axios.create
 
-export { TRAINER_ACTIVITY_EVENT, TRAINER_WORKFLOW_EVENT }
-export type { TrainerActivityDetail, TrainerWorkflowDetail }
+export {
+  BACKEND_API_SUCCESS_EVENT,
+  TRAINER_ACTIVITY_EVENT,
+  TRAINER_WORKFLOW_EVENT,
+  backendRecentlyResponsive,
+}
+export type { BackendApiSuccessDetail, TrainerActivityDetail, TrainerWorkflowDetail }

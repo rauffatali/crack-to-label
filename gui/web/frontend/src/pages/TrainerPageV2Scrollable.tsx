@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 
 import { api } from '../api/client'
 import {
@@ -7,6 +7,7 @@ import {
   type TrainerActivityDetail,
   type TrainerWorkflowDetail,
 } from '../api/installTrainerHttpPolicy'
+import SnapshotWorkspace from '../components/trainer/SnapshotWorkspace'
 import TrainerPreparationProgress from '../components/trainer/TrainerPreparationProgress'
 import TrainerPageV2 from './TrainerPageV2'
 
@@ -158,6 +159,8 @@ function TrainerWorkflowReconciler() {
 }
 
 export default function TrainerPageV2Scrollable() {
+  const [workspace, setWorkspace] = useState<'trainer' | 'snapshots'>('trainer')
+
   return (
     <div className="trainer-scroll-frame h-full min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain">
       <style>{`
@@ -203,9 +206,31 @@ export default function TrainerPageV2Scrollable() {
           display: none !important;
         }
       `}</style>
-      <TrainerWorkflowReconciler />
-      <TrainerPreparationProgress />
-      <TrainerPageV2 />
+
+      {workspace === 'snapshots' ? (
+        <SnapshotWorkspace onBack={() => setWorkspace('trainer')} />
+      ) : (
+        <>
+          <div className="border-b border-gray-800 bg-gray-900 px-3 pt-3 sm:px-5">
+            <div className="mx-auto flex max-w-[1280px] flex-col gap-2 rounded-xl border border-gray-700 bg-gray-800/55 p-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="min-w-0">
+                <p className="text-sm font-medium text-gray-100">Already prepared training data?</p>
+                <p className="mt-0.5 text-xs leading-5 text-gray-400">Resume an interrupted snapshot or train directly from a verified one.</p>
+              </div>
+              <button
+                type="button"
+                className="btn-secondary min-h-11 shrink-0 px-4"
+                onClick={() => setWorkspace('snapshots')}
+              >
+                Train from existing snapshot
+              </button>
+            </div>
+          </div>
+          <TrainerWorkflowReconciler />
+          <TrainerPreparationProgress />
+          <TrainerPageV2 />
+        </>
+      )}
     </div>
   )
 }

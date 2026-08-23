@@ -9,6 +9,7 @@ expensive planner more than once, or progress lifecycle state cannot complete.
 from __future__ import annotations
 
 import asyncio
+import importlib
 import inspect
 import time
 from types import SimpleNamespace
@@ -34,9 +35,15 @@ def _body(*, pretrained: bool = False):
 
 
 def test_first_mounted_split_route_is_async():
-    """The first FastAPI /split/plan route must await the async coordinator."""
-    from gui.web.backend.main import app
+    """The first FastAPI /split/plan route must await the async coordinator.
 
+    Some API tests intentionally replace process-global FastAPI/module state.
+    Rebuild the application module here so this route-order contract always
+    inspects the real startup composition rather than state left by another test.
+    """
+    from gui.web.backend import main as backend_main
+
+    app = importlib.reload(backend_main).app
     routes = [
         route
         for route in app.routes

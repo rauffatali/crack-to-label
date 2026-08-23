@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 
 import { api } from '../../api/client'
+import { TRAINER_RESYNC_EVENT } from '../../lib/trainerSync'
 import { useStore } from '../../store'
 import type {
   AIConfig,
@@ -270,12 +271,16 @@ export default function LocalTrainingPanel({
   parameters,
   checkpointReferenceId,
   classCount,
+  externalStartBlocked = false,
+  externalStartBlockMessage,
 }: {
   snapshot: TrainingSnapshotRecord | null
   verification: TrainingSnapshotVerifyResponse | null
   parameters: Record<string, unknown>
   checkpointReferenceId: string | null
   classCount: number | null
+  externalStartBlocked?: boolean
+  externalStartBlockMessage?: string
 }) {
   const dirty = useStore((state) => state.dirtyAnnotations)
   const saving = useStore((state) => state.savingAnnotations)
@@ -289,6 +294,7 @@ export default function LocalTrainingPanel({
   const [busy, setBusy] = useState(false)
   const [advanced, setAdvanced] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [otherActiveRun, setOtherActiveRun] = useState<TrainingRunRecord | null>(null)
 
   const ready = snapshot?.state === 'READY'
     && snapshot.integrity_status === 'verified'
@@ -298,6 +304,37 @@ export default function LocalTrainingPanel({
     annotation_save_in_progress: saving,
     unresolved_preview: Boolean(preview),
   }), [dirty, saving, preview])
+
+  const refreshRunState = async () => {
+    if (!snapshot) return
+    try {
+      const response = await api.listTrainingRuns()
+      const activeForSnapshot = response.runs.find((item) => (
+        item.snapshot_id === snapshot.snapshot_id
+        && item.execution_mode === 'ultralytics-detection-training-v1'
+        && ACTIVE.has(item.status)
+      ))
+      const other = response.runs.find((item) => (
+        item.execution_mode === 'ultralytics-detection-training-v1'
+        && ACTIVE.has(item.status)
+        && item.run_id !== run?.run_id
+        && item.snapshot_id !== snapshot.snapshot_id
+      )) ?? null
+      setOtherActiveRun(other)
+      if (!run && activeForSnapshot) setRun(activeForSnapshot)
+      if (run) {
+        const fresh = response.runs.find((item) => item.run_id === run.run_id)
+        if (fresh) setRun(fresh)
+      }
+    } catch {
+      // Existing polling/error surfaces remain authoritative.
+    }
+    if (run) {
+      void api.getTrainingRunEvents(run.run_id, 0)
+        .then((response) => setEvents(response.events))
+        .catch(() => undefined)
+    }
+  }
 
   useEffect(() => {
     if (!ready || !snapshot) return
@@ -309,10 +346,22 @@ export default function LocalTrainingPanel({
         && item.execution_mode === 'ultralytics-detection-training-v1'
         && ACTIVE.has(item.status)
       ))
+      const other = response.runs.find((item) => (
+        item.execution_mode === 'ultralytics-detection-training-v1'
+        && ACTIVE.has(item.status)
+        && item.snapshot_id !== snapshot.snapshot_id
+      )) ?? null
+      setOtherActiveRun(other)
       if (restored) setRun(restored)
     }).catch(() => undefined)
     return () => { active = false }
   }, [ready, snapshot?.snapshot_id])
+
+  useEffect(() => {
+    const onResync = () => { void refreshRunState() }
+    window.addEventListener(TRAINER_RESYNC_EVENT, onResync)
+    return () => window.removeEventListener(TRAINER_RESYNC_EVENT, onResync)
+  }, [run?.run_id, snapshot?.snapshot_id])
 
   useEffect(() => {
     setReviewConfiguration(null)
@@ -396,6 +445,7 @@ export default function LocalTrainingPanel({
   const validationMetricLabel = isSegmentation ? 'Mask mAP50–95' : 'mAP50–95'
 
   const openReview = async () => {
+    if (externalStartBlocked || otherActiveRun) return
     setBusy(true)
     setError(null)
     try {
@@ -419,7 +469,7 @@ export default function LocalTrainingPanel({
   }
 
   const start = async () => {
-    if (!checkpointReferenceId || !reviewConfiguration) return
+    if (!checkpointReferenceId || !reviewConfiguration || externalStartBlocked || otherActiveRun) return
     setBusy(true)
     setError(null)
     setEvents([])
@@ -476,6 +526,7 @@ export default function LocalTrainingPanel({
   }
 
   const safetyBlocked = dirty || saving || Boolean(preview)
+  const startBlocked = safetyBlocked || externalStartBlocked || Boolean(otherActiveRun)
   const framework = preflight?.framework_metadata
   const persistedLatest = run?.latest_metrics ?? {}
   const latestEpochPoint = history.length > 0 ? history[history.length - 1] : null
@@ -539,6 +590,8 @@ export default function LocalTrainingPanel({
           Save or cancel unsaved annotations, an active save, and any unresolved preview before training.
         </p>
       )}
+      {externalStartBlocked && externalStartBlockMessage && <p className="mt-3 text-sm text-amber-200">{externalStartBlockMessage}</p>}
+      {otherActiveRun && !run && <p className="mt-3 text-sm text-amber-200">Another local training run ({otherActiveRun.display_name}) is already active. Finish or cancel it before starting another.</p>}
 
       {preflight && !run && (
         <>
@@ -557,7 +610,8 @@ export default function LocalTrainingPanel({
           <button
             type="button"
             className="btn-primary mt-4"
-            disabled={!preflight.can_start_training || safetyBlocked || busy}
+            disabled={!preflight.can_start_training || startBlocked || busy}
+            title={externalStartBlocked ? externalStartBlockMessage : otherActiveRun ? 'Another local training run is active.' : undefined}
             onClick={() => { void openReview() }}
           >
             {busy ? 'Loading frozen configuration…' : 'Start local training'}
@@ -787,8 +841,8 @@ export default function LocalTrainingPanel({
               </p>
             )}
             <div className="mt-5 flex justify-end gap-2">
-              <button type="button" className="btn-secondary" onClick={() => setReviewing(false)}>Cancel</button>
-              <button type="button" className="btn-primary" disabled={busy} onClick={() => { void start() }}>
+              <button type="button" className="btn-secondary" disabled={busy} onClick={() => setReviewing(false)}>Cancel</button>
+              <button type="button" className="btn-primary" disabled={busy || startBlocked} onClick={() => { void start() }}>
                 {preflight.inference_unload_required ? 'Unload model and start training' : 'Confirm and start training'}
               </button>
             </div>

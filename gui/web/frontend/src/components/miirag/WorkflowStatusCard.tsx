@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 
+import { TRAINER_RESYNC_EVENT } from '../../lib/trainerSync'
+
 type WorkflowState =
   | 'NOT_CONFIGURED'
   | 'NEEDS_BASELINE'
@@ -106,6 +108,11 @@ export default function WorkflowStatusCard({
     void refresh()
     const timer = window.setInterval(() => { void refresh() }, 5000)
     return () => window.clearInterval(timer)
+  }, [refresh])
+  useEffect(() => {
+    const onResync = () => { void refresh() }
+    window.addEventListener(TRAINER_RESYNC_EVENT, onResync)
+    return () => window.removeEventListener(TRAINER_RESYNC_EVENT, onResync)
   }, [refresh])
 
   if (loading) {

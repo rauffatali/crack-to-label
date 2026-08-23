@@ -100,3 +100,11 @@ def test_annotator_capture_inherits_review_session_without_ui_contract_change():
     assert "load_active_review_session" in capture
     assert '"review_session_id": review_session_id' in capture
     assert "review_session_id" not in annotator
+
+
+def test_feedback_handoff_closes_review_only_after_handoff_is_durable():
+    root = Path(__file__).resolve().parents[1]
+    bridge = (root / "gui" / "web" / "backend" / "api" / "miirag_trainer_bridge.py").read_text(encoding="utf-8")
+    persist = bridge.index("temporary.replace(path)", bridge.index("def prepare_trainer_adaptation"))
+    close = bridge.index('complete_review_session(service.root, reason="feedback-batch-frozen")')
+    assert close > persist

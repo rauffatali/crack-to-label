@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from typing import Any, Mapping
+from urllib.parse import quote
 
 
 NOT_CONFIGURED = "NOT_CONFIGURED"
@@ -128,13 +129,15 @@ def decide_workflow_state(
         else:
             description = "The feedback batch is frozen and ready for Trainer. No review data will be rebuilt."
             label = "Continue in Trainer"
+        handoff_id = str(pending_handoff.get("handoff_id") or "").strip()
+        destination = f"/trainer?handoff={quote(handoff_id, safe='')}" if handoff_id else "/trainer"
         return WorkflowDecision(
             TRAINING_IN_PROGRESS,
             "Create the next candidate model",
             description,
             "continue_candidate_training",
             label,
-            "/trainer",
+            destination,
         )
 
     if feedback_ready or (feedback_threshold > 0 and feedback_eligible >= feedback_threshold):

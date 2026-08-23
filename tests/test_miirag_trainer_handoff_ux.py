@@ -1,0 +1,42 @@
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FRONTEND = ROOT / "gui" / "web" / "frontend" / "src"
+
+
+def _read(relative: str) -> str:
+    return (FRONTEND / relative).read_text(encoding="utf-8")
+
+
+def test_adaptation_switches_backend_to_frozen_feedback_dataset_before_trainer():
+    api = _read("api/miirag.ts")
+    start = api.index("export async function prepareMiiragAdaptation")
+    section = api[start:api.index("export async function adoptMiiragCandidateFromTrainer", start)]
+    assert "data.training_dataset_path" in section
+    assert "'/dataset/load'" in section
+    assert "skip_validation: true" in section
+
+
+def test_handoff_locks_training_data_to_source_dataset_and_auto_selects_membership():
+    panel = _read("components/trainer/TrainingDataPanel.tsx")
+    assert "hasHumanLoopHandoff" in panel
+    assert "humanLoopHandoff ? 'source_dataset' : 'app_output'" in panel
+    assert "api.getTrainingSelection('source_dataset', 'all')" in panel
+    assert "Frozen Human Loop feedback selected automatically" in panel
+    assert "disabled={humanLoopHandoff || selectionBusy" in panel
+
+
+def test_handoff_prioritizes_exact_parent_checkpoint_without_mutating_registry():
+    wrapper = _read("pages/TrainerPageV2Scrollable.tsx")
+    assert "HumanLoopCheckpointPolicy" in wrapper
+    assert "handoff.parent_checkpoint_registry_id" in wrapper
+    assert "left.registry_id === parentId" in wrapper
+    assert "return { ...response, checkpoints }" in wrapper
+    assert "getTrainingBaseCheckpoints = original" in wrapper
+
+
+def test_handoff_keeps_single_outer_trainer_scroll_owner():
+    wrapper = _read("pages/TrainerPageV2Scrollable.tsx")
+    assert "trainer-scroll-frame h-full min-h-0 overflow-y-auto" in wrapper
+    assert wrapper.count("trainer-scroll-frame h-full min-h-0 overflow-y-auto") == 1

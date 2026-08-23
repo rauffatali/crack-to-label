@@ -36,6 +36,23 @@ def test_handoff_prioritizes_exact_parent_checkpoint_without_mutating_registry()
     assert "getTrainingBaseCheckpoints = original" in wrapper
 
 
+def test_workflow_routes_candidate_training_with_handoff_identity():
+    workflow = (ROOT / "core" / "miirag" / "workflow_state.py").read_text(encoding="utf-8")
+    assert 'pending_handoff.get("handoff_id")' in workflow
+    assert 'f"/trainer?handoff={quote(handoff_id' in workflow
+
+
+def test_trainer_handoff_opens_directly_in_candidate_wizard_and_locks_purpose():
+    trainer = _read("pages/TrainerPageV2.tsx")
+    assert "readTrainerEntryIntent" in trainer
+    assert "params.get('handoff')" in trainer
+    assert "purpose: 'miirag-v1'" in trainer
+    assert "initialEntryIntent ? 'wizard' : 'library'" in trainer
+    assert "lockedPurpose={entryIntent?.handoffId ? 'miirag-v1' : null}" in trainer
+    assert "Human Loop candidate adaptation" in trainer
+    assert 'to="/human-loop"' in trainer
+
+
 def test_handoff_keeps_single_outer_trainer_scroll_owner():
     wrapper = _read("pages/TrainerPageV2Scrollable.tsx")
     assert "trainer-scroll-frame h-full min-h-0 overflow-y-auto" in wrapper

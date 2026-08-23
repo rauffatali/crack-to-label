@@ -29,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 
 from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     ai,
+    ai_status_dispatch,
     annotations,
     collector,
     dataset,
@@ -117,6 +118,10 @@ app.add_middleware(
 app.include_router(dataset.router)
 app.include_router(images.router)
 app.include_router(annotations.router)
+# Readiness flags are authoritative.  Mount this before the legacy AI router so
+# a stale transitional message (for example "Finalising…") cannot survive after
+# the runner is loaded and inference is already available.
+app.include_router(ai_status_dispatch.router)
 app.include_router(ai.router)
 app.include_router(settings.router)
 app.include_router(export.router)

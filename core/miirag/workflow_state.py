@@ -60,7 +60,7 @@ def decide_workflow_state(
 ) -> WorkflowDecision:
     """Return the single recommended Human Loop lifecycle state.
 
-    Ordering matters.  Candidate/evaluation facts outrank feedback because a
+    Ordering matters. Candidate/evaluation facts outrank feedback because a
     completed adaptation must be resolved before another feedback batch starts.
     A persisted Trainer handoff outranks the feedback-ready state because that
     feedback membership is already frozen and should never be frozen twice.
@@ -73,7 +73,7 @@ def decide_workflow_state(
             "Human-feedback learning is not enabled for this project yet.",
             "configure_human_loop",
             "Set up Human Loop",
-            "/human-loop?tab=settings",
+            "/miirag?tab=settings",
         )
 
     if not active_model_id:
@@ -98,7 +98,7 @@ def decide_workflow_state(
             ),
             "decide_candidate",
             "Review candidate",
-            "/human-loop?tab=overview",
+            "/miirag?tab=overview",
         )
 
     if candidate_model_id:
@@ -108,7 +108,7 @@ def decide_workflow_state(
             "Training completed. Compare the candidate against its parent before any promotion decision.",
             "evaluate_candidate",
             "Evaluate candidate",
-            "/human-loop?tab=overview",
+            "/miirag?tab=overview",
         )
 
     if pending_handoff:
@@ -143,7 +143,7 @@ def decide_workflow_state(
             f"{feedback_eligible} eligible reviews are available. Freeze them only when you are ready to create the next candidate.",
             "prepare_adaptation",
             "Prepare next model",
-            "/human-loop?tab=overview",
+            "/miirag?tab=overview",
         )
 
     if feedback_eligible > 0:

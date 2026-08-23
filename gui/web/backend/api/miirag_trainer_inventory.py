@@ -2,14 +2,14 @@
 
 This route intentionally owns only GET /api/miirag/trainer-runs and is mounted
 before the older trainer bridge route. Adoption remains in miirag_trainer_bridge,
-where full artifact/checkpoint verification is still enforced.
+where full artifact/checkpoint verification and dataset scoping are still enforced.
 """
 
 from __future__ import annotations
 
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 
 from core.trainer.local_execution import COMPLETED, REAL_EXECUTION_MODE
 from core.trainer.segmentation_checkpoints import SEGMENTATION_FAMILY_ID
@@ -39,18 +39,35 @@ def _summary(run: dict[str, Any], registered: dict[str, str]) -> dict[str, Any]:
     }
 
 
+def _registered_runs_if_configured() -> dict[str, str]:
+    """Return dataset-scoped registrations when a Human Loop dataset exists.
+
+    Trainer inventory itself is global to the local Trainer registry and must not
+    require Human Loop configuration. Before a dataset is configured there cannot
+    be a dataset-scoped Human Loop registration to hide, so an empty map is the
+    correct representation.
+    """
+
+    try:
+        human = miirag_trainer_bridge._service()
+    except HTTPException as exc:
+        if exc.status_code == 409:
+            return {}
+        raise
+    return miirag_trainer_bridge._registered_trainer_runs(human)
+
+
 @router.get("/trainer-runs")
 def list_trainer_runs() -> dict[str, Any]:
     """List completed segmentation runs from the same durable registry as Trainer.
 
     Read the complete registry first instead of relying on a status-scoped query.
     Clean completed runs are passive state; startup repair has already handled any
-    historical contradictory attempts. Full artifact verification remains deferred
-    until the user explicitly chooses Use as V0.
+    historical contradictory attempts. Full artifact verification and dataset
+    binding remain deferred until the user explicitly chooses Use as V0.
     """
 
-    human = miirag_trainer_bridge._service()
-    registered = miirag_trainer_bridge._registered_trainer_runs(human)
+    registered = _registered_runs_if_configured()
     trainer_task_dispatch.initialize_task_aware_services()
     service = trainer_task_dispatch._task_run_service()
 

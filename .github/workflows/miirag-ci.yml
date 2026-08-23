@@ -18,6 +18,7 @@ on:
       - "configs/miirag/**"
       - "scripts/miirag_*.py"
       - "tests/miirag/**"
+      - "tests/test_miirag_*.py"
       - "tests/test_trainer*.py"
       - "tests/ci_trainer_suite.py"
       - "tests/ci_trainer_module.py"
@@ -44,9 +45,11 @@ on:
       - "gui/web/frontend/src/api/**"
       - "gui/web/frontend/src/types/**"
       - "gui/web/frontend/src/pages/Miirag*.tsx"
-      - "gui/web/frontend/src/pages/TrainerPage.tsx"
+      - "gui/web/frontend/src/pages/HumanLoop*.tsx"
+      - "gui/web/frontend/src/pages/TrainerPage*.tsx"
       - "gui/web/frontend/src/pages/AnnotatorPage.tsx"
       - "gui/web/frontend/src/pages/SetupPage.tsx"
+      - "gui/web/frontend/src/pages/SetupEntryPage.tsx"
       - "gui/web/frontend/src/components/miirag/**"
       - "gui/web/frontend/src/components/trainer/**"
       - "gui/web/frontend/src/components/panels/TopToolbar.tsx"
@@ -73,6 +76,7 @@ on:
       - "configs/miirag/**"
       - "scripts/miirag_*.py"
       - "tests/miirag/**"
+      - "tests/test_miirag_*.py"
       - "tests/test_trainer*.py"
       - "tests/ci_trainer_suite.py"
       - "tests/ci_trainer_module.py"
@@ -99,9 +103,11 @@ on:
       - "gui/web/frontend/src/api/**"
       - "gui/web/frontend/src/types/**"
       - "gui/web/frontend/src/pages/Miirag*.tsx"
-      - "gui/web/frontend/src/pages/TrainerPage.tsx"
+      - "gui/web/frontend/src/pages/HumanLoop*.tsx"
+      - "gui/web/frontend/src/pages/TrainerPage*.tsx"
       - "gui/web/frontend/src/pages/AnnotatorPage.tsx"
       - "gui/web/frontend/src/pages/SetupPage.tsx"
+      - "gui/web/frontend/src/pages/SetupEntryPage.tsx"
       - "gui/web/frontend/src/components/miirag/**"
       - "gui/web/frontend/src/components/trainer/**"
       - "gui/web/frontend/src/components/panels/TopToolbar.tsx"
@@ -148,6 +154,7 @@ jobs:
           "opencv-python==4.7.0.72"
           "python-multipart>=0.0.9"
           "aiofiles>=23.2.1"
+          "pytest>=8,<9"
           "ultralytics==8.4.2"
 
       - name: Create guarded Trainer registry fixture
@@ -157,6 +164,9 @@ jobs:
 
       - name: Run MIIRAG unit tests
         run: python -m unittest discover -s tests/miirag -p "test_*.py" -v
+
+      - name: Run MIIRAG workflow UX contract tests
+        run: python -m pytest -q tests/test_miirag_*.py
 
       - name: Step 2A segmentation planning
         continue-on-error: true
@@ -230,6 +240,7 @@ jobs:
           miirag
           scripts/miirag_*.py
           tests/miirag
+          tests/test_miirag_*.py
           tests/ci_trainer_suite.py
           tests/ci_trainer_module.py
           gui/web/backend/api/miirag.py

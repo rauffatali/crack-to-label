@@ -47,6 +47,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     trainer_readiness_dispatch,
     trainer_snapshot_execution_dispatch,
     trainer_snapshot_progress_dispatch,
+    trainer_snapshot_resume_dispatch,
     trainer_split_checkpoint_guard,
     trainer_split_singleflight,
     trainer_task_dispatch,
@@ -108,6 +109,7 @@ app.include_router(export.router)
 app.include_router(collector.router)
 app.include_router(trainer_checkpoint_dispatch.router)
 app.include_router(trainer_readiness_dispatch.router)
+app.include_router(trainer_snapshot_resume_dispatch.router)
 app.include_router(trainer_snapshot_execution_dispatch.router)
 app.include_router(trainer_split_singleflight.router)
 app.include_router(trainer_split_checkpoint_guard.router)
@@ -132,7 +134,7 @@ app.include_router(collector.ws_router)
 @app.on_event("startup")
 def initialize_trainer_execution_registry() -> None:
     """Reconcile durable task-aware local Trainer runs before serving requests."""
-    trainer_task_dispatch.initialize_task_aware_services()
+    trainer_snapshot_resume_dispatch.initialize_resumable_snapshot_services()
 
 
 @app.on_event("shutdown")

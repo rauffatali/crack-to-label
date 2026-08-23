@@ -83,6 +83,7 @@ def test_persisted_handoff_outranks_feedback_ready():
     )
     assert value.state == TRAINING_IN_PROGRESS
     assert value.action_label == "View training progress"
+    assert value.destination == "/trainer?handoff=handoff-1"
 
 
 def test_interrupted_training_routes_to_recovery_without_refreezing_feedback():
@@ -96,7 +97,21 @@ def test_interrupted_training_routes_to_recovery_without_refreezing_feedback():
     )
     assert value.state == TRAINING_IN_PROGRESS
     assert value.action_label == "Recover training"
-    assert value.destination == "/trainer"
+    assert value.destination == "/trainer?handoff=handoff-1"
+
+
+def test_completed_training_returns_to_human_loop_for_candidate_registration():
+    value = decide_workflow_state(
+        human_loop_enabled=True,
+        active_model_id="v0",
+        feedback_eligible=50,
+        feedback_threshold=50,
+        pending_handoff={"handoff_id": "handoff-1", "trainer_run_status": "COMPLETED"},
+    )
+    assert value.state == TRAINING_IN_PROGRESS
+    assert value.action == "register_candidate"
+    assert value.action_label == "Return to Human Loop"
+    assert value.destination == "/human-loop"
 
 
 def test_candidate_outranks_pending_feedback():

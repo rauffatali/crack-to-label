@@ -18,12 +18,72 @@ type FinalizedIdentity = {
   specificationDigest: string
 }
 
+type HumanLoopHandoff = {
+  handoff_id: string
+  purpose: string
+  parent_checkpoint_registry_id: string
+}
+
+const HANDOFF_STORAGE_KEY = 'miiragTrainerHandoff'
+
+function readHumanLoopHandoff(): HumanLoopHandoff | null {
+  try {
+    const raw = window.sessionStorage.getItem(HANDOFF_STORAGE_KEY)
+    if (!raw) return null
+    const value = JSON.parse(raw) as Partial<HumanLoopHandoff>
+    if (
+      value.purpose !== 'human-loop-adaptation'
+      || typeof value.handoff_id !== 'string'
+      || typeof value.parent_checkpoint_registry_id !== 'string'
+    ) return null
+    return value as HumanLoopHandoff
+  } catch {
+    return null
+  }
+}
+
 function writeUxDiagnostic(payload: Record<string, unknown>): void {
   void fetch('/api/trainer/ux-diagnostics', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   }).catch(() => undefined)
+}
+
+/**
+ * A Human Loop adaptation is lineage-sensitive: the resulting run must point
+ * to the exact parent checkpoint frozen in the handoff. The legacy Trainer
+ * chooses the first compatible checkpoint, so while a handoff is active we
+ * order only that trusted checkpoint first. No checkpoint content or registry
+ * state is modified, and normal Trainer sessions keep their original ordering.
+ */
+function HumanLoopCheckpointPolicy() {
+  useLayoutEffect(() => {
+    const handoff = readHumanLoopHandoff()
+    if (!handoff) return
+    const original = api.getTrainingBaseCheckpoints
+    api.getTrainingBaseCheckpoints = (async (...args: Parameters<typeof original>) => {
+      const response = await original(...args)
+      if (args[0] !== 'yolo11-segmentation') return response
+      const parentId = handoff.parent_checkpoint_registry_id
+      const checkpoints = [...response.checkpoints].sort((left, right) => {
+        const leftParent = left.registry_id === parentId ? 0 : 1
+        const rightParent = right.registry_id === parentId ? 0 : 1
+        return leftParent - rightParent
+      })
+      writeUxDiagnostic({
+        event: 'human-loop-parent-checkpoint-policy',
+        handoff_id: handoff.handoff_id,
+        parent_checkpoint_found: checkpoints.some((item) => item.registry_id === parentId),
+        source: 'durable-human-loop-handoff',
+      })
+      return { ...response, checkpoints }
+    }) as typeof api.getTrainingBaseCheckpoints
+    return () => {
+      api.getTrainingBaseCheckpoints = original
+    }
+  }, [])
+  return null
 }
 
 /**
@@ -210,6 +270,7 @@ export default function TrainerPageV2Scrollable() {
         }
       `}</style>
 
+      <HumanLoopCheckpointPolicy />
       {workspace === 'snapshots' ? (
         <SnapshotWorkspace onBack={() => setWorkspace('trainer')} />
       ) : (

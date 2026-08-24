@@ -105,17 +105,22 @@ export async function adoptMiiragBaselineFromTrainer(
 
 export async function prepareMiiragAdaptation(): Promise<MiiragAdaptationHandoff> {
   const { data } = await http.post<MiiragAdaptationHandoff>('/miirag/adaptation/prepare', {})
-  // The Human Loop handoff freezes a dedicated feedback dataset. Trainer must
-  // operate on that exact dataset rather than whichever project dataset happens
-  // to be loaded. The handoff is already durable before this switch, so a load
-  // failure is safely recoverable from /miirag/workflow-state on the next visit.
-  await http.post('/dataset/load', {
+  // The frozen feedback batch is a Trainer-only input.  Do not call
+  // /dataset/load here: that endpoint owns the Annotator/Setup session and
+  // replacing it caused the original dataset to become "out of range" after V1.
+  await http.post('/trainer/dataset-context', {
     path: data.training_dataset_path,
-    skip_validation: true,
-  }, {
-    timeout: 30 * 60_000,
+    source_dataset_path: data.source_dataset_path,
+    handoff_id: data.handoff_id,
+    role: 'human-loop-feedback',
   })
   return data
+}
+
+export async function clearMiiragTrainerDatasetContext(handoffId?: string): Promise<void> {
+  await http.delete('/trainer/dataset-context', {
+    params: handoffId ? { handoff_id: handoffId } : undefined,
+  })
 }
 
 export async function adoptMiiragCandidateFromTrainer(
@@ -126,6 +131,14 @@ export async function adoptMiiragCandidateFromTrainer(
     run_id: runId,
     handoff_id: handoffId,
   })
+  // Candidate adoption is the durable end of this Trainer handoff.  Releasing
+  // the isolated context cannot alter the still-loaded annotation dataset.
+  try {
+    await clearMiiragTrainerDatasetContext(handoffId)
+  } catch {
+    // The candidate is already durably registered. A stale Trainer-only context
+    // is recoverable and must not turn successful adoption into a false failure.
+  }
   return data
 }
 

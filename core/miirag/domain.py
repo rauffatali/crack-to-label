@@ -108,9 +108,10 @@ class HumanLoopConfig:
 class FeedbackRecord:
     """Immutable record describing one completed human review session.
 
-    Geometry is stored as JSON-compatible dictionaries instead of a model/UI
-    specific class.  This keeps the learning log stable even if Crack-to-Label
-    changes its internal box or polygon representation later.
+    ``campaign_id`` and ``dataset_id`` are optional for backwards compatibility
+    with pre-Barbosa records.  New Human Loop campaigns always populate both,
+    making records unambiguous even when several datasets contain the same
+    relative image path.
     """
 
     feedback_session_id: str
@@ -125,12 +126,20 @@ class FeedbackRecord:
     edit_count: int | None = None
     interaction_rounds: int | None = None
     annotator_id: str | None = None
+    campaign_id: str | None = None
+    dataset_id: str | None = None
     metadata: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         for field_name in ("feedback_session_id", "proposal_id", "image_id", "model_version"):
             if not str(getattr(self, field_name) or "").strip():
                 raise ValueError(f"{field_name} must not be empty.")
+        if self.campaign_id is not None and not str(self.campaign_id).strip():
+            raise ValueError("campaign_id must be non-empty when provided.")
+        if self.dataset_id is not None and not str(self.dataset_id).strip():
+            raise ValueError("dataset_id must be non-empty when provided.")
+        if (self.campaign_id is None) != (self.dataset_id is None):
+            raise ValueError("campaign_id and dataset_id must be provided together.")
         if self.completed_at < self.started_at:
             raise ValueError("completed_at cannot be earlier than started_at.")
         if self.edit_count is not None and self.edit_count < 0:
@@ -159,6 +168,8 @@ class FeedbackRecord:
             "proposal_id": self.proposal_id,
             "image_id": self.image_id,
             "model_version": self.model_version,
+            "campaign_id": self.campaign_id,
+            "dataset_id": self.dataset_id,
             "outcome": self.outcome.value,
             "initial_proposal": dict(self.initial_proposal),
             "final_annotation": None if self.final_annotation is None else dict(self.final_annotation),
@@ -192,5 +203,7 @@ class FeedbackRecord:
                 None if value.get("interaction_rounds") is None else int(value["interaction_rounds"])
             ),
             annotator_id=None if value.get("annotator_id") is None else str(value["annotator_id"]),
+            campaign_id=None if value.get("campaign_id") is None else str(value["campaign_id"]),
+            dataset_id=None if value.get("dataset_id") is None else str(value["dataset_id"]),
             metadata=dict(value.get("metadata") or {}),
         )

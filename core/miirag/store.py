@@ -1,9 +1,9 @@
 """Local persistence and threshold management for MIIRAG feedback records.
 
-The store is intentionally file based because Crack-to-Label is a local-first
-application.  JSONL keeps raw feedback auditable, while small JSON batch
-manifests make threshold freezes reproducible without moving or rewriting the
-source records.
+JSONL keeps raw feedback auditable, while immutable batch manifests reserve exact
+records for adaptation.  Task Barbosa adds an optional campaign filter: existing
+single-dataset/model pools remain valid, while a model-bound campaign can freeze
+only the feedback collected inside that campaign across enrolled datasets.
 """
 
 from __future__ import annotations
@@ -15,18 +15,16 @@ import json
 from pathlib import Path
 import re
 import threading
-from typing import Any, Iterable
+from typing import Any
 from uuid import uuid4
 
-from .domain import FeedbackOutcome, FeedbackRecord, HumanLoopConfig
+from .domain import FeedbackRecord, HumanLoopConfig
 
 
 _SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def _safe_component(value: str) -> str:
-    """Return a filesystem-safe component with a collision-resistant suffix."""
-
     raw = str(value or "").strip()
     if not raw:
         raise ValueError("Model version must not be empty.")
@@ -37,8 +35,6 @@ def _safe_component(value: str) -> str:
 
 @dataclass(frozen=True)
 class FeedbackPoolStatus:
-    """Current threshold status for one model-version feedback pool."""
-
     model_version: str
     total_records: int
     available_records: int
@@ -47,11 +43,10 @@ class FeedbackPoolStatus:
     threshold: int
     minimum_corrected: int
     enabled: bool
+    campaign_id: str | None = None
 
     @property
     def ready(self) -> bool:
-        """Return whether a new adaptation batch may be frozen."""
-
         return (
             self.enabled
             and self.eligible_records >= self.threshold
@@ -59,10 +54,9 @@ class FeedbackPoolStatus:
         )
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-serialisable status payload."""
-
         return {
             "model_version": self.model_version,
+            "campaign_id": self.campaign_id,
             "total_records": self.total_records,
             "available_records": self.available_records,
             "eligible_records": self.eligible_records,
@@ -76,21 +70,19 @@ class FeedbackPoolStatus:
 
 @dataclass(frozen=True)
 class FrozenFeedbackBatch:
-    """Immutable manifest identifying feedback reserved for one adaptation run."""
-
     batch_id: str
     model_version: str
     created_at: datetime
     feedback_session_ids: tuple[str, ...]
     threshold: int
     corrected_records: int
+    campaign_id: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-serialisable batch manifest."""
-
         return {
             "batch_id": self.batch_id,
             "model_version": self.model_version,
+            "campaign_id": self.campaign_id,
             "created_at": self.created_at.isoformat(),
             "feedback_session_ids": list(self.feedback_session_ids),
             "threshold": self.threshold,
@@ -99,11 +91,10 @@ class FrozenFeedbackBatch:
 
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "FrozenFeedbackBatch":
-        """Restore a batch manifest from disk."""
-
         return cls(
             batch_id=str(value["batch_id"]),
             model_version=str(value["model_version"]),
+            campaign_id=None if value.get("campaign_id") is None else str(value["campaign_id"]),
             created_at=datetime.fromisoformat(str(value["created_at"])),
             feedback_session_ids=tuple(str(item) for item in value["feedback_session_ids"]),
             threshold=int(value["threshold"]),
@@ -112,17 +103,7 @@ class FrozenFeedbackBatch:
 
 
 class FeedbackStore:
-    """Persist feedback and freeze threshold batches under a local directory.
-
-    Layout::
-
-        <root>/
-          records/<safe-model-version>.jsonl
-          batches/<safe-model-version>/<batch-id>.json
-
-    Frozen batches reference source records by `feedback_session_id`.  The raw
-    JSONL history remains append-only so the audit trail is preserved.
-    """
+    """Persist feedback and freeze threshold batches under a local directory."""
 
     def __init__(self, root: str | Path):
         self.root = Path(root)
@@ -137,8 +118,6 @@ class FeedbackStore:
         return self.batches_dir / _safe_component(model_version)
 
     def append(self, record: FeedbackRecord) -> None:
-        """Append one completed record, rejecting duplicate session IDs."""
-
         with self._lock:
             path = self._records_path(record.model_version)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -149,8 +128,6 @@ class FeedbackStore:
                 handle.write("\n")
 
     def records(self, model_version: str) -> list[FeedbackRecord]:
-        """Load all feedback records for a model version in append order."""
-
         path = self._records_path(model_version)
         if not path.exists():
             return []
@@ -167,8 +144,6 @@ class FeedbackStore:
         return output
 
     def frozen_batches(self, model_version: str) -> list[FrozenFeedbackBatch]:
-        """Load frozen batch manifests for a model version in creation order."""
-
         directory = self._batch_dir(model_version)
         if not directory.exists():
             return []
@@ -184,25 +159,38 @@ class FeedbackStore:
             assigned.update(batch.feedback_session_ids)
         return assigned
 
-    def available_records(self, model_version: str) -> list[FeedbackRecord]:
-        """Return records that are not already reserved by a frozen batch."""
-
+    def available_records(
+        self,
+        model_version: str,
+        *,
+        campaign_id: str | None = None,
+    ) -> list[FeedbackRecord]:
         assigned = self._assigned_session_ids(model_version)
-        return [
+        records = [
             record
             for record in self.records(model_version)
             if record.feedback_session_id not in assigned
         ]
+        if campaign_id is not None:
+            records = [record for record in records if record.campaign_id == str(campaign_id)]
+        return records
 
-    def status(self, model_version: str, config: HumanLoopConfig) -> FeedbackPoolStatus:
-        """Calculate threshold readiness from unassigned feedback records."""
-
+    def status(
+        self,
+        model_version: str,
+        config: HumanLoopConfig,
+        *,
+        campaign_id: str | None = None,
+    ) -> FeedbackPoolStatus:
         all_records = self.records(model_version)
-        available = self.available_records(model_version)
+        if campaign_id is not None:
+            all_records = [record for record in all_records if record.campaign_id == str(campaign_id)]
+        available = self.available_records(model_version, campaign_id=campaign_id)
         eligible = [record for record in available if record.is_training_eligible(config)]
         corrected = [record for record in eligible if record.outcome.is_correction]
         return FeedbackPoolStatus(
             model_version=model_version,
+            campaign_id=campaign_id,
             total_records=len(all_records),
             available_records=len(available),
             eligible_records=len(eligible),
@@ -219,17 +207,12 @@ class FeedbackStore:
         *,
         batch_id: str | None = None,
         created_at: datetime | None = None,
+        campaign_id: str | None = None,
     ) -> FrozenFeedbackBatch:
-        """Reserve one threshold-sized feedback batch for candidate training.
-
-        Corrected/redrawn examples are selected first to guarantee the configured
-        minimum correction signal.  Remaining slots are filled in original append
-        order from other eligible records.  The resulting manifest is immutable;
-        subsequent batches cannot reuse the same feedback sessions.
-        """
+        """Reserve one exact threshold-sized batch, optionally from one campaign."""
 
         with self._lock:
-            status = self.status(model_version, config)
+            status = self.status(model_version, config, campaign_id=campaign_id)
             if not status.ready:
                 raise ValueError(
                     "Feedback threshold is not ready: "
@@ -238,7 +221,7 @@ class FeedbackStore:
                     f"enabled={status.enabled}."
                 )
 
-            available = self.available_records(model_version)
+            available = self.available_records(model_version, campaign_id=campaign_id)
             eligible = [record for record in available if record.is_training_eligible(config)]
             corrections = [record for record in eligible if record.outcome.is_correction]
 
@@ -251,8 +234,6 @@ class FeedbackStore:
                     break
                 selected_ids.add(record.feedback_session_id)
 
-            # Preserve append order in the manifest even though corrections were
-            # prioritised while deciding membership.
             selected = [record for record in eligible if record.feedback_session_id in selected_ids]
             selected = selected[: config.threshold]
             correction_count = sum(record.outcome.is_correction for record in selected)
@@ -267,6 +248,7 @@ class FeedbackStore:
             batch = FrozenFeedbackBatch(
                 batch_id=identifier,
                 model_version=model_version,
+                campaign_id=campaign_id,
                 created_at=now,
                 feedback_session_ids=tuple(record.feedback_session_id for record in selected),
                 threshold=config.threshold,

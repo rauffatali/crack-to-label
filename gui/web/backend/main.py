@@ -47,6 +47,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     settings,
     trainer,
     trainer_checkpoint_dispatch,
+    trainer_dataset_context,
     trainer_fast_finalize_dispatch,
     trainer_preparation_progress,
     trainer_readiness_dispatch,
@@ -64,11 +65,17 @@ from core.trainer.completion_read_policy import (  # noqa: E402
     install_passive_completed_run_policy,
 )
 from gui.web.backend.miirag_capture import MIIRAGCaptureMiddleware  # noqa: E402
+from gui.web.backend.services.trainer_dataset_context import (  # noqa: E402
+    install_trainer_planning_context,
+)
 
 # Clean COMPLETED/COMPLETED Trainer pairs are read-only state. Install this
 # before any run service is constructed so ordinary polling never re-enters the
 # historical exit-zero repair path or appends/fsyncs duplicate diagnostics.
 install_passive_completed_run_policy()
+# Human Loop feedback batches are Trainer inputs, not annotation sessions.
+# Install the Trainer-only planning view before any Trainer request is served.
+install_trainer_planning_context(trainer)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -127,6 +134,9 @@ app.include_router(settings.router)
 app.include_router(export.router)
 app.include_router(collector.router)
 app.include_router(trainer_checkpoint_dispatch.router)
+# The isolated context route must precede readiness/planning routes so a Human
+# Loop handoff can bind its frozen batch without replacing the Annotator dataset.
+app.include_router(trainer_dataset_context.router)
 app.include_router(trainer_readiness_dispatch.router)
 app.include_router(trainer_snapshot_resume_dispatch.router)
 app.include_router(trainer_snapshot_execution_dispatch.router)

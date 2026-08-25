@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 
+import { ensureActiveMiiragModelLoaded, miiragErrorMessage } from '../api/miirag'
 import WorkflowStatusCard, { type WorkflowResponse } from '../components/miirag/WorkflowStatusCard'
 import { loadWebSession } from '../lib/sessionPersistence'
 import { useStore } from '../store'
@@ -49,6 +50,26 @@ function workflowApiBase(): string {
   return '/api'
 }
 
+async function startHumanLoopReview(): Promise<void> {
+  const base = workflowApiBase()
+  const response = await fetch(`${base}/miirag/review-session/start`, {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: '{}',
+  })
+  if (!response.ok) {
+    let detail = `Human Loop review could not start (${response.status}).`
+    try {
+      const payload = await response.json() as { detail?: unknown }
+      if (typeof payload.detail === 'string' && payload.detail.trim()) detail = payload.detail
+    } catch {
+      // Keep the HTTP fallback message.
+    }
+    throw new Error(detail)
+  }
+  await ensureActiveMiiragModelLoaded()
+}
+
 export default function SetupEntryPage({
   backendReady = true,
   backendInstanceId = null,
@@ -61,8 +82,10 @@ export default function SetupEntryPage({
   const dirty = useStore((state) => state.dirtyAnnotations)
   const saving = useStore((state) => state.savingAnnotations)
   const preview = useStore((state) => state.samPreview)
+  const addToast = useStore((state) => state.addToast)
   const [switchDataset, setSwitchDataset] = useState(false)
   const [reviewChoicesOpen, setReviewChoicesOpen] = useState(false)
+  const [reviewStarting, setReviewStarting] = useState(false)
   const [workflow, setWorkflow] = useState<WorkflowResponse | null>(null)
   const session = loadWebSession()
   const hasActiveDataset = images.length > 0
@@ -129,16 +152,45 @@ export default function SetupEntryPage({
   const annotatorActionLabel = reviewInProgress ? 'Continue reviewing' : 'Choose review mode'
   const humanLoopActionLabel = !workflow?.human_loop_enabled
     ? 'Configure Human Loop'
-    : ['READY_FOR_REVIEW', 'REVIEW_IN_PROGRESS', 'FEEDBACK_READY', 'TRAINING_IN_PROGRESS', 'CANDIDATE_READY', 'DECISION_REQUIRED'].includes(workflow?.state ?? '')
-      ? 'Continue Human Loop'
-      : 'Open Human Loop'
+    : workflow?.state === 'READY_FOR_REVIEW'
+      ? 'Start Human Loop review'
+      : ['REVIEW_IN_PROGRESS', 'FEEDBACK_READY', 'TRAINING_IN_PROGRESS', 'CANDIDATE_READY', 'DECISION_REQUIRED'].includes(workflow?.state ?? '')
+        ? 'Continue Human Loop'
+        : 'Open Human Loop'
 
   const openAnnotateOrReview = () => {
     if (reviewInProgress) {
-      navigate('/annotate')
+      void (async () => {
+        setReviewStarting(true)
+        try {
+          await ensureActiveMiiragModelLoaded()
+          navigate('/annotate')
+        } catch (caught) {
+          addToast(miiragErrorMessage(caught), 'error', 6500)
+        } finally {
+          setReviewStarting(false)
+        }
+      })()
       return
     }
     setReviewChoicesOpen((current) => !current)
+  }
+
+  const openHumanLoopReview = async () => {
+    if (!workflow?.human_loop_enabled || workflow.state !== 'READY_FOR_REVIEW') {
+      navigate('/human-loop')
+      return
+    }
+    setReviewStarting(true)
+    try {
+      await startHumanLoopReview()
+      addToast('Human Loop review started with the verified active model.', 'success', 3500)
+      navigate('/annotate')
+    } catch (caught) {
+      addToast(miiragErrorMessage(caught), 'error', 6500)
+    } finally {
+      setReviewStarting(false)
+    }
   }
 
   return (
@@ -156,7 +208,7 @@ export default function SetupEntryPage({
             type="button"
             className="btn-secondary min-h-11"
             onClick={() => setSwitchDataset(true)}
-            disabled={datasetSwitchBlocked}
+            disabled={datasetSwitchBlocked || reviewStarting}
             title={datasetSwitchReason}
           >
             Change dataset
@@ -172,7 +224,7 @@ export default function SetupEntryPage({
                 {session?.datasetPath && <div className="mt-1 truncate text-xs text-gray-400" title={session.datasetPath}>{session.datasetPath}</div>}
                 <p className="mt-2 text-sm text-gray-400">An image was already opened in Annotator. Resume directly, or choose a different review mode below.</p>
               </div>
-              <button type="button" className="btn-primary min-h-11 shrink-0 px-5" onClick={() => navigate('/annotate')}>
+              <button type="button" className="btn-primary min-h-11 shrink-0 px-5" onClick={() => navigate('/annotate')} disabled={reviewStarting}>
                 Resume annotation →
               </button>
             </div>
@@ -187,8 +239,9 @@ export default function SetupEntryPage({
           <ChoiceCard
             title="Annotate or review"
             description="Use the existing Annotator for normal annotation, or enter it with a Human Loop review campaign that captures feedback against the active model."
-            actionLabel={annotatorActionLabel}
+            actionLabel={reviewStarting ? 'Preparing review…' : annotatorActionLabel}
             onClick={openAnnotateOrReview}
+            disabled={reviewStarting}
             primary={reviewInProgress || workflow?.state === 'READY_FOR_REVIEW' || !workflow?.human_loop_enabled}
           />
           <ChoiceCard
@@ -196,6 +249,7 @@ export default function SetupEntryPage({
             description="Create a baseline, run an experiment, reuse a prepared snapshot, or continue the exact frozen Human Loop handoff. Trainer remains the only training workspace."
             actionLabel={trainerActionLabel}
             onClick={() => navigate(trainerDestination)}
+            disabled={reviewStarting}
           />
         </div>
 
@@ -211,8 +265,9 @@ export default function SetupEntryPage({
             <div className="mt-4 grid gap-3 sm:grid-cols-2">
               <button
                 type="button"
-                className="rounded-xl border border-gray-700 bg-gray-900/50 p-4 text-left transition hover:border-gray-500 hover:bg-gray-800/70"
+                className="rounded-xl border border-gray-700 bg-gray-900/50 p-4 text-left transition hover:border-gray-500 hover:bg-gray-800/70 disabled:cursor-not-allowed disabled:opacity-60"
                 onClick={() => navigate('/annotate')}
+                disabled={reviewStarting}
               >
                 <div className="font-semibold text-gray-100">Standard annotation</div>
                 <p className="mt-1 text-xs leading-5 text-gray-400">Open Annotator normally. No Human Loop review session is started and no feedback campaign is required.</p>
@@ -220,12 +275,13 @@ export default function SetupEntryPage({
               </button>
               <button
                 type="button"
-                className="rounded-xl border border-blue-600/60 bg-blue-950/25 p-4 text-left transition hover:border-blue-400 hover:bg-blue-950/40"
-                onClick={() => navigate('/human-loop')}
+                className="rounded-xl border border-blue-600/60 bg-blue-950/25 p-4 text-left transition hover:border-blue-400 hover:bg-blue-950/40 disabled:cursor-not-allowed disabled:opacity-60"
+                onClick={() => void openHumanLoopReview()}
+                disabled={reviewStarting}
               >
                 <div className="font-semibold text-gray-100">Annotation with Human Loop</div>
-                <p className="mt-1 text-xs leading-5 text-gray-400">Configure or continue the model-bound review campaign, then review active-model predictions in the unchanged Annotator.</p>
-                <div className="mt-3 text-sm font-medium text-blue-300">{humanLoopActionLabel} →</div>
+                <p className="mt-1 text-xs leading-5 text-gray-400">Configure or continue the model-bound review campaign, verify the exact active checkpoint, then review predictions in the unchanged Annotator.</p>
+                <div className="mt-3 text-sm font-medium text-blue-300">{reviewStarting ? 'Preparing verified model…' : `${humanLoopActionLabel} →`}</div>
               </button>
             </div>
           </section>

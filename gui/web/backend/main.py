@@ -38,6 +38,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     miirag,
     miirag_active_model,
     miirag_baseline_adoption_dispatch,
+    miirag_campaigns,
     miirag_jobs,
     miirag_project,
     miirag_review_session,
@@ -125,7 +126,7 @@ app.add_middleware(
 app.include_router(dataset.router)
 app.include_router(images.router)
 app.include_router(annotations.router)
-# Readiness flags are authoritative.  Mount this before the legacy AI router so
+# Readiness flags are authoritative. Mount this before the legacy AI router so
 # a stale transitional message (for example "Finalising…") cannot survive after
 # the runner is loaded and inference is already available.
 app.include_router(ai_status_dispatch.router)
@@ -161,6 +162,9 @@ app.include_router(miirag_trainer_inventory.router)
 # been dataset-bound yet, then delegates to the verified bridge implementation.
 app.include_router(miirag_baseline_adoption_dispatch.router)
 app.include_router(miirag_trainer_bridge.router)
+# Campaign and review-session routes are model-bound orchestration around the
+# existing Annotator; neither route owns or replaces the Setup dataset session.
+app.include_router(miirag_campaigns.router)
 app.include_router(miirag_review_session.router)
 app.include_router(miirag_workflow.router)
 app.include_router(miirag_active_model.router, prefix="/api/miirag")

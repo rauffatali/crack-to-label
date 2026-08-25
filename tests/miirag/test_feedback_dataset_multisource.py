@@ -1,0 +1,82 @@
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from PIL import Image
+
+from core.miirag.dataset_roles import canonical_dataset_id
+from core.miirag.domain import FeedbackOutcome, FeedbackRecord
+from core.miirag.feedback_dataset_multisource import prepare_multisource_feedback_yolo_dataset
+from core.miirag.feedback_split import build_feedback_split_manifest
+from core.miirag.store import FeedbackStore, FrozenFeedbackBatch
+
+
+class MultiSourceFeedbackDatasetTests(unittest.TestCase):
+    def test_materializes_exact_campaign_batch_from_two_source_datasets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            left = root / "dataset-a"
+            right = root / "dataset-b"
+            for dataset in (left, right):
+                (dataset / "images").mkdir(parents=True)
+                Image.new("RGB", (80, 60), "black").save(dataset / "images" / "same.png")
+
+            store = FeedbackStore(root / "experiment" / "feedback")
+            now = datetime(2026, 8, 25, 12, 0, tzinfo=timezone.utc)
+            session_ids = []
+            for index, dataset in enumerate((left, right), start=1):
+                session_id = f"session-{index}"
+                session_ids.append(session_id)
+                store.append(FeedbackRecord(
+                    feedback_session_id=session_id,
+                    proposal_id=f"proposal-{index}",
+                    image_id="images/same.png",
+                    model_version="v0",
+                    campaign_id="campaign-v0",
+                    dataset_id=canonical_dataset_id(dataset),
+                    outcome=FeedbackOutcome.CORRECTED,
+                    initial_proposal={"boxes": [], "box_labels": [], "polygons": [[[5, 5], [20, 5], [20, 20], [5, 20]]], "polygon_labels": ["crack"]},
+                    final_annotation={"boxes": [], "box_labels": [], "polygons": [[[6, 6], [21, 6], [21, 21], [6, 21]]], "polygon_labels": ["crack"]},
+                    started_at=now + timedelta(seconds=index),
+                    completed_at=now + timedelta(seconds=index + 1),
+                    metadata={"source_dataset_path": str(dataset)},
+                ))
+
+            batch = FrozenFeedbackBatch(
+                batch_id="campaign-batch",
+                model_version="v0",
+                campaign_id="campaign-v0",
+                created_at=now,
+                feedback_session_ids=tuple(session_ids),
+                threshold=2,
+                corrected_records=2,
+            )
+            split = build_feedback_split_manifest(batch, created_at=now)
+            output = root / "prepared"
+            report = prepare_multisource_feedback_yolo_dataset(left, store, batch, split, output)
+
+            self.assertEqual(report["source_count"], 2)
+            self.assertEqual(set(report["datasets"]), {canonical_dataset_id(left), canonical_dataset_id(right)})
+            self.assertEqual(sum(report["datasets"].values()), 2)
+            rows = report["records"]
+            self.assertEqual({row["campaign_id"] for row in rows}, {"campaign-v0"})
+            self.assertEqual({Path(row["source_dataset_path"]) for row in rows}, {left.resolve(), right.resolve()})
+            # Same original filename from two datasets must never collide in the frozen view.
+            self.assertEqual(len({row["materialized_image"] for row in rows}), 2)
+            persisted = json.loads((output / "preparation_report.json").read_text(encoding="utf-8"))
+            self.assertEqual(persisted["datasets"], report["datasets"])
+
+    def test_authoritative_adaptation_uses_campaign_filter_and_multisource_materializer(self) -> None:
+        source = (Path(__file__).resolve().parents[2] / "core" / "miirag" / "project_adaptation.py").read_text(encoding="utf-8")
+        self.assertIn("prepare_multisource_feedback_yolo_dataset", source)
+        self.assertIn("campaign_id=campaign_id", source)
+        self.assertNotIn("prepare_feedback_yolo_dataset(", source)
+        self.assertIn("campaign_store.freeze(active_campaign.campaign_id)", source)
+
+
+if __name__ == "__main__":
+    unittest.main()

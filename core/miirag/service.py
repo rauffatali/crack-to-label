@@ -175,11 +175,17 @@ class HumanLoopService:
     def append_feedback(self, record: FeedbackRecord) -> FeedbackPoolStatus:
         self.require_feedback_image_eligible(record.image_id, dataset_id=record.dataset_id)
         self.feedback_store.append(record)
-        return self.feedback_store.status(
+        status = self.feedback_store.status(
             record.model_version,
             self._feedback_config(record.campaign_id),
             campaign_id=record.campaign_id,
         )
+        if record.campaign_id and status.ready:
+            campaign_store = ReviewCampaignStore(self.root)
+            campaign = campaign_store.active()
+            if campaign is not None and campaign.campaign_id == record.campaign_id:
+                campaign_store.mark_feedback_ready(record.campaign_id)
+        return status
 
     def feedback_status(
         self,

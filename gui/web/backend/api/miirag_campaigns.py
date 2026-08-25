@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException
 
 from core.miirag.campaigns import ReviewCampaign, ReviewCampaignStore, feedback_counts_by_dataset
 from core.miirag.dataset_roles import canonical_dataset_id
+from core.miirag.domain import FeedbackOutcome, HumanLoopConfig
 from core.miirag.service import HumanLoopService
 from ..services.miirag_campaign_context import (
     experiment_service,
@@ -34,13 +35,28 @@ def _context() -> tuple[Path, tuple[str, ...], HumanLoopService, ReviewCampaignS
     return dataset, classes, service, ReviewCampaignStore(service.root)
 
 
+def _campaign_config(campaign: ReviewCampaign, service: HumanLoopService) -> HumanLoopConfig:
+    """Use the policy frozen when the campaign started, not mutable settings."""
+    current = service.load_config()
+    return HumanLoopConfig(
+        enabled=True,
+        threshold=campaign.feedback_target,
+        minimum_corrected=campaign.minimum_corrected,
+        eligible_outcomes=frozenset(FeedbackOutcome(value) for value in campaign.eligible_outcomes),
+        manual_promotion=current.manual_promotion,
+    )
+
+
 def _payload(campaign: ReviewCampaign, service: HumanLoopService) -> dict[str, Any]:
     records = service.feedback_store.records(campaign.model_version)
     campaign_records = [record for record in records if record.campaign_id == campaign.campaign_id]
     counts = feedback_counts_by_dataset(campaign, campaign_records)
     outcomes = Counter(record.outcome.value for record in campaign_records)
-    config = service.load_config()
-    status = service.feedback_status(campaign.model_version, campaign_id=campaign.campaign_id)
+    status = service.feedback_store.status(
+        campaign.model_version,
+        _campaign_config(campaign, service),
+        campaign_id=campaign.campaign_id,
+    )
     datasets = []
     for item in campaign.datasets:
         value = item.to_dict()
@@ -51,7 +67,7 @@ def _payload(campaign: ReviewCampaign, service: HumanLoopService) -> dict[str, A
         "datasets": datasets,
         "feedback": status.to_dict(),
         "outcomes": dict(sorted(outcomes.items())),
-        "remaining": max(0, int(config.threshold) - int(status.eligible_records)),
+        "remaining": max(0, int(campaign.feedback_target) - int(status.eligible_records)),
     }
 
 
@@ -67,6 +83,7 @@ def get_campaign() -> dict[str, Any]:
             class_names=classes,
             task="segmentation",
             model_family=campaign.model_family,
+            annotation_format="polygon",
         )
     return {
         "active": None if campaign is None else _payload(campaign, service),
@@ -74,6 +91,7 @@ def get_campaign() -> dict[str, Any]:
             "dataset_id": canonical_dataset_id(dataset),
             "path": str(dataset),
             "class_names": list(classes),
+            "annotation_format": "polygon",
             "compatibility": compatibility,
         },
     }
@@ -93,8 +111,11 @@ def start_campaign() -> dict[str, Any]:
             model_version=active.version_id,
             model_family=active.model_family,
             feedback_target=config.threshold,
+            minimum_corrected=config.minimum_corrected,
+            eligible_outcomes=tuple(sorted(item.value for item in config.eligible_outcomes)),
             class_names=classes,
             dataset_path=dataset,
+            annotation_format="polygon",
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -117,6 +138,7 @@ def enroll_current_dataset() -> dict[str, Any]:
             classes,
             task="segmentation",
             model_family=active.model_family,
+            annotation_format="polygon",
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

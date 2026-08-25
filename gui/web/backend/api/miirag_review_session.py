@@ -7,8 +7,9 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
-from core.miirag.campaigns import ReviewCampaignStore
+from core.miirag.campaigns import ReviewCampaign, ReviewCampaignStore
 from core.miirag.dataset_roles import canonical_dataset_id
+from core.miirag.domain import FeedbackOutcome, HumanLoopConfig
 from core.miirag.review_session import (
     complete_review_session,
     load_active_review_session,
@@ -38,6 +39,17 @@ def _context() -> tuple[Path, tuple[str, ...], HumanLoopService, ReviewCampaignS
     return dataset, classes, service, ReviewCampaignStore(service.root)
 
 
+def _campaign_config(campaign: ReviewCampaign, service: HumanLoopService) -> HumanLoopConfig:
+    current = service.load_config()
+    return HumanLoopConfig(
+        enabled=True,
+        threshold=campaign.feedback_target,
+        minimum_corrected=campaign.minimum_corrected,
+        eligible_outcomes=frozenset(FeedbackOutcome(value) for value in campaign.eligible_outcomes),
+        manual_promotion=current.manual_promotion,
+    )
+
+
 @router.get("")
 def get_review_session() -> dict[str, Any]:
     dataset, classes, service, store = _context()
@@ -49,6 +61,7 @@ def get_review_session() -> dict[str, Any]:
         class_names=classes,
         task="segmentation",
         model_family=campaign.model_family,
+        annotation_format="polygon",
     )
     return {
         "dataset_path": str(dataset),
@@ -76,8 +89,11 @@ def start_current_review_session() -> dict[str, Any]:
                 model_version=active.version_id,
                 model_family=active.model_family,
                 feedback_target=config.threshold,
+                minimum_corrected=config.minimum_corrected,
+                eligible_outcomes=tuple(sorted(item.value for item in config.eligible_outcomes)),
                 class_names=classes,
                 dataset_path=dataset,
+                annotation_format="polygon",
             )
         else:
             if campaign.model_version != active.version_id:
@@ -90,8 +106,15 @@ def start_current_review_session() -> dict[str, Any]:
                 classes,
                 task="segmentation",
                 model_family=active.model_family,
+                annotation_format="polygon",
             )
-        feedback = service.feedback_status(active.version_id, campaign_id=campaign.campaign_id)
+        feedback = service.feedback_store.status(
+            active.version_id,
+            _campaign_config(campaign, service),
+            campaign_id=campaign.campaign_id,
+        )
+        if feedback.ready:
+            campaign = store.mark_feedback_ready(campaign.campaign_id)
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 

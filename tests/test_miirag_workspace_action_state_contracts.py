@@ -30,10 +30,14 @@ def test_setup_locks_dataset_switch_during_unsafe_or_active_human_loop_work():
     assert "disabled={datasetSwitchBlocked}" in source
 
 
-def test_setup_uses_contextual_workspace_actions_without_duplicate_unconfigured_card():
+def test_setup_uses_contextual_workspace_actions_without_parallel_human_loop_card():
     source = read("pages/SetupEntryPage.tsx")
     assert "Continue reviewing" in source
-    assert "Set up Human Loop" in source
+    assert "Configure Human Loop" in source
+    assert "Continue Human Loop" in source
+    assert "Standard annotation" in source
+    assert "Annotation with Human Loop" in source
+    assert "Improve with Human Loop" not in source
     assert "workflow?.human_loop_enabled &&" in source
     assert "trainerDestination" in source
 

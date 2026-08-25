@@ -1,10 +1,10 @@
 """Configuration-driven Human Loop adaptation preparation.
 
-MIIRAG owns feedback selection, freezing and lineage.  Trainer owns training.
-The public Human Loop workflow therefore calls ``prepare_configured_adaptation``
-and hands the resulting immutable feedback dataset and parent checkpoint to the
-standalone Trainer.  ``create_configured_candidate`` remains as a legacy helper
-for backwards-compatible tests/scripts but is no longer used by the UI.
+MIIRAG owns feedback selection, freezing and lineage. Trainer owns training.
+Task Barbosa makes the preparation boundary campaign-aware: one model-bound
+campaign may contribute reviewed examples from several compatible datasets, but
+only the exact frozen records are materialized for Trainer and every record keeps
+its source provenance.
 """
 from __future__ import annotations
 
@@ -14,7 +14,8 @@ from pathlib import Path
 import re
 from typing import Any, Mapping
 
-from .feedback_dataset import prepare_feedback_yolo_dataset
+from .campaigns import ReviewCampaignStore
+from .feedback_dataset_multisource import prepare_multisource_feedback_yolo_dataset
 from .feedback_split import (
     FeedbackSplitConfig,
     build_feedback_split_manifest,
@@ -64,13 +65,15 @@ def _recoverable_batch(service: HumanLoopService, model_version: str) -> FrozenF
 
 def _write_snapshot(path: Path, config: Mapping[str, Any], batch: FrozenFeedbackBatch) -> None:
     payload = {
-        "schema_version": 2,
+        "schema_version": 3,
         "batch": batch.to_dict(),
         "project_config": dict(config),
         "training_owner": "standalone-trainer",
+        "campaign_id": batch.campaign_id,
         "note": (
-            "Frozen before Trainer hand-off. MIIRAG owns feedback membership and "
-            "evaluation policy; Trainer owns execution parameters and checkpoints."
+            "Frozen before Trainer hand-off. MIIRAG owns exact feedback membership, "
+            "dataset provenance and evaluation policy; Trainer owns execution "
+            "parameters and checkpoints."
         ),
     }
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -99,12 +102,16 @@ class PreparedAdaptationResult:
     train_count: int
     validation_count: int
     feedback_outcomes: dict[str, int]
+    campaign_id: str | None = None
+    source_dataset_ids: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "parent_version": self.parent_version,
             "parent_checkpoint": str(self.parent_checkpoint),
             "batch_id": self.batch_id,
+            "campaign_id": self.campaign_id,
+            "source_dataset_ids": list(self.source_dataset_ids),
             "experiment_snapshot": str(self.experiment_snapshot),
             "feedback_split": str(self.feedback_split),
             "feedback_dataset": str(self.feedback_dataset),
@@ -147,12 +154,7 @@ def prepare_configured_adaptation(
     candidate_version: str | None = None,
     batch_id: str | None = None,
 ) -> PreparedAdaptationResult:
-    """Freeze/reuse feedback and build a Trainer-ready dataset without training.
-
-    This is the authoritative Human Loop preparation boundary. It is safe to
-    call before opening Trainer because it performs no model deserialization,
-    optimisation or checkpoint registration.
-    """
+    """Freeze/reuse feedback and build a Trainer-ready dataset without training."""
     resolved = dict(config or resolve_project_config())
     dataset_cfg = dict(resolved.get("dataset") or {})
     profile = dict(resolved.get("dataset_profile") or {})
@@ -171,6 +173,15 @@ def prepare_configured_adaptation(
     if not base_checkpoint.is_file():
         raise FileNotFoundError(f"Active checkpoint does not exist: {base_checkpoint}")
 
+    campaign_store = ReviewCampaignStore(service.root)
+    active_campaign = campaign_store.active()
+    if active_campaign is not None and active_campaign.model_version != active.version_id:
+        raise ValueError(
+            "The active Human Loop campaign belongs to a different model version; "
+            "resolve that campaign before preparing adaptation."
+        )
+    campaign_id = None if active_campaign is None else active_campaign.campaign_id
+
     batches = service.feedback_store.frozen_batches(active.version_id)
     if batch_id:
         batch = next((item for item in batches if item.batch_id == batch_id), None)
@@ -181,15 +192,18 @@ def prepare_configured_adaptation(
     else:
         batch = _recoverable_batch(service, active.version_id)
         if batch is None:
-            status = service.feedback_status(active.version_id)
+            status = service.feedback_status(active.version_id, campaign_id=campaign_id)
             if not status.ready:
                 raise ValueError(
                     "Human Loop feedback is not ready: "
                     f"eligible={status.eligible_records}/{status.threshold}, "
                     f"corrected={status.corrected_records}/{status.minimum_corrected}."
                 )
-            batch = service.freeze_feedback_batch(active.version_id)
+            batch = service.freeze_feedback_batch(active.version_id, campaign_id=campaign_id)
 
+    # A supplied/recovered Barbosa batch remains authoritative even after the
+    # active campaign has already been archived by an earlier preparation step.
+    campaign_id = batch.campaign_id or campaign_id
     snapshot_path = service.root / "experiments" / f"{_safe(batch.batch_id)}.json"
     _write_snapshot(snapshot_path, resolved, batch)
     split_path = service.root / "feedback" / "splits" / f"{_safe(batch.batch_id)}-split.json"
@@ -207,12 +221,27 @@ def prepare_configured_adaptation(
         )
         save_feedback_split_manifest(split_path, feedback_split)
 
-    feedback_dataset = service.root / "feedback_datasets" / _safe(batch.batch_id)
+    selected_records = {
+        record.feedback_session_id: record
+        for record in service.feedback_store.records(active.version_id)
+        if record.feedback_session_id in set(batch.feedback_session_ids)
+    }
+    if set(selected_records) != set(batch.feedback_session_ids):
+        missing = sorted(set(batch.feedback_session_ids) - set(selected_records))
+        raise ValueError("Frozen feedback records are missing: " + ", ".join(missing))
+    if campaign_id and any(record.campaign_id != campaign_id for record in selected_records.values()):
+        raise ValueError("Frozen feedback batch contains records outside its Human Loop campaign.")
+
     class_names = tuple(str(item) for item in (profile.get("class_names") or ["crack"]))
+    if active_campaign is not None and active_campaign.campaign_id == campaign_id:
+        class_names = active_campaign.class_names
     if len(class_names) != 1:
         raise ValueError("The current MIIRAG YOLO feedback adapter supports one foreground class.")
+
+    feedback_dataset = service.root / "feedback_datasets" / _safe(batch.batch_id)
+    preparation_report_path = feedback_dataset / "preparation_report.json"
     if not (feedback_dataset / "data.yaml").is_file():
-        prepare_feedback_yolo_dataset(
+        preparation_report = prepare_multisource_feedback_yolo_dataset(
             dataset,
             service.feedback_store,
             batch,
@@ -220,25 +249,36 @@ def prepare_configured_adaptation(
             feedback_dataset,
             class_names=class_names,
         )
+    elif preparation_report_path.is_file():
+        preparation_report = json.loads(preparation_report_path.read_text(encoding="utf-8"))
+    else:
+        raise ValueError(
+            "Prepared feedback dataset is missing its provenance report; "
+            "remove the incomplete dataset and prepare the adaptation again."
+        )
+
+    source_dataset_ids = tuple(sorted(str(key) for key in dict(preparation_report.get("datasets") or {})))
+    if campaign_id and not source_dataset_ids:
+        raise ValueError("Campaign feedback preparation did not preserve source dataset provenance.")
+
+    # Only archive the active campaign after its exact batch, split, snapshot and
+    # multi-source Trainer dataset are all durable. Any earlier failure remains
+    # retryable in FEEDBACK_READY rather than stranding the lifecycle.
+    if active_campaign is not None and active_campaign.campaign_id == campaign_id:
+        campaign_store.freeze(active_campaign.campaign_id)
 
     selected_version = _safe(candidate_version or _next_candidate_version(service, active.version_id))
-    selected_records = {
-        record.feedback_session_id: record
-        for record in service.feedback_store.records(active.version_id)
-        if record.feedback_session_id in set(batch.feedback_session_ids)
-    }
     outcome_counts: dict[str, int] = {}
     for session_id in batch.feedback_session_ids:
-        record = selected_records.get(session_id)
-        if record is None:
-            continue
-        key = record.outcome.value
+        key = selected_records[session_id].outcome.value
         outcome_counts[key] = outcome_counts.get(key, 0) + 1
 
     return PreparedAdaptationResult(
         parent_version=active.version_id,
         parent_checkpoint=base_checkpoint,
         batch_id=batch.batch_id,
+        campaign_id=campaign_id,
+        source_dataset_ids=source_dataset_ids,
         experiment_snapshot=snapshot_path,
         feedback_split=split_path,
         feedback_dataset=feedback_dataset,
@@ -255,12 +295,7 @@ def create_configured_candidate(
     candidate_version: str | None = None,
     batch_id: str | None = None,
 ) -> ProjectAdaptationResult:
-    """Legacy script/test path: prepare feedback, then train directly.
-
-    New product flows MUST use ``prepare_configured_adaptation`` and the
-    standalone Trainer. Keeping this helper avoids breaking existing scripted
-    experiments while the user-facing architecture has one training owner.
-    """
+    """Legacy script/test path: prepare feedback, then train directly."""
     resolved = dict(config or resolve_project_config())
     adaptation = dict(resolved.get("adaptation") or {})
     prepared = prepare_configured_adaptation(

@@ -1,7 +1,7 @@
 """Application-facing orchestration service for the MIIRAG backend.
 
 `HumanLoopService` owns one experiment workspace: model lineage, configuration,
-feedback history and frozen batches.  Task Barbosa allows that model-bound
+feedback history and frozen batches. Task Barbosa allows that model-bound
 workspace to receive provenance-rich feedback from several compatible datasets.
 """
 
@@ -13,8 +13,9 @@ import threading
 from typing import Any
 
 from .adapters import TrainingAdapterRegistry, YOLOSegmentationAdapter
+from .campaigns import ReviewCampaignStore
 from .dataset_roles import canonical_dataset_id
-from .domain import FeedbackRecord, HumanLoopConfig
+from .domain import FeedbackOutcome, FeedbackRecord, HumanLoopConfig
 from .feedback_guard import FeedbackSplitGuard
 from .lifecycle import ModelVersionRegistry
 from .splits import load_split_manifest
@@ -109,6 +110,22 @@ class HumanLoopService:
             temporary.replace(self.config_path)
         return config
 
+    def _feedback_config(self, campaign_id: str | None) -> HumanLoopConfig:
+        """Resolve the immutable policy for an active campaign when available."""
+        current = self.load_config()
+        if not campaign_id:
+            return current
+        campaign = ReviewCampaignStore(self.root).active()
+        if campaign is None or campaign.campaign_id != str(campaign_id):
+            return current
+        return HumanLoopConfig(
+            enabled=True,
+            threshold=campaign.feedback_target,
+            eligible_outcomes=frozenset(FeedbackOutcome(value) for value in campaign.eligible_outcomes),
+            minimum_corrected=campaign.minimum_corrected,
+            manual_promotion=current.manual_promotion,
+        )
+
     def capabilities(self) -> dict[str, Any]:
         families = self.adapter_registry.supported_families()
         return {
@@ -134,7 +151,7 @@ class HumanLoopService:
         """Return whether an image may contribute Human Loop feedback.
 
         The frozen baseline split guard applies to the experiment's original
-        dataset.  A separately enrolled compatible dataset has no membership in
+        dataset. A separately enrolled compatible dataset has no membership in
         that split; campaign compatibility/evaluation-role guards govern it.
         """
         if self.feedback_guard is None:
@@ -160,7 +177,7 @@ class HumanLoopService:
         self.feedback_store.append(record)
         return self.feedback_store.status(
             record.model_version,
-            self.load_config(),
+            self._feedback_config(record.campaign_id),
             campaign_id=record.campaign_id,
         )
 
@@ -172,7 +189,7 @@ class HumanLoopService:
     ) -> FeedbackPoolStatus:
         return self.feedback_store.status(
             model_version,
-            self.load_config(),
+            self._feedback_config(campaign_id),
             campaign_id=campaign_id,
         )
 
@@ -185,7 +202,7 @@ class HumanLoopService:
     ) -> FrozenFeedbackBatch:
         return self.feedback_store.freeze_batch(
             model_version,
-            self.load_config(),
+            self._feedback_config(campaign_id),
             batch_id=batch_id,
             campaign_id=campaign_id,
         )

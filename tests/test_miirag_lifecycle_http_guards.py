@@ -219,3 +219,24 @@ def test_policy_and_rollback_guards_reject_active_cycle(monkeypatch: pytest.Monk
             guard.miirag.RollbackPayload(target_version="v0"),
         )
     assert rollback_exc.value.status_code == 409
+
+
+def test_candidate_decisions_are_blocked_while_evaluation_is_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        guard,
+        "_active_evaluation_job",
+        lambda: {"kind": "evaluate-v1-candidate", "status": "running"},
+    )
+    payload = guard.miirag.LifecycleActionPayload(reason="test")
+
+    with pytest.raises(HTTPException) as promote_exc:
+        guard.guarded_promote("v1", payload)
+    assert promote_exc.value.status_code == 409
+    assert "evaluation" in str(promote_exc.value.detail).lower()
+
+    with pytest.raises(HTTPException) as reject_exc:
+        guard.guarded_reject("v1", payload)
+    assert reject_exc.value.status_code == 409
+    assert "evaluation" in str(reject_exc.value.detail).lower()

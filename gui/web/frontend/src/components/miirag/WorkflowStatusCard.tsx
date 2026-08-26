@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 
 import { TRAINER_RESYNC_EVENT } from '../../lib/trainerSync'
@@ -79,11 +79,14 @@ export default function WorkflowStatusCard({
   hideWhenUnavailable = false,
   actionHandlers = {},
   onWorkflowChange,
+  pollIntervalMs = 12000,
 }: {
   compact?: boolean
   hideWhenUnavailable?: boolean
   actionHandlers?: Readonly<Record<string, WorkflowActionHandler | undefined>>
   onWorkflowChange?: (workflow: WorkflowResponse) => void
+  /** Set to 0 when the owning page already refreshes workflow state. */
+  pollIntervalMs?: number
 }) {
   const navigate = useNavigate()
   const [workflow, setWorkflow] = useState<WorkflowResponse | null>(null)
@@ -91,29 +94,48 @@ export default function WorkflowStatusCard({
   const [error, setError] = useState(false)
   const [actionBusy, setActionBusy] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
+  const refreshInFlight = useRef<Promise<void> | null>(null)
 
-  const refresh = useCallback(async () => {
-    try {
-      const response = await fetch(`${resolveApiBase()}/miirag/workflow-state`, {
-        headers: { Accept: 'application/json' },
-      })
-      if (!response.ok) throw new Error(`Workflow request failed (${response.status})`)
-      const next = await response.json() as WorkflowResponse
-      setWorkflow(next)
-      onWorkflowChange?.(next)
-      setError(false)
-    } catch {
-      setError(true)
-    } finally {
-      setLoading(false)
-    }
+  const refresh = useCallback((): Promise<void> => {
+    if (refreshInFlight.current) return refreshInFlight.current
+    const request = (async () => {
+      try {
+        const response = await fetch(`${resolveApiBase()}/miirag/workflow-state`, {
+          headers: { Accept: 'application/json' },
+        })
+        if (!response.ok) throw new Error(`Workflow request failed (${response.status})`)
+        const next = await response.json() as WorkflowResponse
+        setWorkflow(next)
+        onWorkflowChange?.(next)
+        setError(false)
+      } catch {
+        setError(true)
+      } finally {
+        setLoading(false)
+      }
+    })()
+    refreshInFlight.current = request
+    void request.finally(() => {
+      if (refreshInFlight.current === request) refreshInFlight.current = null
+    })
+    return request
   }, [onWorkflowChange])
 
   useEffect(() => {
     void refresh()
-    const timer = window.setInterval(() => { void refresh() }, 5000)
-    return () => window.clearInterval(timer)
-  }, [refresh])
+    if (pollIntervalMs <= 0) return undefined
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') void refresh()
+    }, Math.max(1000, pollIntervalMs))
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') void refresh()
+    }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
+  }, [pollIntervalMs, refresh])
   useEffect(() => {
     const onResync = () => { void refresh() }
     window.addEventListener(TRAINER_RESYNC_EVENT, onResync)

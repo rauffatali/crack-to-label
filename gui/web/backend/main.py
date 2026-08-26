@@ -40,6 +40,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     miirag_baseline_adoption_dispatch,
     miirag_campaigns,
     miirag_jobs,
+    miirag_lifecycle_guard_dispatch,
     miirag_project,
     miirag_review_session,
     miirag_trainer_bridge,
@@ -138,6 +139,10 @@ app.include_router(settings.router)
 app.include_router(export.router)
 app.include_router(collector.router)
 app.include_router(trainer_checkpoint_dispatch.router)
+# Fail-closed Human Loop/Trainer lifecycle guards must be mounted before every
+# legacy route they shadow. The UI is never the sole authority for an illegal
+# lifecycle transition.
+app.include_router(miirag_lifecycle_guard_dispatch.router)
 # The isolated context route must precede readiness/planning routes so a Human
 # Loop handoff can bind its frozen batch without replacing the Annotator dataset.
 app.include_router(trainer_dataset_context.router)

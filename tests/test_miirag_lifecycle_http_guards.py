@@ -15,19 +15,29 @@ client = TestClient(app)
 
 
 @pytest.mark.parametrize(
-    ("path", "payload"),
+    ("method", "path", "payload"),
     [
-        ("/api/miirag/jobs/prepare", {}),
-        ("/api/miirag/jobs/train-v0", {}),
-        ("/api/miirag/jobs/create-candidate", {}),
-        ("/api/miirag/models/v1/evaluate", {}),
-        ("/api/miirag/feedback/v0/freeze", {}),
-        ("/api/miirag/campaign/complete", {}),
+        ("post", "/api/miirag/jobs/prepare", {}),
+        ("post", "/api/miirag/jobs/train-v0", {}),
+        ("post", "/api/miirag/jobs/create-candidate", {}),
+        ("post", "/api/miirag/models/baseline", {}),
+        ("post", "/api/miirag/feedback", {}),
+        ("put", "/api/miirag/config", {}),
+        ("post", "/api/miirag/models/v1/evaluate", {}),
+        ("post", "/api/miirag/feedback/v0/freeze", {}),
+        ("post", "/api/miirag/campaign/complete", {}),
     ],
 )
-def test_legacy_human_loop_mutation_routes_are_gone(path: str, payload: dict) -> None:
-    response = client.post(path, json=payload)
+def test_legacy_human_loop_mutation_routes_are_gone(method: str, path: str, payload: dict) -> None:
+    response = getattr(client, method)(path, json=payload)
     assert response.status_code == 410, response.text
+
+
+def test_authoritative_evaluation_job_remains_available() -> None:
+    # It may return a lifecycle conflict when no dataset/candidate is configured,
+    # but it must not be shadowed as a removed legacy API.
+    response = client.post("/api/miirag/jobs/evaluate-candidate", json={})
+    assert response.status_code != 410
 
 
 def test_guard_router_precedes_legacy_routes() -> None:
@@ -40,21 +50,22 @@ def test_guard_router_precedes_legacy_routes() -> None:
         raise AssertionError(f"route not found: {method} {path}")
 
     # The guarded duplicate must be registered before the legacy implementation.
-    assert first_index("/api/miirag/jobs/train-v0", "POST") < max(
-        index
-        for index, (path, methods) in enumerate(routes)
-        if path == "/api/miirag/jobs/train-v0" and "POST" in methods
-    )
-    assert first_index("/api/trainer/dataset-context", "POST") < max(
-        index
-        for index, (path, methods) in enumerate(routes)
-        if path == "/api/trainer/dataset-context" and "POST" in methods
-    )
-    assert first_index("/api/trainer/runs", "POST") < max(
-        index
-        for index, (path, methods) in enumerate(routes)
-        if path == "/api/trainer/runs" and "POST" in methods
-    )
+    for path, method in (
+        ("/api/miirag/jobs/train-v0", "POST"),
+        ("/api/miirag/models/baseline", "POST"),
+        ("/api/miirag/feedback", "POST"),
+        ("/api/miirag/config", "PUT"),
+        ("/api/trainer/dataset-context", "POST"),
+        ("/api/trainer/runs", "POST"),
+        ("/api/miirag/models/candidate/from-trainer", "POST"),
+    ):
+        indices = [
+            index
+            for index, (candidate, methods) in enumerate(routes)
+            if candidate == path and method in methods
+        ]
+        assert len(indices) >= 2, f"expected guarded + legacy routes for {method} {path}"
+        assert first_index(path, method) == min(indices)
 
 
 def test_trainer_dataset_binding_rejects_client_path_that_differs_from_handoff(
@@ -184,6 +195,42 @@ def test_candidate_adoption_requires_durable_run_binding(monkeypatch: pytest.Mon
         guard.guarded_candidate_adoption(body)
     assert exc.value.status_code == 409
     assert "not durably bound" in str(exc.value.detail)
+
+
+def test_run_creation_refuses_second_run_before_creating_orphan(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    frozen = tmp_path / "frozen"
+    frozen.mkdir()
+    context = SimpleNamespace(handoff_id="handoff-1", dataset_path=frozen)
+    monkeypatch.setattr(guard, "current_trainer_dataset", lambda: context)
+    monkeypatch.setattr(
+        guard,
+        "_load_handoff",
+        lambda _handoff_id: (
+            {
+                "handoff_id": "handoff-1",
+                "purpose": "human-loop-adaptation",
+                "status": "trainer_run_created",
+                "training_dataset_path": str(frozen),
+                "trainer_run_id": "run-existing",
+            },
+            tmp_path / "handoff-1.json",
+        ),
+    )
+    called = False
+
+    def should_not_create(_body):
+        nonlocal called
+        called = True
+        return SimpleNamespace(run_id="run-new")
+
+    monkeypatch.setattr(guard.trainer, "trainer_create_run", should_not_create)
+    with pytest.raises(HTTPException) as exc:
+        guard.guarded_create_training_run(SimpleNamespace())
+    assert exc.value.status_code == 409
+    assert called is False
 
 
 def test_policy_and_rollback_guards_reject_active_cycle(monkeypatch: pytest.MonkeyPatch) -> None:

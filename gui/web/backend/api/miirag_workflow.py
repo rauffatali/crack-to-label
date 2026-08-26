@@ -8,6 +8,8 @@ from typing import Any
 
 from fastapi import APIRouter
 
+from core.miirag.campaigns import ReviewCampaignStore
+from core.miirag.domain import FeedbackOutcome, HumanLoopConfig
 from core.miirag.project_config import resolve_project_config
 from core.miirag.review_session import load_active_review_session
 from core.miirag.service import HumanLoopService
@@ -15,6 +17,7 @@ from core.miirag.workflow_state import decide_workflow_state
 from core.trainer.local_execution import LocalExecutionError, REAL_EXECUTION_MODE
 from . import trainer_task_dispatch
 from ..session import get_session
+from ..services.miirag_campaign_context import experiment_service, loaded_class_names
 
 
 router = APIRouter(prefix="/api/miirag", tags=["miirag-workflow"])
@@ -136,48 +139,115 @@ def _candidate_and_evaluation(service: HumanLoopService) -> tuple[Any | None, di
     return candidate, payload if isinstance(payload, dict) else None
 
 
+def _campaign_config(campaign, service: HumanLoopService) -> HumanLoopConfig:
+    current = service.load_config()
+    return HumanLoopConfig(
+        enabled=True,
+        threshold=int(campaign.feedback_target),
+        minimum_corrected=int(campaign.minimum_corrected),
+        eligible_outcomes=frozenset(FeedbackOutcome(value) for value in campaign.eligible_outcomes),
+        manual_promotion=current.manual_promotion,
+    )
+
+
+def _empty_payload(decision: Any) -> dict[str, Any]:
+    return {
+        "schema_version": 2,
+        "dataset_available": False,
+        "dataset_loaded": False,
+        "dataset_path": None,
+        "human_loop_enabled": False,
+        "active_model_id": None,
+        "candidate_model_id": None,
+        "feedback_count": 0,
+        "feedback_target": 0,
+        "review_session": None,
+        "pending_handoff": None,
+        "training_run_id": None,
+        "training_run_status": None,
+        "campaign_id": None,
+        "campaign_dataset_count": 0,
+        "campaign_remaining": 0,
+        "campaign_current_dataset_compatible": None,
+        "campaign_current_dataset_enrolled": False,
+        **decision.to_dict(),
+    }
+
+
 @router.get("/workflow-state")
 def get_workflow_state() -> dict[str, Any]:
     dataset, dataset_loaded = _dataset_context()
-    if dataset is None:
+    service = experiment_service()
+    if dataset is None or service is None:
         decision = decide_workflow_state(human_loop_enabled=False, active_model_id=None)
-        return {
-            "schema_version": 1,
-            "dataset_available": False,
-            "dataset_loaded": False,
-            "dataset_path": None,
-            "human_loop_enabled": False,
-            "active_model_id": None,
-            "candidate_model_id": None,
-            "feedback_count": 0,
-            "feedback_target": 0,
-            "review_session": None,
-            "pending_handoff": None,
-            "training_run_id": None,
-            "training_run_status": None,
-            **decision.to_dict(),
-        }
+        return _empty_payload(decision)
 
-    service = HumanLoopService(dataset / "output" / "miirag")
     config = service.load_config()
     versions = service.model_registry.versions()
     active = next((entry for entry in versions if entry.status.value == "active"), None)
+
+    campaign_store = ReviewCampaignStore(service.root)
+    campaign = campaign_store.active()
     feedback = None
     if active is not None:
         try:
-            feedback = service.feedback_status(active.version_id)
+            if campaign is not None and campaign.model_version == active.version_id:
+                feedback = service.feedback_store.status(
+                    active.version_id,
+                    _campaign_config(campaign, service),
+                    campaign_id=campaign.campaign_id,
+                )
+            else:
+                feedback = service.feedback_status(active.version_id)
         except (OSError, ValueError):
             feedback = None
+
     handoff = _latest_pending_handoff(service)
     candidate, evaluation = _candidate_and_evaluation(service)
     review_session = load_active_review_session(service.root)
     if review_session is not None and active is not None and review_session.get("model_version") != active.version_id:
         review_session = None
+    if review_session is not None and campaign is not None:
+        session_campaign = str(review_session.get("campaign_id") or "")
+        if session_campaign and session_campaign != campaign.campaign_id:
+            review_session = None
+
     evaluated = evaluation is not None
     passed = None if evaluation is None else bool(evaluation.get("passed"))
     feedback_count = int(getattr(feedback, "eligible_records", 0) or 0)
     feedback_target = int(getattr(feedback, "threshold", config.threshold) or config.threshold)
     feedback_ready = bool(getattr(feedback, "ready", False))
+
+    campaign_id = None
+    campaign_dataset_count = 0
+    campaign_remaining = max(0, feedback_target - feedback_count)
+    campaign_current_dataset_compatible = None
+    campaign_current_dataset_enrolled = False
+    if campaign is not None:
+        campaign_id = campaign.campaign_id
+        campaign_dataset_count = len(campaign.datasets)
+        current_id = None
+        try:
+            from core.miirag.dataset_roles import canonical_dataset_id
+
+            current_id = canonical_dataset_id(dataset)
+        except Exception:
+            current_id = None
+        campaign_current_dataset_enrolled = bool(
+            current_id and any(item.dataset_id == current_id for item in campaign.datasets)
+        )
+        try:
+            compatibility = campaign_store.compatibility(
+                campaign,
+                dataset_path=dataset,
+                class_names=loaded_class_names(),
+                task="segmentation",
+                model_family=campaign.model_family,
+                annotation_format="polygon",
+            )
+            campaign_current_dataset_compatible = bool(compatibility.get("compatible")) if isinstance(compatibility, dict) else bool(getattr(compatibility, "compatible", False))
+        except Exception:
+            campaign_current_dataset_compatible = False
 
     decision = decide_workflow_state(
         human_loop_enabled=bool(config.enabled),
@@ -193,7 +263,7 @@ def get_workflow_state() -> dict[str, Any]:
     )
 
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "dataset_available": True,
         "dataset_loaded": dataset_loaded,
         "dataset_path": str(dataset),
@@ -206,5 +276,10 @@ def get_workflow_state() -> dict[str, Any]:
         "pending_handoff": handoff,
         "training_run_id": None if handoff is None else handoff.get("trainer_run_id"),
         "training_run_status": None if handoff is None else handoff.get("trainer_run_status"),
+        "campaign_id": campaign_id,
+        "campaign_dataset_count": campaign_dataset_count,
+        "campaign_remaining": campaign_remaining,
+        "campaign_current_dataset_compatible": campaign_current_dataset_compatible,
+        "campaign_current_dataset_enrolled": campaign_current_dataset_enrolled,
         **decision.to_dict(),
     }

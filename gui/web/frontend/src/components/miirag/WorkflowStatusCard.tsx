@@ -178,12 +178,16 @@ export default function WorkflowStatusCard({
       }
       return
     }
-    if (workflow.action !== 'start_review') {
+    const reviewAction = workflow.action === 'start_review' || workflow.action === 'continue_review'
+    if (!reviewAction) {
       navigate(workflow.destination)
       return
     }
     setActionBusy(true)
     try {
+      // Starting is idempotent for the same campaign/dataset/model context. This
+      // also repairs REVIEW_IN_PROGRESS after a previous Annotator visit closed
+      // its short-lived review session while partial campaign feedback remains.
       const response = await fetch(`${resolveApiBase()}/miirag/review-session/start`, {
         method: 'POST',
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },

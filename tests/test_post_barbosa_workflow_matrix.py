@@ -1,0 +1,106 @@
+from pathlib import Path
+
+import pytest
+
+from core.miirag.workflow_state import WorkflowState, decide_workflow_state
+
+
+ROOT = Path(__file__).resolve().parents[1]
+FRONTEND = ROOT / "gui" / "web" / "frontend" / "src"
+
+
+@pytest.mark.parametrize(
+    "kwargs,state,action,destination",
+    [
+        ({"human_loop_enabled": False, "active_model_id": None}, WorkflowState.NOT_CONFIGURED, "configure", "/human-loop"),
+        ({"human_loop_enabled": True, "active_model_id": None}, WorkflowState.NEEDS_BASELINE, "choose_baseline", "/human-loop"),
+        ({"human_loop_enabled": True, "active_model_id": "v0"}, WorkflowState.READY_FOR_REVIEW, "start_review", "/annotate"),
+        ({"human_loop_enabled": True, "active_model_id": "v0", "review_session_active": True}, WorkflowState.REVIEW_IN_PROGRESS, "continue_review", "/annotate"),
+        ({"human_loop_enabled": True, "active_model_id": "v0", "feedback_ready": True}, WorkflowState.FEEDBACK_READY, "prepare_adaptation", "/human-loop"),
+        ({"human_loop_enabled": True, "active_model_id": "v0", "pending_handoff": {"trainer_run_status": "RUNNING"}}, WorkflowState.TRAINING_IN_PROGRESS, "view_training", "/trainer"),
+        ({"human_loop_enabled": True, "active_model_id": "v0", "candidate_model_id": "v1"}, WorkflowState.CANDIDATE_READY, "evaluate_candidate", "/human-loop"),
+        ({"human_loop_enabled": True, "active_model_id": "v0", "candidate_model_id": "v1", "candidate_evaluated": True, "candidate_evaluation_passed": True}, WorkflowState.DECISION_REQUIRED, "decide_candidate", "/human-loop"),
+    ],
+)
+def test_authoritative_workflow_state_action_matrix(kwargs, state, action, destination):
+    decision = decide_workflow_state(**kwargs)
+    assert decision.state is state
+    assert decision.action == action
+    assert decision.destination == destination
+    assert decision.action_label.strip()
+
+
+def test_candidate_precedence_over_handoff_and_review():
+    decision = decide_workflow_state(
+        human_loop_enabled=True,
+        active_model_id="v0",
+        review_session_active=True,
+        feedback_ready=True,
+        pending_handoff={"trainer_run_status": "RUNNING"},
+        candidate_model_id="v1",
+    )
+    assert decision.state is WorkflowState.CANDIDATE_READY
+    assert decision.action == "evaluate_candidate"
+
+
+def test_handoff_precedence_over_feedback_and_review():
+    decision = decide_workflow_state(
+        human_loop_enabled=True,
+        active_model_id="v0",
+        review_session_active=True,
+        feedback_ready=True,
+        pending_handoff={"trainer_run_status": "RUNNING"},
+    )
+    assert decision.state is WorkflowState.TRAINING_IN_PROGRESS
+    assert decision.action == "view_training"
+
+
+def test_human_loop_workspace_never_mutates_global_annotator_dataset():
+    source = (FRONTEND / "pages" / "HumanLoopWorkspacePage.tsx").read_text(encoding="utf-8")
+    assert "api.loadDataset" not in source
+    assert "await import('../api/client')" not in source
+    assert "stored.source_dataset_path" not in source
+
+
+def test_setup_resume_respects_active_human_loop_review_context():
+    source = (FRONTEND / "pages" / "SetupEntryPage.tsx").read_text(encoding="utf-8")
+    assert "onClick={openAnnotateOrReview}" in source
+    assert "Continue Human Loop review" in source
+    assert "await ensureActiveMiiragModelLoaded()" in source
+
+
+def test_workflow_polling_is_visibility_aware_single_flight_and_not_duplicated_on_setup():
+    card = (FRONTEND / "components" / "miirag" / "WorkflowStatusCard.tsx").read_text(encoding="utf-8")
+    setup = (FRONTEND / "pages" / "SetupEntryPage.tsx").read_text(encoding="utf-8")
+    workspace = (FRONTEND / "pages" / "HumanLoopWorkspacePage.tsx").read_text(encoding="utf-8")
+
+    assert "refreshInFlight" in card
+    assert "document.visibilityState === 'visible'" in card
+    assert "pollIntervalMs = 12000" in card
+    assert "pollIntervalMs={0}" in setup
+    assert "document.visibilityState !== 'visible'" in setup
+    assert "fetchInFlight" in workspace
+    assert "runningJob ? 2500 : 15000" in workspace
+    assert "document.visibilityState === 'visible'" in workspace
+
+
+def test_candidate_buttons_match_decision_rules():
+    source = (FRONTEND / "pages" / "HumanLoopWorkspacePage.tsx").read_text(encoding="utf-8")
+    assert "candidate && !evaluation" in source
+    assert "Evaluate candidate" in source
+    assert "Reject candidate / keep current" in source
+    assert "evaluation.passed && <button" in source
+    assert "Promote candidate" in source
+    assert "Preview in Annotator" in source
+    assert "if (!candidate || !evaluation?.passed" in source
+
+
+def test_active_cycle_locks_dataset_policy_and_lineage_mutation():
+    setup = (FRONTEND / "pages" / "SetupEntryPage.tsx").read_text(encoding="utf-8")
+    workspace = (FRONTEND / "pages" / "HumanLoopWorkspacePage.tsx").read_text(encoding="utf-8")
+    for state in ("REVIEW_IN_PROGRESS", "FEEDBACK_READY", "TRAINING_IN_PROGRESS", "CANDIDATE_READY", "DECISION_REQUIRED"):
+        assert state in setup
+        assert state in workspace
+    assert "datasetSwitchBlocked" in setup
+    assert "policyLocked" in workspace
+    assert "lineageMutationLocked" in workspace

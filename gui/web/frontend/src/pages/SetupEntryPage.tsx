@@ -101,21 +101,29 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
     navigate('/annotate')
   }
 
+  const resumeActiveSession = () => {
+    if (!reviewInProgress) {
+      enterAnnotator('standard')
+      return
+    }
+    void (async () => {
+      setReviewStarting(true)
+      try {
+        // REVIEW_IN_PROGRESS can mean an active review visit or simply that
+        // partial campaign feedback already exists. The backend start route is
+        // idempotent for an existing session and safely re-establishes one when
+        // the previous Annotator visit was completed.
+        await startHumanLoopReview()
+        enterAnnotator('human-loop')
+      } catch (caught) {
+        addToast(miiragErrorMessage(caught), 'error', 6500)
+      } finally { setReviewStarting(false) }
+    })()
+  }
+
   const openAnnotateOrReview = () => {
     if (reviewInProgress) {
-      void (async () => {
-        setReviewStarting(true)
-        try {
-          // REVIEW_IN_PROGRESS can mean an active review visit or simply that
-          // partial campaign feedback already exists. The backend start route is
-          // idempotent for an existing session and safely re-establishes one when
-          // the previous Annotator visit was completed.
-          await startHumanLoopReview()
-          enterAnnotator('human-loop')
-        } catch (caught) {
-          addToast(miiragErrorMessage(caught), 'error', 6500)
-        } finally { setReviewStarting(false) }
-      })()
+      resumeActiveSession()
       return
     }
     setReviewChoicesOpen((current) => !current)
@@ -144,7 +152,7 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
           <button type="button" className="btn-secondary min-h-11" onClick={() => setSwitchDataset(true)} disabled={datasetSwitchBlocked || reviewStarting} title={datasetSwitchReason}>Change dataset</button>
         </header>
 
-        {hasActiveAnnotationSession && <section className="rounded-xl border border-emerald-800/60 bg-emerald-950/15 p-4"><div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"><div className="min-w-0"><div className="text-[11px] font-semibold uppercase tracking-[0.14em] text-emerald-300">Active annotation session</div><div className="mt-1 text-base font-semibold">Resume where you left off</div>{session?.datasetPath && <div className="mt-1 truncate text-xs text-gray-400" title={session.datasetPath}>{session.datasetPath}</div>}<p className="mt-2 text-sm text-gray-400">An image was already opened in Annotator. Resume directly, or choose a different review mode below.</p></div><button type="button" className="btn-primary min-h-11 shrink-0 px-5" onClick={openAnnotateOrReview} disabled={reviewStarting}>{reviewInProgress ? 'Continue Human Loop review →' : 'Resume annotation →'}</button></div></section>}
+        {hasActiveAnnotationSession && <section className="rounded-xl border border-emerald-800/60 bg-emerald-950/15 p-4"><div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"><div className="min-w-0"><div className="text-[11px] font-semibold uppercase tracking-[0.14em] text-emerald-300">Active annotation session</div><div className="mt-1 text-base font-semibold">Resume where you left off</div>{session?.datasetPath && <div className="mt-1 truncate text-xs text-gray-400" title={session.datasetPath}>{session.datasetPath}</div>}<p className="mt-2 text-sm text-gray-400">An image was already opened in Annotator. Resume directly, or choose a different review mode below.</p></div><button type="button" className="btn-primary min-h-11 shrink-0 px-5" onClick={resumeActiveSession} disabled={reviewStarting}>{reviewInProgress ? 'Continue Human Loop review →' : 'Resume annotation →'}</button></div></section>}
 
         {workflow?.human_loop_enabled && <WorkflowStatusCard hideWhenUnavailable onWorkflowChange={setWorkflow} pollIntervalMs={0} />}
 

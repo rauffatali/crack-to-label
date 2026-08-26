@@ -152,12 +152,19 @@ def test_candidate_buttons_match_decision_rules():
     assert "if (!candidate || !evaluation?.passed" in source
 
 
-def test_active_cycle_locks_dataset_policy_and_lineage_mutation():
+def test_dataset_switch_matrix_preserves_multi_dataset_campaigns():
     setup = (FRONTEND / "pages" / "SetupEntryPage.tsx").read_text(encoding="utf-8")
+    lock_block = setup[setup.index("const lifecycleLocksDataset"):setup.index("const annotationSafetyLocksDataset")]
+    assert "REVIEW_IN_PROGRESS" not in lock_block
+    for state in ("FEEDBACK_READY", "TRAINING_IN_PROGRESS", "CANDIDATE_READY", "DECISION_REQUIRED"):
+        assert state in lock_block
+    assert "datasetSwitchBlocked" in setup
+    assert "dirty || saving || Boolean(preview)" in setup
+
+
+def test_active_cycle_locks_policy_and_lineage_mutation():
     workspace = (FRONTEND / "pages" / "HumanLoopWorkspacePage.tsx").read_text(encoding="utf-8")
     for state in ("REVIEW_IN_PROGRESS", "FEEDBACK_READY", "TRAINING_IN_PROGRESS", "CANDIDATE_READY", "DECISION_REQUIRED"):
-        assert state in setup
         assert state in workspace
-    assert "datasetSwitchBlocked" in setup
     assert "policyLocked" in workspace
     assert "lineageMutationLocked" in workspace

@@ -1,6 +1,6 @@
 """Fail-closed lifecycle guards for Trainer <-> Human Loop orchestration.
 
-This dispatch router is mounted before the legacy MIIRAG/Trainer routers.  It
+This dispatch router is mounted before the legacy MIIRAG/Trainer routers. It
 keeps compatibility code importable for tests and migration scripts while
 ensuring production HTTP traffic cannot bypass the Barbosa workflow.
 """
@@ -152,6 +152,21 @@ def reject_legacy_candidate_training() -> None:
     _reject_legacy("Human Loop cannot train a candidate directly. Freeze feedback, create a handoff, and train in Trainer.")
 
 
+@router.post("/api/miirag/models/baseline")
+def reject_arbitrary_baseline_registration() -> None:
+    _reject_legacy("Direct baseline registration is disabled. Human Loop baselines must come from verified Trainer runs.")
+
+
+@router.post("/api/miirag/feedback")
+def reject_arbitrary_feedback_submission() -> None:
+    _reject_legacy("Direct feedback submission is disabled. Human Loop feedback is captured from an active review session.")
+
+
+@router.put("/api/miirag/config")
+def reject_legacy_human_loop_config() -> None:
+    _reject_legacy("Legacy Human Loop config mutation is disabled. Use the guarded project configuration workflow.")
+
+
 @router.post("/api/miirag/models/{candidate_version}/evaluate")
 def reject_client_supplied_evaluation(candidate_version: str) -> None:
     _reject_legacy(
@@ -239,21 +254,26 @@ def guarded_clear_trainer_dataset(handoff_id: str = Query(min_length=1, max_leng
 def guarded_create_training_run(body: TrainingRunCreateRequest) -> TrainingRunRecord:
     """Create a Trainer run and durably bind it to the active handoff, if any."""
 
-    record = trainer.trainer_create_run(body)
     context = current_trainer_dataset()
-    if context is None:
+    handoff: dict[str, Any] | None = None
+    handoff_path: Path | None = None
+    if context is not None:
+        handoff, handoff_path = _load_handoff(context.handoff_id)
+        expected = _normalise_path(handoff.get("training_dataset_path"))
+        actual = _normalise_path(context.dataset_path)
+        if not expected or expected != actual:
+            raise HTTPException(status_code=409, detail="Trainer context no longer matches the frozen Human Loop dataset.")
+        existing_run = str(handoff.get("trainer_run_id") or "").strip()
+        if existing_run:
+            raise HTTPException(status_code=409, detail="This Human Loop handoff is already bound to a Trainer run.")
+
+    record = trainer.trainer_create_run(body)
+    if handoff is None or handoff_path is None:
         return record
-    handoff, path = _load_handoff(context.handoff_id)
-    expected = _normalise_path(handoff.get("training_dataset_path"))
-    actual = _normalise_path(context.dataset_path)
-    if not expected or expected != actual:
-        raise HTTPException(status_code=409, detail="Trainer context no longer matches the frozen Human Loop dataset.")
-    existing_run = str(handoff.get("trainer_run_id") or "").strip()
-    if existing_run and existing_run != record.run_id:
-        raise HTTPException(status_code=409, detail="This Human Loop handoff is already bound to a different Trainer run.")
+
     handoff["trainer_run_id"] = record.run_id
     handoff["status"] = "trainer_run_created"
-    _write_handoff(path, handoff)
+    _write_handoff(handoff_path, handoff)
     return record
 
 

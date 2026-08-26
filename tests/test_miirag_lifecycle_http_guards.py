@@ -33,11 +33,13 @@ def test_legacy_human_loop_mutation_routes_are_gone(method: str, path: str, payl
     assert response.status_code == 410, response.text
 
 
-def test_authoritative_evaluation_job_remains_available() -> None:
-    # It may return a lifecycle conflict when no dataset/candidate is configured,
-    # but it must not be shadowed as a removed legacy API.
-    response = client.post("/api/miirag/jobs/evaluate-candidate", json={})
-    assert response.status_code != 410
+def test_authoritative_evaluation_job_route_remains_mounted() -> None:
+    matching = [
+        route
+        for route in app.routes
+        if route.path == "/api/miirag/jobs/evaluate-candidate" and "POST" in (route.methods or set())
+    ]
+    assert len(matching) == 1
 
 
 def test_guard_router_precedes_legacy_routes() -> None:
@@ -49,7 +51,6 @@ def test_guard_router_precedes_legacy_routes() -> None:
                 return index
         raise AssertionError(f"route not found: {method} {path}")
 
-    # The guarded duplicate must be registered before the legacy implementation.
     for path, method in (
         ("/api/miirag/jobs/train-v0", "POST"),
         ("/api/miirag/models/baseline", "POST"),

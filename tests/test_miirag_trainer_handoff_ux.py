@@ -9,13 +9,16 @@ def _read(relative: str) -> str:
     return (FRONTEND / relative).read_text(encoding="utf-8")
 
 
-def test_adaptation_switches_backend_to_frozen_feedback_dataset_before_trainer():
+def test_adaptation_binds_frozen_feedback_only_to_trainer_context():
     api = _read("api/miirag.ts")
     start = api.index("export async function prepareMiiragAdaptation")
     section = api[start:api.index("export async function adoptMiiragCandidateFromTrainer", start)]
     assert "data.training_dataset_path" in section
-    assert "'/dataset/load'" in section
-    assert "skip_validation: true" in section
+    assert "'/trainer/dataset-context'" in section
+    assert "source_dataset_path: data.source_dataset_path" in section
+    assert "role: 'human-loop-feedback'" in section
+    # The frozen feedback batch must never replace Setup/Annotator's global dataset.
+    assert "http.post('/dataset/load'" not in section
 
 
 def test_handoff_locks_training_data_to_source_dataset_and_auto_selects_membership():

@@ -15,12 +15,15 @@ def test_root_entry_prefers_setup_unless_annotation_session_exists():
     assert "Setup is the normal project entry" in app
 
 
-def test_setup_hub_keeps_annotator_unchanged_and_offers_three_clear_paths():
+def test_setup_hub_keeps_one_annotator_and_two_top_level_paths():
     page = _text("pages/SetupEntryPage.tsx")
     assert "Resume annotation" in page
     assert "Annotate or review" in page
     assert "Train a model" in page
-    assert "Improve with Human Loop" in page
+    assert "Standard annotation" in page
+    assert "Annotation with Human Loop" in page
+    assert "Human Loop is a review mode around the existing Annotator" in page
+    assert "Improve with Human Loop" not in page
     assert "navigate('/annotate')" in page
     assert "trainerDestination" in page
     assert "navigate(trainerDestination)" in page

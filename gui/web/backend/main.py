@@ -38,6 +38,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     miirag,
     miirag_active_model,
     miirag_baseline_adoption_dispatch,
+    miirag_campaigns,
     miirag_jobs,
     miirag_project,
     miirag_review_session,
@@ -47,6 +48,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     settings,
     trainer,
     trainer_checkpoint_dispatch,
+    trainer_dataset_context,
     trainer_fast_finalize_dispatch,
     trainer_preparation_progress,
     trainer_readiness_dispatch,
@@ -64,11 +66,18 @@ from core.trainer.completion_read_policy import (  # noqa: E402
     install_passive_completed_run_policy,
 )
 from gui.web.backend.miirag_capture import MIIRAGCaptureMiddleware  # noqa: E402
+from gui.web.backend.prediction_diagnostics import PredictionDiagnosticsMiddleware  # noqa: E402
+from gui.web.backend.services.trainer_dataset_context import (  # noqa: E402
+    install_trainer_planning_context,
+)
 
 # Clean COMPLETED/COMPLETED Trainer pairs are read-only state. Install this
 # before any run service is constructed so ordinary polling never re-enters the
 # historical exit-zero repair path or appends/fsyncs duplicate diagnostics.
 install_passive_completed_run_policy()
+# Human Loop feedback batches are Trainer inputs, not annotation sessions.
+# Install the Trainer-only planning view before any Trainer request is served.
+install_trainer_planning_context(trainer)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -92,8 +101,10 @@ app = FastAPI(
 )
 
 # MIIRAG observes the existing prediction/save routes without changing their
-# request/response contracts. Capture is opt-in through the Human Loop config.
+# request/response contracts. Diagnostics add only structured server logs and
+# do not alter the Annotator response shape.
 app.add_middleware(MIIRAGCaptureMiddleware)
+app.add_middleware(PredictionDiagnosticsMiddleware)
 
 app.add_middleware(
     CORSMiddleware,
@@ -118,7 +129,7 @@ app.add_middleware(
 app.include_router(dataset.router)
 app.include_router(images.router)
 app.include_router(annotations.router)
-# Readiness flags are authoritative.  Mount this before the legacy AI router so
+# Readiness flags are authoritative. Mount this before the legacy AI router so
 # a stale transitional message (for example "Finalising…") cannot survive after
 # the runner is loaded and inference is already available.
 app.include_router(ai_status_dispatch.router)
@@ -127,6 +138,9 @@ app.include_router(settings.router)
 app.include_router(export.router)
 app.include_router(collector.router)
 app.include_router(trainer_checkpoint_dispatch.router)
+# The isolated context route must precede readiness/planning routes so a Human
+# Loop handoff can bind its frozen batch without replacing the Annotator dataset.
+app.include_router(trainer_dataset_context.router)
 app.include_router(trainer_readiness_dispatch.router)
 app.include_router(trainer_snapshot_resume_dispatch.router)
 app.include_router(trainer_snapshot_execution_dispatch.router)
@@ -151,6 +165,9 @@ app.include_router(miirag_trainer_inventory.router)
 # been dataset-bound yet, then delegates to the verified bridge implementation.
 app.include_router(miirag_baseline_adoption_dispatch.router)
 app.include_router(miirag_trainer_bridge.router)
+# Campaign and review-session routes are model-bound orchestration around the
+# existing Annotator; neither route owns or replaces the Setup dataset session.
+app.include_router(miirag_campaigns.router)
 app.include_router(miirag_review_session.router)
 app.include_router(miirag_workflow.router)
 app.include_router(miirag_active_model.router, prefix="/api/miirag")

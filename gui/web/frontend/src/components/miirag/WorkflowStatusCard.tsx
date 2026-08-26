@@ -33,6 +33,11 @@ export type WorkflowResponse = {
   training_run_id: string | null
   training_run_status: string | null
   pending_handoff: Record<string, unknown> | null
+  campaign_id?: string | null
+  campaign_dataset_count?: number
+  campaign_remaining?: number
+  campaign_current_dataset_compatible?: boolean | null
+  campaign_current_dataset_enrolled?: boolean
 }
 
 export type WorkflowActionHandler = (
@@ -124,6 +129,16 @@ export default function WorkflowStatusCard({
   const feedbackText = workflow.feedback_target > 0 && workflow.active_model_id
     ? `${workflow.feedback_count} / ${workflow.feedback_target} reviews`
     : null
+  const campaignText = workflow.campaign_id
+    ? `Campaign ${workflow.campaign_id} · ${workflow.campaign_dataset_count ?? 0} dataset${(workflow.campaign_dataset_count ?? 0) === 1 ? '' : 's'} · ${workflow.campaign_remaining ?? 0} remaining`
+    : null
+  const currentDatasetCampaignState = workflow.campaign_id
+    ? workflow.campaign_current_dataset_enrolled
+      ? 'Current dataset enrolled'
+      : workflow.campaign_current_dataset_compatible === false
+        ? 'Current dataset incompatible'
+        : 'Current dataset compatible · enroll before review'
+    : null
 
   const runAction = async () => {
     if (actionBusy) return
@@ -179,6 +194,8 @@ export default function WorkflowStatusCard({
             <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs opacity-70">
               {workflow.active_model_id && <span>Active model: <strong className="font-medium">{workflow.active_model_id}</strong></span>}
               {feedbackText && <span>{feedbackText}</span>}
+              {campaignText && <span>{campaignText}</span>}
+              {currentDatasetCampaignState && <span>{currentDatasetCampaignState}</span>}
               {workflow.review_session && <span>Review session active</span>}
               {workflow.training_run_status && <span>Training: {workflow.training_run_status.replace(/_/g, ' ').toLowerCase()}</span>}
             </div>

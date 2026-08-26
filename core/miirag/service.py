@@ -1,8 +1,8 @@
 """Application-facing orchestration service for the MIIRAG backend.
 
-`HumanLoopService` is the single entry point used by HTTP/background-job code.
-It owns the local config file, feedback pool, model registry, and training
-capability registry for one dataset-level MIIRAG workspace.
+`HumanLoopService` owns one experiment workspace: model lineage, configuration,
+feedback history and frozen batches. Task Barbosa allows that model-bound
+workspace to receive provenance-rich feedback from several compatible datasets.
 """
 
 from __future__ import annotations
@@ -13,7 +13,9 @@ import threading
 from typing import Any
 
 from .adapters import TrainingAdapterRegistry, YOLOSegmentationAdapter
-from .domain import FeedbackRecord, HumanLoopConfig
+from .campaigns import ReviewCampaignStore
+from .dataset_roles import canonical_dataset_id
+from .domain import FeedbackOutcome, FeedbackRecord, HumanLoopConfig
 from .feedback_guard import FeedbackSplitGuard
 from .lifecycle import ModelVersionRegistry
 from .splits import load_split_manifest
@@ -31,7 +33,7 @@ _REPO_EDMCRACK600_SPLIT = (
 
 
 class HumanLoopService:
-    """Coordinate MIIRAG state for one local dataset workspace."""
+    """Coordinate MIIRAG state for one model experiment workspace."""
 
     def __init__(
         self,
@@ -48,6 +50,11 @@ class HumanLoopService:
         self.feedback_guard = feedback_guard or self._discover_feedback_guard()
         self._lock = threading.RLock()
 
+    @property
+    def experiment_dataset_path(self) -> Path:
+        # <dataset>/output/miirag
+        return self.root.parent.parent.resolve(strict=False)
+
     @staticmethod
     def _default_adapter_registry() -> TrainingAdapterRegistry:
         registry = TrainingAdapterRegistry()
@@ -55,22 +62,15 @@ class HumanLoopService:
         return registry
 
     def _split_manifest_candidates(self) -> tuple[Path, ...]:
-        """Return local-first frozen baseline manifests that may guard this dataset."""
-
         candidates: list[Path] = []
         local = self.root / "baseline_split.json"
         if local.is_file():
             candidates.append(local)
-        # Existing EdmCrack600 experiments predate dataset-local split persistence.
-        # Keep the committed authoritative manifest as a backwards-compatible
-        # candidate, but use it only when a registry digest matches exactly.
         if _REPO_EDMCRACK600_SPLIT.is_file():
             candidates.append(_REPO_EDMCRACK600_SPLIT)
         return tuple(candidates)
 
     def _discover_feedback_guard(self) -> FeedbackSplitGuard | None:
-        """Enable train-only feedback from whichever frozen split owns this registry."""
-
         try:
             registry_digests = {
                 str(entry.metadata.get("source_split_digest", "") or "").strip()
@@ -92,8 +92,6 @@ class HumanLoopService:
         return None
 
     def load_config(self) -> HumanLoopConfig:
-        """Load persisted Human Loop settings or return validated safe defaults."""
-
         if not self.config_path.exists():
             return HumanLoopConfig()
         with self.config_path.open("r", encoding="utf-8") as handle:
@@ -103,8 +101,6 @@ class HumanLoopService:
         return HumanLoopConfig.from_dict(payload)
 
     def save_config(self, config: HumanLoopConfig) -> HumanLoopConfig:
-        """Persist Human Loop settings atomically and return the saved config."""
-
         with self._lock:
             self.root.mkdir(parents=True, exist_ok=True)
             temporary = self.config_path.with_suffix(".json.tmp")
@@ -114,9 +110,23 @@ class HumanLoopService:
             temporary.replace(self.config_path)
         return config
 
-    def capabilities(self) -> dict[str, Any]:
-        """Return training capability data without importing/loading model weights."""
+    def _feedback_config(self, campaign_id: str | None) -> HumanLoopConfig:
+        """Resolve the immutable policy for an active campaign when available."""
+        current = self.load_config()
+        if not campaign_id:
+            return current
+        campaign = ReviewCampaignStore(self.root).active()
+        if campaign is None or campaign.campaign_id != str(campaign_id):
+            return current
+        return HumanLoopConfig(
+            enabled=True,
+            threshold=campaign.feedback_target,
+            eligible_outcomes=frozenset(FeedbackOutcome(value) for value in campaign.eligible_outcomes),
+            minimum_corrected=campaign.minimum_corrected,
+            manual_promotion=current.manual_promotion,
+        )
 
+    def capabilities(self) -> dict[str, Any]:
         families = self.adapter_registry.supported_families()
         return {
             "human_loop_available": bool(families),
@@ -129,43 +139,76 @@ class HumanLoopService:
             "feedback_split_source_digest": (
                 None if self.feedback_guard is None else self.feedback_guard.source_digest
             ),
+            "multi_dataset_campaigns": True,
         }
 
-    def feedback_image_eligible(self, image_id: str) -> bool:
-        """Return whether an image may contribute Human Loop adaptation feedback."""
+    def feedback_image_eligible(
+        self,
+        image_id: str,
+        *,
+        dataset_id: str | None = None,
+    ) -> bool:
+        """Return whether an image may contribute Human Loop feedback.
 
+        The frozen baseline split guard applies to the experiment's original
+        dataset. A separately enrolled compatible dataset has no membership in
+        that split; campaign compatibility/evaluation-role guards govern it.
+        """
         if self.feedback_guard is None:
+            return True
+        if dataset_id and dataset_id != canonical_dataset_id(self.experiment_dataset_path):
             return True
         return self.feedback_guard.is_train(image_id)
 
-    def require_feedback_image_eligible(self, image_id: str) -> None:
-        """Raise when feedback would violate the configured baseline split guard."""
-
-        if self.feedback_guard is not None:
-            self.feedback_guard.require_train(image_id)
+    def require_feedback_image_eligible(
+        self,
+        image_id: str,
+        *,
+        dataset_id: str | None = None,
+    ) -> None:
+        if self.feedback_guard is None:
+            return
+        if dataset_id and dataset_id != canonical_dataset_id(self.experiment_dataset_path):
+            return
+        self.feedback_guard.require_train(image_id)
 
     def append_feedback(self, record: FeedbackRecord) -> FeedbackPoolStatus:
-        """Persist one completed review and return the updated pool status."""
-
-        self.require_feedback_image_eligible(record.image_id)
+        self.require_feedback_image_eligible(record.image_id, dataset_id=record.dataset_id)
         self.feedback_store.append(record)
-        return self.feedback_store.status(record.model_version, self.load_config())
+        status = self.feedback_store.status(
+            record.model_version,
+            self._feedback_config(record.campaign_id),
+            campaign_id=record.campaign_id,
+        )
+        if record.campaign_id and status.ready:
+            campaign_store = ReviewCampaignStore(self.root)
+            campaign = campaign_store.active()
+            if campaign is not None and campaign.campaign_id == record.campaign_id:
+                campaign_store.mark_feedback_ready(record.campaign_id)
+        return status
 
-    def feedback_status(self, model_version: str) -> FeedbackPoolStatus:
-        """Return current threshold readiness for one model version."""
-
-        return self.feedback_store.status(model_version, self.load_config())
+    def feedback_status(
+        self,
+        model_version: str,
+        *,
+        campaign_id: str | None = None,
+    ) -> FeedbackPoolStatus:
+        return self.feedback_store.status(
+            model_version,
+            self._feedback_config(campaign_id),
+            campaign_id=campaign_id,
+        )
 
     def freeze_feedback_batch(
         self,
         model_version: str,
         *,
         batch_id: str | None = None,
+        campaign_id: str | None = None,
     ) -> FrozenFeedbackBatch:
-        """Freeze the next threshold-sized batch using the persisted config."""
-
         return self.feedback_store.freeze_batch(
             model_version,
-            self.load_config(),
+            self._feedback_config(campaign_id),
             batch_id=batch_id,
+            campaign_id=campaign_id,
         )

@@ -40,6 +40,18 @@ def test_authoritative_workflow_state_action_matrix(kwargs, state, action, desti
     assert decision.action_label.strip()
 
 
+def test_partial_feedback_without_active_visit_is_still_review_in_progress():
+    decision = decide_workflow_state(
+        human_loop_enabled=True,
+        active_model_id="v0",
+        feedback_eligible=3,
+        feedback_threshold=10,
+        review_session_active=False,
+    )
+    assert decision.state == REVIEW_IN_PROGRESS
+    assert decision.action == "continue_review"
+
+
 def test_candidate_precedence_over_handoff_and_review():
     decision = decide_workflow_state(
         human_loop_enabled=True,
@@ -98,7 +110,9 @@ def test_setup_resume_respects_active_human_loop_review_context():
     source = (FRONTEND / "pages" / "SetupEntryPage.tsx").read_text(encoding="utf-8")
     assert "onClick={openAnnotateOrReview}" in source
     assert "Continue Human Loop review" in source
-    assert "await ensureActiveMiiragModelLoaded()" in source
+    review_resume = source[source.index("const openAnnotateOrReview"):source.index("const openHumanLoopReview")]
+    assert "await startHumanLoopReview()" in review_resume
+    assert "enterAnnotator('human-loop')" in review_resume
 
 
 def test_workflow_polling_is_visibility_aware_single_flight_and_not_duplicated_on_setup():

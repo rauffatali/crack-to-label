@@ -14,6 +14,18 @@ from gui.web.backend.main import app
 client = TestClient(app)
 
 
+def _http_routes() -> list[tuple[str, tuple[str, ...]]]:
+    """Return concrete HTTP routes while ignoring FastAPI router wrappers."""
+    routes: list[tuple[str, tuple[str, ...]]] = []
+    for route in app.routes:
+        path = getattr(route, "path", None)
+        methods = getattr(route, "methods", None)
+        if not isinstance(path, str) or methods is None:
+            continue
+        routes.append((path, tuple(sorted(methods))))
+    return routes
+
+
 @pytest.mark.parametrize(
     ("method", "path", "payload"),
     [
@@ -35,15 +47,15 @@ def test_legacy_human_loop_mutation_routes_are_gone(method: str, path: str, payl
 
 def test_authoritative_evaluation_job_route_remains_mounted() -> None:
     matching = [
-        route
-        for route in app.routes
-        if route.path == "/api/miirag/jobs/evaluate-candidate" and "POST" in (route.methods or set())
+        (path, methods)
+        for path, methods in _http_routes()
+        if path == "/api/miirag/jobs/evaluate-candidate" and "POST" in methods
     ]
     assert len(matching) == 1
 
 
 def test_guard_router_precedes_legacy_routes() -> None:
-    routes = [(route.path, tuple(sorted(route.methods or []))) for route in app.routes]
+    routes = _http_routes()
 
     def first_index(path: str, method: str) -> int:
         for index, (candidate, methods) in enumerate(routes):

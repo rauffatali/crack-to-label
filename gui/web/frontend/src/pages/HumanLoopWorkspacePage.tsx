@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 
 import {
@@ -137,29 +137,30 @@ export default function HumanLoopWorkspacePage() {
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const fetchInFlight = useRef<Promise<void> | null>(null)
 
-  const fetchState = useCallback(async (resetSettings = false) => {
-    let next = await getMiiragDashboard()
-    const stored = readHandoff()
-    if (stored && stored.status !== 'candidate_registered' && next.dataset_loaded && next.dataset_path) {
-      const normalise = (value: string) => value.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
-      if (normalise(next.dataset_path) !== normalise(stored.source_dataset_path)) {
-        const { api } = await import('../api/client')
-        await api.loadDataset(stored.source_dataset_path, { skipValidation: true })
-        next = await getMiiragDashboard()
-      }
-    }
-    const [trainer, nextJobs] = await Promise.all([
-      getMiiragTrainerRuns().catch(() => ({ runs: [] })),
-      getMiiragJobs().catch(() => []),
-    ])
-    setDashboard(next)
-    setRuns(trainer.runs)
-    setJobs(nextJobs)
-    setHandoff(readHandoff())
-    const policy = next.human_loop ?? next.project.resolved.human_loop
-    if (resetSettings || !settingsDirty) setSettings({ ...policy, eligible_outcomes: [...policy.eligible_outcomes] })
-    setAnalytics(next.active_model ? await getMiiragFeedbackAnalytics(next.active_model.version_id).catch(() => null) : null)
+  const fetchState = useCallback((resetSettings = false): Promise<void> => {
+    if (fetchInFlight.current) return fetchInFlight.current
+    const request = (async () => {
+      const next = await getMiiragDashboard()
+      const [trainer, nextJobs, nextAnalytics] = await Promise.all([
+        getMiiragTrainerRuns().catch(() => ({ runs: [] })),
+        getMiiragJobs().catch(() => []),
+        next.active_model ? getMiiragFeedbackAnalytics(next.active_model.version_id).catch(() => null) : Promise.resolve(null),
+      ])
+      setDashboard(next)
+      setRuns(trainer.runs)
+      setJobs(nextJobs)
+      setHandoff(readHandoff())
+      const policy = next.human_loop ?? next.project.resolved.human_loop
+      if (resetSettings || !settingsDirty) setSettings({ ...policy, eligible_outcomes: [...policy.eligible_outcomes] })
+      setAnalytics(nextAnalytics)
+    })()
+    fetchInFlight.current = request
+    void request.finally(() => {
+      if (fetchInFlight.current === request) fetchInFlight.current = null
+    })
+    return request
   }, [settingsDirty])
 
   useEffect(() => {
@@ -188,8 +189,17 @@ export default function HumanLoopWorkspacePage() {
 
   const runningJob = useMemo(() => jobs.find((job) => job.status === 'queued' || job.status === 'running') ?? null, [jobs])
   useEffect(() => {
-    const timer = window.setInterval(() => void fetchState(false).catch(() => undefined), runningJob ? 1500 : 7000)
-    return () => window.clearInterval(timer)
+    const pollMs = runningJob ? 2500 : 15000
+    const refreshVisible = () => {
+      if (document.visibilityState === 'visible') void fetchState(false).catch(() => undefined)
+    }
+    const timer = window.setInterval(refreshVisible, pollMs)
+    const onVisibility = () => { if (document.visibilityState === 'visible') refreshVisible() }
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      window.clearInterval(timer)
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
   }, [fetchState, runningJob])
 
   const baseline = dashboard?.active_model ?? null
@@ -481,8 +491,8 @@ export default function HumanLoopWorkspacePage() {
           {!policyValid && !policyLocked && <div className="mb-4 rounded-lg border border-red-800/60 bg-red-950/20 p-3 text-sm text-red-200">Check the feedback threshold, corrected/redrawn minimum, and eligible outcomes before saving.</div>}
           <fieldset disabled={policyLocked || busy} className={policyLocked ? 'opacity-60' : ''}>
             <div className="grid gap-4 sm:grid-cols-2">
-              <label><span className="mb-1 block text-xs font-medium">Feedback threshold</span><input type="number" min={1} className="input w-full" value={settings.threshold} onChange={(event) => { setSettings({ ...settings, threshold: Number(event.target.value) }); setSettingsDirty(true) }} /></label>
-              <label><span className="mb-1 block text-xs font-medium">Minimum corrected/redrawn</span><input type="number" min={0} className="input w-full" value={settings.minimum_corrected} onChange={(event) => { setSettings({ ...settings, minimum_corrected: Number(event.target.value) }); setSettingsDirty(true) }} /></label>
+              <label><span className="mb-1 block text-xs font-medium">Feedback threshold</span><input type="number" min={1} className="input w-full" value={settings.threshold} onChange={(event) => { setSettings({ ...settings, threshold: Number(event.target.value)); setSettingsDirty(true) }} /></label>
+              <label><span className="mb-1 block text-xs font-medium">Minimum corrected/redrawn</span><input type="number" min={0} className="input w-full" value={settings.minimum_corrected} onChange={(event) => { setSettings({ ...settings, minimum_corrected: Number(event.target.value)); setSettingsDirty(true) }} /></label>
             </div>
             <div className="mt-5 grid gap-2 sm:grid-cols-3">{OUTCOMES.filter((outcome) => outcome !== 'rejected').map((outcome) => <label key={outcome} className="flex gap-3 rounded-lg border border-gray-700 bg-gray-900/40 p-3"><input type="checkbox" className="mt-0.5 h-4 w-4" checked={settings.eligible_outcomes.includes(outcome)} onChange={(event) => { const next = event.target.checked ? [...settings.eligible_outcomes, outcome] : settings.eligible_outcomes.filter((item) => item !== outcome); setSettings({ ...settings, eligible_outcomes: next }); setSettingsDirty(true) }} /><div><div className="text-sm font-medium">{COPY[outcome].label}</div><div className="mt-1 text-xs text-gray-500">{COPY[outcome].role}</div></div></label>)}</div>
             <label className="mt-5 flex gap-3 rounded-lg border border-gray-700 bg-gray-900/40 p-3"><input type="checkbox" className="mt-0.5 h-4 w-4" checked={settings.manual_promotion} onChange={(event) => { setSettings({ ...settings, manual_promotion: event.target.checked }); setSettingsDirty(true) }} /><div><div className="text-sm font-medium">Require human promotion decision</div><div className="mt-1 text-xs text-gray-500">Passing evaluation never activates a candidate automatically.</div></div></label>

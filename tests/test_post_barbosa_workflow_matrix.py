@@ -2,7 +2,17 @@ from pathlib import Path
 
 import pytest
 
-from core.miirag.workflow_state import WorkflowState, decide_workflow_state
+from core.miirag.workflow_state import (
+    CANDIDATE_READY,
+    DECISION_REQUIRED,
+    FEEDBACK_READY,
+    NEEDS_BASELINE,
+    NOT_CONFIGURED,
+    READY_FOR_REVIEW,
+    REVIEW_IN_PROGRESS,
+    TRAINING_IN_PROGRESS,
+    decide_workflow_state,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -12,19 +22,19 @@ FRONTEND = ROOT / "gui" / "web" / "frontend" / "src"
 @pytest.mark.parametrize(
     "kwargs,state,action,destination",
     [
-        ({"human_loop_enabled": False, "active_model_id": None}, WorkflowState.NOT_CONFIGURED, "configure", "/human-loop"),
-        ({"human_loop_enabled": True, "active_model_id": None}, WorkflowState.NEEDS_BASELINE, "choose_baseline", "/human-loop"),
-        ({"human_loop_enabled": True, "active_model_id": "v0"}, WorkflowState.READY_FOR_REVIEW, "start_review", "/annotate"),
-        ({"human_loop_enabled": True, "active_model_id": "v0", "review_session_active": True}, WorkflowState.REVIEW_IN_PROGRESS, "continue_review", "/annotate"),
-        ({"human_loop_enabled": True, "active_model_id": "v0", "feedback_ready": True}, WorkflowState.FEEDBACK_READY, "prepare_adaptation", "/human-loop"),
-        ({"human_loop_enabled": True, "active_model_id": "v0", "pending_handoff": {"trainer_run_status": "RUNNING"}}, WorkflowState.TRAINING_IN_PROGRESS, "view_training", "/trainer"),
-        ({"human_loop_enabled": True, "active_model_id": "v0", "candidate_model_id": "v1"}, WorkflowState.CANDIDATE_READY, "evaluate_candidate", "/human-loop"),
-        ({"human_loop_enabled": True, "active_model_id": "v0", "candidate_model_id": "v1", "candidate_evaluated": True, "candidate_evaluation_passed": True}, WorkflowState.DECISION_REQUIRED, "decide_candidate", "/human-loop"),
+        ({"human_loop_enabled": False, "active_model_id": None}, NOT_CONFIGURED, "configure_human_loop", "/human-loop"),
+        ({"human_loop_enabled": True, "active_model_id": None}, NEEDS_BASELINE, "choose_baseline", "/trainer?purpose=baseline"),
+        ({"human_loop_enabled": True, "active_model_id": "v0"}, READY_FOR_REVIEW, "start_review", "/annotate"),
+        ({"human_loop_enabled": True, "active_model_id": "v0", "review_session_active": True}, REVIEW_IN_PROGRESS, "continue_review", "/annotate"),
+        ({"human_loop_enabled": True, "active_model_id": "v0", "feedback_ready": True}, FEEDBACK_READY, "prepare_adaptation", "/human-loop"),
+        ({"human_loop_enabled": True, "active_model_id": "v0", "pending_handoff": {"handoff_id": "h1", "trainer_run_status": "RUNNING"}}, TRAINING_IN_PROGRESS, "continue_candidate_training", "/trainer?handoff=h1"),
+        ({"human_loop_enabled": True, "active_model_id": "v0", "candidate_model_id": "v1"}, CANDIDATE_READY, "evaluate_candidate", "/human-loop"),
+        ({"human_loop_enabled": True, "active_model_id": "v0", "candidate_model_id": "v1", "candidate_evaluated": True, "candidate_evaluation_passed": True}, DECISION_REQUIRED, "decide_candidate", "/human-loop"),
     ],
 )
 def test_authoritative_workflow_state_action_matrix(kwargs, state, action, destination):
     decision = decide_workflow_state(**kwargs)
-    assert decision.state is state
+    assert decision.state == state
     assert decision.action == action
     assert decision.destination == destination
     assert decision.action_label.strip()
@@ -39,7 +49,7 @@ def test_candidate_precedence_over_handoff_and_review():
         pending_handoff={"trainer_run_status": "RUNNING"},
         candidate_model_id="v1",
     )
-    assert decision.state is WorkflowState.CANDIDATE_READY
+    assert decision.state == CANDIDATE_READY
     assert decision.action == "evaluate_candidate"
 
 
@@ -49,10 +59,32 @@ def test_handoff_precedence_over_feedback_and_review():
         active_model_id="v0",
         review_session_active=True,
         feedback_ready=True,
-        pending_handoff={"trainer_run_status": "RUNNING"},
+        pending_handoff={"handoff_id": "h1", "trainer_run_status": "RUNNING"},
     )
-    assert decision.state is WorkflowState.TRAINING_IN_PROGRESS
-    assert decision.action == "view_training"
+    assert decision.state == TRAINING_IN_PROGRESS
+    assert decision.action == "continue_candidate_training"
+
+
+def test_completed_handoff_routes_back_to_human_loop_registration():
+    decision = decide_workflow_state(
+        human_loop_enabled=True,
+        active_model_id="v0",
+        pending_handoff={"handoff_id": "h1", "trainer_run_status": "COMPLETED"},
+    )
+    assert decision.state == TRAINING_IN_PROGRESS
+    assert decision.action == "register_candidate"
+    assert decision.destination == "/human-loop"
+
+
+def test_failed_handoff_stays_recoverable_in_trainer():
+    decision = decide_workflow_state(
+        human_loop_enabled=True,
+        active_model_id="v0",
+        pending_handoff={"handoff_id": "h1", "trainer_run_status": "FAILED"},
+    )
+    assert decision.state == TRAINING_IN_PROGRESS
+    assert decision.action == "continue_candidate_training"
+    assert decision.action_label == "Recover training"
 
 
 def test_human_loop_workspace_never_mutates_global_annotator_dataset():

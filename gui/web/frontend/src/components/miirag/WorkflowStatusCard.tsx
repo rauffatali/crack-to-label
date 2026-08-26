@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 
+import { ensureActiveMiiragModelLoaded } from '../../api/miirag'
 import { TRAINER_RESYNC_EVENT } from '../../lib/trainerSync'
 
 type WorkflowState =
@@ -197,6 +198,9 @@ export default function WorkflowStatusCard({
         const payload = await response.json().catch(() => null) as { detail?: unknown } | null
         throw new Error(typeof payload?.detail === 'string' ? payload.detail : `Review session could not start (${response.status}).`)
       }
+      // A review must always enter Annotator with the lineage-owned active model,
+      // even if a candidate preview or unrelated AI model was loaded previously.
+      await ensureActiveMiiragModelLoaded()
       await refresh()
       navigate('/annotate')
     } catch (caught) {

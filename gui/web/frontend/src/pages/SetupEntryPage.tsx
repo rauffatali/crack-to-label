@@ -106,7 +106,11 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
       void (async () => {
         setReviewStarting(true)
         try {
-          await ensureActiveMiiragModelLoaded()
+          // REVIEW_IN_PROGRESS can mean an active review visit or simply that
+          // partial campaign feedback already exists. The backend start route is
+          // idempotent for an existing session and safely re-establishes one when
+          // the previous Annotator visit was completed.
+          await startHumanLoopReview()
           enterAnnotator('human-loop')
         } catch (caught) {
           addToast(miiragErrorMessage(caught), 'error', 6500)

@@ -106,13 +106,16 @@ def test_human_loop_workspace_never_mutates_global_annotator_dataset():
     assert "stored.source_dataset_path" not in source
 
 
-def test_setup_resume_respects_active_human_loop_review_context():
+def test_setup_resume_button_matches_active_workflow_context():
     source = (FRONTEND / "pages" / "SetupEntryPage.tsx").read_text(encoding="utf-8")
-    assert "onClick={openAnnotateOrReview}" in source
+    assert "onClick={resumeActiveSession}" in source
     assert "Continue Human Loop review" in source
-    review_resume = source[source.index("const openAnnotateOrReview"):source.index("const openHumanLoopReview")]
-    assert "await startHumanLoopReview()" in review_resume
-    assert "enterAnnotator('human-loop')" in review_resume
+    assert "Resume annotation" in source
+    resume = source[source.index("const resumeActiveSession"):source.index("const openAnnotateOrReview")]
+    assert "if (!reviewInProgress)" in resume
+    assert "enterAnnotator('standard')" in resume
+    assert "await startHumanLoopReview()" in resume
+    assert "enterAnnotator('human-loop')" in resume
 
 
 def test_shared_workflow_review_actions_reestablish_session_and_active_model():

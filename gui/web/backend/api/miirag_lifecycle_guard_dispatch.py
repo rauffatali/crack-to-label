@@ -23,7 +23,7 @@ from gui.web.backend.services.trainer_dataset_context import (
     clear_trainer_dataset,
     current_trainer_dataset,
 )
-from . import miirag, miirag_project, miirag_trainer_bridge, trainer
+from . import miirag, miirag_jobs, miirag_project, miirag_trainer_bridge, trainer
 from ..schemas import TrainingRunCreateRequest, TrainingRunRecord
 
 
@@ -133,6 +133,25 @@ def _active_cycle_reason() -> str | None:
     return None
 
 
+def _active_evaluation_job() -> dict[str, Any] | None:
+    """Return the running authoritative candidate evaluation, if any."""
+
+    try:
+        jobs = list(miirag_jobs.list_jobs().get("jobs") or [])
+    except Exception:
+        # Fail closed for decision mutations if job state itself cannot be read.
+        return {"kind": "unknown", "status": "unknown"}
+    return next(
+        (
+            job
+            for job in jobs
+            if str(job.get("kind") or "") == "evaluate-v1-candidate"
+            and str(job.get("status") or "") in {"queued", "running"}
+        ),
+        None,
+    )
+
+
 def _reject_legacy(message: str) -> None:
     raise HTTPException(status_code=410, detail=message)
 
@@ -203,6 +222,20 @@ def guarded_project_config_update(body: miirag_project.ProjectConfigPatch) -> di
                 detail=f"Human Loop policy cannot change while {reason}. Finish or resolve the current cycle first.",
             )
     return miirag_project.update_project_config(body)
+
+
+@router.post("/api/miirag/models/{candidate_version}/promote")
+def guarded_promote(candidate_version: str, body: miirag.LifecycleActionPayload) -> dict[str, Any]:
+    if _active_evaluation_job() is not None:
+        raise HTTPException(status_code=409, detail="Candidate promotion is blocked while evaluation is still running.")
+    return miirag.promote_candidate_model(candidate_version, body)
+
+
+@router.post("/api/miirag/models/{candidate_version}/reject")
+def guarded_reject(candidate_version: str, body: miirag.LifecycleActionPayload) -> dict[str, Any]:
+    if _active_evaluation_job() is not None:
+        raise HTTPException(status_code=409, detail="Candidate rejection is blocked while evaluation is still running.")
+    return miirag.reject_candidate_model(candidate_version, body)
 
 
 @router.post("/api/miirag/models/{model_family}/rollback")

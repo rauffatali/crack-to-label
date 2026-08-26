@@ -81,10 +81,14 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
     }
   }, [backendReady, backendInstanceId, hasActiveDataset])
 
-  const lifecycleLocksDataset = Boolean(workflow && ['REVIEW_IN_PROGRESS', 'FEEDBACK_READY', 'TRAINING_IN_PROGRESS', 'CANDIDATE_READY', 'DECISION_REQUIRED'].includes(workflow.state))
+  // A Barbosa campaign may intentionally move from Dataset A to B to C while
+  // feedback is still being collected. Dataset switching therefore stays open
+  // during REVIEW_IN_PROGRESS (subject to unsaved-annotation safety), and locks
+  // only once feedback is frozen/training/candidate decision is underway.
+  const lifecycleLocksDataset = Boolean(workflow && ['FEEDBACK_READY', 'TRAINING_IN_PROGRESS', 'CANDIDATE_READY', 'DECISION_REQUIRED'].includes(workflow.state))
   const annotationSafetyLocksDataset = dirty || saving || Boolean(preview)
   const datasetSwitchBlocked = lifecycleLocksDataset || annotationSafetyLocksDataset
-  const datasetSwitchReason = annotationSafetyLocksDataset ? 'Save or cancel annotation edits and previews before changing the dataset.' : lifecycleLocksDataset ? 'Finish the current Human Loop review/candidate cycle before changing the dataset.' : undefined
+  const datasetSwitchReason = annotationSafetyLocksDataset ? 'Save or cancel annotation edits and previews before changing the dataset.' : lifecycleLocksDataset ? 'Finish the frozen feedback/training/candidate cycle before changing the dataset.' : undefined
 
   if (!hasActiveDataset || switchDataset) {
     return <div className="h-full min-h-0 overflow-y-auto bg-gray-900">{hasActiveDataset && <div className="mx-auto max-w-xl px-4 pt-5"><button className="btn-secondary" type="button" onClick={() => setSwitchDataset(false)}>← Keep current dataset</button></div>}<SetupPage backendReady={backendReady} backendInstanceId={backendInstanceId} /></div>

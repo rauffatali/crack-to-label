@@ -66,6 +66,7 @@ from core.trainer.completion_read_policy import (  # noqa: E402
     install_passive_completed_run_policy,
 )
 from gui.web.backend.miirag_capture import MIIRAGCaptureMiddleware  # noqa: E402
+from gui.web.backend.prediction_diagnostics import PredictionDiagnosticsMiddleware  # noqa: E402
 from gui.web.backend.services.trainer_dataset_context import (  # noqa: E402
     install_trainer_planning_context,
 )
@@ -100,8 +101,10 @@ app = FastAPI(
 )
 
 # MIIRAG observes the existing prediction/save routes without changing their
-# request/response contracts. Capture is opt-in through the Human Loop config.
+# request/response contracts. Diagnostics add only structured server logs and
+# do not alter the Annotator response shape.
 app.add_middleware(MIIRAGCaptureMiddleware)
+app.add_middleware(PredictionDiagnosticsMiddleware)
 
 app.add_middleware(
     CORSMiddleware,

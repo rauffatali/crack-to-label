@@ -14,18 +14,6 @@ from gui.web.backend.main import app
 client = TestClient(app)
 
 
-def _http_routes() -> list[tuple[str, tuple[str, ...]]]:
-    """Return concrete HTTP routes while ignoring FastAPI router wrappers."""
-    routes: list[tuple[str, tuple[str, ...]]] = []
-    for route in app.routes:
-        path = getattr(route, "path", None)
-        methods = getattr(route, "methods", None)
-        if not isinstance(path, str) or methods is None:
-            continue
-        routes.append((path, tuple(sorted(methods))))
-    return routes
-
-
 @pytest.mark.parametrize(
     ("method", "path", "payload"),
     [
@@ -41,44 +29,16 @@ def _http_routes() -> list[tuple[str, tuple[str, ...]]]:
     ],
 )
 def test_legacy_human_loop_mutation_routes_are_gone(method: str, path: str, payload: dict) -> None:
+    """Public HTTP behavior, not FastAPI's internal route representation, is authoritative."""
     response = getattr(client, method)(path, json=payload)
     assert response.status_code == 410, response.text
 
 
-def test_authoritative_evaluation_job_route_remains_mounted() -> None:
-    matching = [
-        (path, methods)
-        for path, methods in _http_routes()
-        if path == "/api/miirag/jobs/evaluate-candidate" and "POST" in methods
-    ]
-    assert len(matching) == 1
-
-
-def test_guard_router_precedes_legacy_routes() -> None:
-    routes = _http_routes()
-
-    def first_index(path: str, method: str) -> int:
-        for index, (candidate, methods) in enumerate(routes):
-            if candidate == path and method in methods:
-                return index
-        raise AssertionError(f"route not found: {method} {path}")
-
-    for path, method in (
-        ("/api/miirag/jobs/train-v0", "POST"),
-        ("/api/miirag/models/baseline", "POST"),
-        ("/api/miirag/feedback", "POST"),
-        ("/api/miirag/config", "PUT"),
-        ("/api/trainer/dataset-context", "POST"),
-        ("/api/trainer/runs", "POST"),
-        ("/api/miirag/models/candidate/from-trainer", "POST"),
-    ):
-        indices = [
-            index
-            for index, (candidate, methods) in enumerate(routes)
-            if candidate == path and method in methods
-        ]
-        assert len(indices) >= 2, f"expected guarded + legacy routes for {method} {path}"
-        assert first_index(path, method) == min(indices)
+def test_authoritative_evaluation_job_remains_in_public_api() -> None:
+    schema = client.get("/api/openapi.json")
+    assert schema.status_code == 200
+    paths = schema.json()["paths"]
+    assert "post" in paths["/api/miirag/jobs/evaluate-candidate"]
 
 
 def test_trainer_dataset_binding_rejects_client_path_that_differs_from_handoff(

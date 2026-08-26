@@ -14,7 +14,7 @@ from core.miirag.project_config import resolve_project_config
 from core.miirag.review_session import load_active_review_session
 from core.miirag.service import HumanLoopService
 from core.miirag.workflow_state import decide_workflow_state
-from core.trainer.local_execution import LocalExecutionError, REAL_EXECUTION_MODE
+from core.trainer.local_execution import LocalExecutionError
 from . import trainer_task_dispatch
 from ..session import get_session
 from ..services.miirag_campaign_context import experiment_service, loaded_class_names
@@ -51,41 +51,23 @@ def _dataset_context() -> tuple[Path | None, bool]:
 
 
 def _matching_trainer_run(handoff: dict[str, Any]) -> dict[str, Any] | None:
-    """Resolve a handoff to its Trainer run without browser/session state."""
+    """Resolve only the exact Trainer run durably bound to this handoff.
 
+    Older code guessed by looking for the newest run that shared the parent
+    checkpoint. That was insufficient because an independent experiment may use
+    the same parent. Barbosa handoffs are now bound at Trainer run creation, so
+    no parent-checkpoint heuristic is allowed in the authoritative workflow.
+    """
+
+    explicit = str(handoff.get("trainer_run_id") or "").strip()
+    if not explicit:
+        return None
     try:
         trainer_task_dispatch.initialize_task_aware_services()
         registry = trainer_task_dispatch._task_run_service().registry
-    except Exception:
+        return registry.get_run(explicit)
+    except (LocalExecutionError, OSError, ValueError, Exception):
         return None
-
-    explicit = str(handoff.get("trainer_run_id") or "").strip()
-    if explicit:
-        try:
-            return registry.get_run(explicit)
-        except (LocalExecutionError, OSError, ValueError):
-            return None
-
-    parent_reference = str(handoff.get("parent_checkpoint_registry_id") or "").strip()
-    if not parent_reference:
-        return None
-    created_at = str(handoff.get("created_at") or "")
-    candidates = []
-    try:
-        for run in registry.list_runs():
-            if run.get("execution_mode") != REAL_EXECUTION_MODE:
-                continue
-            if str(run.get("checkpoint_reference_id") or "") != parent_reference:
-                continue
-            if created_at and str(run.get("created_at") or "") < created_at:
-                continue
-            candidates.append(run)
-    except (LocalExecutionError, OSError, ValueError):
-        return None
-    if not candidates:
-        return None
-    candidates.sort(key=lambda run: str(run.get("created_at") or ""), reverse=True)
-    return candidates[0]
 
 
 def _latest_pending_handoff(service: HumanLoopService) -> dict[str, Any] | None:

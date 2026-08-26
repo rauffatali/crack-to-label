@@ -115,6 +115,13 @@ def test_setup_resume_respects_active_human_loop_review_context():
     assert "enterAnnotator('human-loop')" in review_resume
 
 
+def test_shared_workflow_continue_review_reestablishes_session():
+    source = (FRONTEND / "components" / "miirag" / "WorkflowStatusCard.tsx").read_text(encoding="utf-8")
+    assert "workflow.action === 'start_review' || workflow.action === 'continue_review'" in source
+    assert "/miirag/review-session/start" in source
+    assert "navigate('/annotate')" in source
+
+
 def test_workflow_polling_is_visibility_aware_single_flight_and_not_duplicated_on_setup():
     card = (FRONTEND / "components" / "miirag" / "WorkflowStatusCard.tsx").read_text(encoding="utf-8")
     setup = (FRONTEND / "pages" / "SetupEntryPage.tsx").read_text(encoding="utf-8")

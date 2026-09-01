@@ -134,10 +134,6 @@ def _recoverable_framework_finalization_failure(
     expected_epochs = _positive_int(getattr(args, "epochs", None))
     if expected_epochs is None:
         expected_epochs = _positive_int(getattr(trainer, "epochs", None))
-    completed_epochs = _positive_int(
-        (_positive_int(getattr(trainer, "epoch", None)) or -1) + 1
-    )
-    # Ultralytics stores ``epoch`` zero-based.  Handle epoch 0 explicitly.
     try:
         raw_epoch = int(getattr(trainer, "epoch", -1))
         completed_epochs = raw_epoch + 1 if raw_epoch >= 0 else None

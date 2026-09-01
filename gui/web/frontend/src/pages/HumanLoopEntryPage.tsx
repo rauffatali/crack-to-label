@@ -2,6 +2,8 @@ import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 
 import { getMiiragDashboard, miiragErrorMessage, updateMiiragProjectConfig } from '../api/miirag'
+import { loadWebSession } from '../lib/sessionPersistence'
+import { tryRestoreWebSession } from '../lib/sessionRestore'
 import type { MiiragAdaptationHandoff } from '../types/miirag'
 import HumanLoopWorkspacePage from './HumanLoopWorkspacePage'
 
@@ -22,6 +24,17 @@ function apiBase(): string {
   const envBase = (import.meta as unknown as { env?: { VITE_API_BASE?: unknown } })?.env?.VITE_API_BASE
   if (typeof envBase === 'string' && envBase.trim()) return envBase.trim()
   return '/api'
+}
+
+function comparableDatasetPath(value: string | null | undefined): string {
+  const normalized = String(value ?? '').trim().replace(/\\/g, '/').replace(/\/+$/, '')
+  return /^[A-Za-z]:\//.test(normalized) ? normalized.toLowerCase() : normalized
+}
+
+async function fetchWorkflowState(): Promise<WorkflowResponse> {
+  const response = await fetch(`${apiBase()}/miirag/workflow-state`, { headers: { Accept: 'application/json' } })
+  if (!response.ok) throw new Error(`Workflow request failed (${response.status})`)
+  return await response.json() as WorkflowResponse
 }
 
 function synchronizeDurableHandoff(workflow: WorkflowResponse): void {
@@ -47,9 +60,28 @@ export default function HumanLoopEntryPage() {
   const [error, setError] = useState<string | null>(null)
 
   const refresh = async () => {
-    const response = await fetch(`${apiBase()}/miirag/workflow-state`, { headers: { Accept: 'application/json' } })
-    if (!response.ok) throw new Error(`Workflow request failed (${response.status})`)
-    const next = await response.json() as WorkflowResponse
+    let next = await fetchWorkflowState()
+
+    // Setup owns the dataset, while the backend dataset session itself is
+    // process-local. A backend restart can therefore leave the browser showing
+    // the already-loaded Setup workspace while workflow-state correctly reports
+    // dataset_loaded=false. Repair that split-brain state only when the persisted
+    // Setup dataset is exactly the same dataset the workflow expects; never load
+    // a stale configured path silently.
+    if (!next.dataset_loaded && next.dataset_available && next.dataset_path) {
+      const saved = loadWebSession()
+      if (
+        saved
+        && comparableDatasetPath(saved.datasetPath)
+          === comparableDatasetPath(next.dataset_path)
+      ) {
+        const restore = await tryRestoreWebSession({ force: true })
+        if (restore.status === 'restored') {
+          next = await fetchWorkflowState()
+        }
+      }
+    }
+
     synchronizeDurableHandoff(next)
     setWorkflow(next)
     if (next.dataset_loaded) {

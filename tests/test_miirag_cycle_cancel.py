@@ -185,6 +185,30 @@ class HumanLoopCycleCancelTests(unittest.TestCase):
         self.assertEqual(persisted["status"], "cancelled")
         self.assertEqual(persisted["trainer_run_status_at_cancel"], "CANCELLED")
 
+    def test_pending_cancellation_stays_locked_when_run_reconciliation_is_unavailable(self) -> None:
+        self._handoff(run_id="run-1", status="cancellation_requested")
+        path = self.root / "trainer_handoffs" / "handoff-test123.json"
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload["cancellation_reason"] = "Stop current candidate"
+        path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+        with patch.object(
+            miirag_workflow,
+            "_reconciled_matching_trainer_run",
+            side_effect=OSError("registry temporarily unavailable"),
+        ), patch.object(
+            miirag_workflow,
+            "_matching_trainer_run",
+            return_value=None,
+        ), patch.object(miirag_workflow, "clear_trainer_dataset") as clear_dataset:
+            pending = miirag_workflow._latest_pending_handoff(self.service)
+
+        self.assertIsNotNone(pending)
+        self.assertEqual(pending["status"], "cancellation_requested")
+        persisted = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(persisted["status"], "cancellation_requested")
+        clear_dataset.assert_not_called()
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

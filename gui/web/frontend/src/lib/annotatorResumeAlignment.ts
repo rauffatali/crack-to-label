@@ -36,8 +36,8 @@ async function workflowDatasetState(): Promise<WorkflowDatasetState> {
  *
  * This repairs the specific split-brain state where the browser still carries
  * Dataset A while the backend was restarted or was left on a transient Trainer
- * dataset.  It never chooses a different dataset: only the exact dataset saved
- * by Setup may be restored.  Unsaved annotation work blocks an automatic reload.
+ * dataset. It never chooses a different dataset: only the exact dataset saved
+ * by Setup may be restored. Unsaved annotation work blocks an automatic reload.
  */
 export async function ensureAnnotatorResumeAlignment(): Promise<string | null> {
   const saved = loadWebSession()
@@ -87,5 +87,5 @@ export async function ensureAnnotatorResumeAlignment(): Promise<string | null> {
     }
   }
 
-  return saved.datasetPath
+  return useStore.getState().datasetPath ?? saved.datasetPath
 }

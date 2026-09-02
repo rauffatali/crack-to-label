@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
 
 from core.miirag.campaigns import ReviewCampaign, ReviewCampaignStore
 from core.miirag.dataset_roles import canonical_dataset_id
@@ -24,6 +25,23 @@ from ..services.miirag_campaign_context import (
 
 
 router = APIRouter(prefix="/api/miirag/review-session", tags=["miirag-review-session"])
+
+
+class StartReviewSessionRequest(BaseModel):
+    expected_dataset_path: str | None = Field(default=None, min_length=1, max_length=4096)
+
+
+def _resolved_path(value: str | Path) -> Path:
+    try:
+        return Path(value).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        return Path(value).expanduser().absolute()
+
+
+def _same_dataset(left: str | Path, right: str | Path) -> bool:
+    return str(_resolved_path(left)).replace("\\", "/").casefold().rstrip("/") == str(
+        _resolved_path(right)
+    ).replace("\\", "/").casefold().rstrip("/")
 
 
 def _context() -> tuple[Path, tuple[str, ...], HumanLoopService, ReviewCampaignStore]:
@@ -73,8 +91,21 @@ def get_review_session() -> dict[str, Any]:
 
 
 @router.post("/start")
-def start_current_review_session() -> dict[str, Any]:
+def start_current_review_session(
+    body: StartReviewSessionRequest = StartReviewSessionRequest(),
+) -> dict[str, Any]:
     dataset, classes, service, store = _context()
+    if body.expected_dataset_path and not _same_dataset(body.expected_dataset_path, dataset):
+        # Fail before campaign enrollment/session mutation. The browser can
+        # restore the exact Setup-owned dataset and retry; Human Loop must never
+        # silently adopt whichever process-local dataset happens to be loaded.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "The backend dataset does not match the dataset selected in Setup. "
+                "Restore the Setup dataset before resuming Human Loop review."
+            ),
+        )
     config = service.load_config()
     if not config.enabled:
         raise HTTPException(status_code=409, detail="Enable Human Loop before starting a feedback review.")

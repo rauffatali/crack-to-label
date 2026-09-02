@@ -184,8 +184,7 @@ def human_loop_defaults(config: Mapping[str, Any]) -> dict[str, Any]:
         "enabled": bool(values.get("enabled", False)),
         "threshold": int(values.get("threshold", 50)),
         "eligible_outcomes": list(
-            values.get("eligible_outcomes")
-            or ["accepted", "corrected", "redrawn", "rejected"]
+            values.get("eligible_outcomes") or ["accepted", "corrected", "redrawn"]
         ),
         "minimum_corrected": int(values.get("minimum_corrected", 1)),
         "manual_promotion": bool(values.get("manual_promotion", True)),

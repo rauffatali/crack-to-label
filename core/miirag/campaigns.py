@@ -25,7 +25,7 @@ FEEDBACK_READY = "feedback_ready"
 FROZEN = "frozen"
 COMPLETED = "completed"
 _ACTIVE_STATUSES = {ACTIVE, FEEDBACK_READY}
-_DEFAULT_ELIGIBLE_OUTCOMES = ("accepted", "corrected", "redrawn", "rejected")
+_DEFAULT_ELIGIBLE_OUTCOMES = ("accepted", "corrected", "redrawn")
 
 
 def _now() -> str:

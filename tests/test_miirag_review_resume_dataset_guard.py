@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 import pytest
@@ -43,3 +44,13 @@ def test_review_dataset_guard_normalizes_windows_style_case():
         "C:\\Users\\Nassim\\Dataset",
         "c:\\users\\nassim\\dataset\\",
     )
+
+
+def test_review_dataset_guard_preserves_posix_case_sensitivity(tmp_path):
+    if os.name == "nt":
+        pytest.skip("Windows dataset identity is intentionally case-insensitive.")
+    upper = tmp_path / "Dataset"
+    lower = tmp_path / "dataset"
+    upper.mkdir()
+    lower.mkdir()
+    assert not review_api._same_dataset(upper, lower)

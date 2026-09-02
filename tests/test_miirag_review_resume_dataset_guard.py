@@ -1,0 +1,37 @@
+from pathlib import Path
+
+import pytest
+from fastapi import HTTPException
+
+from gui.web.backend.api import miirag_review_session as review_api
+
+
+def test_review_start_rejects_mismatched_setup_dataset_before_mutation(tmp_path, monkeypatch):
+    loaded = tmp_path / "feedback-dataset"
+    expected = tmp_path / "setup-dataset"
+    loaded.mkdir()
+    expected.mkdir()
+
+    sentinel_service = object()
+    sentinel_store = object()
+    monkeypatch.setattr(
+        review_api,
+        "_context",
+        lambda: (loaded, ("crack",), sentinel_service, sentinel_store),
+    )
+
+    with pytest.raises(HTTPException) as caught:
+        review_api.start_current_review_session(
+            review_api.StartReviewSessionRequest(expected_dataset_path=str(expected))
+        )
+
+    assert caught.value.status_code == 409
+    assert "does not match the dataset selected in Setup" in str(caught.value.detail)
+
+
+def test_review_dataset_guard_accepts_equivalent_paths(tmp_path):
+    dataset = tmp_path / "dataset"
+    dataset.mkdir()
+    assert review_api._same_dataset(dataset, Path(str(dataset)))
+    # Trailing separators/case normalization must not manufacture a mismatch.
+    assert review_api._same_dataset(str(dataset) + "/", str(dataset))

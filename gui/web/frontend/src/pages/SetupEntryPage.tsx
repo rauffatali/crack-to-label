@@ -29,10 +29,6 @@ function workflowApiBase(): string {
 }
 
 async function startHumanLoopReview(): Promise<void> {
-  // Setup remains the dataset authority. Before the review route can enroll or
-  // resume a campaign, reconcile any stale process-local backend dataset and
-  // validate the remembered image id. This prevents a feedback/Trainer dataset
-  // from being mistaken for the Annotator dataset after a restart/transition.
   const expectedDatasetPath = await ensureAnnotatorResumeAlignment()
   if (!expectedDatasetPath) {
     throw new Error('The Setup dataset is unavailable for Human Loop review.')
@@ -94,10 +90,6 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
     }
   }, [backendReady, backendInstanceId, hasActiveDataset])
 
-  // A Barbosa campaign may intentionally move from Dataset A to B to C while
-  // feedback is still being collected. Dataset switching therefore stays open
-  // during REVIEW_IN_PROGRESS (subject to unsaved-annotation safety), and locks
-  // only once feedback is frozen/training/candidate decision is underway.
   const lifecycleLocksDataset = Boolean(workflow && ['FEEDBACK_READY', 'TRAINING_IN_PROGRESS', 'CANDIDATE_READY', 'DECISION_REQUIRED'].includes(workflow.state))
   const annotationSafetyLocksDataset = dirty || saving || Boolean(preview)
   const datasetSwitchBlocked = lifecycleLocksDataset || annotationSafetyLocksDataset
@@ -126,11 +118,6 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
     void (async () => {
       setReviewStarting(true)
       try {
-        // REVIEW_IN_PROGRESS can mean an active review visit or simply that
-        // partial campaign feedback already exists. The backend start route is
-        // idempotent for an existing session and safely re-establishes one when
-        // the previous Annotator visit was completed. Dataset alignment happens
-        // first so this idempotent call cannot enroll a stale process-local path.
         await startHumanLoopReview()
         enterAnnotator('human-loop')
       } catch (caught) {

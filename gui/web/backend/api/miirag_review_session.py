@@ -92,8 +92,9 @@ def get_review_session() -> dict[str, Any]:
 
 @router.post("/start")
 def start_current_review_session(
-    body: StartReviewSessionRequest = StartReviewSessionRequest(),
+    body: StartReviewSessionRequest | None = None,
 ) -> dict[str, Any]:
+    body = body or StartReviewSessionRequest()
     dataset, classes, service, store = _context()
     if body.expected_dataset_path and not _same_dataset(body.expected_dataset_path, dataset):
         # Fail before campaign enrollment/session mutation. The browser can

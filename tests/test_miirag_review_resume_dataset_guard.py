@@ -33,5 +33,11 @@ def test_review_dataset_guard_accepts_equivalent_paths(tmp_path):
     dataset = tmp_path / "dataset"
     dataset.mkdir()
     assert review_api._same_dataset(dataset, Path(str(dataset)))
-    # Trailing separators/case normalization must not manufacture a mismatch.
     assert review_api._same_dataset(str(dataset) + "/", str(dataset))
+
+
+def test_review_dataset_guard_normalizes_windows_style_case():
+    assert review_api._same_dataset(
+        r"C:\Users\Nassim\Dataset",
+        r"c:\users\nassim\dataset\",
+    )

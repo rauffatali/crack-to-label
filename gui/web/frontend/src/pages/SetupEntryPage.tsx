@@ -129,7 +129,8 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
         // REVIEW_IN_PROGRESS can mean an active review visit or simply that
         // partial campaign feedback already exists. The backend start route is
         // idempotent for an existing session and safely re-establishes one when
-        // the previous Annotator visit was completed.
+        // the previous Annotator visit was completed. Dataset alignment happens
+        // first so this idempotent call cannot enroll a stale process-local path.
         await startHumanLoopReview()
         enterAnnotator('human-loop')
       } catch (caught) {

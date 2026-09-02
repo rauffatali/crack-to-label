@@ -24,8 +24,13 @@ def test_adaptation_binds_frozen_feedback_only_to_trainer_context():
 def test_handoff_locks_training_data_to_source_dataset_and_auto_selects_membership():
     panel = _read("components/trainer/TrainingDataPanel.tsx")
     wrapper = _read("pages/TrainerPageV2Scrollable.tsx")
-    assert "hasHumanLoopHandoff" in panel
-    assert "humanLoopHandoff ? 'source_dataset' : 'app_output'" in panel
+    # Durable workflow state, not a mount-time browser flag, owns whether the
+    # Human Loop handoff is active. Resync must release the lock after cancel/finalize.
+    assert "currentHumanLoopHandoffId" in panel
+    assert "const initialHandoffId" in panel
+    assert "setHumanLoopHandoff(active)" in panel
+    assert "setSource('source_dataset')" in panel
+    assert "TRAINER_RESYNC_EVENT" in panel
     assert "api.getTrainingSelection('source_dataset', 'all')" in panel
     assert "Frozen Human Loop feedback selected automatically" in panel
     assert "disabled={humanLoopHandoff || selectionBusy" in panel

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import re
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -25,6 +27,7 @@ from ..services.miirag_campaign_context import (
 
 
 router = APIRouter(prefix="/api/miirag/review-session", tags=["miirag-review-session"])
+_WINDOWS_ABSOLUTE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 
 class StartReviewSessionRequest(BaseModel):
@@ -38,10 +41,19 @@ def _resolved_path(value: str | Path) -> Path:
         return Path(value).expanduser().absolute()
 
 
+def _dataset_path_identity(value: str | Path) -> str:
+    raw = str(value).strip()
+    # A browser running on Windows can send a Windows absolute path even when a
+    # unit test executes on Linux. Preserve Windows' case-insensitive semantics
+    # for those paths without weakening case-sensitive POSIX dataset identity.
+    if _WINDOWS_ABSOLUTE_RE.match(raw):
+        return raw.replace("\\", "/").rstrip("/").casefold()
+    normalized = str(_resolved_path(value)).replace("\\", "/").rstrip("/")
+    return normalized.casefold() if os.name == "nt" else normalized
+
+
 def _same_dataset(left: str | Path, right: str | Path) -> bool:
-    return str(_resolved_path(left)).replace("\\", "/").casefold().rstrip("/") == str(
-        _resolved_path(right)
-    ).replace("\\", "/").casefold().rstrip("/")
+    return _dataset_path_identity(left) == _dataset_path_identity(right)
 
 
 def _context() -> tuple[Path, tuple[str, ...], HumanLoopService, ReviewCampaignStore]:

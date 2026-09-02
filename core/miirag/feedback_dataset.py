@@ -1,9 +1,11 @@
 """Materialize frozen MIIRAG feedback into a YOLO segmentation dataset.
 
 The builder consumes only feedback records referenced by one immutable frozen
-batch and one verified train/validation split manifest.  Final human-validated
-polygon geometry becomes the supervised target; rejected/empty feedback is not
-accepted as segmentation training data.
+batch and one verified train/validation split manifest. Positive feedback uses
+the final human-validated polygon geometry. A rejected model proposal is kept as
+negative evidence by restoring the exact human annotation state that existed
+immediately before that proposal; an actually empty state becomes an empty YOLO
+label file rather than being discarded.
 """
 
 from __future__ import annotations
@@ -18,7 +20,7 @@ from typing import Any, Mapping, Sequence
 
 from PIL import Image, ImageOps
 
-from .domain import FeedbackRecord
+from .domain import FeedbackOutcome, FeedbackRecord
 from .feedback_split import FeedbackSplitManifest
 from .proposals import AnnotationSnapshot
 from .store import FeedbackStore, FrozenFeedbackBatch
@@ -75,6 +77,32 @@ def _class_id(label: str, class_names: Sequence[str]) -> int:
         ) from exc
 
 
+def _training_snapshot_for_record(record: FeedbackRecord) -> AnnotationSnapshot:
+    """Resolve the canonical human target represented by one feedback record.
+
+    A rejected proposal intentionally has no ``final_annotation`` because the
+    model geometry itself was discarded. Its supervised target is therefore the
+    pre-proposal human state captured by the backend. This preserves unrelated
+    valid cracks that existed before the false positive and produces a true empty
+    negative only when that pre-proposal state was actually empty.
+    """
+
+    if record.outcome is FeedbackOutcome.REJECTED:
+        raw_before = record.metadata.get("before_annotation")
+        if not isinstance(raw_before, Mapping):
+            raise ValueError(
+                f"Rejected feedback session '{record.feedback_session_id}' is missing "
+                "the pre-proposal annotation state required for negative training evidence."
+            )
+        return AnnotationSnapshot.from_dict(dict(raw_before))
+
+    if record.final_annotation is None:
+        raise ValueError(
+            f"Feedback session '{record.feedback_session_id}' has no final annotation."
+        )
+    return AnnotationSnapshot.from_dict(dict(record.final_annotation))
+
+
 def _yolo_lines(
     snapshot: AnnotationSnapshot,
     *,
@@ -84,8 +112,15 @@ def _yolo_lines(
 ) -> tuple[str, ...]:
     if width <= 0 or height <= 0:
         raise ValueError("Image width and height must be positive.")
+    if snapshot.is_empty:
+        return ()
+    if snapshot.boxes and not snapshot.polygons:
+        raise ValueError(
+            "Segmentation feedback contains boxes without polygons and cannot be "
+            "silently converted into a negative example."
+        )
     if not snapshot.polygons:
-        raise ValueError("Training feedback must contain at least one final polygon.")
+        raise ValueError("Training feedback must contain polygons or be explicitly empty.")
 
     lines: list[str] = []
     for polygon_index, (polygon, label) in enumerate(
@@ -136,15 +171,9 @@ def _records_for_batch(
             raise ValueError(
                 f"Feedback session '{session_id}' belongs to a different model version."
             )
-        if not record.outcome.contains_validated_annotation:
-            raise ValueError(
-                f"Feedback session '{session_id}' has outcome '{record.outcome.value}' "
-                "and cannot provide a positive segmentation target."
-            )
-        if record.final_annotation is None:
-            raise ValueError(
-                f"Feedback session '{session_id}' has no final annotation."
-            )
+        # Validate target provenance before any files are materialized. Rejected
+        # feedback is valid only when its exact pre-proposal human state exists.
+        _training_snapshot_for_record(record)
         selected[session_id] = record
     return selected
 
@@ -225,6 +254,7 @@ def prepare_feedback_yolo_dataset(
     role_summaries: dict[str, Any] = {}
     outcome_counts: Counter[str] = Counter()
     mapping_rows: list[dict[str, Any]] = []
+    total_negative_records = 0
 
     try:
         for role, session_ids in role_ids.items():
@@ -234,6 +264,7 @@ def prepare_feedback_yolo_dataset(
             label_dir.mkdir(parents=True, exist_ok=True)
 
             polygon_count = 0
+            negative_record_count = 0
             role_outcomes: Counter[str] = Counter()
 
             for session_id in session_ids:
@@ -245,7 +276,7 @@ def prepare_feedback_yolo_dataset(
                         f"Feedback source image is missing: {image_path}"
                     )
 
-                snapshot = AnnotationSnapshot.from_dict(dict(record.final_annotation or {}))
+                snapshot = _training_snapshot_for_record(record)
                 with Image.open(image_path) as image:
                     width, height = ImageOps.exif_transpose(image).size
 
@@ -262,8 +293,14 @@ def prepare_feedback_yolo_dataset(
                 linkage_counts[mode] += 1
 
                 label_path = label_dir / f"{Path(destination_name).stem}.txt"
-                label_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                label_path.write_text(
+                    "" if not lines else "\n".join(lines) + "\n",
+                    encoding="utf-8",
+                )
 
+                if not lines:
+                    negative_record_count += 1
+                    total_negative_records += 1
                 polygon_count += len(lines)
                 role_outcomes[record.outcome.value] += 1
                 outcome_counts[record.outcome.value] += 1
@@ -275,6 +312,7 @@ def prepare_feedback_yolo_dataset(
                         "role": role,
                         "outcome": record.outcome.value,
                         "polygon_count": len(lines),
+                        "negative_target": len(lines) == 0,
                         "image_size": [int(width), int(height)],
                     }
                 )
@@ -282,6 +320,7 @@ def prepare_feedback_yolo_dataset(
             role_summaries[role] = {
                 "record_count": len(session_ids),
                 "polygon_count": polygon_count,
+                "negative_record_count": negative_record_count,
                 "outcomes": dict(sorted(role_outcomes.items())),
             }
 
@@ -306,6 +345,7 @@ def prepare_feedback_yolo_dataset(
             "model_version": batch.model_version,
             "feedback_split_digest": split_manifest.source_digest,
             "source_count": split_manifest.source_count,
+            "negative_record_count": total_negative_records,
             "class_names": list(class_names),
             "roles": role_summaries,
             "outcomes": dict(sorted(outcome_counts.items())),

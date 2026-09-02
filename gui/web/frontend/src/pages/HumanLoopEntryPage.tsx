@@ -134,7 +134,7 @@ export default function HumanLoopEntryPage() {
       await updateMiiragProjectConfig({
         enabled: true,
         threshold: Math.trunc(threshold),
-        eligible_outcomes: ['accepted', 'corrected', 'redrawn'],
+        eligible_outcomes: ['accepted', 'corrected', 'redrawn', 'rejected'],
         manual_promotion: true,
       })
       await refresh()
@@ -186,7 +186,7 @@ export default function HumanLoopEntryPage() {
         </section>
 
         <section className="rounded-xl border border-emerald-900/60 bg-emerald-950/15 p-4 text-sm text-gray-300">
-          <strong className="text-emerald-200">Safe defaults:</strong> Accepted, Corrected and Redrawn are eligible supervised feedback. Rejected remains negative/error evidence. Promotion always requires a human decision.
+          <strong className="text-emerald-200">Safe defaults:</strong> Accepted, Corrected and Redrawn contribute human-validated positive targets. Rejected proposals contribute negative evidence from the exact pre-prediction human state, so false positives can teach V1 what not to segment. Promotion always requires a human decision.
         </section>
 
         {error && <div className="rounded-lg border border-red-800 bg-red-950/25 p-3 text-sm text-red-200">{error}</div>}

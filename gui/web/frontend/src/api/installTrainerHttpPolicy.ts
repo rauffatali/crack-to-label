@@ -164,14 +164,41 @@ function ensureTrainerAttempt(run: Record<string, unknown>): TrainerEventCacheEn
   return created
 }
 
+function eventTimestamp(value: TrainerEventRecord | undefined): number {
+  if (!value?.timestamp) return Number.NaN
+  return Date.parse(value.timestamp)
+}
+
 function mergeTrainerEventPage(runId: string, data: unknown): Record<string, unknown> | null {
   if (!data || typeof data !== 'object') return null
   const record = data as Record<string, unknown>
   const page = Array.isArray(record.events)
     ? record.events.map(trainerEvent).filter((item): item is TrainerEventRecord => item !== null)
     : []
-  const existing = trainerEventCache.get(runId)
+  let existing = trainerEventCache.get(runId)
     ?? { attemptId: null, events: [], nextCursor: 0 }
+
+  // Worker sequence numbers restart at 1 for every Retry/Resume attempt.  An
+  // explicit from-zero poll is deliberately preserved (see
+  // rewriteTrainerEventCursor) so we can recognize a newer attempt even if its
+  // events response wins the race against the sibling run-state poll.  A page
+  // that starts at sequence 1, is behind the old cursor, and is newer in wall
+  // clock time cannot belong to the cached attempt; discard the old attempt's
+  // tail before merging so stale high-sequence events never flash in the UI.
+  if (existing.events.length > 0 && page.length > 0 && page[0].sequence_number === 1) {
+    const pageCursor = page[page.length - 1].sequence_number
+    const cachedTime = eventTimestamp(existing.events[existing.events.length - 1])
+    const pageTime = eventTimestamp(page[page.length - 1])
+    if (
+      pageCursor < existing.nextCursor
+      && Number.isFinite(pageTime)
+      && Number.isFinite(cachedTime)
+      && pageTime > cachedTime
+    ) {
+      existing = { attemptId: null, events: [], nextCursor: 0 }
+    }
+  }
+
   const bySequence = new Map(existing.events.map((event) => [event.sequence_number, event]))
   for (const event of page) bySequence.set(event.sequence_number, event)
   const events = [...bySequence.values()].sort((left, right) => left.sequence_number - right.sequence_number)
@@ -202,8 +229,13 @@ function rewriteTrainerEventCursor(request: ActivityAwareRequest): void {
   const runId = trainerEventRunId(String(request.url ?? ''))
   if (!runId) return
   const params = request.params && typeof request.params === 'object' ? request.params : {}
-  const requestedAfter = finiteNumber(params.after) ?? 0
-  if (requestedAfter !== 0) return
+
+  // An explicit after=0 is a semantic request for the current attempt's first
+  // page.  Do not silently turn it into the previous attempt's high cursor.
+  // Internal backfill requests use the raw event client and continue from the
+  // merged cursor efficiently after this first-page attempt boundary check.
+  if (Object.prototype.hasOwnProperty.call(params, 'after')) return
+
   const cached = trainerEventCache.get(runId)
   if (!cached || cached.nextCursor <= 0) return
   request.params = { ...params, after: cached.nextCursor }

@@ -2,6 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 
 import { ensureActiveMiiragModelLoaded } from '../../api/miirag'
+import { allowAnnotatorEntry } from '../../lib/annotatorEntryIntent'
+import { ensureAnnotatorResumeAlignment } from '../../lib/annotatorResumeAlignment'
+import { loadWebSession } from '../../lib/sessionPersistence'
 import { TRAINER_RESYNC_EVENT } from '../../lib/trainerSync'
 
 type WorkflowState =
@@ -45,12 +48,29 @@ export type WorkflowActionHandler = (
   workflow: WorkflowResponse,
 ) => void | Promise<void>
 
+const HANDOFF_STORAGE_KEY = 'miiragTrainerHandoff'
+
 function resolveApiBase(): string {
   const injected = (globalThis as unknown as { window?: { ctl?: { apiBase?: unknown } } })?.window?.ctl?.apiBase
   if (typeof injected === 'string' && injected.trim()) return injected.trim()
   const envBase = (import.meta as unknown as { env?: { VITE_API_BASE?: unknown } })?.env?.VITE_API_BASE
   if (typeof envBase === 'string' && envBase.trim()) return envBase.trim()
   return '/api'
+}
+
+function synchronizeHandoffCache(workflow: WorkflowResponse): void {
+  try {
+    const handoff = workflow.pending_handoff
+    const handoffId = typeof handoff?.handoff_id === 'string' ? handoff.handoff_id.trim() : ''
+    const status = String(handoff?.status ?? '').trim().toLowerCase()
+    if (handoffId && !['cancelled', 'candidate_registered'].includes(status)) {
+      window.sessionStorage.setItem(HANDOFF_STORAGE_KEY, JSON.stringify(handoff))
+      return
+    }
+    window.sessionStorage.removeItem(HANDOFF_STORAGE_KEY)
+  } catch {
+    // Browser storage is only a cache; backend workflow state remains authoritative.
+  }
 }
 
 function stateClasses(state: WorkflowState): string {
@@ -111,6 +131,7 @@ export default function WorkflowStatusCard({
         })
         if (!response.ok) throw new Error(`Workflow request failed (${response.status})`)
         const next = await response.json() as WorkflowResponse
+        synchronizeHandoffCache(next)
         setWorkflow(next)
         onWorkflowChange?.(next)
         setError(false)
@@ -194,22 +215,23 @@ export default function WorkflowStatusCard({
     }
     setActionBusy(true)
     try {
-      // Starting is idempotent for the same campaign/dataset/model context. This
-      // also repairs REVIEW_IN_PROGRESS after a previous Annotator visit closed
-      // its short-lived review session while partial campaign feedback remains.
+      // Reconcile the Setup-owned browser dataset with the process-local backend
+      // before mutating campaign/session state. This prevents a stale Trainer or
+      // restarted backend dataset from receiving Human Loop feedback.
+      await ensureAnnotatorResumeAlignment()
+      const expectedDatasetPath = loadWebSession()?.datasetPath ?? null
       const response = await fetch(`${resolveApiBase()}/miirag/review-session/start`, {
         method: 'POST',
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
-        body: '{}',
+        body: JSON.stringify({ expected_dataset_path: expectedDatasetPath }),
       })
       if (!response.ok) {
         const payload = await response.json().catch(() => null) as { detail?: unknown } | null
         throw new Error(typeof payload?.detail === 'string' ? payload.detail : `Review session could not start (${response.status}).`)
       }
-      // A review must always enter Annotator with the lineage-owned active model,
-      // even if a candidate preview or unrelated AI model was loaded previously.
       await ensureActiveMiiragModelLoaded()
       await refresh()
+      allowAnnotatorEntry('human-loop')
       navigate('/annotate')
     } catch (caught) {
       setActionError(caught instanceof Error ? caught.message : 'Review session could not start.')
@@ -253,10 +275,12 @@ export default function WorkflowStatusCard({
           ? 'Trainer cancellation was requested. Waiting for the worker to stop safely.'
           : 'Current Human Loop cycle cancelled.'
       setActionNotice(message)
-      await refresh()
       if (payload?.cancelled) {
-        // Cancellation never changes model lineage. Re-assert the durable active
-        // model asynchronously in case the user had been previewing a candidate.
+        window.sessionStorage.removeItem(HANDOFF_STORAGE_KEY)
+      }
+      await refresh()
+      window.dispatchEvent(new CustomEvent(TRAINER_RESYNC_EVENT))
+      if (payload?.cancelled) {
         void ensureActiveMiiragModelLoaded().catch(() => undefined)
       }
     } catch (caught) {

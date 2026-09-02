@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import importlib.metadata
+import math
 import os
 from pathlib import Path
 import re
@@ -60,6 +61,7 @@ _ABSOLUTE_PATH = re.compile(
     r"(?:[A-Za-z]:[\\/][^\s\"']+|/[^\s\"']+)", re.IGNORECASE
 )
 _TRACEBACK_LIMIT = 24 * 1024
+_REQUIRED_FINAL_METRICS = ("precision", "recall", "map50", "map50_95")
 
 
 class ModelLoadFailure(RuntimeError):
@@ -159,6 +161,137 @@ def _package_version(name: str) -> str | None:
         return importlib.metadata.version(name)
     except importlib.metadata.PackageNotFoundError:
         return None
+
+
+def _finite_float(value: Any) -> float | None:
+    try:
+        if hasattr(value, "item"):
+            value = value.item()
+        result = float(value)
+        return result if math.isfinite(result) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        result = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if result > 0 else None
+
+
+def _regular_nonempty_file(value: Any) -> Path | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    path = Path(text)
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size <= 0:
+            return None
+    except OSError:
+        return None
+    return path
+
+
+def _detection_final_metrics(trainer: Any) -> dict[str, float]:
+    raw: dict[str, Any] = {}
+    metrics = getattr(trainer, "metrics", None)
+    if isinstance(metrics, Mapping):
+        raw.update(metrics)
+    validator = getattr(trainer, "validator", None)
+    results = getattr(validator, "metrics", None)
+    results_dict = getattr(results, "results_dict", None)
+    if isinstance(results_dict, Mapping):
+        raw.update(results_dict)
+    aliases = {
+        "precision": ("metrics/precision(B)", "metrics/precision", "precision"),
+        "recall": ("metrics/recall(B)", "metrics/recall", "recall"),
+        "map50": ("metrics/mAP50(B)", "metrics/mAP50", "map50"),
+        "map50_95": ("metrics/mAP50-95(B)", "metrics/mAP50-95", "map"),
+    }
+    normalized: dict[str, float] = {}
+    for target, candidates in aliases.items():
+        for candidate in candidates:
+            value = _finite_float(raw.get(candidate))
+            if value is not None:
+                normalized[target] = value
+                break
+    return normalized
+
+
+def recoverable_detection_framework_finalization_failure(
+    model: Any,
+    exc: BaseException,
+) -> dict[str, Any] | None:
+    """Recognize only a completed detection run's late checkpoint-reload failure.
+
+    Ultralytics may reload ``best.pt``/``last.pt`` after every requested epoch,
+    checkpoint save and validation has already completed.  A FileNotFoundError in
+    that framework-only reload must not convert a verified completed training into
+    ``TRAINING_WORKER_FAILED``.  Recovery stays fail-closed unless the complete
+    epoch count, mandatory ``last.pt`` and all final detection metrics are present.
+    """
+
+    if not isinstance(exc, FileNotFoundError):
+        return None
+    trainer = getattr(model, "trainer", None)
+    if trainer is None:
+        return None
+    args = getattr(trainer, "args", None)
+    expected_epochs = _positive_int(getattr(args, "epochs", None))
+    if expected_epochs is None:
+        expected_epochs = _positive_int(getattr(trainer, "epochs", None))
+    try:
+        raw_epoch = int(getattr(trainer, "epoch", -1))
+        completed_epochs = raw_epoch + 1 if raw_epoch >= 0 else None
+    except (TypeError, ValueError, OverflowError):
+        completed_epochs = None
+    if expected_epochs is None or completed_epochs is None or completed_epochs < expected_epochs:
+        return None
+
+    last_checkpoint = _regular_nonempty_file(getattr(trainer, "last", None))
+    if last_checkpoint is None:
+        return None
+    best_checkpoint = _regular_nonempty_file(getattr(trainer, "best", None))
+    metrics = _detection_final_metrics(trainer)
+    if any(key not in metrics for key in _REQUIRED_FINAL_METRICS):
+        return None
+
+    return {
+        "recovered": True,
+        "reason": "post_training_checkpoint_reload_file_not_found",
+        "task": "detect",
+        "exception_type": type(exc).__name__,
+        "completed_epochs": completed_epochs,
+        "expected_epochs": expected_epochs,
+        "last_checkpoint_bytes": last_checkpoint.stat().st_size,
+        "best_checkpoint_present": best_checkpoint is not None,
+    }
+
+
+def install_detection_framework_finalization_recovery(model: Any) -> Any:
+    """Wrap one detection model's train call with the narrow recovery policy."""
+
+    original_train = model.train
+
+    def resilient_train(*args: Any, **kwargs: Any):
+        try:
+            return original_train(*args, **kwargs)
+        except FileNotFoundError as exc:
+            recovery = recoverable_detection_framework_finalization_failure(model, exc)
+            if recovery is None:
+                raise
+            setattr(model, "_ctl_framework_finalization_recovery", recovery)
+            # The worker does not trust this return value.  It independently
+            # re-reads trainer metrics, validates the immutable snapshot and
+            # copies/hashes completed checkpoints into application-owned output.
+            return getattr(getattr(model, "trainer", None), "metrics", None)
+
+    model.train = resilient_train
+    return model
 
 
 def classify_model_load_exception(exc: BaseException, *, stage: str) -> ModelLoadFailure:
@@ -333,6 +466,8 @@ def load_validated_ultralytics_checkpoint(
         class_count = int(class_count) if class_count is not None else None
     except Exception as exc:
         raise classify_model_load_exception(exc, stage="MODEL_METADATA_VALIDATION") from exc
+    if task == "detect":
+        install_detection_framework_finalization_recovery(model)
     return model, LoadedModelMetadata(
         framework="ultralytics",
         ultralytics_version=getattr(__import__("ultralytics"), "__version__", _package_version("ultralytics")),

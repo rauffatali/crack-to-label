@@ -75,6 +75,10 @@ function humanStateLabel(state: WorkflowState): string {
   return labels[state]
 }
 
+function cycleCancellationAvailable(state: WorkflowState): boolean {
+  return state === 'TRAINING_IN_PROGRESS' || state === 'CANDIDATE_READY' || state === 'DECISION_REQUIRED'
+}
+
 export default function WorkflowStatusCard({
   compact = false,
   hideWhenUnavailable = false,
@@ -95,6 +99,7 @@ export default function WorkflowStatusCard({
   const [error, setError] = useState(false)
   const [actionBusy, setActionBusy] = useState(false)
   const [actionError, setActionError] = useState<string | null>(null)
+  const [actionNotice, setActionNotice] = useState<string | null>(null)
   const refreshInFlight = useRef<Promise<void> | null>(null)
 
   const refresh = useCallback((): Promise<void> => {
@@ -162,10 +167,13 @@ export default function WorkflowStatusCard({
         ? 'Current dataset incompatible'
         : 'Current dataset compatible · enroll before review'
     : null
+  const cancellationRequested = String(workflow.pending_handoff?.status ?? '') === 'cancellation_requested'
+  const canCancelCycle = cycleCancellationAvailable(workflow.state)
 
   const runAction = async () => {
     if (actionBusy) return
     setActionError(null)
+    setActionNotice(null)
     const ownerHandler = actionHandlers[workflow.action]
     if (ownerHandler) {
       setActionBusy(true)
@@ -210,6 +218,54 @@ export default function WorkflowStatusCard({
     }
   }
 
+  const cancelCurrentCycle = async () => {
+    if (actionBusy || !canCancelCycle || cancellationRequested) return
+    const trainingWarning = workflow.state === 'TRAINING_IN_PROGRESS'
+      ? '\n\nIf Trainer is still running, a safe cancellation will be requested first and the dataset will remain locked until the worker stops.'
+      : ''
+    const confirmed = window.confirm(
+      'Cancel current Human Loop cycle?\n\nExisting feedback, training runs, checkpoints and evaluation evidence will be kept for audit. The current active model will remain unchanged.'
+      + trainingWarning,
+    )
+    if (!confirmed) return
+
+    setActionBusy(true)
+    setActionError(null)
+    setActionNotice(null)
+    try {
+      const response = await fetch(`${resolveApiBase()}/miirag/workflow/cancel-cycle`, {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reason: 'Cancelled by user from Human Loop workflow' }),
+      })
+      const payload = await response.json().catch(() => null) as {
+        detail?: unknown
+        cancelled?: boolean
+        cancellation_pending?: boolean
+        message?: unknown
+      } | null
+      if (!response.ok) {
+        throw new Error(typeof payload?.detail === 'string' ? payload.detail : `Cycle cancellation failed (${response.status}).`)
+      }
+      const message = typeof payload?.message === 'string'
+        ? payload.message
+        : payload?.cancellation_pending
+          ? 'Trainer cancellation was requested. Waiting for the worker to stop safely.'
+          : 'Current Human Loop cycle cancelled.'
+      setActionNotice(message)
+      await refresh()
+      if (payload?.cancelled) {
+        // Cancellation never changes model lineage. Re-assert the durable active
+        // model asynchronously in case the user had been previewing a candidate.
+        void ensureActiveMiiragModelLoaded().catch(() => undefined)
+      }
+    } catch (caught) {
+      setActionError(caught instanceof Error ? caught.message : 'The current Human Loop cycle could not be cancelled.')
+    } finally {
+      setActionBusy(false)
+    }
+  }
+
   return (
     <section className={`min-w-0 rounded-xl border p-4 ${stateClasses(workflow.state)}`} aria-label="Project workflow status">
       <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -230,16 +286,29 @@ export default function WorkflowStatusCard({
               {workflow.training_run_status && <span>Training: {workflow.training_run_status.replace(/_/g, ' ').toLowerCase()}</span>}
             </div>
           )}
+          {actionNotice && <p className="mt-2 text-xs text-emerald-200">{actionNotice}</p>}
           {actionError && <p className="mt-2 text-xs text-red-200">{actionError}</p>}
         </div>
-        <button
-          type="button"
-          className="btn-primary min-h-11 shrink-0 px-4"
-          disabled={actionBusy}
-          onClick={() => void runAction()}
-        >
-          {actionBusy ? 'Working…' : `${workflow.action_label} →`}
-        </button>
+        <div className="flex shrink-0 flex-col gap-2 sm:items-stretch">
+          <button
+            type="button"
+            className="btn-primary min-h-11 px-4"
+            disabled={actionBusy}
+            onClick={() => void runAction()}
+          >
+            {actionBusy ? 'Working…' : `${workflow.action_label} →`}
+          </button>
+          {canCancelCycle && (
+            <button
+              type="button"
+              className="min-h-10 rounded-md border border-red-800/70 bg-red-950/20 px-4 text-xs font-medium text-red-200 transition hover:border-red-600 hover:bg-red-950/35 disabled:cursor-not-allowed disabled:opacity-60"
+              disabled={actionBusy || cancellationRequested}
+              onClick={() => void cancelCurrentCycle()}
+            >
+              {cancellationRequested ? 'Cancellation requested' : 'Cancel current cycle'}
+            </button>
+          )}
+        </div>
       </div>
     </section>
   )

@@ -20,6 +20,8 @@ def test_review_start_rejects_mismatched_setup_dataset_before_mutation(tmp_path,
         lambda: (loaded, ("crack",), sentinel_service, sentinel_store),
     )
 
+    # The guard must fire before code touches service/store lifecycle methods;
+    # the object sentinels intentionally implement none of them.
     with pytest.raises(HTTPException) as caught:
         review_api.start_current_review_session(
             review_api.StartReviewSessionRequest(expected_dataset_path=str(expected))

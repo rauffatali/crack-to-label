@@ -40,10 +40,6 @@ human_loop:
     - accepted
     - corrected
     - redrawn
-    # A rejected proposal is supervised negative evidence: the adaptation
-    # restores the exact human annotation state that existed before the false
-    # prediction, which may be empty or contain unrelated valid cracks.
-    - rejected
   manual_promotion: true
 
 adaptation:

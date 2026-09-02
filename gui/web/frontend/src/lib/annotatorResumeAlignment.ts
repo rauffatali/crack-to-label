@@ -41,8 +41,7 @@ async function workflowDatasetState(): Promise<WorkflowDatasetState> {
  */
 export async function ensureAnnotatorResumeAlignment(): Promise<string | null> {
   const saved = loadWebSession()
-  const state = useStore.getState()
-  if (!saved) return state.datasetPath
+  if (!saved) return useStore.getState().datasetPath
 
   let backend = await workflowDatasetState()
   const expected = comparableDatasetPath(saved.datasetPath)
@@ -50,7 +49,12 @@ export async function ensureAnnotatorResumeAlignment(): Promise<string | null> {
   const mismatch = !backend.dataset_loaded || !actual || actual !== expected
 
   if (mismatch) {
-    if (state.dirtyAnnotations || state.savingAnnotations || state.samPreview) {
+    const beforeRestore = useStore.getState()
+    if (
+      beforeRestore.dirtyAnnotations
+      || beforeRestore.savingAnnotations
+      || beforeRestore.samPreview
+    ) {
       throw new Error(
         'The backend dataset session changed while annotations are still unsaved. '
         + 'Save or discard the pending annotation work before resuming.',

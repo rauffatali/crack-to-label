@@ -12,8 +12,9 @@ from datetime import datetime, timezone
 from enum import Enum
 import json
 from pathlib import Path
-import threading
 from typing import Any, Mapping
+
+from .workspace_lock import shared_workspace_lock
 
 
 class ModelVersionStatus(str, Enum):
@@ -112,7 +113,7 @@ class ModelVersionRegistry:
     def __init__(self, root: str | Path):
         self.root = Path(root)
         self.path = self.root / "model_registry.json"
-        self._lock = threading.RLock()
+        self._lock = shared_workspace_lock(self.root, component="models")
 
     def _load(self) -> tuple[list[ModelVersionEntry], list[ModelLifecycleEvent]]:
         if not self.path.exists():
@@ -138,13 +139,15 @@ class ModelVersionRegistry:
     def versions(self) -> tuple[ModelVersionEntry, ...]:
         """Return all registered versions in creation order."""
 
-        versions, _ = self._load()
+        with self._lock:
+            versions, _ = self._load()
         return tuple(sorted(versions, key=lambda item: (item.created_at, item.version_id)))
 
     def history(self) -> tuple[ModelLifecycleEvent, ...]:
         """Return lifecycle events in occurrence order."""
 
-        _, history = self._load()
+        with self._lock:
+            _, history = self._load()
         return tuple(sorted(history, key=lambda item: item.occurred_at))
 
     def get(self, version_id: str) -> ModelVersionEntry:

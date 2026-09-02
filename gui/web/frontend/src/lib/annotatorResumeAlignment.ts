@@ -30,15 +30,7 @@ async function workflowDatasetState(): Promise<WorkflowDatasetState> {
   return await response.json() as WorkflowDatasetState
 }
 
-/**
- * Reconcile the browser's Setup-owned dataset with the process-local backend
- * session before Annotator is entered or a Human Loop review is resumed.
- *
- * This repairs the specific split-brain state where the browser still carries
- * Dataset A while the backend was restarted or was left on a transient Trainer
- * dataset. It never chooses a different dataset: only the exact dataset saved
- * by Setup may be restored. Unsaved annotation work blocks an automatic reload.
- */
+/** Reconcile the Setup-owned dataset and image index before Annotator resumes. */
 export async function ensureAnnotatorResumeAlignment(): Promise<string | null> {
   const saved = loadWebSession()
   if (!saved) return useStore.getState().datasetPath
@@ -73,11 +65,9 @@ export async function ensureAnnotatorResumeAlignment(): Promise<string | null> {
     }
   }
 
-  // A remembered numeric image id is only meaningful inside the current image
-  // index. Never let a stale id reach /api/images/{id}, where it would produce
-  // the black-canvas "Image id ... is out of range" failure. Prefer the exact
-  // remembered id when it is still valid; otherwise fall back to the first
-  // current image rather than guessing across datasets.
+  // Numeric image ids are valid only inside the current dataset index. If the
+  // remembered/current id no longer exists, choose a valid current image before
+  // any /api/images/{id} request can reach the backend.
   const current = useStore.getState()
   const images = current.images
   if (images.length > 0) {

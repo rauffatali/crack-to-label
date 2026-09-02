@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
 import { api } from '../../api/client'
+import { loadWebSession } from '../../lib/sessionPersistence'
+import {
+  currentHumanLoopHandoffId,
+  loadTrainerDraft,
+} from '../../lib/trainerDraftPersistence.mjs'
+import { TRAINER_RESYNC_EVENT } from '../../lib/trainerSync'
 import type {
   TrainingAnnotationSource,
   TrainingApprovalState,
@@ -21,7 +27,6 @@ interface TrainingDataPanelProps {
 }
 
 const PAGE_SIZE = 25
-const HANDOFF_STORAGE_KEY = 'miiragTrainerHandoff'
 const SOURCES: ReadonlyArray<{
   value: TrainingAnnotationSource
   label: string
@@ -29,17 +34,6 @@ const SOURCES: ReadonlyArray<{
   { value: 'app_output', label: 'App annotations' },
   { value: 'source_dataset', label: 'Source dataset' },
 ]
-
-function hasHumanLoopHandoff(): boolean {
-  try {
-    const raw = window.sessionStorage.getItem(HANDOFF_STORAGE_KEY)
-    if (!raw) return false
-    const parsed = JSON.parse(raw) as { handoff_id?: unknown; purpose?: unknown }
-    return typeof parsed?.handoff_id === 'string' && parsed.purpose === 'human-loop-adaptation'
-  } catch {
-    return false
-  }
-}
 
 function title(value: string): string {
   return value
@@ -122,10 +116,16 @@ export default function TrainingDataPanel({
   compatibilityById = new Map(),
   onContextChange,
 }: TrainingDataPanelProps) {
-  const humanLoopHandoff = useRef(hasHumanLoopHandoff()).current
-  const [source, setSource] = useState<TrainingAnnotationSource>(
-    humanLoopHandoff ? 'source_dataset' : 'app_output',
-  )
+  const initialSession = useRef(loadWebSession()).current
+  const initialHandoffId = useRef(currentHumanLoopHandoffId()).current
+  const restoredDraft = useRef(
+    loadTrainerDraft(initialSession?.datasetPath ?? '', initialHandoffId),
+  ).current
+  const initialSource: TrainingAnnotationSource = initialHandoffId
+    ? 'source_dataset'
+    : restoredDraft?.annotationSource ?? 'app_output'
+  const [humanLoopHandoff, setHumanLoopHandoff] = useState(Boolean(initialHandoffId))
+  const [source, setSource] = useState<TrainingAnnotationSource>(initialSource)
   const [pages, setPages] = useState<Record<TrainingAnnotationSource, number>>({
     app_output: 1,
     source_dataset: 1,
@@ -147,10 +147,14 @@ export default function TrainingDataPanel({
     app_output: null,
     source_dataset: null,
   })
-  const [selected, setSelected] = useState<Record<TrainingAnnotationSource, Set<string>>>({
-    app_output: new Set(),
-    source_dataset: new Set(),
-  })
+  const [selected, setSelected] = useState<Record<TrainingAnnotationSource, Set<string>>>(() => ({
+    app_output: new Set(
+      initialSource === 'app_output' ? restoredDraft?.selectedCandidateIds ?? [] : [],
+    ),
+    source_dataset: new Set(
+      initialSource === 'source_dataset' ? restoredDraft?.selectedCandidateIds ?? [] : [],
+    ),
+  }))
   const requestId = useRef(0)
   const summaryRequestId = useRef(0)
   const autoSelectedHandoff = useRef(false)
@@ -158,6 +162,22 @@ export default function TrainingDataPanel({
   const page = pages[source]
   const exactCount = exactCounts[source]
   const activeSelected = selected[source]
+
+  useEffect(() => {
+    const synchronizeHandoff = () => {
+      const active = Boolean(currentHumanLoopHandoffId())
+      setHumanLoopHandoff(active)
+      if (active) {
+        setSource('source_dataset')
+      } else {
+        // A cancelled/finalized handoff must immediately release Trainer's
+        // source/membership controls instead of surviving in a mount-time ref.
+        autoSelectedHandoff.current = false
+      }
+    }
+    window.addEventListener(TRAINER_RESYNC_EVENT, synchronizeHandoff)
+    return () => window.removeEventListener(TRAINER_RESYNC_EVENT, synchronizeHandoff)
+  }, [])
 
   useEffect(() => {
     onContextChange?.({

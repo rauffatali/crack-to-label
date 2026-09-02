@@ -51,6 +51,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     trainer_checkpoint_dispatch,
     trainer_dataset_context,
     trainer_fast_finalize_dispatch,
+    trainer_human_loop_parameter_defaults,
     trainer_preparation_progress,
     trainer_readiness_dispatch,
     trainer_results,
@@ -147,6 +148,10 @@ app.include_router(miirag_lifecycle_guard_dispatch.router)
 # The isolated context route must precede readiness/planning routes so a Human
 # Loop handoff can bind its frozen batch without replacing the Annotator dataset.
 app.include_router(trainer_dataset_context.router)
+# Human Loop candidate training inherits the active parent resolution as an
+# editable Trainer default. This dispatch shadows only the parameter-schema read
+# and delegates every non-Human-Loop case to the normal Trainer implementation.
+app.include_router(trainer_human_loop_parameter_defaults.router)
 app.include_router(trainer_readiness_dispatch.router)
 app.include_router(trainer_snapshot_resume_dispatch.router)
 app.include_router(trainer_snapshot_execution_dispatch.router)

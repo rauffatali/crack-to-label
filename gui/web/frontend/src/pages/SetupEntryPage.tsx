@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom'
 import { ensureActiveMiiragModelLoaded, miiragErrorMessage } from '../api/miirag'
 import WorkflowStatusCard, { type WorkflowResponse } from '../components/miirag/WorkflowStatusCard'
 import { allowAnnotatorEntry } from '../lib/annotatorEntryIntent'
+import { ensureAnnotatorResumeAlignment } from '../lib/annotatorResumeAlignment'
 import { loadWebSession } from '../lib/sessionPersistence'
 import { useStore } from '../store'
 import SetupPage from './SetupPage'
@@ -28,7 +29,15 @@ function workflowApiBase(): string {
 }
 
 async function startHumanLoopReview(): Promise<void> {
-  const response = await fetch(`${workflowApiBase()}/miirag/review-session/start`, { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: '{}' })
+  const expectedDatasetPath = await ensureAnnotatorResumeAlignment()
+  if (!expectedDatasetPath) {
+    throw new Error('The Setup dataset is unavailable for Human Loop review.')
+  }
+  const response = await fetch(`${workflowApiBase()}/miirag/review-session/start`, {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expected_dataset_path: expectedDatasetPath }),
+  })
   if (!response.ok) {
     let detail = `Human Loop review could not start (${response.status}).`
     try {
@@ -81,10 +90,6 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
     }
   }, [backendReady, backendInstanceId, hasActiveDataset])
 
-  // A Barbosa campaign may intentionally move from Dataset A to B to C while
-  // feedback is still being collected. Dataset switching therefore stays open
-  // during REVIEW_IN_PROGRESS (subject to unsaved-annotation safety), and locks
-  // only once feedback is frozen/training/candidate decision is underway.
   const lifecycleLocksDataset = Boolean(workflow && ['FEEDBACK_READY', 'TRAINING_IN_PROGRESS', 'CANDIDATE_READY', 'DECISION_REQUIRED'].includes(workflow.state))
   const annotationSafetyLocksDataset = dirty || saving || Boolean(preview)
   const datasetSwitchBlocked = lifecycleLocksDataset || annotationSafetyLocksDataset
@@ -113,10 +118,6 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
     void (async () => {
       setReviewStarting(true)
       try {
-        // REVIEW_IN_PROGRESS can mean an active review visit or simply that
-        // partial campaign feedback already exists. The backend start route is
-        // idempotent for an existing session and safely re-establishes one when
-        // the previous Annotator visit was completed.
         await startHumanLoopReview()
         enterAnnotator('human-loop')
       } catch (caught) {

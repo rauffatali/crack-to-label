@@ -99,7 +99,7 @@ def start_current_review_session(
     if body.expected_dataset_path and not _same_dataset(body.expected_dataset_path, dataset):
         # Fail before campaign enrollment/session mutation. The browser can
         # restore the exact Setup-owned dataset and retry; Human Loop must never
-        # silently adopt whichever process-local dataset happens to be loaded.
+        # adopt a stale process-local Trainer/feedback dataset as review input.
         raise HTTPException(
             status_code=409,
             detail=(

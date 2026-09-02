@@ -14,11 +14,11 @@ import hashlib
 import json
 from pathlib import Path
 import re
-import threading
 from typing import Any
 from uuid import uuid4
 
 from .domain import FeedbackRecord, HumanLoopConfig
+from .workspace_lock import shared_workspace_lock
 
 
 _SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -109,7 +109,7 @@ class FeedbackStore:
         self.root = Path(root)
         self.records_dir = self.root / "records"
         self.batches_dir = self.root / "batches"
-        self._lock = threading.RLock()
+        self._lock = shared_workspace_lock(self.root, component="feedback")
 
     def _records_path(self, model_version: str) -> Path:
         return self.records_dir / f"{_safe_component(model_version)}.jsonl"
@@ -128,30 +128,32 @@ class FeedbackStore:
                 handle.write("\n")
 
     def records(self, model_version: str) -> list[FeedbackRecord]:
-        path = self._records_path(model_version)
-        if not path.exists():
-            return []
-        output: list[FeedbackRecord] = []
-        with path.open("r", encoding="utf-8") as handle:
-            for line_number, line in enumerate(handle, start=1):
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    output.append(FeedbackRecord.from_dict(json.loads(line)))
-                except Exception as exc:
-                    raise ValueError(f"Invalid feedback record in {path} at line {line_number}.") from exc
-        return output
+        with self._lock:
+            path = self._records_path(model_version)
+            if not path.exists():
+                return []
+            output: list[FeedbackRecord] = []
+            with path.open("r", encoding="utf-8") as handle:
+                for line_number, line in enumerate(handle, start=1):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        output.append(FeedbackRecord.from_dict(json.loads(line)))
+                    except Exception as exc:
+                        raise ValueError(f"Invalid feedback record in {path} at line {line_number}.") from exc
+            return output
 
     def frozen_batches(self, model_version: str) -> list[FrozenFeedbackBatch]:
-        directory = self._batch_dir(model_version)
-        if not directory.exists():
-            return []
-        batches: list[FrozenFeedbackBatch] = []
-        for path in sorted(directory.glob("*.json")):
-            with path.open("r", encoding="utf-8") as handle:
-                batches.append(FrozenFeedbackBatch.from_dict(json.load(handle)))
-        return sorted(batches, key=lambda item: (item.created_at, item.batch_id))
+        with self._lock:
+            directory = self._batch_dir(model_version)
+            if not directory.exists():
+                return []
+            batches: list[FrozenFeedbackBatch] = []
+            for path in sorted(directory.glob("*.json")):
+                with path.open("r", encoding="utf-8") as handle:
+                    batches.append(FrozenFeedbackBatch.from_dict(json.load(handle)))
+            return sorted(batches, key=lambda item: (item.created_at, item.batch_id))
 
     def _assigned_session_ids(self, model_version: str) -> set[str]:
         assigned: set[str] = set()
@@ -165,15 +167,16 @@ class FeedbackStore:
         *,
         campaign_id: str | None = None,
     ) -> list[FeedbackRecord]:
-        assigned = self._assigned_session_ids(model_version)
-        records = [
-            record
-            for record in self.records(model_version)
-            if record.feedback_session_id not in assigned
-        ]
-        if campaign_id is not None:
-            records = [record for record in records if record.campaign_id == str(campaign_id)]
-        return records
+        with self._lock:
+            assigned = self._assigned_session_ids(model_version)
+            records = [
+                record
+                for record in self.records(model_version)
+                if record.feedback_session_id not in assigned
+            ]
+            if campaign_id is not None:
+                records = [record for record in records if record.campaign_id == str(campaign_id)]
+            return records
 
     def status(
         self,
@@ -182,23 +185,24 @@ class FeedbackStore:
         *,
         campaign_id: str | None = None,
     ) -> FeedbackPoolStatus:
-        all_records = self.records(model_version)
-        if campaign_id is not None:
-            all_records = [record for record in all_records if record.campaign_id == str(campaign_id)]
-        available = self.available_records(model_version, campaign_id=campaign_id)
-        eligible = [record for record in available if record.is_training_eligible(config)]
-        corrected = [record for record in eligible if record.outcome.is_correction]
-        return FeedbackPoolStatus(
-            model_version=model_version,
-            campaign_id=campaign_id,
-            total_records=len(all_records),
-            available_records=len(available),
-            eligible_records=len(eligible),
-            corrected_records=len(corrected),
-            threshold=config.threshold,
-            minimum_corrected=config.minimum_corrected,
-            enabled=config.enabled,
-        )
+        with self._lock:
+            all_records = self.records(model_version)
+            if campaign_id is not None:
+                all_records = [record for record in all_records if record.campaign_id == str(campaign_id)]
+            available = self.available_records(model_version, campaign_id=campaign_id)
+            eligible = [record for record in available if record.is_training_eligible(config)]
+            corrected = [record for record in eligible if record.outcome.is_correction]
+            return FeedbackPoolStatus(
+                model_version=model_version,
+                campaign_id=campaign_id,
+                total_records=len(all_records),
+                available_records=len(available),
+                eligible_records=len(eligible),
+                corrected_records=len(corrected),
+                threshold=config.threshold,
+                minimum_corrected=config.minimum_corrected,
+                enabled=config.enabled,
+            )
 
     def freeze_batch(
         self,

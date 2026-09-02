@@ -40,6 +40,6 @@ def test_review_dataset_guard_accepts_equivalent_paths(tmp_path):
 
 def test_review_dataset_guard_normalizes_windows_style_case():
     assert review_api._same_dataset(
-        r"C:\Users\Nassim\Dataset",
-        r"c:\users\nassim\dataset\",
+        "C:\\Users\\Nassim\\Dataset",
+        "c:\\users\\nassim\\dataset\\",
     )

@@ -12,11 +12,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 from pathlib import Path
-import threading
 from typing import Any, Iterable, Sequence
 from uuid import uuid4
 
 from .dataset_roles import DatasetIdentity, DatasetRole, compatibility_errors
+from .workspace_lock import shared_workspace_lock
 
 
 SCHEMA_VERSION = 2
@@ -180,8 +180,9 @@ class ReviewCampaignStore:
     """Atomic campaign persistence rooted in the model experiment workspace."""
 
     def __init__(self, workspace: str | Path):
-        self.root = Path(workspace) / "campaigns"
-        self._lock = threading.RLock()
+        self.workspace = Path(workspace)
+        self.root = self.workspace / "campaigns"
+        self._lock = shared_workspace_lock(self.workspace)
 
     @property
     def active_path(self) -> Path:

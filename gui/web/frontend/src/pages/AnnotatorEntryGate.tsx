@@ -21,6 +21,9 @@ export default function AnnotatorEntryGate() {
   const images = useStore((state) => state.images)
   const addToast = useStore((state) => state.addToast)
   const session = loadWebSession()
+  // consumeAnnotatorEntryIntent removes its sessionStorage token, so retain the
+  // result in component state across the alignment render instead of consuming
+  // it again on every React render.
   const [intent] = useState(() => consumeAnnotatorEntryIntent())
   const mayEnter = session?.lastImageId != null || Boolean(intent)
   const [alignment, setAlignment] = useState<'checking' | 'ready' | 'failed'>(

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-import threading
 from typing import Any
 
 from .adapters import TrainingAdapterRegistry, YOLOSegmentationAdapter
@@ -20,6 +19,7 @@ from .feedback_guard import FeedbackSplitGuard
 from .lifecycle import ModelVersionRegistry
 from .splits import load_split_manifest
 from .store import FeedbackPoolStatus, FeedbackStore, FrozenFeedbackBatch
+from .workspace_lock import shared_workspace_lock
 
 
 DEFAULT_TRAINING_MODEL_FAMILY = "yolo-segmentation"
@@ -43,12 +43,12 @@ class HumanLoopService:
         feedback_guard: FeedbackSplitGuard | None = None,
     ) -> None:
         self.root = Path(root)
+        self._lock = shared_workspace_lock(self.root)
         self.config_path = self.root / "human_loop_config.json"
         self.feedback_store = FeedbackStore(self.root / "feedback")
         self.model_registry = ModelVersionRegistry(self.root / "models")
         self.adapter_registry = adapter_registry or self._default_adapter_registry()
         self.feedback_guard = feedback_guard or self._discover_feedback_guard()
-        self._lock = threading.RLock()
 
     @property
     def experiment_dataset_path(self) -> Path:
@@ -92,13 +92,14 @@ class HumanLoopService:
         return None
 
     def load_config(self) -> HumanLoopConfig:
-        if not self.config_path.exists():
-            return HumanLoopConfig()
-        with self.config_path.open("r", encoding="utf-8") as handle:
-            payload = json.load(handle)
-        if not isinstance(payload, dict):
-            raise ValueError("MIIRAG Human Loop configuration must be a JSON object.")
-        return HumanLoopConfig.from_dict(payload)
+        with self._lock:
+            if not self.config_path.exists():
+                return HumanLoopConfig()
+            with self.config_path.open("r", encoding="utf-8") as handle:
+                payload = json.load(handle)
+            if not isinstance(payload, dict):
+                raise ValueError("MIIRAG Human Loop configuration must be a JSON object.")
+            return HumanLoopConfig.from_dict(payload)
 
     def save_config(self, config: HumanLoopConfig) -> HumanLoopConfig:
         with self._lock:
@@ -173,19 +174,20 @@ class HumanLoopService:
         self.feedback_guard.require_train(image_id)
 
     def append_feedback(self, record: FeedbackRecord) -> FeedbackPoolStatus:
-        self.require_feedback_image_eligible(record.image_id, dataset_id=record.dataset_id)
-        self.feedback_store.append(record)
-        status = self.feedback_store.status(
-            record.model_version,
-            self._feedback_config(record.campaign_id),
-            campaign_id=record.campaign_id,
-        )
-        if record.campaign_id and status.ready:
-            campaign_store = ReviewCampaignStore(self.root)
-            campaign = campaign_store.active()
-            if campaign is not None and campaign.campaign_id == record.campaign_id:
-                campaign_store.mark_feedback_ready(record.campaign_id)
-        return status
+        with self._lock:
+            self.require_feedback_image_eligible(record.image_id, dataset_id=record.dataset_id)
+            self.feedback_store.append(record)
+            status = self.feedback_store.status(
+                record.model_version,
+                self._feedback_config(record.campaign_id),
+                campaign_id=record.campaign_id,
+            )
+            if record.campaign_id and status.ready:
+                campaign_store = ReviewCampaignStore(self.root)
+                campaign = campaign_store.active()
+                if campaign is not None and campaign.campaign_id == record.campaign_id:
+                    campaign_store.mark_feedback_ready(record.campaign_id)
+            return status
 
     def feedback_status(
         self,
@@ -193,11 +195,12 @@ class HumanLoopService:
         *,
         campaign_id: str | None = None,
     ) -> FeedbackPoolStatus:
-        return self.feedback_store.status(
-            model_version,
-            self._feedback_config(campaign_id),
-            campaign_id=campaign_id,
-        )
+        with self._lock:
+            return self.feedback_store.status(
+                model_version,
+                self._feedback_config(campaign_id),
+                campaign_id=campaign_id,
+            )
 
     def freeze_feedback_batch(
         self,
@@ -206,9 +209,10 @@ class HumanLoopService:
         batch_id: str | None = None,
         campaign_id: str | None = None,
     ) -> FrozenFeedbackBatch:
-        return self.feedback_store.freeze_batch(
-            model_version,
-            self._feedback_config(campaign_id),
-            batch_id=batch_id,
-            campaign_id=campaign_id,
-        )
+        with self._lock:
+            return self.feedback_store.freeze_batch(
+                model_version,
+                self._feedback_config(campaign_id),
+                batch_id=batch_id,
+                campaign_id=campaign_id,
+            )

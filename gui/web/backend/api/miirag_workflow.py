@@ -401,9 +401,9 @@ def get_workflow_state() -> dict[str, Any]:
 def cancel_workflow_cycle(body: CancelWorkflowCyclePayload) -> dict[str, Any]:
     """Abandon the frozen/training/candidate cycle without deleting evidence.
 
-    The active model is never changed. Candidate checkpoints, Trainer runs,
+    The active model is never changed.  Candidate checkpoints, Trainer runs,
     feedback batches, evaluation reports and handoff files remain on disk for
-    audit/debugging. A live Trainer run receives its normal cooperative cancel
+    audit/debugging.  A live Trainer run receives its normal cooperative cancel
     request first; the dataset remains locked until that run has actually left
     an active state.
     """
@@ -425,19 +425,6 @@ def cancel_workflow_cycle(body: CancelWorkflowCyclePayload) -> dict[str, Any]:
     if candidate_id:
         try:
             candidate = service.model_registry.get(candidate_id)
-            candidate_run_id = str(candidate.metadata.get("trainer_run_id") or "").strip()
-            candidate_run_status: str | None = None
-            if candidate_run_id:
-                try:
-                    trainer_task_dispatch.initialize_task_aware_services()
-                    trainer_service = trainer_task_dispatch._task_run_service()
-                    trainer_run = trainer_service.registry.get_run(candidate_run_id)
-                    candidate_run_status = str(trainer_run.get("status") or "").upper() or None
-                except (LocalExecutionError, OSError, ValueError):
-                    # Candidate rejection is still valid when historical Trainer
-                    # state cannot be re-opened. Preserve the run id in existing
-                    # candidate/handoff metadata without fabricating a status.
-                    candidate_run_status = None
             if candidate.status.value == "candidate":
                 service.model_registry.reject(
                     candidate_id,
@@ -447,11 +434,17 @@ def cancel_workflow_cycle(body: CancelWorkflowCyclePayload) -> dict[str, Any]:
             if handoff_id:
                 handoff = _read_handoff(service, handoff_id)
                 if handoff is not None:
+                    trainer_run = _matching_trainer_run(handoff)
+                    trainer_run_status = (
+                        None
+                        if trainer_run is None
+                        else str(trainer_run.get("status") or "").upper() or None
+                    )
                     _mark_handoff_cancelled(
                         service,
                         handoff,
                         reason=reason,
-                        run_status=candidate_run_status,
+                        run_status=trainer_run_status,
                     )
                 else:
                     clear_trainer_dataset(handoff_id=handoff_id)
@@ -464,8 +457,7 @@ def cancel_workflow_cycle(body: CancelWorkflowCyclePayload) -> dict[str, Any]:
             "previous_state": state,
             "active_model_id": current.get("active_model_id"),
             "candidate_model_id": candidate_id,
-            "training_run_id": candidate_run_id or None,
-            "training_run_status": candidate_run_status,
+            "training_run_id": None,
             "message": "Candidate rejected and current active model kept. Cycle evidence was preserved for audit.",
         }
 

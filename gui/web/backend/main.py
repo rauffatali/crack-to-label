@@ -56,6 +56,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     trainer_results,
     trainer_run_restart_dispatch,
     trainer_snapshot_execution_dispatch,
+    trainer_snapshot_fast_io,
     trainer_snapshot_progress_dispatch,
     trainer_snapshot_resume_dispatch,
     trainer_split_checkpoint_guard,
@@ -186,6 +187,10 @@ app.include_router(collector.ws_router)
 @app.on_event("startup")
 def initialize_trainer_execution_registry() -> None:
     """Reconcile durable task-aware local Trainer runs before serving requests."""
+    # Install bounded Windows sharing-lock retries before the resumable service
+    # opens/reconciles its durable registry. This also covers Resume after a
+    # backend restart, not only snapshots created in the current browser session.
+    trainer_snapshot_fast_io.install_snapshot_fast_io()
     trainer_snapshot_resume_dispatch.initialize_resumable_snapshot_services()
 
 

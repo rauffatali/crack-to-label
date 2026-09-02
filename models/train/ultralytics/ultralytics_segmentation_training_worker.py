@@ -27,6 +27,9 @@ from .ultralytics_segmentation_training import (
 )
 
 
+_FRAMEWORK_FINALIZATION_RECOVERY: dict[str, Any] | None = None
+
+
 def _float(value: Any) -> float | None:
     try:
         if hasattr(value, "item"):
@@ -83,6 +86,87 @@ def segmentation_metrics(trainer: Any) -> dict[str, float]:
     return normalized
 
 
+def _positive_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        result = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if result > 0 else None
+
+
+def _regular_nonempty_file(value: Any) -> Path | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    path = Path(text)
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size <= 0:
+            return None
+    except OSError:
+        return None
+    return path
+
+
+def _recoverable_framework_finalization_failure(
+    model: Any,
+    exc: BaseException,
+) -> dict[str, Any] | None:
+    """Recognize a narrow Ultralytics post-training reload failure.
+
+    Recent Ultralytics versions reload the selected checkpoint *after* the
+    trainer has already completed every epoch, saved checkpoints, and run
+    validation.  A transient/misresolved FileNotFoundError in that final model
+    reload must not discard a fully completed local training run.  Recovery is
+    deliberately conservative: all requested epochs must have completed, the
+    required ``last.pt`` must be a regular non-empty file, and the final mask
+    quality metrics must already be available.  Any earlier FileNotFoundError
+    continues through the normal failure path unchanged.
+    """
+    if not isinstance(exc, FileNotFoundError):
+        return None
+    trainer = getattr(model, "trainer", None)
+    if trainer is None:
+        return None
+
+    args = getattr(trainer, "args", None)
+    expected_epochs = _positive_int(getattr(args, "epochs", None))
+    if expected_epochs is None:
+        expected_epochs = _positive_int(getattr(trainer, "epochs", None))
+    try:
+        raw_epoch = int(getattr(trainer, "epoch", -1))
+        completed_epochs = raw_epoch + 1 if raw_epoch >= 0 else None
+    except (TypeError, ValueError, OverflowError):
+        completed_epochs = None
+
+    if (
+        expected_epochs is None
+        or completed_epochs is None
+        or completed_epochs < expected_epochs
+    ):
+        return None
+
+    last_checkpoint = _regular_nonempty_file(getattr(trainer, "last", None))
+    if last_checkpoint is None:
+        return None
+    best_checkpoint = _regular_nonempty_file(getattr(trainer, "best", None))
+
+    metrics = segmentation_metrics(trainer)
+    if any(key not in metrics for key in ("precision", "recall", "map50", "map50_95")):
+        return None
+
+    return {
+        "recovered": True,
+        "reason": "post_training_checkpoint_reload_file_not_found",
+        "exception_type": type(exc).__name__,
+        "completed_epochs": completed_epochs,
+        "expected_epochs": expected_epochs,
+        "last_checkpoint_bytes": last_checkpoint.stat().st_size,
+        "best_checkpoint_present": best_checkpoint is not None,
+    }
+
+
 def _segmentation_model_loader(
     checkpoint: Path,
     *,
@@ -91,12 +175,30 @@ def _segmentation_model_loader(
     task: str,
 ):
     del task
-    return _shared_model_loader(
+    model, metadata = _shared_model_loader(
         checkpoint,
         expected_sha256=expected_sha256,
         config_dir=config_dir,
         task="segment",
     )
+    original_train = model.train
+
+    def resilient_train(*args: Any, **kwargs: Any):
+        global _FRAMEWORK_FINALIZATION_RECOVERY
+        try:
+            return original_train(*args, **kwargs)
+        except FileNotFoundError as exc:
+            recovery = _recoverable_framework_finalization_failure(model, exc)
+            if recovery is None:
+                raise
+            _FRAMEWORK_FINALIZATION_RECOVERY = recovery
+            # The shared worker deliberately does not trust this return value.
+            # It re-reads trainer metrics, verifies the immutable snapshot, and
+            # copies/hashes the completed checkpoints into app-owned artifacts.
+            return getattr(getattr(model, "trainer", None), "metrics", None)
+
+    model.train = resilient_train
+    return model, metadata
 
 
 def _segmentation_checkpoint_resolver(
@@ -109,7 +211,11 @@ def _segmentation_checkpoint_resolver(
     )
 
 
-def _repair_task_metadata(training_root: Path, bundle_path: Path) -> None:
+def _repair_task_metadata(
+    training_root: Path,
+    bundle_path: Path,
+    recovery: Mapping[str, Any] | None = None,
+) -> None:
     """Replace the inherited worker's detection label in task metadata only."""
     bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
     run_id, attempt_id = str(bundle["run_id"]), str(bundle["attempt_id"])
@@ -136,6 +242,9 @@ def _repair_task_metadata(training_root: Path, bundle_path: Path) -> None:
         "map50": "mask_map50",
         "map50_95": "mask_map50_95",
     }
+    if recovery:
+        report["framework_finalization_recovered"] = True
+        report["framework_finalization_recovery"] = dict(recovery)
     _worker._atomic_json(report_path, report)
 
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -155,6 +264,9 @@ def execute(
     bundle_path: Path,
     worker_token: str,
 ) -> int:
+    global _FRAMEWORK_FINALIZATION_RECOVERY
+    _FRAMEWORK_FINALIZATION_RECOVERY = None
+
     # Native BLAS/OpenMP caps were already passed in the Popen environment for
     # CPU runs, before this module imported the shared worker.  Apply the
     # matching PyTorch intra/inter-op limits only for CPU; CUDA/MPS retain their
@@ -220,7 +332,11 @@ def execute(
         )
         if code == 0:
             try:
-                _repair_task_metadata(Path(training_root), Path(bundle_path))
+                _repair_task_metadata(
+                    Path(training_root),
+                    Path(bundle_path),
+                    _FRAMEWORK_FINALIZATION_RECOVERY,
+                )
             except Exception:
                 # Do not publish a successful terminal record if the task
                 # metadata/manifest cannot be made self-consistent.
@@ -248,7 +364,13 @@ def execute(
         if deferred_exit:
             exit_record = dict(deferred_exit["value"])
             exit_record["exit_code"] = int(code)
-            if code != 0 and str(exit_record.get("exit_category") or "") == "completed":
+            if code == 0 and _FRAMEWORK_FINALIZATION_RECOVERY:
+                # The shared worker has already verified and packaged the
+                # checkpoints/report after the narrowly recovered framework
+                # reload failure, so publish a normal successful terminal
+                # category to the durable supervisor.
+                exit_record["exit_category"] = "training_completed"
+            elif code != 0 and str(exit_record.get("exit_category") or "") == "completed":
                 exit_record["exit_category"] = "SEGMENTATION_ARTIFACT_METADATA_FAILED"
             previous["atomic_json"](deferred_exit["path"], exit_record)
 

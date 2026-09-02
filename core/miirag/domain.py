@@ -23,7 +23,7 @@ class FeedbackOutcome(str, Enum):
 
     @property
     def contains_validated_annotation(self) -> bool:
-        """Return whether the outcome normally has a supervised target mask."""
+        """Return whether the outcome normally has a positive supervised target."""
 
         return self is not FeedbackOutcome.REJECTED
 
@@ -39,6 +39,7 @@ _DEFAULT_ELIGIBLE_OUTCOMES = frozenset(
         FeedbackOutcome.ACCEPTED,
         FeedbackOutcome.CORRECTED,
         FeedbackOutcome.REDRAWN,
+        FeedbackOutcome.REJECTED,
     }
 )
 
@@ -47,9 +48,10 @@ _DEFAULT_ELIGIBLE_OUTCOMES = frozenset(
 class HumanLoopConfig:
     """Configuration controlling when a MIIRAG adaptation batch is ready.
 
-    The default configuration matches the current capstone plan: the loop is
-    opt-in, the first batch threshold is 50 validated annotations, and rejected
-    proposals are retained for analysis but do not count as supervised examples.
+    By default the loop counts every resolved human decision. Accepted,
+    corrected and redrawn records contribute positive human-validated targets;
+    rejected model proposals contribute negative evidence derived from the
+    human state that existed immediately before the rejected proposal.
     """
 
     enabled: bool = False

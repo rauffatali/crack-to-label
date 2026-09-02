@@ -100,20 +100,29 @@ class HumanLoopCycleCancelTests(unittest.TestCase):
             "candidate_model_id": "v1",
             "pending_handoff": None,
         }
+        fake = _FakeRunService({"run_id": "run-1", "status": "COMPLETED"}, "CANCELLED")
         with patch.object(miirag_workflow, "experiment_service", return_value=self.service), patch.object(
             miirag_workflow, "get_workflow_state", return_value=workflow
-        ), patch.object(miirag_workflow, "clear_trainer_dataset", return_value=True):
+        ), patch.object(miirag_workflow, "clear_trainer_dataset", return_value=True), patch.object(
+            miirag_workflow.trainer_task_dispatch, "initialize_task_aware_services", return_value=None
+        ), patch.object(
+            miirag_workflow.trainer_task_dispatch, "_task_run_service", return_value=fake
+        ):
             result = miirag_workflow.cancel_workflow_cycle(
                 miirag_workflow.CancelWorkflowCyclePayload(reason="E2E user abort")
             )
 
         self.assertTrue(result["cancelled"])
+        self.assertEqual(result["training_run_id"], "run-1")
+        self.assertEqual(result["training_run_status"], "COMPLETED")
         self.assertEqual(self.service.model_registry.active("yolo-segmentation").version_id, "v0")
         self.assertEqual(self.service.model_registry.get("v1").status, ModelVersionStatus.REJECTED)
         handoff = json.loads((self.root / "trainer_handoffs" / "handoff-test123.json").read_text(encoding="utf-8"))
         self.assertEqual(handoff["status"], "cancelled")
         self.assertEqual(handoff["status_before_cancellation"], "candidate_registered")
         self.assertEqual(handoff["cancellation_reason"], "E2E user abort")
+        self.assertEqual(handoff["trainer_run_status_at_cancel"], "COMPLETED")
+        self.assertNotEqual(handoff["trainer_run_status_at_cancel"], "run-1")
 
     def test_cancel_frozen_handoff_without_run_unlocks_immediately(self) -> None:
         handoff = self._handoff()

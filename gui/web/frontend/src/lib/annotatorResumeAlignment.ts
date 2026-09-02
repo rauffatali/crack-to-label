@@ -71,7 +71,9 @@ export async function ensureAnnotatorResumeAlignment(): Promise<string | null> {
 
   // A remembered numeric image id is only meaningful inside the current image
   // index. Never let a stale id reach /api/images/{id}, where it would produce
-  // the black-canvas "Image id ... is out of range" failure.
+  // the black-canvas "Image id ... is out of range" failure. Prefer the exact
+  // remembered id when it is still valid; otherwise fall back to the first
+  // current image rather than guessing across datasets.
   const current = useStore.getState()
   const images = current.images
   if (images.length > 0) {

@@ -4,6 +4,7 @@ import { useNavigate } from 'react-router-dom'
 import { ensureActiveMiiragModelLoaded, miiragErrorMessage } from '../api/miirag'
 import WorkflowStatusCard, { type WorkflowResponse } from '../components/miirag/WorkflowStatusCard'
 import { allowAnnotatorEntry } from '../lib/annotatorEntryIntent'
+import { ensureAnnotatorResumeAlignment } from '../lib/annotatorResumeAlignment'
 import { loadWebSession } from '../lib/sessionPersistence'
 import { useStore } from '../store'
 import SetupPage from './SetupPage'
@@ -28,7 +29,19 @@ function workflowApiBase(): string {
 }
 
 async function startHumanLoopReview(): Promise<void> {
-  const response = await fetch(`${workflowApiBase()}/miirag/review-session/start`, { method: 'POST', headers: { Accept: 'application/json', 'Content-Type': 'application/json' }, body: '{}' })
+  // Setup remains the dataset authority. Before the review route can enroll or
+  // resume a campaign, reconcile any stale process-local backend dataset and
+  // validate the remembered image id. This prevents a feedback/Trainer dataset
+  // from being mistaken for the Annotator dataset after a restart/transition.
+  const expectedDatasetPath = await ensureAnnotatorResumeAlignment()
+  if (!expectedDatasetPath) {
+    throw new Error('The Setup dataset is unavailable for Human Loop review.')
+  }
+  const response = await fetch(`${workflowApiBase()}/miirag/review-session/start`, {
+    method: 'POST',
+    headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ expected_dataset_path: expectedDatasetPath }),
+  })
   if (!response.ok) {
     let detail = `Human Loop review could not start (${response.status}).`
     try {

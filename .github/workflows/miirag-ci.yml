@@ -55,6 +55,8 @@ on:
       - "gui/web/frontend/src/components/panels/TopToolbar.tsx"
       - "gui/web/frontend/src/components/dialogs/AIModelDialog.tsx"
       - "gui/web/frontend/src/lib/modelPresentation.ts"
+      - "gui/web/frontend/src/lib/trainerDraftPersistence.*"
+      - "gui/web/frontend/tests/trainer-draft-persistence.mjs"
       - "gui/web/frontend/package.json"
       - "gui/web/frontend/package-lock.json"
       - "gui/web/frontend/playwright.config.cjs"
@@ -113,6 +115,8 @@ on:
       - "gui/web/frontend/src/components/panels/TopToolbar.tsx"
       - "gui/web/frontend/src/components/dialogs/AIModelDialog.tsx"
       - "gui/web/frontend/src/lib/modelPresentation.ts"
+      - "gui/web/frontend/src/lib/trainerDraftPersistence.*"
+      - "gui/web/frontend/tests/trainer-draft-persistence.mjs"
       - "gui/web/frontend/package.json"
       - "gui/web/frontend/package-lock.json"
       - "gui/web/frontend/playwright.config.cjs"
@@ -263,6 +267,10 @@ jobs:
       - name: Install frontend dependencies
         working-directory: gui/web/frontend
         run: npm ci
+
+      - name: Run Trainer draft persistence regression
+        working-directory: gui/web/frontend
+        run: node tests/trainer-draft-persistence.mjs
 
       - name: Build combined frontend
         working-directory: gui/web/frontend

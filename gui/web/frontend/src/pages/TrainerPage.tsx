@@ -24,6 +24,12 @@ import {
   formatBackend,
   formatTask,
 } from '../lib/modelPresentation'
+import { loadWebSession } from '../lib/sessionPersistence'
+import {
+  currentHumanLoopHandoffId,
+  loadTrainerDraft,
+  saveTrainerDraft,
+} from '../lib/trainerDraftPersistence.mjs'
 import type {
   TrainerCapabilitiesResponse,
   TrainingAdapterParametersResponse,
@@ -76,6 +82,32 @@ function displayIdentifier(value: string): string {
 function formatMemory(value: number | null): string {
   if (!value || value <= 0) return 'Unknown'
   return `${(value / (1024 ** 3)).toFixed(1)} GiB`
+}
+
+function validatedRestoredParameters(
+  schema: TrainingAdapterParametersResponse,
+  saved: Record<string, unknown>,
+): Record<string, unknown> {
+  const output: Record<string, unknown> = {}
+  for (const [name, field] of Object.entries(schema.fields)) {
+    if (!(name in saved)) continue
+    const value = saved[name]
+    if (field.type === 'enum') {
+      const allowed = field.allowed_values ?? []
+      if (typeof value === 'string' && allowed.includes(value)) output[name] = value
+      continue
+    }
+    if (field.type === 'boolean') {
+      if (typeof value === 'boolean') output[name] = value
+      continue
+    }
+    if (typeof value !== 'number' || !Number.isFinite(value)) continue
+    if (field.minimum !== undefined && value < field.minimum) continue
+    if (field.maximum !== undefined && value > field.maximum) continue
+    if (field.multiple_of && Math.abs(value / field.multiple_of - Math.round(value / field.multiple_of)) > 1e-9) continue
+    output[name] = value
+  }
+  return output
 }
 
 function familyTasks(family: TrainerFamilyCapability): string[] {
@@ -498,10 +530,25 @@ function NewTrainingPanel({
   onRetry: () => void
 }) {
   const filterPanelId = useId()
+  const initialSession = useRef(loadWebSession()).current
+  const initialHandoffId = useRef(currentHumanLoopHandoffId()).current
+  const restoredTrainerDraft = useRef(
+    loadTrainerDraft(initialSession?.datasetPath ?? '', initialHandoffId),
+  ).current
+  const restoredParameters = useRef<Record<string, unknown> | null>(
+    restoredTrainerDraft?.parameters ?? null,
+  )
+  const [showRestoreNotice, setShowRestoreNotice] = useState(Boolean(restoredTrainerDraft))
   const [filtersExpanded, setFiltersExpanded] = useState(false)
-  const [selectedBackendId, setSelectedBackendId] = useState('')
-  const [selectedCategoryId, setSelectedCategoryId] = useState('')
-  const [selectedFamilyId, setSelectedFamilyId] = useState<string | null>(null)
+  const [selectedBackendId, setSelectedBackendId] = useState(
+    restoredTrainerDraft?.selectedBackendId ?? '',
+  )
+  const [selectedCategoryId, setSelectedCategoryId] = useState(
+    restoredTrainerDraft?.selectedCategoryId ?? '',
+  )
+  const [selectedFamilyId, setSelectedFamilyId] = useState<string | null>(
+    restoredTrainerDraft?.selectedFamilyId ?? null,
+  )
   const [dataContext, setDataContext] = useState<TrainingDataContext | null>(null)
   const [parameterSchema, setParameterSchema] =
     useState<TrainingAdapterParametersResponse | null>(null)
@@ -512,8 +559,9 @@ function NewTrainingPanel({
   const [draftStale, setDraftStale] = useState(false)
   const [draftBusy, setDraftBusy] = useState(false)
   const [draftError, setDraftError] = useState<string | null>(null)
-  const [splitPolicy, setSplitPolicy] =
-    useState<TrainingSplitPolicy>('generated_deterministic')
+  const [splitPolicy, setSplitPolicy] = useState<TrainingSplitPolicy>(
+    restoredTrainerDraft?.splitPolicy ?? 'generated_deterministic',
+  )
   const [baseCheckpoints, setBaseCheckpoints] =
     useState<TrainingBaseCheckpointReference[]>([])
   const [checkpointAcquisitions, setCheckpointAcquisitions] =
@@ -521,7 +569,9 @@ function NewTrainingPanel({
   const [checkpointAcquisitionBusy, setCheckpointAcquisitionBusy] = useState(false)
   const [checkpointAcquisitionError, setCheckpointAcquisitionError] =
     useState<string | null>(null)
-  const [baseCheckpointId, setBaseCheckpointId] = useState<string | null>(null)
+  const [baseCheckpointId, setBaseCheckpointId] = useState<string | null>(
+    restoredTrainerDraft?.baseCheckpointId ?? null,
+  )
   const [snapshotPlan, setSnapshotPlan] = useState<TrainingSnapshotPlanResponse | null>(null)
   const [snapshotPlanning, setSnapshotPlanning] = useState(false)
   const [snapshotError, setSnapshotError] = useState<string | null>(null)
@@ -668,11 +718,17 @@ function NewTrainingPanel({
         const defaults = Object.fromEntries(
           Object.entries(schema.fields).map(([name, field]) => [name, field.default]),
         )
+        const restoreApplies = restoredTrainerDraft?.selectedFamilyId === selectedFamily.family_id
+        const saved = restoreApplies && restoredParameters.current
+          ? validatedRestoredParameters(schema, restoredParameters.current)
+          : {}
+        if (restoreApplies) restoredParameters.current = null
         setParameterSchema(schema)
         setParameterRecommendation(recommendation)
         setParameters({
           ...defaults,
           ...(recommendation?.recommended_parameters ?? {}),
+          ...saved,
         })
       })
       .catch(() => {
@@ -682,7 +738,7 @@ function NewTrainingPanel({
         setDraftError('Training parameters could not be loaded.')
       })
     return () => { active = false }
-  }, [selectedFamily?.training_adapter_id])
+  }, [selectedFamily?.family_id, selectedFamily?.training_adapter_id])
 
   const refreshBaseCheckpoints = useCallback(async () => {
     const familyId = selectedFamily?.family_id
@@ -761,6 +817,33 @@ function NewTrainingPanel({
       }
     }
   }, [finalizedDigest])
+
+  useEffect(() => {
+    const datasetPath = initialSession?.datasetPath?.trim()
+    if (!datasetPath || !dataContext) return
+    saveTrainerDraft({
+      datasetPath,
+      handoffId: initialHandoffId,
+      selectedBackendId: effectiveBackendId,
+      selectedCategoryId: effectiveCategoryId,
+      selectedFamilyId,
+      annotationSource: dataContext.annotationSource,
+      selectedCandidateIds: dataContext.selectedCandidateIds,
+      parameters,
+      splitPolicy,
+      baseCheckpointId,
+    })
+  }, [
+    baseCheckpointId,
+    dataContext,
+    effectiveBackendId,
+    effectiveCategoryId,
+    initialHandoffId,
+    initialSession?.datasetPath,
+    parameters,
+    selectedFamilyId,
+    splitPolicy,
+  ])
 
   const compatibilityById = useMemo(
     () => new Map<string, TrainingCompatibilityItem>(
@@ -1143,6 +1226,20 @@ function NewTrainingPanel({
 
   return (
     <div className="space-y-4">
+      {showRestoreNotice && (
+        <section className="rounded-lg border border-emerald-700/50 bg-emerald-950/20 p-3 text-sm text-emerald-100" role="status">
+          <div className="flex items-start justify-between gap-3">
+            <div>
+              <strong>Training draft restored.</strong>
+              <p className="mt-1 text-xs text-emerald-200/80">
+                Model choice, candidate selection and editable parameters were recovered for this exact dataset and Human Loop handoff. Snapshot/run state remains backend-authoritative.
+              </p>
+            </div>
+            <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => setShowRestoreNotice(false)}>Dismiss</button>
+          </div>
+        </section>
+      )}
+
       <section className="panel p-4" aria-labelledby="trainer-model-heading">
         <div>
           <h2 id="trainer-model-heading" className="text-lg font-semibold text-gray-100">

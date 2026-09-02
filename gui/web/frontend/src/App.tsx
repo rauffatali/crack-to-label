@@ -113,7 +113,12 @@ export default function App() {
         if (firstReady || processChanged) {
           observedInstanceId = instanceId
           await loadSettings()
-          const restore = await tryRestoreWebSession({ force: processChanged })
+          // The backend session is process-local. On the first health handshake we
+          // cannot assume an already-populated browser store belongs to this backend
+          // process (for example after renderer/HMR reload). Replaying the persisted
+          // dataset is safe because /dataset/load has an in-process fast path when
+          // the same dataset is already loaded.
+          const restore = await tryRestoreWebSession({ force: firstReady || processChanged })
           if (restore.status === 'failed') addToast('The previous dataset could not be restored. Validate the saved dataset path.', 'error', 0)
           if (!stopped && !routesExposed) { routesExposed = true; setSessionReady(true) }
           if (processChanged && recoveredFromSustainedOutage) addToast('Backend reconnected', 'success', 2500)

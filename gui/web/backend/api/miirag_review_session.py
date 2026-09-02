@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
+import re
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
 
 from core.miirag.campaigns import ReviewCampaign, ReviewCampaignStore
 from core.miirag.dataset_roles import canonical_dataset_id
@@ -24,6 +27,33 @@ from ..services.miirag_campaign_context import (
 
 
 router = APIRouter(prefix="/api/miirag/review-session", tags=["miirag-review-session"])
+_WINDOWS_ABSOLUTE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+class StartReviewSessionRequest(BaseModel):
+    expected_dataset_path: str | None = Field(default=None, min_length=1, max_length=4096)
+
+
+def _resolved_path(value: str | Path) -> Path:
+    try:
+        return Path(value).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        return Path(value).expanduser().absolute()
+
+
+def _dataset_path_identity(value: str | Path) -> str:
+    raw = str(value).strip()
+    # A browser running on Windows can send a Windows absolute path even when a
+    # unit test executes on Linux. Preserve Windows' case-insensitive semantics
+    # for those paths without weakening case-sensitive POSIX dataset identity.
+    if _WINDOWS_ABSOLUTE_RE.match(raw):
+        return raw.replace("\\", "/").rstrip("/").casefold()
+    normalized = str(_resolved_path(value)).replace("\\", "/").rstrip("/")
+    return normalized.casefold() if os.name == "nt" else normalized
+
+
+def _same_dataset(left: str | Path, right: str | Path) -> bool:
+    return _dataset_path_identity(left) == _dataset_path_identity(right)
 
 
 def _context() -> tuple[Path, tuple[str, ...], HumanLoopService, ReviewCampaignStore]:
@@ -73,8 +103,22 @@ def get_review_session() -> dict[str, Any]:
 
 
 @router.post("/start")
-def start_current_review_session() -> dict[str, Any]:
+def start_current_review_session(
+    body: StartReviewSessionRequest | None = None,
+) -> dict[str, Any]:
+    body = body or StartReviewSessionRequest()
     dataset, classes, service, store = _context()
+    if body.expected_dataset_path and not _same_dataset(body.expected_dataset_path, dataset):
+        # Fail before campaign enrollment/session mutation. The browser can
+        # restore the exact Setup-owned dataset and retry; Human Loop must never
+        # adopt a stale process-local Trainer/feedback dataset as review input.
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "The backend dataset does not match the dataset selected in Setup. "
+                "Restore the Setup dataset before resuming Human Loop review."
+            ),
+        )
     config = service.load_config()
     if not config.enabled:
         raise HTTPException(status_code=409, detail="Enable Human Loop before starting a feedback review.")

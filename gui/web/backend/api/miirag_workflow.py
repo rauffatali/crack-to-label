@@ -88,20 +88,27 @@ def _matching_trainer_run(handoff: dict[str, Any]) -> dict[str, Any] | None:
 
 
 def _reconciled_matching_trainer_run(handoff: dict[str, Any]) -> dict[str, Any] | None:
-    """Refresh a cancellation-bound Trainer run before deciding it stopped."""
+    """Refresh the exact cancellation-bound Trainer run.
+
+    ``None`` is reserved for a run that is authoritatively absent. Transient
+    registry/reconciliation failures propagate so callers keep the handoff
+    locked rather than mistaking an unreadable active worker for a stopped one.
+    """
 
     explicit = str(handoff.get("trainer_run_id") or "").strip()
     if not explicit:
         return None
+    trainer_task_dispatch.initialize_task_aware_services()
+    service = trainer_task_dispatch._task_run_service()
     try:
-        trainer_task_dispatch.initialize_task_aware_services()
-        service = trainer_task_dispatch._task_run_service()
         run = service.registry.get_run(explicit)
-        if str(run.get("status") or "").upper() in ACTIVE_RUN_STATES:
-            run = service.reconcile(explicit)
-        return run
-    except (LocalExecutionError, OSError, ValueError, Exception):
-        return None
+    except LocalExecutionError as exc:
+        if exc.code in {"RUN_NOT_FOUND", "ATTEMPT_NOT_FOUND"}:
+            return None
+        raise
+    if str(run.get("status") or "").upper() in ACTIVE_RUN_STATES:
+        run = service.reconcile(explicit)
+    return run
 
 
 def _handoff_path(service: HumanLoopService, handoff_id: str) -> Path | None:
@@ -195,22 +202,30 @@ def _latest_pending_handoff(service: HumanLoopService) -> dict[str, Any] | None:
         if status in _FINAL_HANDOFF_STATUSES:
             continue
         if status == "cancellation_requested":
-            run = _reconciled_matching_trainer_run(payload)
-            run_status = None if run is None else str(run.get("status") or "").upper()
-            if run is None or run_status not in ACTIVE_RUN_STATES:
-                try:
-                    _mark_handoff_cancelled(
-                        service,
-                        payload,
-                        reason=str(payload.get("cancellation_reason") or "Cancelled by user"),
-                        run_status=run_status,
-                    )
-                except (OSError, ValueError):
-                    # Keep the cancellation request visible/retryable if its
-                    # durable audit update could not be promoted safely.
-                    pass
-                else:
-                    continue
+            resolution_failed = False
+            try:
+                run = _reconciled_matching_trainer_run(payload)
+            except Exception:
+                # Fail closed: a transient registry/worker read error must keep
+                # the cancellation handoff and isolated dataset locked.
+                resolution_failed = True
+                run = None
+            if not resolution_failed:
+                run_status = None if run is None else str(run.get("status") or "").upper()
+                if run is None or run_status not in ACTIVE_RUN_STATES:
+                    try:
+                        _mark_handoff_cancelled(
+                            service,
+                            payload,
+                            reason=str(payload.get("cancellation_reason") or "Cancelled by user"),
+                            run_status=run_status,
+                        )
+                    except (OSError, ValueError):
+                        # Keep the cancellation request visible/retryable if its
+                        # durable audit update could not be promoted safely.
+                        pass
+                    else:
+                        continue
         try:
             payload["_path_mtime"] = path.stat().st_mtime
         except OSError:

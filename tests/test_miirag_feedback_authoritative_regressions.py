@@ -139,6 +139,35 @@ def test_missed_detection_redrawn_polygon_is_supervised_but_box_only_is_not() ->
     assert not redrawn_box.is_training_eligible(config)
 
 
+def test_historical_overrun_keeps_audit_evidence_but_caps_lifecycle_progress() -> None:
+    tempdir, store = _store()
+    try:
+        config = HumanLoopConfig(enabled=True, threshold=2, minimum_corrected=0)
+        # Simulate a pre-fix workspace that already accumulated more unique
+        # eligible reviews than the configured gate before append_if_open existed.
+        store.append(_record(1, "images/a.png", FeedbackOutcome.ACCEPTED))
+        store.append(_record(2, "images/b.png", FeedbackOutcome.ACCEPTED))
+        store.append(_record(3, "images/c.png", FeedbackOutcome.ACCEPTED))
+
+        status = store.status(MODEL, config, campaign_id=CAMPAIGN)
+        assert status.total_records == 3
+        assert status.available_records == 3
+        assert status.eligible_records == 2
+        assert status.threshold == 2
+        assert status.ready
+
+        batch = store.freeze_batch(
+            MODEL,
+            config,
+            batch_id="historical-overrun",
+            campaign_id=CAMPAIGN,
+            created_at=STARTED,
+        )
+        assert len(batch.feedback_session_ids) == 2
+    finally:
+        tempdir.cleanup()
+
+
 def test_freeze_selects_latest_record_once_per_image() -> None:
     tempdir, store = _store()
     try:
@@ -211,8 +240,6 @@ def test_frozen_image_cannot_reenter_a_later_batch() -> None:
             created_at=STARTED,
         )
 
-        # Historical data or a manually repaired pre-fix workspace may contain a
-        # later review of an already-frozen image. It must never enter a new batch.
         store.append(_record(2, "images/a.png", FeedbackOutcome.CORRECTED))
         assert store.available_records(MODEL, campaign_id=CAMPAIGN) == []
         assert not store.status(MODEL, config, campaign_id=CAMPAIGN).ready

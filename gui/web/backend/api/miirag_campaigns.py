@@ -48,8 +48,13 @@ def _campaign_config(campaign: ReviewCampaign, service: HumanLoopService) -> Hum
 
 
 def _payload(campaign: ReviewCampaign, service: HumanLoopService) -> dict[str, Any]:
-    records = service.feedback_store.records(campaign.model_version)
-    campaign_records = [record for record in records if record.campaign_id == campaign.campaign_id]
+    # Raw JSONL remains append-only for audit, but campaign UI/state must never
+    # count two outcomes for the same dataset image. Latest review wins.
+    campaign_records = service.feedback_store.authoritative_records(
+        campaign.model_version,
+        campaign_id=campaign.campaign_id,
+        include_assigned=True,
+    )
     counts = feedback_counts_by_dataset(campaign, campaign_records)
     outcomes = Counter(record.outcome.value for record in campaign_records)
     status = service.feedback_store.status(

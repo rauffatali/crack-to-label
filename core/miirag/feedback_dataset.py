@@ -1,9 +1,10 @@
 """Materialize frozen MIIRAG feedback into a YOLO segmentation dataset.
 
 The builder consumes only feedback records referenced by one immutable frozen
-batch and one verified train/validation split manifest.  Final human-validated
-polygon geometry becomes the supervised target; rejected/empty feedback is not
-accepted as segmentation training data.
+batch and one verified train/validation split manifest. Final human-validated
+polygon geometry becomes the supervised target. A validated empty annotation is
+also a legitimate negative segmentation example and is materialized as an empty
+YOLO label file; rejected feedback remains excluded.
 """
 
 from __future__ import annotations
@@ -37,9 +38,7 @@ def _polygon_area(points: Sequence[Sequence[float]]) -> float:
     total = 0.0
     for index, point in enumerate(points):
         x1, y1 = float(point[0]), float(point[1])
-        x2, y2 = float(points[(index + 1) % len(points)][0]), float(
-            points[(index + 1) % len(points)][1]
-        )
+        x2, y2 = float(points[(index + 1) % len(points)][0]), float(points[(index + 1) % len(points)][1])
         total += x1 * y2 - x2 * y1
     return abs(total) * 0.5
 
@@ -70,9 +69,7 @@ def _class_id(label: str, class_names: Sequence[str]) -> int:
     try:
         return lookup[cleaned.casefold()]
     except KeyError as exc:
-        raise ValueError(
-            f"Feedback polygon label '{cleaned}' is not in class_names={names}."
-        ) from exc
+        raise ValueError(f"Feedback polygon label '{cleaned}' is not in class_names={names}.") from exc
 
 
 def _yolo_lines(
@@ -85,66 +82,48 @@ def _yolo_lines(
     if width <= 0 or height <= 0:
         raise ValueError("Image width and height must be positive.")
     if not snapshot.polygons:
-        raise ValueError("Training feedback must contain at least one final polygon.")
+        # YOLO accepts an empty label file as a negative image. This is required
+        # for Human Loop reviews where the model correctly predicts no crack.
+        return ()
 
     lines: list[str] = []
-    for polygon_index, (polygon, label) in enumerate(
-        zip(snapshot.polygons, snapshot.polygon_labels), start=1
-    ):
+    for polygon_index, (polygon, label) in enumerate(zip(snapshot.polygons, snapshot.polygon_labels), start=1):
         if _polygon_area(polygon) <= 0.0:
             raise ValueError(f"Feedback polygon {polygon_index} has zero area.")
-
         values: list[float] = []
         for point in polygon:
             x, y = float(point[0]), float(point[1])
             if x < 0 or y < 0 or x > width or y > height:
                 raise ValueError(
-                    f"Feedback polygon {polygon_index} contains a point outside "
-                    f"the image bounds {width}x{height}: ({x}, {y})."
+                    f"Feedback polygon {polygon_index} contains a point outside the image bounds {width}x{height}: ({x}, {y})."
                 )
             values.extend([x / float(width), y / float(height)])
-
         class_id = _class_id(label, class_names)
         payload = " ".join(f"{value:.8f}" for value in values)
         lines.append(f"{class_id} {payload}")
     return tuple(lines)
 
 
-def _records_for_batch(
-    feedback_store: FeedbackStore,
-    batch: FrozenFeedbackBatch,
-) -> dict[str, FeedbackRecord]:
+def _records_for_batch(feedback_store: FeedbackStore, batch: FrozenFeedbackBatch) -> dict[str, FeedbackRecord]:
     all_records = feedback_store.records(batch.model_version)
     by_session = {record.feedback_session_id: record for record in all_records}
     if len(by_session) != len(all_records):
         raise ValueError("Feedback history contains duplicate session IDs.")
-
-    missing = [
-        session_id
-        for session_id in batch.feedback_session_ids
-        if session_id not in by_session
-    ]
+    missing = [session_id for session_id in batch.feedback_session_ids if session_id not in by_session]
     if missing:
-        raise ValueError(
-            "Frozen feedback batch references missing records: " + ", ".join(missing)
-        )
+        raise ValueError("Frozen feedback batch references missing records: " + ", ".join(missing))
 
     selected: dict[str, FeedbackRecord] = {}
     for session_id in batch.feedback_session_ids:
         record = by_session[session_id]
         if record.model_version != batch.model_version:
-            raise ValueError(
-                f"Feedback session '{session_id}' belongs to a different model version."
-            )
+            raise ValueError(f"Feedback session '{session_id}' belongs to a different model version.")
         if not record.outcome.contains_validated_annotation:
             raise ValueError(
-                f"Feedback session '{session_id}' has outcome '{record.outcome.value}' "
-                "and cannot provide a positive segmentation target."
+                f"Feedback session '{session_id}' has outcome '{record.outcome.value}' and cannot provide a supervised segmentation target."
             )
         if record.final_annotation is None:
-            raise ValueError(
-                f"Feedback session '{session_id}' has no final annotation."
-            )
+            raise ValueError(f"Feedback session '{session_id}' has no final annotation.")
         selected[session_id] = record
     return selected
 
@@ -181,44 +160,28 @@ def prepare_feedback_yolo_dataset(
     root = Path(dataset_path).expanduser().resolve()
     if not root.is_dir():
         raise NotADirectoryError(f"Dataset path is not a directory: {root}")
-
     split_manifest.verify_batch(batch)
     records = _records_for_batch(feedback_store, batch)
-
-    split_ids = set(split_manifest.train_session_ids) | set(
-        split_manifest.validation_session_ids
-    )
+    split_ids = set(split_manifest.train_session_ids) | set(split_manifest.validation_session_ids)
     if split_ids != set(batch.feedback_session_ids):
-        raise ValueError(
-            "Feedback split membership does not exactly match the frozen batch."
-        )
-
+        raise ValueError("Feedback split membership does not exactly match the frozen batch.")
     image_ids = [record.image_id for record in records.values()]
     if len(image_ids) != len(set(image_ids)):
-        raise ValueError(
-            "A frozen feedback batch may contain each image only once when "
-            "materializing a segmentation dataset."
-        )
+        raise ValueError("A frozen feedback batch may contain each image only once when materializing a segmentation dataset.")
 
     output = Path(output_dir).expanduser().resolve()
     if output == root:
         raise ValueError("Output directory must not be the dataset root.")
     if output.exists():
         if not overwrite:
-            raise FileExistsError(
-                f"Output already exists at '{output}'. Use --overwrite or a new path."
-            )
+            raise FileExistsError(f"Output already exists at '{output}'. Use --overwrite or a new path.")
         shutil.rmtree(output)
-
     temporary = output.with_name(output.name + ".tmp")
     if temporary.exists():
         shutil.rmtree(temporary)
     temporary.mkdir(parents=True, exist_ok=False)
 
-    role_ids = {
-        "train": split_manifest.train_session_ids,
-        "validation": split_manifest.validation_session_ids,
-    }
+    role_ids = {"train": split_manifest.train_session_ids, "validation": split_manifest.validation_session_ids}
     yolo_dirs = {"train": "train", "validation": "val"}
     destination_names = _destination_names(records)
     linkage_counts = {"hardlink": 0, "copy": 0}
@@ -232,8 +195,8 @@ def prepare_feedback_yolo_dataset(
             label_dir = temporary / "labels" / yolo_dirs[role]
             image_dir.mkdir(parents=True, exist_ok=True)
             label_dir.mkdir(parents=True, exist_ok=True)
-
             polygon_count = 0
+            negative_count = 0
             role_outcomes: Counter[str] = Counter()
 
             for session_id in session_ids:
@@ -241,30 +204,21 @@ def prepare_feedback_yolo_dataset(
                 image_rel = _normalise_rel(record.image_id)
                 image_path = root / image_rel
                 if not image_path.is_file():
-                    raise FileNotFoundError(
-                        f"Feedback source image is missing: {image_path}"
-                    )
-
+                    raise FileNotFoundError(f"Feedback source image is missing: {image_path}")
                 snapshot = AnnotationSnapshot.from_dict(dict(record.final_annotation or {}))
                 with Image.open(image_path) as image:
                     width, height = ImageOps.exif_transpose(image).size
-
-                lines = _yolo_lines(
-                    snapshot,
-                    width=int(width),
-                    height=int(height),
-                    class_names=class_names,
-                )
+                lines = _yolo_lines(snapshot, width=int(width), height=int(height), class_names=class_names)
 
                 destination_name = destination_names[session_id]
                 destination_image = image_dir / destination_name
                 mode = _link_or_copy(image_path, destination_image)
                 linkage_counts[mode] += 1
-
                 label_path = label_dir / f"{Path(destination_name).stem}.txt"
-                label_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                label_path.write_text("" if not lines else "\n".join(lines) + "\n", encoding="utf-8")
 
                 polygon_count += len(lines)
+                negative_count += int(not lines)
                 role_outcomes[record.outcome.value] += 1
                 outcome_counts[record.outcome.value] += 1
                 mapping_rows.append(
@@ -275,6 +229,7 @@ def prepare_feedback_yolo_dataset(
                         "role": role,
                         "outcome": record.outcome.value,
                         "polygon_count": len(lines),
+                        "negative_example": not lines,
                         "image_size": [int(width), int(height)],
                     }
                 )
@@ -282,24 +237,13 @@ def prepare_feedback_yolo_dataset(
             role_summaries[role] = {
                 "record_count": len(session_ids),
                 "polygon_count": polygon_count,
+                "negative_example_count": negative_count,
                 "outcomes": dict(sorted(role_outcomes.items())),
             }
 
-        names_lines = [
-            "names:",
-            *[f"  {index}: {name}" for index, name in enumerate(class_names)],
-        ]
-        data_yaml = "\n".join(
-            [
-                f"path: {_yaml_quote(output)}",
-                "train: images/train",
-                "val: images/val",
-                *names_lines,
-                "",
-            ]
-        )
+        names_lines = ["names:", *[f"  {index}: {name}" for index, name in enumerate(class_names)]]
+        data_yaml = "\n".join([f"path: {_yaml_quote(output)}", "train: images/train", "val: images/val", *names_lines, ""])
         (temporary / "data.yaml").write_text(data_yaml, encoding="utf-8")
-
         report = {
             "schema_version": FEEDBACK_YOLO_DATASET_SCHEMA_VERSION,
             "batch_id": batch.batch_id,
@@ -310,15 +254,9 @@ def prepare_feedback_yolo_dataset(
             "roles": role_summaries,
             "outcomes": dict(sorted(outcome_counts.items())),
             "linkage": linkage_counts,
-            "records": sorted(
-                mapping_rows,
-                key=lambda item: (item["role"], item["feedback_session_id"]),
-            ),
+            "records": sorted(mapping_rows, key=lambda item: (item["role"], item["feedback_session_id"])),
         }
-        (temporary / "preparation_report.json").write_text(
-            json.dumps(report, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-        )
+        (temporary / "preparation_report.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         temporary.replace(output)
         return report
     except Exception:

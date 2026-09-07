@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Navigate } from 'react-router-dom'
 
+import HumanLoopReviewBanner from '../components/miirag/HumanLoopReviewBanner'
 import { consumeAnnotatorEntryIntent } from '../lib/annotatorEntryIntent'
 import { ensureAnnotatorResumeAlignment } from '../lib/annotatorResumeAlignment'
 import { loadWebSession } from '../lib/sessionPersistence'
@@ -60,5 +61,12 @@ export default function AnnotatorEntryGate() {
       </div>
     )
   }
-  return <AnnotatorPage />
+  return (
+    <div className="flex h-full min-h-0 flex-col bg-gray-900">
+      <HumanLoopReviewBanner />
+      <div className="min-h-0 flex-1">
+        <AnnotatorPage />
+      </div>
+    </div>
+  )
 }

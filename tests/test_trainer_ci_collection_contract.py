@@ -38,6 +38,25 @@ def test_ci_runner_executes_plain_pytest_functions(tmp_path: Path) -> None:
     assert "1 passed" in output
 
 
+def test_ci_runner_preserves_repository_and_test_import_roots(tmp_path: Path) -> None:
+    probe = REPOSITORY_ROOT / "tests" / "test_trainer__repository_import_probe.py"
+    try:
+        probe.write_text(
+            "import core.trainer.path_identity\n"
+            "import test_trainer_path_identity\n\n"
+            "def test_repository_imports_are_available():\n"
+            "    assert core.trainer.path_identity is not None\n",
+            encoding="utf-8",
+        )
+        result = _run_probe(probe)
+    finally:
+        probe.unlink(missing_ok=True)
+
+    output = result.stdout + result.stderr
+    assert result.returncode == 0, output
+    assert "1 passed" in output
+
+
 def test_ci_runner_fails_when_a_trainer_test_file_collects_nothing(tmp_path: Path) -> None:
     probe = REPOSITORY_ROOT / "tests" / "test_trainer__empty_collection_probe.py"
     try:

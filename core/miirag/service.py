@@ -224,21 +224,43 @@ class HumanLoopService:
             return
         self.feedback_guard.require_train(image_id)
 
-    def append_feedback(self, record: FeedbackRecord) -> FeedbackPoolStatus:
+    def append_feedback_if_open(
+        self,
+        record: FeedbackRecord,
+        *,
+        config: HumanLoopConfig | None = None,
+    ) -> tuple[FeedbackPoolStatus, bool]:
+        """Append one review only while its authoritative feedback gate is open.
+
+        This is the capture-safe API. The status check and append are protected by
+        the shared experiment lock and FeedbackStore's re-entrant lock, so two
+        concurrent annotation saves cannot produce 11/10 or 12/10 progress.
+        """
+
         with self._lock:
             self.require_feedback_image_eligible(record.image_id, dataset_id=record.dataset_id)
-            self.feedback_store.append(record)
-            status = self.feedback_store.status(
-                record.model_version,
-                self._feedback_config(record.campaign_id),
+            effective_config = config or self._feedback_config(record.campaign_id)
+            status, appended = self.feedback_store.append_if_open(
+                record,
+                effective_config,
                 campaign_id=record.campaign_id,
             )
-            if record.campaign_id and status.ready:
+            if record.campaign_id and appended and status.ready:
                 campaign_store = ReviewCampaignStore(self.root)
                 campaign = campaign_store.active()
                 if campaign is not None and campaign.campaign_id == record.campaign_id:
                     campaign_store.mark_feedback_ready(record.campaign_id)
-            return status
+            return status, appended
+
+    def append_feedback(self, record: FeedbackRecord) -> FeedbackPoolStatus:
+        """Persist one feedback record, rejecting writes after the gate closes."""
+
+        status, appended = self.append_feedback_if_open(record)
+        if not appended:
+            raise ValueError(
+                "The feedback target is already reached. Prepare the next model instead of adding more campaign feedback."
+            )
+        return status
 
     def feedback_status(
         self,

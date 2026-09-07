@@ -90,10 +90,7 @@ def prepare_multisource_feedback_yolo_dataset(
         shutil.rmtree(temporary)
     temporary.mkdir(parents=True, exist_ok=False)
 
-    roles = {
-        "train": split_manifest.train_session_ids,
-        "validation": split_manifest.validation_session_ids,
-    }
+    roles = {"train": split_manifest.train_session_ids, "validation": split_manifest.validation_session_ids}
     yolo_dirs = {"train": "train", "validation": "val"}
     destination_names = _destination_names(records, default_root)
     linkage = {"hardlink": 0, "copy": 0}
@@ -109,6 +106,7 @@ def prepare_multisource_feedback_yolo_dataset(
             image_dir.mkdir(parents=True, exist_ok=True)
             label_dir.mkdir(parents=True, exist_ok=True)
             polygon_count = 0
+            negative_count = 0
             role_outcomes: Counter[str] = Counter()
 
             for session_id in session_ids:
@@ -120,19 +118,15 @@ def prepare_multisource_feedback_yolo_dataset(
                 snapshot = AnnotationSnapshot.from_dict(dict(record.final_annotation or {}))
                 with Image.open(image_path) as image:
                     width, height = ImageOps.exif_transpose(image).size
-                lines = _yolo_lines(
-                    snapshot,
-                    width=int(width),
-                    height=int(height),
-                    class_names=class_names,
-                )
+                lines = _yolo_lines(snapshot, width=int(width), height=int(height), class_names=class_names)
                 destination_name = destination_names[session_id]
                 mode = _link_or_copy(image_path, image_dir / destination_name)
                 linkage[mode] += 1
                 (label_dir / f"{Path(destination_name).stem}.txt").write_text(
-                    "\n".join(lines) + "\n", encoding="utf-8"
+                    "" if not lines else "\n".join(lines) + "\n", encoding="utf-8"
                 )
                 polygon_count += len(lines)
+                negative_count += int(not lines)
                 role_outcomes[record.outcome.value] += 1
                 outcome_counts[record.outcome.value] += 1
                 dataset_counts[dataset_id] += 1
@@ -147,26 +141,20 @@ def prepare_multisource_feedback_yolo_dataset(
                         "role": role,
                         "outcome": record.outcome.value,
                         "polygon_count": len(lines),
+                        "negative_example": not lines,
                         "image_size": [int(width), int(height)],
                     }
                 )
             role_summaries[role] = {
                 "record_count": len(session_ids),
                 "polygon_count": polygon_count,
+                "negative_example_count": negative_count,
                 "outcomes": dict(sorted(role_outcomes.items())),
             }
 
         names_lines = ["names:", *[f"  {index}: {name}" for index, name in enumerate(class_names)]]
         (temporary / "data.yaml").write_text(
-            "\n".join(
-                [
-                    f"path: {_yaml_quote(output)}",
-                    "train: images/train",
-                    "val: images/val",
-                    *names_lines,
-                    "",
-                ]
-            ),
+            "\n".join([f"path: {_yaml_quote(output)}", "train: images/train", "val: images/val", *names_lines, ""]),
             encoding="utf-8",
         )
         report = {

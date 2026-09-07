@@ -3,6 +3,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { installMockBackend } from './mock-backend'
 
 const MODEL_NAME = 'Trainer E2E Baseline'
+const DATASET_PATH = 'D:\\e2e\\fixture\\dataset'
 
 function readinessItems() {
   return Array.from({ length: 10 }, (_, index) => ({
@@ -23,6 +24,61 @@ function readinessItems() {
     reason_codes: [],
     reasons: [],
   }))
+}
+
+async function installCurrentAnnotatorBootstrap(page: Page) {
+  // AnnotatorEntryGate now verifies the process-local backend dataset before it
+  // renders Annotator. Keep the golden-path mock aligned with that authoritative
+  // session contract so a backend/UI drift cannot be hidden by navigation alone.
+  await page.route('**/api/miirag/workflow-state', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        schema_version: 2,
+        dataset_available: true,
+        dataset_loaded: true,
+        dataset_path: DATASET_PATH,
+        human_loop_enabled: false,
+        active_model_id: null,
+        candidate_model_id: null,
+        feedback_count: 0,
+        feedback_target: 0,
+        review_session: null,
+        pending_handoff: null,
+        training_run_id: null,
+        training_run_status: null,
+        campaign_id: null,
+        campaign_dataset_count: 0,
+        campaign_remaining: 0,
+        campaign_current_dataset_compatible: null,
+        campaign_current_dataset_enrolled: false,
+        state: 'NO_ACTIVE_MODEL',
+        recommended_action: null,
+      }),
+    })
+  })
+
+  await page.route('**/api/annotations/review-index', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        images: [{
+          image_id: 1,
+          rel_path: 'images/tiny.png',
+          labels: [],
+          severities: [],
+          confidences: [],
+          has_needs_review: false,
+          has_unresolved_review: false,
+          has_reviewed: false,
+        }],
+        total_images: 1,
+        unresolved_images: 0,
+      }),
+    })
+  })
 }
 
 async function installTrainerGoldenReadiness(page: Page) {
@@ -91,7 +147,7 @@ async function installTrainerGoldenReadiness(page: Page) {
 
 async function loadDatasetFromSetup(page: Page) {
   await page.goto('/setup')
-  await page.locator('#dataset-path').fill('D:\\e2e\\fixture\\dataset')
+  await page.locator('#dataset-path').fill(DATASET_PATH)
   await page.getByRole('button', { name: /Validate Path/i }).click()
   await expect(page.getByRole('heading', { name: 'Dataset Info' })).toBeVisible()
   await page.getByRole('button', { name: /Load Dataset/i }).click()
@@ -102,6 +158,7 @@ async function loadDatasetFromSetup(page: Page) {
 test.describe('Trainer golden path', () => {
   test.beforeEach(async ({ page }) => {
     await installMockBackend(page)
+    await installCurrentAnnotatorBootstrap(page)
     await installTrainerGoldenReadiness(page)
   })
 

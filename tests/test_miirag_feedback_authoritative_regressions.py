@@ -87,6 +87,27 @@ def test_latest_outcome_is_authoritative_but_raw_history_is_append_only() -> Non
         tempdir.cleanup()
 
 
+def test_latest_rejection_removes_previously_eligible_image_from_gate() -> None:
+    tempdir, store = _store()
+    try:
+        config = HumanLoopConfig(enabled=True, threshold=1, minimum_corrected=0)
+        store.append(_record(1, "images/001.png", FeedbackOutcome.ACCEPTED))
+        assert store.status(MODEL, config, campaign_id=CAMPAIGN).ready
+
+        store.append(_record(2, "images/001.png", FeedbackOutcome.REJECTED))
+        status = store.status(MODEL, config, campaign_id=CAMPAIGN)
+        authoritative = store.authoritative_records(MODEL, campaign_id=CAMPAIGN)
+
+        assert len(store.records(MODEL)) == 2
+        assert len(authoritative) == 1
+        assert authoritative[0].outcome is FeedbackOutcome.REJECTED
+        assert status.available_records == 1
+        assert status.eligible_records == 0
+        assert not status.ready
+    finally:
+        tempdir.cleanup()
+
+
 def test_rejected_then_redrawn_polygon_becomes_single_supervised_record() -> None:
     tempdir, store = _store()
     try:
@@ -147,6 +168,36 @@ def test_freeze_selects_latest_record_once_per_image() -> None:
         tempdir.cleanup()
 
 
+def test_freeze_uses_exact_threshold_even_with_extra_raw_history() -> None:
+    tempdir, store = _store()
+    try:
+        config = HumanLoopConfig(enabled=True, threshold=2, minimum_corrected=0)
+        store.append(_record(1, "images/a.png", FeedbackOutcome.ACCEPTED))
+        store.append(_record(2, "images/a.png", FeedbackOutcome.CORRECTED))
+        store.append(_record(3, "images/b.png", FeedbackOutcome.REDRAWN))
+        store.append(_record(4, "images/c.png", FeedbackOutcome.ACCEPTED))
+
+        batch = store.freeze_batch(
+            MODEL,
+            config,
+            batch_id="batch-exact-threshold",
+            campaign_id=CAMPAIGN,
+            created_at=STARTED,
+        )
+        selected = [
+            record
+            for record in store.records(MODEL)
+            if record.feedback_session_id in batch.feedback_session_ids
+        ]
+
+        assert len(store.records(MODEL)) == 4
+        assert len(batch.feedback_session_ids) == 2
+        assert len({record.image_id for record in selected}) == 2
+        assert "session-001" not in batch.feedback_session_ids
+    finally:
+        tempdir.cleanup()
+
+
 def test_frozen_image_cannot_reenter_a_later_batch() -> None:
     tempdir, store = _store()
     try:
@@ -165,6 +216,31 @@ def test_frozen_image_cannot_reenter_a_later_batch() -> None:
         store.append(_record(2, "images/a.png", FeedbackOutcome.CORRECTED))
         assert store.available_records(MODEL, campaign_id=CAMPAIGN) == []
         assert not store.status(MODEL, config, campaign_id=CAMPAIGN).ready
+    finally:
+        tempdir.cleanup()
+
+
+def test_append_if_open_stops_accepting_feedback_after_target_is_ready() -> None:
+    tempdir, store = _store()
+    try:
+        config = HumanLoopConfig(enabled=True, threshold=1, minimum_corrected=0)
+        first_status, first_appended = store.append_if_open(
+            _record(1, "images/a.png", FeedbackOutcome.ACCEPTED),
+            config,
+            campaign_id=CAMPAIGN,
+        )
+        second_status, second_appended = store.append_if_open(
+            _record(2, "images/b.png", FeedbackOutcome.ACCEPTED),
+            config,
+            campaign_id=CAMPAIGN,
+        )
+
+        assert first_appended
+        assert first_status.ready
+        assert not second_appended
+        assert second_status.ready
+        assert second_status.eligible_records == 1
+        assert len(store.records(MODEL)) == 1
     finally:
         tempdir.cleanup()
 

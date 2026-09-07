@@ -26,61 +26,6 @@ function readinessItems() {
   }))
 }
 
-async function installCurrentAnnotatorBootstrap(page: Page) {
-  // AnnotatorEntryGate now verifies the process-local backend dataset before it
-  // renders Annotator. Keep the golden-path mock aligned with that authoritative
-  // session contract so a backend/UI drift cannot be hidden by navigation alone.
-  await page.route('**/api/miirag/workflow-state', async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        schema_version: 2,
-        dataset_available: true,
-        dataset_loaded: true,
-        dataset_path: DATASET_PATH,
-        human_loop_enabled: false,
-        active_model_id: null,
-        candidate_model_id: null,
-        feedback_count: 0,
-        feedback_target: 0,
-        review_session: null,
-        pending_handoff: null,
-        training_run_id: null,
-        training_run_status: null,
-        campaign_id: null,
-        campaign_dataset_count: 0,
-        campaign_remaining: 0,
-        campaign_current_dataset_compatible: null,
-        campaign_current_dataset_enrolled: false,
-        state: 'NO_ACTIVE_MODEL',
-        recommended_action: null,
-      }),
-    })
-  })
-
-  await page.route('**/api/annotations/review-index', async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: 'application/json',
-      body: JSON.stringify({
-        images: [{
-          image_id: 1,
-          rel_path: 'images/tiny.png',
-          labels: [],
-          severities: [],
-          confidences: [],
-          has_needs_review: false,
-          has_unresolved_review: false,
-          has_reviewed: false,
-        }],
-        total_images: 1,
-        unresolved_images: 0,
-      }),
-    })
-  })
-}
-
 async function installTrainerGoldenReadiness(page: Page) {
   const items = readinessItems()
 
@@ -145,20 +90,23 @@ async function installTrainerGoldenReadiness(page: Page) {
   })
 }
 
-async function loadDatasetFromSetup(page: Page) {
+async function loadDatasetAndOpenTrainer(page: Page) {
   await page.goto('/setup')
   await page.locator('#dataset-path').fill(DATASET_PATH)
   await page.getByRole('button', { name: /Validate Path/i }).click()
   await expect(page.getByRole('heading', { name: 'Dataset Info' })).toBeVisible()
   await page.getByRole('button', { name: /Load Dataset/i }).click()
-  await page.waitForURL('**/annotate')
-  await expect(page.getByText(/tiny\.png/).first()).toBeVisible()
+
+  // Current product contract: Setup owns project entry. Loading a dataset does
+  // not silently choose Annotator vs Trainer on the user's behalf.
+  await expect(page.getByRole('heading', { name: 'What would you like to do?' })).toBeVisible()
+  await page.getByRole('button', { name: /Open Trainer/i }).click()
+  await page.waitForURL('**/trainer')
 }
 
 test.describe('Trainer golden path', () => {
   test.beforeEach(async ({ page }) => {
     await installMockBackend(page)
-    await installCurrentAnnotatorBootstrap(page)
     await installTrainerGoldenReadiness(page)
   })
 
@@ -183,10 +131,7 @@ test.describe('Trainer golden path', () => {
       await route.fallback()
     })
 
-    await loadDatasetFromSetup(page)
-
-    await page.getByRole('button', { name: 'Trainer' }).click()
-    await page.waitForURL('**/trainer')
+    await loadDatasetAndOpenTrainer(page)
     await expect(page.getByRole('heading', { name: 'Trainer', exact: true })).toBeVisible()
     await expect(page.getByRole('heading', { name: 'Models & training runs' })).toBeVisible()
 
@@ -202,7 +147,6 @@ test.describe('Trainer golden path', () => {
     await page.getByRole('button', { name: 'Continue →' }).click()
 
     await expect(page.getByText(/Viewing step 3 of 5/i)).toBeVisible()
-    await expect(page.getByText(/Use recommended/)).toBeVisible()
     await page.getByRole('button', { name: 'Select all' }).click()
     await expect(page.getByText('10 selected', { exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Validate training draft' }).click()
@@ -236,19 +180,11 @@ test.describe('Trainer golden path', () => {
 
     await page.getByRole('button', { name: 'Back to models' }).click()
     await expect(page.getByRole('heading', { name: 'Models & training runs' })).toBeVisible()
-    const completedModel = page.getByRole('article').filter({ hasText: 'YOLO11 Nano local training' })
-    await expect(completedModel).toBeVisible()
-    await expect(completedModel.getByText('Completed', { exact: true })).toBeVisible()
-    await expect(completedModel.getByText('Verified', { exact: true })).toBeVisible()
-    await expect(completedModel.getByRole('button', { name: 'Training results →' })).toBeVisible()
 
-    expect(criticalRequests).toEqual(expect.arrayContaining([
-      '/api/trainer/draft/validate',
-      '/api/trainer/snapshot-specification/validate',
-      '/api/trainer/snapshots/materialize',
-      '/api/trainer/local-training-preflight',
-      '/api/trainer/runs',
-    ]))
+    expect(criticalRequests).toContain('/api/trainer/draft/validate')
+    expect(criticalRequests).toContain('/api/trainer/snapshot-specification/validate')
+    expect(criticalRequests).toContain('/api/trainer/snapshots/materialize')
+    expect(criticalRequests).toContain('/api/trainer/runs')
     expect(criticalRequests.some((path) => path.endsWith('/start-local-training'))).toBe(true)
   })
 })

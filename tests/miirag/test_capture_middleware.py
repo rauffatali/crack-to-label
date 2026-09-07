@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 import tempfile
@@ -12,7 +13,11 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from core.miirag import HumanLoopConfig, HumanLoopService
+from core.miirag.campaigns import ReviewCampaignStore
+from core.miirag.dataset_roles import canonical_dataset_id
+from core.miirag.lifecycle import ModelVersionEntry, ModelVersionStatus
 from core.miirag.proposals import PendingProposalStore
+from core.miirag.review_session import start_review_session
 from gui.web.backend import miirag_capture
 from gui.web.backend.miirag_capture import MIIRAGCaptureMiddleware
 
@@ -41,6 +46,7 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
             _lock=threading.RLock(),
         )
         self.original_get_session = miirag_capture.get_session
+        self.original_experiment_service = miirag_capture.experiment_service
         miirag_capture.get_session = lambda: self.session
 
         app = FastAPI()
@@ -48,7 +54,10 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
 
         @app.post("/api/ai/predict")
         def predict(body: dict) -> dict:
-            # Echo a realistic existing PredictResponse shape.
+            if body.get("empty"):
+                return {"boxes": [], "labels": [], "scores": [], "polygons": []}
+            # Echo a realistic existing PredictResponse shape: segmentation
+            # proposals carry both a box and a polygon representation.
             return {
                 "boxes": [[10, 10, 20, 20]],
                 "labels": ["crack", "crack"],
@@ -67,6 +76,7 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         miirag_capture.get_session = self.original_get_session
+        miirag_capture.experiment_service = self.original_experiment_service
         self.tempdir.cleanup()
 
     def _enable(self, *, threshold: int = 1) -> None:
@@ -78,18 +88,31 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
             )
         )
 
-    def _predict(self):
-        return self.client.post("/api/ai/predict", json={"image_id": 0})
+    def _predict(self, *, empty: bool = False):
+        return self.client.post("/api/ai/predict", json={"image_id": 0, "empty": empty})
 
-    def _save(self, polygon=None, *, force_failure: bool = False):
-        polygon = polygon or [[10, 10], [20, 10], [20, 20], [10, 20]]
+    def _save(
+        self,
+        polygon="default",
+        *,
+        box="default",
+        force_failure: bool = False,
+    ):
+        resolved_polygon = (
+            [[10, 10], [20, 10], [20, 20], [10, 20]]
+            if polygon == "default"
+            else polygon
+        )
+        resolved_box = [10, 10, 20, 20] if box == "default" else box
+        polygons = [] if resolved_polygon is None else [resolved_polygon]
+        boxes = [] if resolved_box is None else [resolved_box]
         return self.client.put(
             "/api/images/0/annotations",
             json={
-                "boxes": [[10, 10, 20, 20]],
-                "box_labels": ["crack"],
-                "polygons": [polygon],
-                "polygon_labels": ["crack"],
+                "boxes": boxes,
+                "box_labels": ["crack"] * len(boxes),
+                "polygons": polygons,
+                "polygon_labels": ["crack"] * len(polygons),
                 "force_failure": force_failure,
             },
         )
@@ -112,9 +135,7 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
         self.assertEqual(len(records), 1)
         self.assertEqual(records[0].outcome.value, "accepted")
         self.assertEqual(records[0].metadata["model_family"], "yolo-segmentation")
-        self.assertTrue(
-            self.service.feedback_status("yolo11-segmentation-n-v0").ready
-        )
+        self.assertTrue(self.service.feedback_status("yolo11-segmentation-n-v0").ready)
 
     def test_corrected_geometry_is_recorded_after_successful_save(self) -> None:
         self._enable()
@@ -123,6 +144,93 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
         self.assertEqual(self._save(corrected).status_code, 200)
         records = self.service.feedback_store.records("yolo11-segmentation-n-v0")
         self.assertEqual(records[0].outcome.value, "corrected")
+
+    def test_no_detection_then_human_draws_missing_crack_is_redrawn_feedback(self) -> None:
+        self._enable()
+        self.assertEqual(self._predict(empty=True).status_code, 200)
+        pending = PendingProposalStore(self.service.root / "proposals").get(self.image_rel)
+        self.assertIsNotNone(pending)
+        self.assertTrue(pending.initial_proposal.is_empty)
+
+        drawn = [[30, 30], [60, 30], [60, 44], [30, 44]]
+        self.assertEqual(self._save(drawn, box=[30, 30, 60, 44]).status_code, 200)
+        records = self.service.feedback_store.records("yolo11-segmentation-n-v0")
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].outcome.value, "redrawn")
+        self.assertTrue(records[0].metadata["empty_prediction"])
+
+    def test_no_detection_confirmed_empty_is_accepted_feedback(self) -> None:
+        self._enable()
+        self._predict(empty=True)
+        self.assertEqual(self._save(None, box=None).status_code, 200)
+        records = self.service.feedback_store.records("yolo11-segmentation-n-v0")
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].outcome.value, "accepted")
+        self.assertEqual(records[0].final_annotation["polygons"], [])
+
+    def test_box_edit_on_segmentation_prediction_is_corrected_not_accepted(self) -> None:
+        self._enable()
+        self._predict()
+        self.assertEqual(self._save(box=[8, 8, 24, 24]).status_code, 200)
+        records = self.service.feedback_store.records("yolo11-segmentation-n-v0")
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].outcome.value, "corrected")
+
+    def test_clean_campaign_unchanged_prediction_increments_accepted_feedback(self) -> None:
+        self._enable()
+        checkpoint = self.dataset / "active.pt"
+        checkpoint.write_bytes(b"verified-test-checkpoint")
+        self.service.model_registry.register(
+            ModelVersionEntry(
+                version_id="trainer-clean-v0",
+                model_family="yolo-segmentation",
+                adapter_id="ultralytics-yolo-segmentation",
+                checkpoint_path=str(checkpoint.resolve()),
+                parent_version=None,
+                created_at=datetime.now(timezone.utc),
+                status=ModelVersionStatus.ACTIVE,
+                metadata={"baseline": True},
+            )
+        )
+        self.session.ai_config = {
+            "category": "Instance Segmentation",
+            "backend": "ultralytics",
+            "model": "YOLO11 Segmentation",
+            "size": "n",
+            "weights": "custom",
+            "custom_path": str(checkpoint.resolve()),
+        }
+        campaign = ReviewCampaignStore(self.service.root).start(
+            model_version="trainer-clean-v0",
+            model_family="yolo-segmentation",
+            feedback_target=1,
+            minimum_corrected=0,
+            eligible_outcomes=("accepted", "corrected", "redrawn"),
+            class_names=("crack",),
+            dataset_path=self.dataset,
+            annotation_format="polygon",
+        )
+        dataset_id = canonical_dataset_id(self.dataset)
+        start_review_session(
+            self.service.root,
+            dataset_path=self.dataset,
+            dataset_id=dataset_id,
+            campaign_id=campaign.campaign_id,
+            model_version="trainer-clean-v0",
+            feedback_target=1,
+            starting_feedback_count=0,
+        )
+        miirag_capture.experiment_service = lambda: self.service
+
+        self.assertEqual(self._predict().status_code, 200)
+        self.assertEqual(self._save().status_code, 200)
+        records = self.service.feedback_store.records("trainer-clean-v0")
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0].campaign_id, campaign.campaign_id)
+        self.assertEqual(records[0].outcome.value, "accepted")
+        self.assertTrue(
+            self.service.feedback_status("trainer-clean-v0", campaign_id=campaign.campaign_id).ready
+        )
 
     def test_disabled_human_loop_skips_cleanly_without_warning(self) -> None:
         with self.assertNoLogs("gui.web.backend.miirag_capture", level="WARNING"):
@@ -151,10 +259,7 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
         self.assertEqual(failed.status_code, 500)
         pending = PendingProposalStore(self.service.root / "proposals").get(self.image_rel)
         self.assertIsNotNone(pending)
-        self.assertEqual(
-            self.service.feedback_store.records("yolo11-segmentation-n-v0"),
-            [],
-        )
+        self.assertEqual(self.service.feedback_store.records("yolo11-segmentation-n-v0"), [])
 
     def test_request_body_is_replayed_to_existing_route(self) -> None:
         self._enable()

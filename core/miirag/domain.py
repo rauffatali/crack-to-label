@@ -156,9 +156,28 @@ class FeedbackRecord:
         return (self.completed_at - self.started_at).total_seconds()
 
     def is_training_eligible(self, config: HumanLoopConfig) -> bool:
-        """Return whether this record counts toward a configured training batch."""
+        """Return whether this review can safely enter a segmentation batch.
 
-        return config.is_outcome_eligible(self.outcome)
+        Human Loop records every review, including a reviewer drawing only a
+        bounding box after a missed detection. The current training adapter is
+        segmentation-only, however, so box-only final annotations must not be
+        converted into fake empty-mask negatives. A truly empty final annotation
+        is eligible only when it validates an equally empty model proposal.
+        """
+
+        if not config.is_outcome_eligible(self.outcome) or self.final_annotation is None:
+            return False
+        final = dict(self.final_annotation)
+        polygons = list(final.get("polygons") or [])
+        boxes = list(final.get("boxes") or [])
+        if polygons:
+            return True
+        if boxes:
+            return False
+        if self.outcome is not FeedbackOutcome.ACCEPTED:
+            return False
+        initial = dict(self.initial_proposal or {})
+        return not list(initial.get("polygons") or []) and not list(initial.get("boxes") or [])
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serialisable representation of this record."""

@@ -14,6 +14,7 @@ import {
   previewMiiragCandidate,
   promoteMiiragCandidate,
   rejectMiiragCandidate,
+  replaceMiiragBaselineFromTrainer,
   rollbackMiiragModel,
   startMiiragEvaluateCandidate,
   updateMiiragProjectConfig,
@@ -48,8 +49,13 @@ const LOCKED_CYCLE_STATES = new Set([
   'CANDIDATE_READY',
   'DECISION_REQUIRED',
 ])
+const BASELINE_REPLACEMENT_BLOCKED_STATES = new Set([
+  'TRAINING_IN_PROGRESS',
+  'CANDIDATE_READY',
+  'DECISION_REQUIRED',
+])
 const COPY: Record<MiiragOutcome, { label: string; role: string }> = {
-  accepted: { label: 'Accepted', role: 'Validated geometry' },
+  accepted: { label: 'Accepted', role: 'Validated model result' },
   corrected: { label: 'Corrected', role: 'Geometry + correction evidence' },
   redrawn: { label: 'Redrawn', role: 'Geometry + strong correction evidence' },
   rejected: { label: 'Rejected', role: 'Negative/error evidence' },
@@ -216,6 +222,14 @@ export default function HumanLoopWorkspacePage() {
     .sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null
   const policyLocked = Boolean(workflow && LOCKED_CYCLE_STATES.has(workflow.state))
   const lineageMutationLocked = Boolean(workflow && LOCKED_CYCLE_STATES.has(workflow.state))
+  const baselineReplacementLocked = Boolean(
+    handoff
+    || candidate
+    || (workflow && BASELINE_REPLACEMENT_BLOCKED_STATES.has(workflow.state)),
+  )
+  const baselineReplacementReason = baselineReplacementLocked
+    ? 'Finish or cancel the frozen Trainer/candidate cycle before changing the baseline.'
+    : undefined
   const policyValid = Boolean(settings
     && Number.isFinite(settings.threshold)
     && settings.threshold >= 1
@@ -234,6 +248,26 @@ export default function HumanLoopWorkspacePage() {
       await fetchState(true)
     } catch (caught) {
       addToast(miiragErrorMessage(caught), 'error', 6000)
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const replaceBaseline = async (run: MiiragTrainerRunSummary) => {
+    if (baselineReplacementLocked) return
+    const confirmed = window.confirm(
+      `Replace the active Human Loop baseline with “${run.display_name}”?\n\n`
+      + 'The current review campaign, if any, will be closed. Completed feedback and audit evidence are preserved, unresolved prediction proposals are cleared, and the selected verified Trainer checkpoint becomes the new active baseline.',
+    )
+    if (!confirmed) return
+    setBusy(true)
+    try {
+      await replaceMiiragBaselineFromTrainer(run.run_id)
+      await loadActiveMiiragModel()
+      addToast('Baseline replaced safely. Start a new review cycle with the new active model.', 'success', 4500)
+      await fetchState(true)
+    } catch (caught) {
+      addToast(miiragErrorMessage(caught), 'error', 6500)
     } finally {
       setBusy(false)
     }
@@ -427,6 +461,22 @@ export default function HumanLoopWorkspacePage() {
             <button className="btn-secondary mt-4" disabled={busy} onClick={() => navigate('/trainer?purpose=baseline')}>Train a new baseline</button>
           </Section>}
 
+          {baseline && unregisteredRuns.length > 0 && <Section title="Change baseline" description="Use another completed verified Trainer run as V0 without terminal commands. The current review campaign is closed before the active model changes; completed feedback and audit history stay preserved.">
+            <div className="space-y-2">
+              {unregisteredRuns.slice(0, 6).map((run) => (
+                <RunCard
+                  key={run.run_id}
+                  run={run}
+                  actionLabel="Use as new baseline"
+                  disabled={busy || baselineReplacementLocked}
+                  disabledReason={baselineReplacementReason}
+                  onAction={() => void replaceBaseline(run)}
+                />
+              ))}
+            </div>
+            {baselineReplacementReason && <p className="mt-3 text-xs text-amber-300">{baselineReplacementReason}</p>}
+          </Section>}
+
           {handoff && !candidate && <Section title="Frozen Trainer handoff" description={`Feedback batch ${handoff.batch_id} is frozen from ${handoff.parent_version}. Only its exact Trainer run can become ${handoff.candidate_version}.`}>
             <div className="grid gap-3 sm:grid-cols-3">
               <Stat label="Train feedback" value={String(handoff.train_count)} />
@@ -465,7 +515,7 @@ export default function HumanLoopWorkspacePage() {
         </>}
 
         {tab === 'feedback' && <>
-          <Section title="Feedback signals" description="Rejected proposals remain negative/error evidence and are never converted into fake positive geometry.">
+          <Section title="Feedback signals" description="Accepted can validate either kept geometry or a correct no-detection result. Rejected proposals remain negative/error evidence and are never converted into fake positive geometry.">
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">{OUTCOMES.map((outcome) => <div key={outcome} className="rounded-lg border border-gray-700 bg-gray-900/40 p-3"><div className="flex justify-between gap-2"><div className="font-semibold">{COPY[outcome].label}</div><div className="text-xl font-bold">{analytics?.outcomes[outcome] ?? 0}</div></div><div className="mt-2 text-xs text-blue-200">{COPY[outcome].role}</div></div>)}</div>
           </Section>
           <Section title="Human effort" description="These measures track whether model suggestions reduce reviewer work over future versions.">

@@ -287,15 +287,20 @@ class FeedbackStore:
             available = self.available_records(model_version, campaign_id=campaign_id)
             eligible = [record for record in available if record.is_training_eligible(config)]
             corrected = [record for record in eligible if record.outcome.is_correction]
+
+            # Lifecycle progress is a bounded gate, not a raw event counter. Old
+            # pre-fix workspaces may already contain more than threshold unique
+            # eligible reviews. Preserve that evidence in total/available records,
+            # but never expose or propagate progress such as 12/10.
+            eligible_progress = min(len(eligible), config.threshold)
+            corrected_progress = min(len(corrected), eligible_progress)
             return FeedbackPoolStatus(
                 model_version=model_version,
                 campaign_id=campaign_id,
-                # Raw count is intentionally retained for audit. User-facing
-                # lifecycle progress uses available/eligible authoritative rows.
                 total_records=len(all_records),
                 available_records=len(available),
-                eligible_records=len(eligible),
-                corrected_records=len(corrected),
+                eligible_records=eligible_progress,
+                corrected_records=corrected_progress,
                 threshold=config.threshold,
                 minimum_corrected=config.minimum_corrected,
                 enabled=config.enabled,
@@ -341,8 +346,6 @@ class FeedbackStore:
             if len(selected) != config.threshold or correction_count < config.minimum_corrected:
                 raise RuntimeError("Unable to construct a feedback batch satisfying the configured gate.")
 
-            # Defense in depth: authoritative projection should make duplicate
-            # campaign image identities impossible before materialization.
             campaign_keys = [
                 _authoritative_key(record)
                 for record in selected

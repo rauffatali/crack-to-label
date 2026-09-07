@@ -2,7 +2,7 @@
 
 The existing Crack-to-Label frontend does not need to carry MIIRAG identifiers.
 Instead, the backend records the latest AI proposal for an image together with
-its pre-prediction annotation state.  After a successful annotation save, the
+its pre-prediction annotation state. After a successful annotation save, the
 saved state can be compared with these snapshots to infer a feedback outcome.
 
 The inference deliberately returns ``None`` when the edit cannot be classified
@@ -16,11 +16,11 @@ from datetime import datetime
 import json
 import math
 from pathlib import Path
-import threading
 from typing import Any, Mapping, Sequence
 from uuid import uuid4
 
 from .domain import FeedbackOutcome
+from .workspace_lock import shared_workspace_lock
 
 
 @dataclass(frozen=True)
@@ -105,7 +105,12 @@ class AnnotationSnapshot:
 
 @dataclass(frozen=True)
 class PendingProposal:
-    """Latest unresolved AI proposal for one image annotation session."""
+    """Latest unresolved AI proposal for one image annotation session.
+
+    Empty proposals are valid. In Human Loop review, an empty proposal means the
+    active model predicted no crack. Saving no geometry can therefore validate a
+    correct negative, while drawing missed geometry becomes Redrawn feedback.
+    """
 
     feedback_session_id: str
     proposal_id: str
@@ -120,8 +125,6 @@ class PendingProposal:
         for field_name in ("feedback_session_id", "proposal_id", "image_id", "model_version"):
             if not str(getattr(self, field_name) or "").strip():
                 raise ValueError(f"{field_name} must not be empty.")
-        if self.initial_proposal.is_empty:
-            raise ValueError("A pending proposal must contain predicted geometry.")
 
     @classmethod
     def create(
@@ -187,14 +190,14 @@ class PendingProposalStore:
     """Persist at most one unresolved proposal per image.
 
     Re-running prediction for the same image replaces the unresolved proposal.
-    This matches the no-frontend-change MVP: only the latest proposal before a
-    successful Save action is eligible for automatic feedback finalisation.
+    Independently reconstructed capture middleware instances share the same
+    workspace lock so one request cannot overwrite another request's proposal.
     """
 
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root)
         self.path = self.root / "pending_proposals.json"
-        self._lock = threading.RLock()
+        self._lock = shared_workspace_lock(self.root, component="proposals")
 
     def _load(self) -> dict[str, PendingProposal]:
         if not self.path.exists():
@@ -234,7 +237,8 @@ class PendingProposalStore:
     def get(self, image_id: str) -> PendingProposal | None:
         """Return the unresolved proposal for an image without consuming it."""
 
-        return self._load().get(str(image_id))
+        with self._lock:
+            return self._load().get(str(image_id))
 
     def pop(self, image_id: str) -> PendingProposal | None:
         """Consume and remove the unresolved proposal for an image."""
@@ -246,6 +250,15 @@ class PendingProposalStore:
                 self._save(proposals)
             return proposal
 
+    def clear(self) -> int:
+        """Remove all unresolved proposals while preserving completed feedback."""
+
+        with self._lock:
+            proposals = self._load()
+            count = len(proposals)
+            self.path.unlink(missing_ok=True)
+            return count
+
 
 def infer_feedback_outcome(
     pending: PendingProposal,
@@ -256,10 +269,9 @@ def infer_feedback_outcome(
 ) -> OutcomeInference:
     """Infer Accepted/Corrected/Rejected/Redrawn from before/proposal/final states.
 
-    The comparison uses the proposal's preferred geometry type: polygons when
-    the model produced polygons, otherwise boxes.  Pre-existing annotations are
-    subtracted conceptually so unrelated annotations already present before the
-    prediction do not turn an accepted proposal into a correction.
+    For segmentation predictions that expose both polygons and boxes, both
+    representations are considered. This prevents a visible box edit from being
+    silently classified as Accepted merely because the polygon was unchanged.
     """
 
     if coordinate_tolerance < 0:
@@ -267,46 +279,129 @@ def infer_feedback_outcome(
     if not 0 <= overlap_threshold <= 1:
         raise ValueError("overlap_threshold must be between 0 and 1.")
 
-    geometry_kind = "polygon" if pending.initial_proposal.polygons else "box"
-    before_items = _items(pending.before_annotation, geometry_kind)
-    proposal_items = _items(pending.initial_proposal, geometry_kind)
-    final_items = _items(final_annotation, geometry_kind)
+    if pending.initial_proposal.is_empty:
+        if _snapshots_equal(pending.before_annotation, final_annotation, coordinate_tolerance):
+            return OutcomeInference(
+                FeedbackOutcome.ACCEPTED,
+                "The model predicted no new geometry and the reviewer kept the annotation unchanged.",
+            )
+        added = any(
+            _subtract_items(
+                _items(final_annotation, kind),
+                _items(pending.before_annotation, kind),
+                coordinate_tolerance,
+            )
+            for kind in ("polygon", "box")
+        )
+        if added:
+            return OutcomeInference(
+                FeedbackOutcome.REDRAWN,
+                "The model predicted no geometry and the reviewer supplied missed annotation geometry.",
+            )
+        return OutcomeInference(
+            None,
+            "The model predicted no geometry, but the saved change only removed pre-existing annotation and cannot be attributed safely.",
+        )
 
-    # Remove geometry that was already present before prediction. The residual
-    # is what the user ultimately kept/created in response to this proposal.
+    kinds = [
+        kind
+        for kind, present in (
+            ("polygon", bool(pending.initial_proposal.polygons)),
+            ("box", bool(pending.initial_proposal.boxes)),
+        )
+        if present
+    ]
+    outcomes = [
+        _infer_geometry_kind(
+            pending,
+            final_annotation,
+            kind=kind,
+            coordinate_tolerance=coordinate_tolerance,
+            overlap_threshold=overlap_threshold,
+        )
+        for kind in kinds
+    ]
+
+    values = [item.outcome for item in outcomes]
+    if all(value is FeedbackOutcome.ACCEPTED for value in values):
+        return OutcomeInference(
+            FeedbackOutcome.ACCEPTED,
+            "Saved geometry matches every AI proposal representation after removing pre-existing annotations.",
+        )
+    if all(value is FeedbackOutcome.REJECTED for value in values):
+        return OutcomeInference(
+            FeedbackOutcome.REJECTED,
+            "Final annotation contains none of the proposed geometry beyond the pre-prediction state.",
+        )
+    if len(values) == 1:
+        return outcomes[0]
+    if FeedbackOutcome.CORRECTED in values:
+        return OutcomeInference(
+            FeedbackOutcome.CORRECTED,
+            "At least one proposal representation was edited while the overall prediction was retained.",
+        )
+    if FeedbackOutcome.ACCEPTED in values:
+        return OutcomeInference(
+            FeedbackOutcome.CORRECTED,
+            "One proposal representation was retained while another was changed or removed.",
+        )
+    if FeedbackOutcome.REDRAWN in values:
+        return OutcomeInference(
+            FeedbackOutcome.REDRAWN,
+            "The saved annotation substantially replaces the proposed geometry across the available representations.",
+        )
+    return OutcomeInference(
+        FeedbackOutcome.CORRECTED,
+        "The saved annotation differs from the proposal across multiple representations.",
+    )
+
+
+def _infer_geometry_kind(
+    pending: PendingProposal,
+    final_annotation: AnnotationSnapshot,
+    *,
+    kind: str,
+    coordinate_tolerance: float,
+    overlap_threshold: float,
+) -> OutcomeInference:
+    before_items = _items(pending.before_annotation, kind)
+    proposal_items = _items(pending.initial_proposal, kind)
+    final_items = _items(final_annotation, kind)
     residual = _subtract_items(final_items, before_items, coordinate_tolerance)
 
     if not residual:
         return OutcomeInference(
             FeedbackOutcome.REJECTED,
-            "Final annotation contains no geometry beyond the pre-prediction state.",
+            f"Final {kind} annotation contains no proposed geometry beyond the pre-prediction state.",
         )
-
     if _collections_equal(residual, proposal_items, coordinate_tolerance):
         return OutcomeInference(
             FeedbackOutcome.ACCEPTED,
-            "Saved geometry matches the AI proposal after removing pre-existing annotations.",
+            f"Saved {kind} geometry matches the AI proposal.",
         )
 
-    # If any residual final geometry overlaps a proposal geometry, treat it as a
-    # correction. A complete lack of overlap means the proposal was discarded
-    # and replaced with substantially new geometry (redrawn).
     best_overlap = 0.0
     for final_item in residual:
         for proposal_item in proposal_items:
             if final_item[0] != proposal_item[0]:
                 continue
-            best_overlap = max(best_overlap, _item_overlap(final_item, proposal_item, geometry_kind))
+            best_overlap = max(best_overlap, _item_overlap(final_item, proposal_item, kind))
 
     if best_overlap >= overlap_threshold:
         return OutcomeInference(
             FeedbackOutcome.CORRECTED,
-            f"Saved geometry differs from the proposal but overlaps it ({best_overlap:.3f}).",
+            f"Saved {kind} geometry differs from the proposal but overlaps it ({best_overlap:.3f}).",
         )
-
     return OutcomeInference(
         FeedbackOutcome.REDRAWN,
-        "Saved geometry replaces the proposal with substantially different annotation geometry.",
+        f"Saved {kind} geometry replaces the proposal with substantially different annotation geometry.",
+    )
+
+
+def _snapshots_equal(left: AnnotationSnapshot, right: AnnotationSnapshot, tolerance: float) -> bool:
+    return all(
+        _collections_equal(_items(left, kind), _items(right, kind), tolerance)
+        for kind in ("polygon", "box")
     )
 
 

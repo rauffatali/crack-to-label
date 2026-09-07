@@ -62,6 +62,7 @@ import type {
   TrainingRealPreflightResponse,
   TrainingRunStartPayload,
 } from '../types';
+import { validateAnnotationGeometryForSave } from '../lib/annotationGeometryValidation';
 
 function resolveApiBase(): string {
   // Resolve backend base URL (desktop injection, env override, or /api).
@@ -93,7 +94,6 @@ export function isStaleAIPredictionError(error: unknown): boolean {
   if (detail && typeof detail === 'object' && 'code' in detail) {
     return (detail as { code?: unknown }).code === 'AI_PREDICTION_STALE';
   }
-  // Compatibility with older backends that returned a plain string detail.
   return typeof detail === 'string' && (
     detail.startsWith('Prediction request is stale')
     || detail.startsWith('Prediction result is stale')
@@ -122,7 +122,6 @@ export function isDatasetValidationJobNotFoundError(error: unknown): boolean {
   if (detail && typeof detail === 'object' && 'code' in detail) {
     return (detail as { code?: unknown }).code === 'JOB_NOT_FOUND';
   }
-  // Compatibility with a backend process that predates the structured code.
   return typeof detail === 'string' && /unknown job_id/i.test(detail);
 }
 
@@ -134,8 +133,6 @@ export function isTransientBackendConnectionError(error: unknown): boolean {
   const message = String(err?.message ?? '').toLowerCase();
   return message.includes('network error') || message.includes('timeout');
 }
-
-// Response interceptor for uniform error handling.
 
 http.interceptors.response.use(
   (res) => res,
@@ -165,13 +162,10 @@ http.interceptors.response.use(
     if (!err?.response && String(err?.message || '').toLowerCase().includes('network error')) {
       message = 'Cannot reach backend API (network error).';
     }
-    // Re-attach a friendly message so callers can display it
     err.friendlyMessage = message;
     return Promise.reject(err);
   },
 );
-
-// ─── Dataset ─────────────────────────────────────────────────────────────────
 
 async function loadDataset(
   path: string,
@@ -227,7 +221,6 @@ async function getDatasetLabels(): Promise<string[]> {
   return data.labels;
 }
 
-/** Extract label names from annotation files at ``path`` (no dataset load). */
 async function extractLabelsFromPath(path: string): Promise<{
   labels: string[];
   ok: boolean;
@@ -286,8 +279,6 @@ async function getDatasetAnalytics(
   return data;
 }
 
-// ─── Images ──────────────────────────────────────────────────────────────────
-
 async function listImages(): Promise<ImageInfo[]> {
   const { data } = await http.get<ImageInfo[]>('/images');
   return data;
@@ -321,8 +312,6 @@ async function deleteImage(id: number): Promise<{ success: boolean; message?: st
   return data;
 }
 
-// ─── Annotations ─────────────────────────────────────────────────────────────
-
 async function getAnnotations(id: number, cacheKey?: string | number): Promise<AnnotationData> {
   const { data } = await http.get<AnnotationData>(withCacheKey(`/images/${id}/annotations`, cacheKey));
   return data;
@@ -334,6 +323,7 @@ async function saveAnnotations(
   exportFormats?: string[],
   saveSeverityAnnotations?: boolean,
 ): Promise<{ success: boolean }> {
+  validateAnnotationGeometryForSave(annotationData);
   const payload = {
     ...annotationData,
     export_formats: exportFormats && exportFormats.length > 0 ? exportFormats : [],
@@ -368,8 +358,6 @@ async function getReviewIndex(): Promise<ReviewIndexResponse> {
   });
   return data;
 }
-
-// ─── Trainer ───────────────────────────────────────────────────────────────
 
 const SUPPORTED_TRAINER_CAPABILITY_SCHEMA_VERSION = 2;
 
@@ -686,8 +674,6 @@ async function getTrainingRunLogs(
   return data;
 }
 
-// ─── AI ──────────────────────────────────────────────────────────────────────
-
 async function getAICategories(backendFilter = 'all'): Promise<AICategory[]> {
   const { data } = await http.get<AICategory[]>('/ai/categories', {
     params: { backend_filter: backendFilter },
@@ -757,8 +743,6 @@ async function predict(
   return data;
 }
 
-// ─── Settings ────────────────────────────────────────────────────────────────
-
 async function getSettings(): Promise<Settings> {
   const { data } = await http.get<Settings>('/settings');
   return data;
@@ -773,8 +757,6 @@ async function getSettingsSchema(): Promise<SettingsSchemaResponse> {
   const { data } = await http.get<SettingsSchemaResponse>('/settings/schema');
   return data;
 }
-
-// ─── Export ──────────────────────────────────────────────────────────────────
 
 async function syncExport(formats: string[], saveSeverityAnnotations = false): Promise<ExportSyncResponse> {
   const { data } = await http.post<ExportSyncResponse>('/export/sync', {
@@ -794,14 +776,10 @@ async function getExportStatus(jobId: string): Promise<ExportStatus> {
   return data;
 }
 
-// ─── Health ──────────────────────────────────────────────────────────────────
-
 async function health(): Promise<HealthResponse> {
   const { data } = await http.get<HealthResponse>('/health', { timeout: 3_000 });
   return data;
 }
-
-// ─── Collector ──────────────────────────────────────────────────────────────
 
 async function getCollectorApiKeyStatus(
   provider: CollectorProvider = 'google',
@@ -886,10 +864,7 @@ async function testCollectorShot(payload: CollectorTestRequest): Promise<Blob> {
   }
 }
 
-// ─── Exported API object ─────────────────────────────────────────────────────
-
 export const api = {
-  // Dataset
   loadDataset,
   validateDataset,
   startValidateDataset,
@@ -902,8 +877,6 @@ export const api = {
   updateDatasetLabels,
   getClassCounts,
   getDatasetAnalytics,
-
-  // Images
   listImages,
   getImageInfo,
   getImageUrl,
@@ -911,8 +884,6 @@ export const api = {
   getMaskUrl,
   getBoxUrl,
   deleteImage,
-
-  // Annotations
   getAnnotations,
   saveAnnotations,
   clearAnnotations,
@@ -920,8 +891,6 @@ export const api = {
   loadPolygonsFromFiles,
   generateBoxesFromMask,
   getReviewIndex,
-
-  // Trainer
   getTrainerCapabilities,
   getTrainingReadiness,
   getTrainingSelection,
@@ -955,8 +924,6 @@ export const api = {
   reconcileTrainingRun,
   getTrainingRunEvents,
   getTrainingRunLogs,
-
-  // AI
   getAICategories,
   getAIModels,
   getAIConfig,
@@ -966,21 +933,13 @@ export const api = {
   uploadCustomWeights,
   getAIStatus,
   predict,
-
-  // Settings
   getSettings,
   saveSettings,
   getSettingsSchema,
-
-  // Export
   syncExport,
   getExportStatus,
   listExportFormats,
-
-  // Health
   health,
-
-  // Collector
   getCollectorApiKeyStatus,
   getCollectorProvidersStatus,
   setCollectorApiKey,

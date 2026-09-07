@@ -33,11 +33,22 @@ function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: string)
   return <div className={colorMap[toast.severity]}><span className="mt-0.5 flex-shrink-0 text-sm leading-none">{iconMap[toast.severity]}</span><span className="flex-1 leading-snug">{toast.message}</span><button onClick={() => onDismiss(toast.id)} className="flex-shrink-0 opacity-60 hover:opacity-100 transition-opacity text-base leading-none ml-1" aria-label="Dismiss">×</button></div>
 }
 
+export function dedupeVisibleToasts(toasts: Toast[]): Toast[] {
+  const seen = new Set<string>()
+  return toasts.filter((toast) => {
+    const key = `${toast.severity}\u0000${toast.message.trim()}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+}
+
 function ToastContainer() {
   const toasts = useStore((s) => s.toasts)
   const removeToast = useStore((s) => s.removeToast)
   if (!toasts.length) return null
-  return <div className="fixed bottom-8 right-4 z-[300] flex flex-col gap-2 items-end" aria-live="polite" aria-label="Notifications">{toasts.map((t) => <ToastItem key={t.id} toast={t} onDismiss={removeToast} />)}</div>
+  const visibleToasts = dedupeVisibleToasts(toasts)
+  return <div className="fixed bottom-8 right-4 z-[300] flex flex-col gap-2 items-end" aria-live="polite" aria-label="Notifications">{visibleToasts.map((t) => <ToastItem key={t.id} toast={t} onDismiss={removeToast} />)}</div>
 }
 
 type ShortcutRow = { group: string; keys: string; description: string; source?: string }

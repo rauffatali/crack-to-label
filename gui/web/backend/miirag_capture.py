@@ -1,9 +1,9 @@
 """Transparent backend capture of MIIRAG prediction/save feedback sessions.
 
 Task Barbosa keeps Annotator contracts unchanged while making feedback provenance
-campaign-aware.  When a review campaign is active, proposals are keyed by the
+campaign-aware. When a review campaign is active, proposals are keyed by the
 canonical dataset+image identity and records are written to the model experiment
-workspace with campaign, dataset and source-path provenance.  Legacy dataset-
+workspace with campaign, dataset and source-path provenance. Legacy dataset-
 scoped capture remains supported when no campaign exists.
 """
 
@@ -156,6 +156,11 @@ def _prepare_prediction_context(request_json: dict[str, Any]) -> dict[str, Any] 
     review_session_id = None
     if campaign is not None:
         if campaign.model_version != model_context.model_version:
+            logger.warning(
+                "MIIRAG capture blocked because active runtime model %s differs from campaign model %s",
+                model_context.model_version,
+                campaign.model_version,
+            )
             return None
         enrolled = next((item for item in campaign.datasets if item.dataset_id == dataset_id), None)
         if enrolled is None:
@@ -213,10 +218,6 @@ def _capture_prediction(
     review_session_id: str | None,
 ) -> None:
     proposal_snapshot = annotation_snapshot_from_payload(response_json)
-    if proposal_snapshot.is_empty:
-        _proposal_store(service).pop(proposal_key)
-        return
-
     proposal = PendingProposal.create(
         image_id=proposal_key,
         model_version=model_context.model_version,
@@ -233,6 +234,7 @@ def _capture_prediction(
             "model_size": model_context.size,
             "weights": model_context.weights,
             "prompted": prompted,
+            "empty_prediction": proposal_snapshot.is_empty,
             "capture_mode": "backend-route-observer",
             "review_session_id": review_session_id,
         },
@@ -246,7 +248,12 @@ def _capture_prediction(
             image_id,
         )
     else:
-        logger.info("MIIRAG captured proposal %s for %s", proposal.proposal_id, image_id)
+        logger.info(
+            "MIIRAG captured %sproposal %s for %s",
+            "empty " if proposal_snapshot.is_empty else "",
+            proposal.proposal_id,
+            image_id,
+        )
 
 
 def _finalise_annotation_save(image_index: int, request_json: dict[str, Any]) -> None:
@@ -278,6 +285,20 @@ def _finalise_annotation_save(image_index: int, request_json: dict[str, Any]) ->
     pending = store.get(proposal_key)
     if pending is None:
         return
+
+    if campaign is not None:
+        pending_campaign = str(dict(pending.metadata).get("campaign_id") or "")
+        if pending.model_version != campaign.model_version or pending_campaign != campaign.campaign_id:
+            logger.warning(
+                "MIIRAG discarded stale proposal %s because it belongs to model/campaign %s/%s rather than %s/%s",
+                pending.proposal_id,
+                pending.model_version,
+                pending_campaign or "none",
+                campaign.model_version,
+                campaign.campaign_id,
+            )
+            store.pop(proposal_key)
+            return
 
     final_snapshot = annotation_snapshot_from_payload(request_json)
     inference = infer_feedback_outcome(pending, final_snapshot)

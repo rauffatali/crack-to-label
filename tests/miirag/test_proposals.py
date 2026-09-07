@@ -57,6 +57,30 @@ class PendingProposalStoreTests(unittest.TestCase):
         self.assertEqual(replaced, first)
         self.assertEqual(self.store.get(first.image_id), second)
 
+    def test_empty_prediction_is_a_valid_pending_review(self) -> None:
+        proposal = PendingProposal.create(
+            image_id="images/road-002.jpg",
+            model_version="v0",
+            created_at=self.now,
+            before_annotation=AnnotationSnapshot(),
+            initial_proposal=AnnotationSnapshot(),
+        )
+        self.store.put(proposal)
+        self.assertTrue(self.store.get(proposal.image_id).initial_proposal.is_empty)
+
+    def test_clear_removes_only_unresolved_proposals(self) -> None:
+        self.store.put(self._proposal("proposal-1"))
+        self.store.put(PendingProposal.create(
+            image_id="images/road-002.jpg",
+            model_version="v0",
+            created_at=self.now,
+            before_annotation=AnnotationSnapshot(),
+            initial_proposal=AnnotationSnapshot(),
+        ))
+        self.assertEqual(self.store.clear(), 2)
+        self.assertIsNone(self.store.get("images/road-001.jpg"))
+        self.assertIsNone(self.store.get("images/road-002.jpg"))
+
 
 class OutcomeInferenceTests(unittest.TestCase):
     """Verify conservative image-session outcome classification."""
@@ -150,6 +174,69 @@ class OutcomeInferenceTests(unittest.TestCase):
             infer_feedback_outcome(pending, corrected).outcome,
             FeedbackOutcome.CORRECTED,
         )
+
+    def test_empty_prediction_unchanged_is_accepted(self) -> None:
+        pending = PendingProposal.create(
+            image_id="negative.jpg",
+            model_version="v0",
+            created_at=self.now,
+            before_annotation=AnnotationSnapshot(),
+            initial_proposal=AnnotationSnapshot(),
+        )
+        result = infer_feedback_outcome(pending, AnnotationSnapshot())
+        self.assertEqual(result.outcome, FeedbackOutcome.ACCEPTED)
+
+    def test_empty_prediction_then_human_draws_missed_crack_is_redrawn(self) -> None:
+        pending = PendingProposal.create(
+            image_id="miss.jpg",
+            model_version="v0",
+            created_at=self.now,
+            before_annotation=AnnotationSnapshot(),
+            initial_proposal=AnnotationSnapshot(),
+        )
+        final = AnnotationSnapshot.from_geometry(
+            polygons=[[[30, 30], [60, 30], [60, 42], [30, 42]]],
+            polygon_labels=["crack"],
+        )
+        result = infer_feedback_outcome(pending, final)
+        self.assertEqual(result.outcome, FeedbackOutcome.REDRAWN)
+        self.assertIn("predicted no geometry", result.reason)
+
+    def test_empty_prediction_then_human_draws_box_is_still_recorded_as_redrawn(self) -> None:
+        pending = PendingProposal.create(
+            image_id="miss-box.jpg",
+            model_version="v0",
+            created_at=self.now,
+            before_annotation=AnnotationSnapshot(),
+            initial_proposal=AnnotationSnapshot(),
+        )
+        final = AnnotationSnapshot.from_geometry(
+            boxes=[[30, 30, 60, 42]],
+            box_labels=["crack"],
+        )
+        self.assertEqual(infer_feedback_outcome(pending, final).outcome, FeedbackOutcome.REDRAWN)
+
+    def test_segmentation_box_edit_is_not_hidden_by_unchanged_polygon(self) -> None:
+        pending = PendingProposal.create(
+            image_id="seg.jpg",
+            model_version="v0",
+            created_at=self.now,
+            before_annotation=AnnotationSnapshot(),
+            initial_proposal=AnnotationSnapshot.from_geometry(
+                boxes=[[10, 10, 20, 20]],
+                box_labels=["crack"],
+                polygons=[[[10, 10], [20, 10], [20, 20], [10, 20]]],
+                polygon_labels=["crack"],
+            ),
+        )
+        final = AnnotationSnapshot.from_geometry(
+            boxes=[[8, 8, 24, 24]],
+            box_labels=["crack"],
+            polygons=[[[10, 10], [20, 10], [20, 20], [10, 20]]],
+            polygon_labels=["crack"],
+        )
+        result = infer_feedback_outcome(pending, final)
+        self.assertEqual(result.outcome, FeedbackOutcome.CORRECTED)
 
     def test_invalid_overlap_threshold_is_rejected(self) -> None:
         with self.assertRaises(ValueError):

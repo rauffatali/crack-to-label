@@ -2,7 +2,7 @@
 
 The Trainer suite deliberately launches every ``test_trainer*.py`` module in
 its own Python process so backend singletons and durable-service state cannot
-leak between files.  Pytest is the collection engine because the inventory
+leak between files. Pytest is the collection engine because the inventory
 contains both ``unittest.TestCase`` classes and ordinary pytest test functions.
 Using unittest discovery here silently skipped pytest-style regressions.
 """
@@ -12,11 +12,21 @@ from __future__ import annotations
 from pathlib import Path
 import sys
 
-import pytest
-
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 TEST_ROOT = REPOSITORY_ROOT / "tests"
+
+# Running this file directly sets ``sys.path[0]`` to tests/, not the repository
+# root. Preserve the import contract of the old isolated runner so application
+# packages (core/, gui/, models/) and sibling test helpers remain importable
+# while pytest performs collection inside this same process.
+for import_root in (REPOSITORY_ROOT, TEST_ROOT):
+    value = str(import_root)
+    if value not in sys.path:
+        sys.path.insert(0, value)
+
+import pytest
+
 
 WINDOWS_ONLY_TEST_NAMES = (
     "test_forced_windows_process_tree_cancellation_is_allowlisted",

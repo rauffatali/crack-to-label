@@ -1,0 +1,195 @@
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+import tempfile
+
+from core.miirag import FeedbackOutcome, FeedbackRecord, FeedbackStore, HumanLoopConfig
+
+
+MODEL = "trainer-v0"
+CAMPAIGN = "campaign-authoritative"
+DATASET = "dataset-authoritative"
+STARTED = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc)
+
+
+def _polygon(seed: int = 0) -> list[list[int]]:
+    return [[seed, 0], [seed + 6, 0], [seed + 6, 5], [seed, 5]]
+
+
+def _record(
+    session: int,
+    image: str,
+    outcome: FeedbackOutcome,
+    *,
+    polygon: bool = True,
+    box_only: bool = False,
+) -> FeedbackRecord:
+    final = None
+    if outcome is not FeedbackOutcome.REJECTED:
+        if box_only:
+            final = {
+                "boxes": [[0, 0, 8, 8]],
+                "box_labels": ["crack"],
+                "polygons": [],
+                "polygon_labels": [],
+            }
+        elif polygon:
+            final = {
+                "boxes": [],
+                "box_labels": [],
+                "polygons": [_polygon(session)],
+                "polygon_labels": ["crack"],
+            }
+        else:
+            final = {"boxes": [], "box_labels": [], "polygons": [], "polygon_labels": []}
+    return FeedbackRecord(
+        feedback_session_id=f"session-{session:03d}",
+        proposal_id=f"proposal-{session:03d}",
+        image_id=image,
+        model_version=MODEL,
+        campaign_id=CAMPAIGN,
+        dataset_id=DATASET,
+        outcome=outcome,
+        initial_proposal={"boxes": [], "polygons": []},
+        final_annotation=final,
+        started_at=STARTED + timedelta(seconds=session * 2),
+        completed_at=STARTED + timedelta(seconds=session * 2 + 1),
+    )
+
+
+def _store() -> tuple[tempfile.TemporaryDirectory, FeedbackStore]:
+    tempdir = tempfile.TemporaryDirectory()
+    return tempdir, FeedbackStore(Path(tempdir.name))
+
+
+def test_latest_outcome_is_authoritative_but_raw_history_is_append_only() -> None:
+    tempdir, store = _store()
+    try:
+        config = HumanLoopConfig(enabled=True, threshold=1, minimum_corrected=0)
+        store.append(_record(1, "images/001.png", FeedbackOutcome.CORRECTED))
+        store.append(_record(2, "images/001.png", FeedbackOutcome.REJECTED))
+
+        raw = store.records(MODEL)
+        authoritative = store.authoritative_records(MODEL, campaign_id=CAMPAIGN)
+        status = store.status(MODEL, config, campaign_id=CAMPAIGN)
+
+        assert len(raw) == 2
+        assert len(authoritative) == 1
+        assert authoritative[0].feedback_session_id == "session-002"
+        assert authoritative[0].outcome is FeedbackOutcome.REJECTED
+        assert status.available_records == 1
+        assert status.eligible_records == 0
+        assert status.corrected_records == 0
+        assert not status.ready
+    finally:
+        tempdir.cleanup()
+
+
+def test_rejected_then_redrawn_polygon_becomes_single_supervised_record() -> None:
+    tempdir, store = _store()
+    try:
+        config = HumanLoopConfig(enabled=True, threshold=1, minimum_corrected=1)
+        store.append(_record(1, "images/001.png", FeedbackOutcome.REJECTED))
+        store.append(_record(2, "images/001.png", FeedbackOutcome.REDRAWN))
+
+        authoritative = store.authoritative_records(MODEL, campaign_id=CAMPAIGN)
+        status = store.status(MODEL, config, campaign_id=CAMPAIGN)
+
+        assert len(store.records(MODEL)) == 2
+        assert len(authoritative) == 1
+        assert authoritative[0].outcome is FeedbackOutcome.REDRAWN
+        assert authoritative[0].is_training_eligible(config)
+        assert status.eligible_records == 1
+        assert status.corrected_records == 1
+        assert status.ready
+    finally:
+        tempdir.cleanup()
+
+
+def test_missed_detection_redrawn_polygon_is_supervised_but_box_only_is_not() -> None:
+    config = HumanLoopConfig(enabled=True, threshold=1, minimum_corrected=0)
+    redrawn_polygon = _record(1, "images/polygon.png", FeedbackOutcome.REDRAWN)
+    redrawn_box = _record(2, "images/box.png", FeedbackOutcome.REDRAWN, polygon=False, box_only=True)
+
+    assert redrawn_polygon.initial_proposal == {"boxes": [], "polygons": []}
+    assert redrawn_polygon.is_training_eligible(config)
+    assert not redrawn_box.is_training_eligible(config)
+
+
+def test_freeze_selects_latest_record_once_per_image() -> None:
+    tempdir, store = _store()
+    try:
+        config = HumanLoopConfig(enabled=True, threshold=2, minimum_corrected=1)
+        store.append(_record(1, "images/a.png", FeedbackOutcome.ACCEPTED))
+        store.append(_record(2, "images/a.png", FeedbackOutcome.CORRECTED))
+        store.append(_record(3, "images/b.png", FeedbackOutcome.REDRAWN))
+
+        batch = store.freeze_batch(
+            MODEL,
+            config,
+            batch_id="batch-authoritative",
+            campaign_id=CAMPAIGN,
+            created_at=STARTED,
+        )
+
+        assert len(batch.feedback_session_ids) == 2
+        assert "session-001" not in batch.feedback_session_ids
+        assert set(batch.feedback_session_ids) == {"session-002", "session-003"}
+        selected = [
+            record
+            for record in store.records(MODEL)
+            if record.feedback_session_id in batch.feedback_session_ids
+        ]
+        assert len({record.image_id for record in selected}) == 2
+    finally:
+        tempdir.cleanup()
+
+
+def test_frozen_image_cannot_reenter_a_later_batch() -> None:
+    tempdir, store = _store()
+    try:
+        config = HumanLoopConfig(enabled=True, threshold=1, minimum_corrected=0)
+        store.append(_record(1, "images/a.png", FeedbackOutcome.ACCEPTED))
+        store.freeze_batch(
+            MODEL,
+            config,
+            batch_id="first",
+            campaign_id=CAMPAIGN,
+            created_at=STARTED,
+        )
+
+        # Historical data or a manually repaired pre-fix workspace may contain a
+        # later review of an already-frozen image. It must never enter a new batch.
+        store.append(_record(2, "images/a.png", FeedbackOutcome.CORRECTED))
+        assert store.available_records(MODEL, campaign_id=CAMPAIGN) == []
+        assert not store.status(MODEL, config, campaign_id=CAMPAIGN).ready
+    finally:
+        tempdir.cleanup()
+
+
+def test_append_if_open_never_exceeds_threshold_under_concurrency() -> None:
+    tempdir, store = _store()
+    try:
+        config = HumanLoopConfig(enabled=True, threshold=3, minimum_corrected=0)
+        records = [
+            _record(index, f"images/{index:03d}.png", FeedbackOutcome.ACCEPTED)
+            for index in range(1, 11)
+        ]
+
+        def submit(record: FeedbackRecord) -> bool:
+            _status, appended = store.append_if_open(record, config, campaign_id=CAMPAIGN)
+            return appended
+
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            appended = list(executor.map(submit, records))
+
+        status = store.status(MODEL, config, campaign_id=CAMPAIGN)
+        assert sum(appended) == 3
+        assert len(store.records(MODEL)) == 3
+        assert status.eligible_records == 3
+        assert status.threshold == 3
+        assert status.ready
+    finally:
+        tempdir.cleanup()

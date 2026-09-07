@@ -1,0 +1,57 @@
+name: Trainer browser regression checks
+
+on:
+  push:
+    branches:
+      - miirag-trainer-integration
+    paths:
+      - "gui/web/frontend/**"
+      - ".github/workflows/trainer-browser-ci.yml"
+  pull_request:
+    paths:
+      - "gui/web/frontend/**"
+      - "gui/web/backend/api/trainer*.py"
+      - "gui/web/backend/api/miirag*.py"
+      - "gui/web/backend/api/annotations.py"
+      - "gui/web/backend/session.py"
+      - ".github/workflows/trainer-browser-ci.yml"
+
+jobs:
+  trainer-browser-regressions:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: gui/web/frontend/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: gui/web/frontend
+        run: npm ci
+
+      - name: Type-check and build frontend
+        working-directory: gui/web/frontend
+        run: npm run build
+
+      - name: Install Chromium
+        working-directory: gui/web/frontend
+        run: npx playwright install --with-deps chromium
+
+      - name: Run full Trainer browser regression suite
+        working-directory: gui/web/frontend
+        run: npx playwright test -c playwright.config.cjs e2e/trainer.spec.ts
+
+      - name: Upload Playwright diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trainer-browser-diagnostics
+          path: |
+            gui/web/playwright-report
+            gui/web/test-results
+          if-no-files-found: ignore

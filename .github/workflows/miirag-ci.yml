@@ -279,3 +279,11 @@ jobs:
       - name: Run Trainer launcher lifecycle tests
         working-directory: gui/web/frontend
         run: node --test e2e/playwright-server.test.cjs
+
+      - name: Install Chromium for Trainer E2E
+        working-directory: gui/web/frontend
+        run: npx playwright install --with-deps chromium
+
+      - name: Run Trainer golden-path E2E
+        working-directory: gui/web/frontend
+        run: npx playwright test -c playwright.config.cjs e2e/trainer-golden-path.spec.ts

@@ -19,6 +19,7 @@ on:
 jobs:
   trainer-browser-regressions:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -44,7 +45,7 @@ jobs:
 
       - name: Run full Trainer browser regression suite
         working-directory: gui/web/frontend
-        run: npx playwright test -c playwright.config.cjs e2e/trainer.spec.ts
+        run: npx playwright test -c playwright.config.cjs --workers=4 e2e/trainer.spec.ts
 
       - name: Upload Playwright diagnostics
         if: failure()

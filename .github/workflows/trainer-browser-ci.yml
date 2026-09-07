@@ -19,7 +19,7 @@ on:
 jobs:
   trainer-browser-regressions:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -43,9 +43,21 @@ jobs:
         working-directory: gui/web/frontend
         run: npx playwright install --with-deps chromium
 
-      - name: Run full Trainer browser regression suite
+      - name: Run legacy Trainer browser regression inventory
         working-directory: gui/web/frontend
-        run: npx playwright test -c playwright.config.cjs --workers=4 e2e/trainer.spec.ts
+        run: >-
+          npx playwright test -c playwright.config.cjs --workers=4
+          e2e/trainer.spec.ts
+          --grep-invert "navigation opens Trainer beside Analytics without resetting dataset state|source switching keeps complete-set selections separate and the candidate body bounded"
+
+      - name: Run current project-entry, golden-path, Human Loop, and geometry regressions
+        working-directory: gui/web/frontend
+        run: >-
+          npx playwright test -c playwright.config.cjs --workers=4
+          e2e/trainer-current-entry-regressions.spec.ts
+          e2e/trainer-golden-path.spec.ts
+          e2e/human-loop-review-regressions.spec.ts
+          e2e/annotation-geometry-regressions.spec.ts
 
       - name: Upload Playwright diagnostics
         if: failure()

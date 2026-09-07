@@ -16,11 +16,11 @@ from pathlib import Path
 import re
 from typing import Any, Awaitable, Callable
 
-from core.miirag import FeedbackRecord, HumanLoopService
+from core.miirag import FeedbackOutcome, FeedbackRecord, HumanLoopConfig, HumanLoopService
 from core.miirag.campaigns import ReviewCampaignStore
 from core.miirag.dataset_roles import canonical_dataset_id, canonical_item_id
 from core.miirag.proposals import PendingProposal, PendingProposalStore, infer_feedback_outcome
-from core.miirag.review_session import load_active_review_session
+from core.miirag.review_session import complete_review_session, load_active_review_session
 from core.miirag.runtime import (
     annotation_snapshot_from_payload,
     annotation_snapshot_from_state,
@@ -123,6 +123,26 @@ def _proposal_store(service: HumanLoopService) -> PendingProposalStore:
     return PendingProposalStore(service.root / "proposals")
 
 
+def _campaign_config(campaign: Any, service: HumanLoopService) -> HumanLoopConfig:
+    """Use the policy frozen when the active campaign started."""
+
+    current = service.load_config()
+    return HumanLoopConfig(
+        enabled=True,
+        threshold=int(campaign.feedback_target),
+        minimum_corrected=int(campaign.minimum_corrected),
+        eligible_outcomes=frozenset(FeedbackOutcome(value) for value in campaign.eligible_outcomes),
+        manual_promotion=current.manual_promotion,
+    )
+
+
+def _close_ready_review(service: HumanLoopService) -> None:
+    """Stop feedback capture without preventing normal annotation work."""
+
+    complete_review_session(service.root, reason="feedback-target-reached")
+    _proposal_store(service).clear()
+
+
 def _prepare_prediction_context(request_json: dict[str, Any]) -> dict[str, Any] | None:
     session = get_session()
     service, campaign = _capture_context(session)
@@ -161,6 +181,14 @@ def _prepare_prediction_context(request_json: dict[str, Any]) -> dict[str, Any] 
                 model_context.model_version,
                 campaign.model_version,
             )
+            return None
+        feedback = service.feedback_store.status(
+            campaign.model_version,
+            _campaign_config(campaign, service),
+            campaign_id=campaign.campaign_id,
+        )
+        if feedback.ready:
+            _close_ready_review(service)
             return None
         enrolled = next((item for item in campaign.datasets if item.dataset_id == dataset_id), None)
         if enrolled is None:
@@ -336,8 +364,24 @@ def _finalise_annotation_save(image_index: int, request_json: dict[str, Any]) ->
             "before_annotation": pending.before_annotation.to_dict(),
         },
     )
-    status = service.append_feedback(record)
+    capture_config = _campaign_config(campaign, service) if campaign is not None else None
+    status, appended = service.append_feedback_if_open(record, config=capture_config)
     store.pop(proposal_key)
+
+    if not appended:
+        if campaign is not None:
+            _close_ready_review(service)
+        logger.info(
+            "MIIRAG skipped feedback for %s because the target is already ready (%d/%d).",
+            image_id,
+            status.eligible_records,
+            status.threshold,
+        )
+        return
+
+    if campaign is not None and status.ready:
+        _close_ready_review(service)
+
     logger.info(
         "MIIRAG finalised %s feedback for %s (%d/%d eligible, ready=%s, campaign=%s)",
         inference.outcome.value,

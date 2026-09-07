@@ -103,6 +103,17 @@ export async function adoptMiiragBaselineFromTrainer(
   return data
 }
 
+export async function replaceMiiragBaselineFromTrainer(
+  runId: string,
+  versionId?: string,
+): Promise<MiiragModelVersion> {
+  const { data } = await http.post<MiiragModelVersion>('/miirag/models/baseline/replace-from-trainer', {
+    run_id: runId,
+    version_id: versionId || null,
+  })
+  return data
+}
+
 export async function prepareMiiragAdaptation(): Promise<MiiragAdaptationHandoff> {
   const { data } = await http.post<MiiragAdaptationHandoff>('/miirag/adaptation/prepare', {})
   // The frozen feedback batch is a Trainer-only input.  Do not call

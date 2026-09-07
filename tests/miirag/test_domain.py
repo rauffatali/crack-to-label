@@ -73,6 +73,36 @@ class FeedbackRecordTests(unittest.TestCase):
         self.assertIsNone(record.final_annotation)
         self.assertFalse(record.is_training_eligible(HumanLoopConfig()))
 
+    def test_accepted_empty_prediction_is_valid_negative_training_example(self) -> None:
+        started = datetime.now(timezone.utc)
+        record = FeedbackRecord(
+            feedback_session_id="negative-review",
+            proposal_id="empty-proposal",
+            image_id="images/negative.jpg",
+            model_version="v0",
+            outcome=FeedbackOutcome.ACCEPTED,
+            initial_proposal={"boxes": [], "polygons": []},
+            final_annotation={"boxes": [], "polygons": []},
+            started_at=started,
+            completed_at=started,
+        )
+        self.assertTrue(record.is_training_eligible(HumanLoopConfig()))
+
+    def test_box_only_review_is_recorded_but_not_segmentation_training_eligible(self) -> None:
+        started = datetime.now(timezone.utc)
+        record = FeedbackRecord(
+            feedback_session_id="box-only-review",
+            proposal_id="empty-proposal",
+            image_id="images/missed.jpg",
+            model_version="v0",
+            outcome=FeedbackOutcome.REDRAWN,
+            initial_proposal={"boxes": [], "polygons": []},
+            final_annotation={"boxes": [[10, 10, 30, 30]], "polygons": []},
+            started_at=started,
+            completed_at=started,
+        )
+        self.assertFalse(record.is_training_eligible(HumanLoopConfig()))
+
     def test_non_rejected_record_requires_final_annotation(self) -> None:
         started = datetime.now(timezone.utc)
         with self.assertRaises(ValueError):

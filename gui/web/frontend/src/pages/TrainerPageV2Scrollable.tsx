@@ -1,5 +1,5 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
 
 import { api } from '../api/client'
 import {
@@ -45,9 +45,9 @@ function readHumanLoopHandoff(): HumanLoopHandoff | null {
   }
 }
 
-function readDirectRunId(): string | null {
+function directRunIdFromSearch(search: string): string | null {
   try {
-    return new URLSearchParams(window.location.search).get('run')?.trim() || null
+    return new URLSearchParams(search).get('run')?.trim() || null
   } catch {
     return null
   }
@@ -246,10 +246,11 @@ function TrainerWorkflowReconciler() {
 
 export default function TrainerPageV2Scrollable() {
   const navigate = useNavigate()
+  const location = useLocation()
   const humanLoopHandoff = readHumanLoopHandoff()
   const [workspace, setWorkspace] = useState<'trainer' | 'snapshots'>('trainer')
   const [trainerRevision, setTrainerRevision] = useState(0)
-  const [directRunId] = useState(() => readDirectRunId())
+  const directRunId = useMemo(() => directRunIdFromSearch(location.search), [location.search])
   const [hasRecoveryData, setHasRecoveryData] = useState(false)
 
   useEffect(() => {

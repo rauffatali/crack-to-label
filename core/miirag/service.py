@@ -16,7 +16,9 @@ from .campaigns import ReviewCampaignStore
 from .dataset_roles import canonical_dataset_id
 from .domain import FeedbackOutcome, FeedbackRecord, HumanLoopConfig
 from .feedback_guard import FeedbackSplitGuard
-from .lifecycle import ModelVersionRegistry
+from .lifecycle import ModelVersionEntry, ModelVersionRegistry, ModelVersionStatus
+from .proposals import PendingProposalStore
+from .review_session import complete_review_session
 from .splits import load_split_manifest
 from .store import FeedbackPoolStatus, FeedbackStore, FrozenFeedbackBatch
 from .workspace_lock import shared_workspace_lock
@@ -142,6 +144,55 @@ class HumanLoopService:
             ),
             "multi_dataset_campaigns": True,
         }
+
+    def replace_active_baseline(
+        self,
+        entry: ModelVersionEntry,
+        *,
+        reason: str = "Replaced Human Loop baseline with another verified Trainer run",
+    ) -> ModelVersionEntry:
+        """Replace the active baseline while preserving old evidence and lineage.
+
+        This operation intentionally closes the current review campaign/session,
+        clears only unresolved proposals, registers the new checkpoint as a
+        candidate, then promotes it through the normal lineage registry. Existing
+        feedback and archived campaign files remain untouched. Frozen Trainer
+        handoffs/candidates are rejected by the API before this method is called.
+        """
+
+        with self._lock:
+            current = self.model_registry.active(DEFAULT_TRAINING_MODEL_FAMILY)
+            if current is None:
+                raise ValueError("No active Human Loop baseline exists to replace.")
+            if entry.model_family != current.model_family:
+                raise ValueError("A replacement baseline must use the active model family.")
+            if entry.status is not ModelVersionStatus.CANDIDATE:
+                raise ValueError("A replacement baseline must be registered as a candidate before promotion.")
+
+            versions = self.model_registry.versions()
+            if any(item.version_id == entry.version_id for item in versions):
+                raise ValueError(f"Model version '{entry.version_id}' already exists.")
+            if any(item.status is ModelVersionStatus.CANDIDATE for item in versions):
+                raise ValueError("Resolve the current candidate before replacing the baseline.")
+
+            campaign_store = ReviewCampaignStore(self.root)
+            campaign = campaign_store.active()
+            if campaign is not None and campaign.model_version != current.version_id:
+                raise ValueError(
+                    "The active review campaign is already inconsistent with the active model; repair the lifecycle before replacing the baseline."
+                )
+
+            # Close review state before switching the active model. If a later
+            # registry write fails, the old model remains active and the user can
+            # safely start a fresh campaign; we never leave a campaign bound to a
+            # different active model.
+            complete_review_session(self.root, reason="baseline-replaced")
+            if campaign is not None:
+                campaign_store.complete(campaign.campaign_id)
+            PendingProposalStore(self.root / "proposals").clear()
+
+            self.model_registry.register(entry)
+            return self.model_registry.promote(entry.version_id, reason=reason)
 
     def feedback_image_eligible(
         self,

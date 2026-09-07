@@ -1,11 +1,18 @@
+from datetime import datetime, timezone
+import json
 from pathlib import Path
 
+from core.miirag.campaigns import ReviewCampaignStore
+from core.miirag.domain import HumanLoopConfig
+from core.miirag.lifecycle import ModelVersionEntry, ModelVersionStatus
 from core.miirag.review_session import (
     complete_review_session,
     load_active_review_session,
     start_review_session,
 )
+from core.miirag.service import HumanLoopService
 from core.miirag.workflow_state import REVIEW_IN_PROGRESS, decide_workflow_state
+from gui.web.backend.api import miirag_review_session as review_api
 
 
 def test_review_session_is_idempotent_and_dataset_scoped(tmp_path: Path):
@@ -67,6 +74,63 @@ def test_model_change_archives_previous_review_session(tmp_path: Path):
     assert first["review_session_id"] != second["review_session_id"]
     assert (workspace / "review_sessions" / f"{first['review_session_id']}.json").is_file()
     assert load_active_review_session(workspace)["model_version"] == "v1"
+
+
+def test_start_review_repairs_stale_campaign_after_out_of_band_model_switch(tmp_path: Path, monkeypatch):
+    workspace = tmp_path / "output" / "miirag"
+    service = HumanLoopService(workspace)
+    service.save_config(HumanLoopConfig(enabled=True, threshold=5, minimum_corrected=0))
+    checkpoint = tmp_path / "active.pt"
+    checkpoint.write_bytes(b"active")
+    service.model_registry.register(
+        ModelVersionEntry(
+            version_id="new-active-v0",
+            model_family="yolo-segmentation",
+            adapter_id="ultralytics-yolo-segmentation",
+            checkpoint_path=str(checkpoint),
+            parent_version=None,
+            created_at=datetime.now(timezone.utc),
+            status=ModelVersionStatus.ACTIVE,
+        )
+    )
+    store = ReviewCampaignStore(workspace)
+    stale = store.start(
+        model_version="old-manual-v0",
+        model_family="yolo-segmentation",
+        feedback_target=5,
+        minimum_corrected=0,
+        eligible_outcomes=("accepted", "corrected", "redrawn"),
+        class_names=("crack",),
+        dataset_path=tmp_path,
+        annotation_format="polygon",
+    )
+    start_review_session(
+        workspace,
+        dataset_path=tmp_path,
+        dataset_id=stale.datasets[0].dataset_id,
+        campaign_id=stale.campaign_id,
+        model_version="old-manual-v0",
+        feedback_target=5,
+        starting_feedback_count=0,
+    )
+    monkeypatch.setattr(
+        review_api,
+        "_context",
+        lambda: (tmp_path, ("crack",), service, store),
+    )
+
+    started = review_api.start_current_review_session(
+        review_api.StartReviewSessionRequest(expected_dataset_path=str(tmp_path))
+    )
+
+    fresh = store.active()
+    assert fresh is not None
+    assert fresh.campaign_id != stale.campaign_id
+    assert fresh.model_version == "new-active-v0"
+    assert started["model_version"] == "new-active-v0"
+    assert started["campaign_id"] == fresh.campaign_id
+    archived = json.loads((workspace / "campaigns" / f"{stale.campaign_id}.json").read_text(encoding="utf-8"))
+    assert archived["status"] == "completed"
 
 
 def test_review_session_can_be_completed_explicitly(tmp_path: Path):

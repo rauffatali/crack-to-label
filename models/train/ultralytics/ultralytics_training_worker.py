@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import argparse
+import errno
 import hashlib
 import importlib.metadata
 import json
@@ -70,11 +71,13 @@ _ATOMIC_REPLACE_DELAY_SECONDS = 0.01
 
 def _atomic_json(path: Path, value: Any) -> None:
     payload = canonical_json_bytes(value)
-    # Heartbeat and final-worker writes can overlap while the supervisor is
-    # briefly reading the destination on Windows.  Keep each write's staging
-    # file independent, serialize promotions, and tolerate a bounded sharing
-    # violation without losing the worker's terminal evidence.
-    temporary = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    # Keep the staging basename deliberately short. The former name embedded
+    # the full target filename + PID + a 32-char UUID, which could push an
+    # otherwise valid artifact path beyond the legacy Windows MAX_PATH boundary
+    # only at finalization time (for example artifact_manifest.json after the
+    # last epoch). The target remains in the same directory so os.replace is
+    # still same-filesystem atomic.
+    temporary = path.with_name(f".ctt-{os.getpid():x}-{uuid.uuid4().hex[:12]}.tmp")
     path.parent.mkdir(parents=True, exist_ok=True)
     with _ATOMIC_JSON_LOCK:
         try:
@@ -474,6 +477,20 @@ def _is_mps_oom(exc: BaseException) -> bool:
     """Classify Apple MPS memory exhaustion without masking unrelated failures."""
     message = str(exc).casefold()
     return "mps backend out of memory" in message or ("mps" in message and "out of memory" in message)
+
+
+def _is_path_too_long(exc: BaseException) -> bool:
+    """Recognize Windows/POSIX path-length errors without swallowing other I/O failures."""
+    if not isinstance(exc, OSError):
+        return False
+    message = str(exc).casefold()
+    return (
+        getattr(exc, "winerror", None) == 206
+        or getattr(exc, "errno", None) == errno.ENAMETOOLONG
+        or "filename or extension is too long" in message
+        or "file name too long" in message
+        or "path too long" in message
+    )
 
 
 def _write_private_diagnostic(attempt_dir: Path, record: Mapping[str, Any]) -> None:
@@ -1119,6 +1136,13 @@ def execute(
             failure_code = "TRAINING_MPS_OOM"
             failure_stage = "TRAINING"
             safe_message = "Apple GPU memory was exhausted. Reduce batch or image size, use YOLO11 Nano, or select CPU."
+        elif _is_path_too_long(exc):
+            failure_code = "TRAINING_STORAGE_PATH_TOO_LONG"
+            failure_stage = "TRAINING_STORAGE"
+            safe_message = (
+                "The local training storage path is too long for a filesystem operation. "
+                "Move the project or Trainer storage closer to the drive root and retry."
+            )
         elif isinstance(exc, PathContainmentError):
             failure_code = "TRAINING_OUTPUT_CONTAINMENT_FAILED"
             failure_stage = "TRAINING_OUTPUT_CONTAINMENT"

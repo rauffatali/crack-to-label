@@ -111,8 +111,11 @@ def test_lineage_rollback_is_locked_during_active_cycle_and_trainer_link_targets
     assert "lineageMutationLocked" in source
     assert "disabled={busy || lineageMutationLocked}" in source
     assert "/trainer?run=" in source
-    assert "readDirectRunId" in wrapper
+    assert "useLocation" in wrapper
+    assert "directRunIdFromSearch(location.search)" in wrapper
+    assert "[location.search]" in wrapper
     assert "TrainingResultsWorkspace runId={directRunId}" in wrapper
+    assert "onClose={() => navigate('/trainer')}" in wrapper
 
 
 def test_empty_recovery_workspace_is_not_advertised():

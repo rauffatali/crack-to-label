@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 from core.miirag.campaigns import ReviewCampaign, ReviewCampaignStore
 from core.miirag.dataset_roles import canonical_dataset_id
 from core.miirag.domain import FeedbackOutcome, HumanLoopConfig
+from core.miirag.proposals import PendingProposalStore
 from core.miirag.review_session import (
     complete_review_session,
     load_active_review_session,
@@ -80,6 +81,25 @@ def _campaign_config(campaign: ReviewCampaign, service: HumanLoopService) -> Hum
     )
 
 
+def _close_stale_campaign(
+    service: HumanLoopService,
+    store: ReviewCampaignStore,
+    campaign: ReviewCampaign,
+) -> None:
+    """Archive a campaign that can no longer match the active model.
+
+    This is a recovery path for repositories that were manually manipulated
+    before the guarded baseline-replacement workflow existed. Completed feedback
+    stays in history; only the active review pointer and unresolved proposals are
+    cleared so the explicit Start/Continue Review action can bind a fresh campaign
+    to the authoritative active model.
+    """
+
+    complete_review_session(service.root, reason="active-model-changed")
+    store.complete(campaign.campaign_id)
+    PendingProposalStore(service.root / "proposals").clear()
+
+
 @router.get("")
 def get_review_session() -> dict[str, Any]:
     dataset, classes, service, store = _context()
@@ -128,6 +148,9 @@ def start_current_review_session(
 
     campaign = store.active()
     try:
+        if campaign is not None and campaign.model_version != active.version_id:
+            _close_stale_campaign(service, store, campaign)
+            campaign = None
         if campaign is None:
             campaign = store.start(
                 model_version=active.version_id,
@@ -140,10 +163,6 @@ def start_current_review_session(
                 annotation_format="polygon",
             )
         else:
-            if campaign.model_version != active.version_id:
-                raise ValueError(
-                    f"The active campaign belongs to {campaign.model_version}, but {active.version_id} is currently active."
-                )
             campaign = store.enroll_dataset(
                 campaign.campaign_id,
                 dataset,

@@ -13,7 +13,7 @@ test.describe('Golden flow (live backend)', () => {
     )
   })
 
-  test('setup → validate → load → annotator', async ({ page }) => {
+  test('setup → validate → load → annotator → Trainer landing', async ({ page }) => {
     await page.goto('/setup')
 
     await page.locator('#dataset-path').fill(goldenRoot)
@@ -28,5 +28,13 @@ test.describe('Golden flow (live backend)', () => {
     await page.waitForURL('**/annotate', { timeout: 120_000 })
 
     await expect(page.getByText(/tiny\.png/).first()).toBeVisible({ timeout: 30_000 })
+
+    // This leg is intentionally unmocked. It proves the browser, persisted
+    // Setup session, process-local FastAPI session and Trainer entry surface
+    // agree on the same dataset before any training draft is created.
+    await page.getByRole('button', { name: 'Trainer' }).click()
+    await page.waitForURL('**/trainer', { timeout: 30_000 })
+    await expect(page.getByRole('heading', { name: 'Trainer', exact: true })).toBeVisible()
+    await expect(page.getByRole('heading', { name: 'Models & training runs' })).toBeVisible()
   })
 })

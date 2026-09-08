@@ -67,15 +67,15 @@ class FeedbackStoreTests(unittest.TestCase):
         self.assertEqual(self.store.records("v0")[0].model_version, "v0")
         self.assertEqual(self.store.records("v1")[0].model_version, "v1")
 
-    def test_status_ignores_rejected_records_by_default(self) -> None:
-        config = HumanLoopConfig(enabled=True, threshold=2, minimum_corrected=1)
+    def test_status_counts_rejected_records_as_negative_feedback(self) -> None:
+        config = HumanLoopConfig(enabled=True, threshold=3, minimum_corrected=1)
         self.store.append(self._record(1, FeedbackOutcome.ACCEPTED))
         self.store.append(self._record(2, FeedbackOutcome.REJECTED))
         self.store.append(self._record(3, FeedbackOutcome.CORRECTED))
 
         status = self.store.status("yolo11-seg-v0", config)
         self.assertEqual(status.total_records, 3)
-        self.assertEqual(status.eligible_records, 2)
+        self.assertEqual(status.eligible_records, 3)
         self.assertEqual(status.corrected_records, 1)
         self.assertTrue(status.ready)
 

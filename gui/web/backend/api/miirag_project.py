@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 import yaml
 
 from core.miirag import FeedbackOutcome, HumanLoopConfig, HumanLoopService
+from core.miirag.campaigns import ReviewCampaignStore
 from core.miirag.evaluation import load_evaluation_report
 from core.miirag.project_config import (
     DEFAULT_LOCAL_CONFIG,
@@ -378,6 +379,19 @@ def _evaluation_summaries(service: HumanLoopService) -> dict[str, Any]:
     return summaries
 
 
+def _campaign_config(campaign: Any, service: HumanLoopService) -> HumanLoopConfig:
+    """Rebuild the frozen campaign policy used by the authoritative workflow count."""
+
+    current = service.load_config()
+    return HumanLoopConfig(
+        enabled=True,
+        threshold=int(campaign.feedback_target),
+        minimum_corrected=int(campaign.minimum_corrected),
+        eligible_outcomes=frozenset(FeedbackOutcome(value) for value in campaign.eligible_outcomes),
+        manual_promotion=current.manual_promotion,
+    )
+
+
 @router.get("/dashboard")
 def get_dashboard() -> dict[str, Any]:
     session = get_session()
@@ -408,7 +422,15 @@ def get_dashboard() -> dict[str, Any]:
     feedback = None
     if active is not None:
         try:
-            feedback = service.feedback_status(active.version_id).to_dict()
+            campaign = ReviewCampaignStore(service.root).active()
+            if campaign is not None and campaign.model_version == active.version_id:
+                feedback = service.feedback_store.status(
+                    active.version_id,
+                    _campaign_config(campaign, service),
+                    campaign_id=campaign.campaign_id,
+                ).to_dict()
+            else:
+                feedback = service.feedback_status(active.version_id).to_dict()
         except (OSError, ValueError):
             feedback = None
 

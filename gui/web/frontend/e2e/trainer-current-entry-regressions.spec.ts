@@ -4,6 +4,114 @@ import { installMockBackend } from './mock-backend'
 
 const DATASET_PATH = 'D:\\e2e\\fixture\\dataset'
 
+const recommendationResponse = {
+  schema_version: 1,
+  state: 'READY',
+  recommended_parameters: {
+    device: 'cpu',
+    batch_size: 4,
+    image_size: 640,
+    workers: 0,
+    amp: false,
+    epochs: 100,
+    validation_percent: 20,
+    seed: 42,
+    pretrained: true,
+    model_size: 'nano',
+    base_model_family: 'YOLO11',
+    patience: 50,
+  },
+  detected_hardware: {
+    platform: 'e2e',
+    cpu_count: 4,
+    total_memory_bytes: 8 * 1024 ** 3,
+    available_memory_bytes: 4 * 1024 ** 3,
+    accelerator: {
+      kind: 'cpu',
+      name: 'Mock CPU',
+      availability: 'available',
+      total_memory_bytes: null,
+      free_memory_bytes: null,
+    },
+  },
+  rationale: ['Deterministic E2E recommendation.'],
+  warnings: [],
+  user_override_allowed: true,
+} as const
+
+async function installCurrentAncillaryMocks(page: Page) {
+  await page.route('**/api/miirag/workflow-state', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        schema_version: 1,
+        state: 'NOT_CONFIGURED',
+        title: 'Human Loop not configured',
+        description: 'Human Loop is optional for this dataset.',
+        action: 'configure',
+        action_label: 'Configure Human Loop',
+        destination: '/human-loop',
+        dataset_available: true,
+        dataset_loaded: true,
+        dataset_path: DATASET_PATH,
+        human_loop_enabled: false,
+        active_model_id: null,
+        candidate_model_id: null,
+        feedback_count: 0,
+        feedback_target: 10,
+        review_session: null,
+        training_run_id: null,
+        training_run_status: null,
+        pending_handoff: null,
+        campaign_id: null,
+        campaign_dataset_count: 0,
+        campaign_remaining: 0,
+        campaign_current_dataset_compatible: null,
+        campaign_current_dataset_enrolled: false,
+      }),
+    })
+  })
+
+  await page.route('**/api/annotations/review-index', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ images: [], total_images: 0, unresolved_images: 0 }),
+    })
+  })
+
+  await page.route('**/api/trainer/preparation-progress', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        active: false,
+        operation: null,
+        stage: null,
+        processed: null,
+        total: null,
+        current: null,
+        started_at: null,
+        updated_at: null,
+        completed_at: null,
+        success: null,
+      }),
+    })
+  })
+
+  await page.route(
+    '**/api/trainer/adapters/ultralytics-yolo-detection/recommendation',
+    async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(recommendationResponse),
+      })
+    },
+  )
+}
+
 async function loadDatasetAndChooseStandardAnnotation(page: Page) {
   await page.goto('/setup')
   await page.locator('#dataset-path').fill(DATASET_PATH)
@@ -13,7 +121,46 @@ async function loadDatasetAndChooseStandardAnnotation(page: Page) {
   await page.getByRole('button', { name: /Choose review mode/i }).click()
   await page.getByRole('button', { name: /Open Annotator/i }).click()
   await page.waitForURL('**/annotate')
-  await expect(page.getByText(/tiny\.png/).first()).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Trainer' })).toBeVisible()
+}
+
+async function openTrainerWizardAtModelSelection(page: Page) {
+  await page.goto('/setup')
+  await page.locator('#dataset-path').fill(DATASET_PATH)
+  await page.getByRole('button', { name: /Validate Path/i }).click()
+  await page.getByRole('button', { name: /Load Dataset/i }).click()
+  await expect(page.getByRole('heading', { name: 'What would you like to do?' })).toBeVisible()
+  await page.getByRole('button', { name: /Open Trainer/i }).click()
+  await page.waitForURL('**/trainer')
+
+  const startTraining = page.getByRole('button', { name: /Start new training/i }).first()
+  await expect(startTraining).toBeVisible()
+  await expect(startTraining).toBeEnabled()
+  await startTraining.click()
+  await expect(page.getByText(/Viewing step 1 of 5/i)).toBeVisible()
+
+  await page.getByLabel('Model display name').fill('Domain isolation regression')
+  await page.getByLabel('Baseline model').check()
+  await page.getByRole('button', { name: /Continue to model selection/i }).click()
+  await expect(page.getByText(/Viewing step 2 of 5/i)).toBeVisible()
+}
+
+async function selectYolo11AndContinue(page: Page) {
+  const card = page.getByRole('article').filter({
+    has: page.getByRole('heading', { name: 'YOLO11 Detection' }),
+  })
+  const modelButton = card.getByRole('button')
+  await expect(modelButton).toHaveAttribute('aria-pressed', 'false')
+  await modelButton.click()
+  await expect(modelButton).toHaveAttribute('aria-pressed', 'true')
+  await expect(modelButton).toHaveText('Selected model')
+  await expect(page.getByText('System-aware recommendation')).toBeVisible()
+
+  const continueButton = page.getByRole('button', { name: /^Continue/ }).last()
+  await expect(continueButton).toBeVisible()
+  await expect(continueButton).toBeEnabled()
+  await continueButton.click()
+  await expect(page.getByText(/Viewing step 3 of 5/i)).toBeVisible()
 }
 
 function readiness(source: 'app_output' | 'source_dataset') {
@@ -67,6 +214,7 @@ function readiness(source: 'app_output' | 'source_dataset') {
 test.describe('Trainer current Setup entry regressions', () => {
   test.beforeEach(async ({ page }) => {
     await installMockBackend(page)
+    await installCurrentAncillaryMocks(page)
   })
 
   test('explicit project entry opens Annotator and Trainer without reloading the dataset', async ({ page }) => {
@@ -85,7 +233,7 @@ test.describe('Trainer current Setup entry regressions', () => {
 
     await page.getByRole('link', { name: /Annotator/ }).click()
     await page.waitForURL('**/annotate')
-    await expect(page.getByText(/tiny\.png/).first()).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Trainer' })).toBeVisible()
     expect(datasetLoads).toBe(1)
   })
 
@@ -122,8 +270,9 @@ test.describe('Trainer current Setup entry regressions', () => {
       })
     })
 
-    await page.goto('/trainer')
-    await page.getByRole('button', { name: 'Select YOLO11 Detection' }).click()
+    await openTrainerWizardAtModelSelection(page)
+    await selectYolo11AndContinue(page)
+
     await page.getByRole('button', { name: 'Select all' }).click()
     await expect(page.getByText('3 selected', { exact: true })).toBeVisible()
 

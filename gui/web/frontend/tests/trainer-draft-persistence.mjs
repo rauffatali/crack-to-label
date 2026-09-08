@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict'
 
 import {
+  TRAINER_DRAFT_RESTORE_REQUEST_KEY,
   TRAINER_DRAFT_STORAGE_KEY,
+  clearTrainerDraftRestoreRequest,
   currentHumanLoopHandoffId,
   loadTrainerDraft,
+  peekTrainerDraft,
+  requestTrainerDraftRestore,
   saveTrainerDraft,
 } from '../src/lib/trainerDraftPersistence.mjs'
 
@@ -30,23 +34,40 @@ const draft = {
 {
   const storage = new MemoryStorage()
   assert.equal(saveTrainerDraft(draft, storage), true)
+
+  const available = peekTrainerDraft('c:\\users\\nassim\\dataset\\', null, storage)
+  assert.ok(available)
+  assert.equal(available.selectedFamilyId, 'yolo11-segmentation')
+
+  // Merely finding a compatible draft must not silently apply it.
+  assert.equal(loadTrainerDraft('c:\\users\\nassim\\dataset\\', null, storage), null)
+
+  assert.equal(requestTrainerDraftRestore(storage), true)
+  assert.equal(storage.getItem(TRAINER_DRAFT_RESTORE_REQUEST_KEY), '1')
   const restored = loadTrainerDraft('c:\\users\\nassim\\dataset\\', null, storage)
   assert.ok(restored)
   assert.equal(restored.selectedFamilyId, 'yolo11-segmentation')
   assert.deepEqual(restored.selectedCandidateIds, ['image-a', 'image-b'])
   assert.equal(restored.parameters.image_size, 1024)
   assert.equal(restored.splitPolicy, 'generated_deterministic')
+
+  clearTrainerDraftRestoreRequest(storage)
+  assert.equal(loadTrainerDraft(draft.datasetPath, null, storage), null)
 }
 
 {
   const storage = new MemoryStorage()
   saveTrainerDraft(draft, storage)
+  requestTrainerDraftRestore(storage)
+  assert.equal(peekTrainerDraft('D:\\different-dataset', null, storage), null)
   assert.equal(loadTrainerDraft('D:\\different-dataset', null, storage), null)
 }
 
 {
   const storage = new MemoryStorage()
   saveTrainerDraft({ ...draft, handoffId: 'handoff-old' }, storage)
+  requestTrainerDraftRestore(storage)
+  assert.equal(peekTrainerDraft(draft.datasetPath, 'handoff-new', storage), null)
   assert.equal(loadTrainerDraft(draft.datasetPath, 'handoff-new', storage), null)
 }
 
@@ -69,6 +90,7 @@ const draft = {
 {
   const storage = new MemoryStorage()
   storage.setItem(TRAINER_DRAFT_STORAGE_KEY, '{broken json')
+  assert.equal(peekTrainerDraft(draft.datasetPath, null, storage), null)
   assert.equal(loadTrainerDraft(draft.datasetPath, null, storage), null)
 }
 

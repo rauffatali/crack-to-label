@@ -26,6 +26,7 @@ from core.miirag.runtime import (
     annotation_snapshot_from_state,
     resolve_runtime_model_context,
 )
+from core.miirag.workspace_lock import shared_workspace_lock
 from .services.miirag_campaign_context import experiment_service
 from .session import get_session
 
@@ -293,21 +294,52 @@ def _capture_prediction(
             "review_session_id": review_session_id,
         },
     )
-    replaced = _proposal_store(service).put(proposal)
-    if replaced is not None:
-        logger.info(
-            "MIIRAG replaced unresolved proposal %s with %s for %s",
-            replaced.proposal_id,
-            proposal.proposal_id,
-            image_id,
-        )
-    else:
-        logger.info(
-            "MIIRAG captured %sproposal %s for %s",
-            "empty " if proposal_snapshot.is_empty else "",
-            proposal.proposal_id,
-            image_id,
-        )
+    with shared_workspace_lock(service.root):
+        # Inference runs outside the workspace lock. Revalidate the campaign and
+        # review generation immediately before persisting so cancellation cannot
+        # be followed by a stale in-flight prediction repopulating the store.
+        active_campaign = ReviewCampaignStore(service.root).active()
+        active_review = load_active_review_session(service.root)
+        if campaign_id is not None:
+            context_is_current = (
+                active_campaign is not None
+                and active_campaign.campaign_id == campaign_id
+                and active_campaign.model_version == model_context.model_version
+                and active_review is not None
+                and str(active_review.get("campaign_id") or "") == campaign_id
+                and str(active_review.get("review_session_id") or "") == str(review_session_id or "")
+            )
+        elif review_session_id is not None:
+            context_is_current = (
+                active_review is not None
+                and str(active_review.get("review_session_id") or "") == review_session_id
+                and str(active_review.get("model_version") or "") == model_context.model_version
+            )
+        else:
+            context_is_current = active_campaign is None
+
+        if not context_is_current:
+            logger.info(
+                "MIIRAG discarded stale in-flight prediction for %s because its review context changed.",
+                image_id,
+            )
+            return
+
+        replaced = _proposal_store(service).put(proposal)
+        if replaced is not None:
+            logger.info(
+                "MIIRAG replaced unresolved proposal %s with %s for %s",
+                replaced.proposal_id,
+                proposal.proposal_id,
+                image_id,
+            )
+        else:
+            logger.info(
+                "MIIRAG captured %sproposal %s for %s",
+                "empty " if proposal_snapshot.is_empty else "",
+                proposal.proposal_id,
+                image_id,
+            )
 
 
 def _finalise_annotation_save(image_index: int, request_json: dict[str, Any]) -> None:

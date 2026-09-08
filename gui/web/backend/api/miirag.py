@@ -10,6 +10,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 import re
+from statistics import median
 from typing import Any
 
 from fastapi import APIRouter, HTTPException
@@ -242,6 +243,48 @@ def get_feedback_status(model_version: str) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except OSError as exc:
         raise HTTPException(status_code=500, detail=f"Unable to read feedback status: {exc}") from exc
+
+
+@router.get("/feedback/{model_version}/analytics")
+def get_feedback_analytics(model_version: str) -> dict[str, Any]:
+    """Return lifetime persisted feedback analytics for one model version.
+
+    Current-cycle progress is intentionally campaign-scoped elsewhere. This
+    endpoint is the audit/history view: it includes persisted records from the
+    current and earlier review cycles so lifetime totals can never appear lower
+    than an already-persisted active-cycle count.
+    """
+
+    service = _service_for_current_dataset()
+    try:
+        records = service.feedback_store.records(model_version)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Unable to read feedback analytics: {exc}") from exc
+
+    counts = {outcome.value: 0 for outcome in FeedbackOutcome}
+    for record in records:
+        counts[record.outcome.value] = counts.get(record.outcome.value, 0) + 1
+
+    total = len(records)
+    durations = [
+        float(record.review_duration_seconds)
+        for record in records
+        if record.review_duration_seconds is not None
+        and record.review_duration_seconds >= 0
+    ]
+    recent = sorted(records, key=lambda record: record.completed_at, reverse=True)[:50]
+
+    return {
+        "model_version": model_version,
+        "counts": counts,
+        "acceptance_rate": counts.get(FeedbackOutcome.ACCEPTED.value, 0) / total if total else 0.0,
+        "correction_rate": counts.get(FeedbackOutcome.CORRECTED.value, 0) / total if total else 0.0,
+        "redraw_rate": counts.get(FeedbackOutcome.REDRAWN.value, 0) / total if total else 0.0,
+        "median_review_seconds": median(durations) if durations else None,
+        "recent": [record.to_dict() for record in recent],
+    }
 
 
 @router.post("/feedback/{model_version}/freeze", status_code=201)

@@ -1,4 +1,5 @@
 const STORAGE_KEY = 'crackToLabel.trainerDraft.v1'
+const RESTORE_REQUEST_KEY = 'crackToLabel.trainerDraft.restoreRequested.v1'
 const HANDOFF_STORAGE_KEY = 'miiragTrainerHandoff'
 const SCHEMA_VERSION = 1
 const FINAL_HANDOFF_STATUSES = new Set(['cancelled', 'candidate_registered'])
@@ -87,7 +88,7 @@ function normaliseDraft(value) {
   }
 }
 
-export function loadTrainerDraft(datasetPath, handoffId = null, storage) {
+function matchingDraft(datasetPath, handoffId = null, storage) {
   const target = storageOrNull(storage)
   if (!target) return null
   try {
@@ -109,6 +110,51 @@ export function loadTrainerDraft(datasetPath, handoffId = null, storage) {
     return draft
   } catch {
     return null
+  }
+}
+
+/**
+ * Inspect a compatible draft without applying it. Trainer uses this to offer a
+ * restore action while keeping the normal configuration wizard as the default.
+ */
+export function peekTrainerDraft(datasetPath, handoffId = null, storage) {
+  return matchingDraft(datasetPath, handoffId, storage)
+}
+
+/**
+ * Load a compatible draft only after the user explicitly requested restoration.
+ * This prevents a stale browser draft from silently becoming the visible Trainer
+ * configuration on every entry/reload.
+ */
+export function loadTrainerDraft(datasetPath, handoffId = null, storage) {
+  const target = storageOrNull(storage)
+  if (!target) return null
+  try {
+    if (target.getItem(RESTORE_REQUEST_KEY) !== '1') return null
+  } catch {
+    return null
+  }
+  return matchingDraft(datasetPath, handoffId, target)
+}
+
+export function requestTrainerDraftRestore(storage) {
+  const target = storageOrNull(storage)
+  if (!target) return false
+  try {
+    target.setItem(RESTORE_REQUEST_KEY, '1')
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function clearTrainerDraftRestoreRequest(storage) {
+  const target = storageOrNull(storage)
+  if (!target) return
+  try {
+    target.removeItem(RESTORE_REQUEST_KEY)
+  } catch {
+    // Browser storage is best effort only.
   }
 }
 
@@ -134,9 +180,13 @@ export function clearTrainerDraft(storage) {
   if (!target) return
   try {
     target.removeItem(STORAGE_KEY)
+    target.removeItem(RESTORE_REQUEST_KEY)
   } catch {
     // Browser storage is best effort only.
   }
 }
 
-export { STORAGE_KEY as TRAINER_DRAFT_STORAGE_KEY }
+export {
+  STORAGE_KEY as TRAINER_DRAFT_STORAGE_KEY,
+  RESTORE_REQUEST_KEY as TRAINER_DRAFT_RESTORE_REQUEST_KEY,
+}

@@ -108,6 +108,23 @@ def _write_cancellation_audit(*, root: Path, campaign: Any, completed_campaign: 
     return destination
 
 
+def _restore_live_dataset_session(dataset_path: Path, labels: list[str]) -> None:
+    """Rebuild the live backend dataset session after a failed detach transaction."""
+
+    from ..schemas import DatasetLoadRequest
+    from .dataset import load_dataset
+
+    response = load_dataset(
+        DatasetLoadRequest(
+            path=str(Path(dataset_path)),
+            skip_validation=True,
+            labels=list(labels or []),
+        )
+    )
+    if not bool(getattr(response, "success", False)):
+        raise RuntimeError("Dataset reload did not report success.")
+
+
 def _cancel_review_state(*, reason: str, root: Path | None = None) -> dict[str, Any]:
     """Atomically close active review/campaign state while preserving audit evidence."""
 
@@ -250,6 +267,7 @@ def detach_dataset(body: DetachDatasetPayload) -> dict[str, Any]:
 
     session = get_session()
     previous_dataset = getattr(session, "dataset_path", None)
+    previous_labels = list(getattr(session, "labels", []) or [])
     previous_configured_dataset = _resolved_configured_dataset()
     local_config_path = Path(DEFAULT_LOCAL_CONFIG)
     local_config_snapshot = _snapshot_file(local_config_path)
@@ -284,14 +302,26 @@ def detach_dataset(body: DetachDatasetPayload) -> dict[str, Any]:
     if cancellation_root is not None:
         try:
             cancellation = _cancel_review_state(reason=str(body.reason), root=cancellation_root)
-        except HTTPException:
-            # Session cleanup has already committed, but preserve the exact local
-            # binding so a restart can recover the still-active Human Loop state.
+        except HTTPException as cancellation_exc:
+            rollback_failures: list[str] = []
             try:
                 _restore_file(local_config_path, local_config_snapshot)
-            except OSError:
-                pass
-            raise
+            except OSError as rollback_exc:
+                rollback_failures.append(f"local configuration: {rollback_exc}")
+            if previous_dataset is not None:
+                try:
+                    _restore_live_dataset_session(Path(previous_dataset), previous_labels)
+                except Exception as rollback_exc:
+                    rollback_failures.append(f"live dataset session: {rollback_exc}")
+            if rollback_failures:
+                raise HTTPException(
+                    status_code=500,
+                    detail=(
+                        f"{cancellation_exc.detail} Detach rollback was incomplete: "
+                        + "; ".join(rollback_failures)
+                    ),
+                ) from cancellation_exc
+            raise cancellation_exc
 
     return {
         "detached": True,

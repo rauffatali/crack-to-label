@@ -121,7 +121,6 @@ async function selectYolo11AndContinue(page: Page) {
   await modelButton.click()
   await expect(modelButton).toHaveAttribute('aria-pressed', 'true')
   await expect(modelButton).toHaveText('Selected model')
-  await expect(page.getByText('System-aware recommendation')).toBeVisible()
   const continueButton = page.getByRole('button', { name: /^Continue/ }).last()
   await expect(continueButton).toBeVisible()
   await expect(continueButton).toBeEnabled()

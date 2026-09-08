@@ -5,6 +5,41 @@ import { installMockBackend } from './mock-backend'
 const MODEL_NAME = 'Trainer E2E Baseline'
 const DATASET_PATH = 'D:\\e2e\\fixture\\dataset'
 
+const recommendationResponse = {
+  schema_version: 1,
+  state: 'READY',
+  recommended_parameters: {
+    device: 'cpu',
+    batch_size: 4,
+    image_size: 640,
+    workers: 0,
+    amp: false,
+    epochs: 100,
+    validation_percent: 20,
+    seed: 42,
+    pretrained: true,
+    model_size: 'nano',
+    base_model_family: 'YOLO11',
+    patience: 50,
+  },
+  detected_hardware: {
+    platform: 'e2e',
+    cpu_count: 4,
+    total_memory_bytes: 8 * 1024 ** 3,
+    available_memory_bytes: 4 * 1024 ** 3,
+    accelerator: {
+      kind: 'cpu',
+      name: 'Mock CPU',
+      availability: 'available',
+      total_memory_bytes: null,
+      free_memory_bytes: null,
+    },
+  },
+  rationale: ['Deterministic E2E recommendation.'],
+  warnings: [],
+  user_override_allowed: true,
+} as const
+
 function readinessItems() {
   return Array.from({ length: 10 }, (_, index) => ({
     image_id: index,
@@ -86,6 +121,17 @@ async function installCurrentAncillaryMocks(page: Page) {
       }),
     })
   })
+
+  await page.route(
+    '**/api/trainer/adapters/ultralytics-yolo-detection/recommendation',
+    async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(recommendationResponse),
+      })
+    },
+  )
 }
 
 async function installTrainerGoldenReadiness(page: Page) {
@@ -164,6 +210,25 @@ async function loadDatasetAndOpenTrainer(page: Page) {
   await page.waitForURL('**/trainer')
 }
 
+async function selectYolo11AndContinue(page: Page) {
+  const card = page.getByRole('article').filter({
+    has: page.getByRole('heading', { name: 'YOLO11 Detection' }),
+  })
+  const modelButton = card.getByRole('button')
+
+  await expect(modelButton).toHaveAttribute('aria-pressed', 'false')
+  await modelButton.click()
+  await expect(modelButton).toHaveAttribute('aria-pressed', 'true')
+  await expect(modelButton).toHaveText('Selected model')
+  await expect(page.getByText('System-aware recommendation')).toBeVisible()
+
+  const continueButton = page.getByRole('button', { name: /^Continue/ }).last()
+  await expect(continueButton).toBeVisible()
+  await expect(continueButton).toBeEnabled()
+  await continueButton.click()
+  await expect(page.getByText(/Viewing step 3 of 5/i)).toBeVisible()
+}
+
 test.describe('Trainer golden path', () => {
   test.beforeEach(async ({ page }) => {
     await installMockBackend(page)
@@ -207,10 +272,8 @@ test.describe('Trainer golden path', () => {
     await page.getByRole('button', { name: /Continue to model selection/i }).click()
 
     await expect(page.getByText(/Viewing step 2 of 5/i)).toBeVisible()
-    await page.getByRole('button', { name: 'Select YOLO11 Detection' }).click()
-    await page.getByRole('button', { name: /^Continue/ }).click()
+    await selectYolo11AndContinue(page)
 
-    await expect(page.getByText(/Viewing step 3 of 5/i)).toBeVisible()
     await page.getByRole('button', { name: 'Select all' }).click()
     await expect(page.getByText('10 selected', { exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Validate training draft' }).click()

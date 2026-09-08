@@ -177,8 +177,8 @@ class FeedbackRecord:
         if not config.is_outcome_eligible(self.outcome):
             return False
         # A rejected proposal is explicit supervision that none of its proposed
-        # foreground instances belong in the target. It becomes an empty target,
-        # never geometry copied from the model proposal.
+        # foreground instances belong in the target. Pre-existing human geometry
+        # may still remain and is preserved by ``training_annotation``.
         if self.outcome is FeedbackOutcome.REJECTED:
             return True
         if self.final_annotation is None:
@@ -200,6 +200,15 @@ class FeedbackRecord:
         """Return the authoritative segmentation target for materialisation."""
 
         if self.outcome is FeedbackOutcome.REJECTED:
+            if self.final_annotation is not None:
+                return self.final_annotation
+            # Older automatic-capture records intentionally stored no final
+            # annotation for rejection, but retained the pre-inference state in
+            # metadata. Recover it so valid existing objects are not relabelled
+            # as background during migration.
+            before = self.metadata.get("before_annotation")
+            if isinstance(before, Mapping):
+                return before
             return {
                 "boxes": [],
                 "box_labels": [],

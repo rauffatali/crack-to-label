@@ -181,6 +181,7 @@ def _prepare_prediction_context(request_json: dict[str, Any]) -> dict[str, Any] 
 
     with session._lock:
         ai_config = dict(getattr(session, "ai_config", {}) or {})
+        dataset_generation = str(getattr(session, "dataset_generation", "") or "")
     model_context = resolve_runtime_model_context(
         ai_config,
         service.adapter_registry,
@@ -251,6 +252,7 @@ def _prepare_prediction_context(request_json: dict[str, Any]) -> dict[str, Any] 
         "dataset_id": dataset_id if campaign is not None else None,
         "campaign_id": campaign_id,
         "source_dataset_path": str(dataset_path),
+        "dataset_generation": dataset_generation,
         "model_context": model_context,
         "before_snapshot": annotation_snapshot_from_state(existing),
         "prompted": bool(request_json.get("prompt")),
@@ -267,6 +269,7 @@ def _capture_prediction(
     dataset_id: str | None,
     campaign_id: str | None,
     source_dataset_path: str,
+    dataset_generation: str,
     model_context: Any,
     before_snapshot: Any,
     prompted: bool,
@@ -298,11 +301,23 @@ def _capture_prediction(
         # Inference runs outside the workspace lock. Revalidate the campaign and
         # review generation immediately before persisting so cancellation cannot
         # be followed by a stale in-flight prediction repopulating the store.
+        current_session = get_session()
+        with current_session._lock:
+            current_generation = str(getattr(current_session, "dataset_generation", "") or "")
+            current_dataset = getattr(current_session, "dataset_path", None)
+        session_is_current = (
+            current_generation == dataset_generation
+            and current_dataset is not None
+            and Path(current_dataset).expanduser().resolve(strict=False)
+            == Path(source_dataset_path).expanduser().resolve(strict=False)
+        )
+
         active_campaign = ReviewCampaignStore(service.root).active()
         active_review = load_active_review_session(service.root)
         if campaign_id is not None:
             context_is_current = (
-                active_campaign is not None
+                session_is_current
+                and active_campaign is not None
                 and active_campaign.campaign_id == campaign_id
                 and active_campaign.model_version == model_context.model_version
                 and active_review is not None
@@ -311,12 +326,13 @@ def _capture_prediction(
             )
         elif review_session_id is not None:
             context_is_current = (
-                active_review is not None
+                session_is_current
+                and active_review is not None
                 and str(active_review.get("review_session_id") or "") == review_session_id
                 and str(active_review.get("model_version") or "") == model_context.model_version
             )
         else:
-            context_is_current = active_campaign is None
+            context_is_current = session_is_current and active_campaign is None
 
         if not context_is_current:
             logger.info(

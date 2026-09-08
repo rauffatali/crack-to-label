@@ -39,6 +39,7 @@ human_loop:
   eligible_outcomes:
     - accepted
     - corrected
+    - rejected
     - redrawn
   manual_promotion: true
 

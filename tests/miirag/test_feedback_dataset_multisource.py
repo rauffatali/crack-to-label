@@ -16,6 +16,85 @@ from core.miirag.store import FeedbackStore, FrozenFeedbackBatch
 
 
 class MultiSourceFeedbackDatasetTests(unittest.TestCase):
+    def test_materializes_multiple_foreground_classes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dataset = root / "dataset"
+            (dataset / "images").mkdir(parents=True)
+            Image.new("RGB", (80, 60), "black").save(dataset / "images" / "multi.png")
+            Image.new("RGB", (80, 60), "black").save(dataset / "images" / "negative.png")
+
+            now = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc)
+            store = FeedbackStore(root / "experiment" / "feedback")
+            record = FeedbackRecord(
+                feedback_session_id="session-multi",
+                proposal_id="proposal-multi",
+                image_id="images/multi.png",
+                model_version="v0",
+                campaign_id="campaign-v0",
+                dataset_id=canonical_dataset_id(dataset),
+                outcome=FeedbackOutcome.CORRECTED,
+                initial_proposal={"boxes": [], "box_labels": [], "polygons": [], "polygon_labels": []},
+                final_annotation={
+                    "boxes": [],
+                    "box_labels": [],
+                    "polygons": [
+                        [[5, 5], [20, 5], [20, 20], [5, 20]],
+                        [[30, 10], [45, 10], [45, 25], [30, 25]],
+                    ],
+                    "polygon_labels": ["linear", "alligator"],
+                },
+                started_at=now,
+                completed_at=now + timedelta(seconds=1),
+                metadata={"source_dataset_path": str(dataset)},
+            )
+            store.append(record)
+            negative = FeedbackRecord(
+                feedback_session_id="session-negative",
+                proposal_id="proposal-negative",
+                image_id="images/negative.png",
+                model_version="v0",
+                campaign_id="campaign-v0",
+                dataset_id=canonical_dataset_id(dataset),
+                outcome=FeedbackOutcome.REJECTED,
+                initial_proposal={"boxes": [], "box_labels": [], "polygons": [], "polygon_labels": []},
+                final_annotation={"boxes": [], "box_labels": [], "polygons": [], "polygon_labels": []},
+                started_at=now + timedelta(seconds=2),
+                completed_at=now + timedelta(seconds=3),
+                metadata={"source_dataset_path": str(dataset)},
+            )
+            store.append(negative)
+            batch = FrozenFeedbackBatch(
+                batch_id="multi-class-batch",
+                model_version="v0",
+                campaign_id="campaign-v0",
+                created_at=now,
+                feedback_session_ids=(record.feedback_session_id, negative.feedback_session_id),
+                threshold=2,
+                corrected_records=1,
+            )
+            split = build_feedback_split_manifest(batch, created_at=now)
+            output = root / "prepared"
+
+            report = prepare_multisource_feedback_yolo_dataset(
+                dataset,
+                store,
+                batch,
+                split,
+                output,
+                class_names=("linear", "alligator"),
+            )
+
+            self.assertEqual(report["class_names"], ["linear", "alligator"])
+            data_yaml = (output / "data.yaml").read_text(encoding="utf-8")
+            self.assertIn("  0: linear", data_yaml)
+            self.assertIn("  1: alligator", data_yaml)
+            multi_row = next(row for row in report["records"] if row["image_id"] == "images/multi.png")
+            role = multi_row["role"]
+            role_dir = "train" if role == "train" else "val"
+            labels = (output / "labels" / role_dir / "multi.txt").read_text(encoding="utf-8").splitlines()
+            self.assertEqual([line.split()[0] for line in labels], ["0", "1"])
+
     def test_materializes_exact_campaign_batch_from_two_source_datasets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -87,6 +166,7 @@ class MultiSourceFeedbackDatasetTests(unittest.TestCase):
         self.assertIn("campaign_id=campaign_id", source)
         self.assertNotIn("prepare_feedback_yolo_dataset(", source)
         self.assertIn("campaign_store.freeze(active_campaign.campaign_id)", source)
+        self.assertNotIn("supports one foreground class", source)
 
 
 if __name__ == "__main__":

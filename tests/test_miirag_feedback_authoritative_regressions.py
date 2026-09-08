@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
@@ -111,6 +112,84 @@ def test_latest_outcome_is_authoritative_but_raw_history_is_append_only() -> Non
         assert status.eligible_records == 0
         assert status.corrected_records == 0
         assert not status.ready
+    finally:
+        tempdir.cleanup()
+
+
+def test_authoritative_identity_normalises_paths_without_collapsing_datasets() -> None:
+    tempdir, store = _store()
+    try:
+        first = _record(1, r"\images\shared.png", FeedbackOutcome.ACCEPTED)
+        latest = _record(2, "/images/shared.png", FeedbackOutcome.CORRECTED)
+        other_dataset = replace(
+            _record(3, "images/shared.png", FeedbackOutcome.REDRAWN),
+            dataset_id="dataset-other",
+        )
+        store.append(first)
+        store.append(latest)
+        store.append(other_dataset)
+
+        authoritative = store.authoritative_records(MODEL, campaign_id=CAMPAIGN)
+
+        assert [record.feedback_session_id for record in authoritative] == [
+            "session-002",
+            "session-003",
+        ]
+        assert {record.dataset_id for record in authoritative} == {
+            DATASET,
+            "dataset-other",
+        }
+    finally:
+        tempdir.cleanup()
+
+
+def test_same_dataset_image_remains_distinct_across_campaigns() -> None:
+    tempdir, store = _store()
+    try:
+        current = _record(1, "images/shared.png", FeedbackOutcome.ACCEPTED)
+        other = replace(
+            _record(2, "images/shared.png", FeedbackOutcome.CORRECTED),
+            campaign_id="campaign-other",
+        )
+        store.append(current)
+        store.append(other)
+
+        all_authoritative = store.authoritative_records(MODEL)
+        current_campaign = store.authoritative_records(MODEL, campaign_id=CAMPAIGN)
+
+        assert [record.feedback_session_id for record in all_authoritative] == [
+            "session-001",
+            "session-002",
+        ]
+        assert [record.feedback_session_id for record in current_campaign] == [
+            "session-001"
+        ]
+    finally:
+        tempdir.cleanup()
+
+
+def test_legacy_records_with_the_same_image_remain_session_distinct() -> None:
+    tempdir, store = _store()
+    try:
+        first = replace(
+            _record(1, "images/legacy.png", FeedbackOutcome.ACCEPTED),
+            campaign_id=None,
+            dataset_id=None,
+        )
+        second = replace(
+            _record(2, "images/legacy.png", FeedbackOutcome.CORRECTED),
+            campaign_id=None,
+            dataset_id=None,
+        )
+        store.append(first)
+        store.append(second)
+
+        authoritative = store.authoritative_records(MODEL)
+
+        assert [record.feedback_session_id for record in authoritative] == [
+            "session-001",
+            "session-002",
+        ]
     finally:
         tempdir.cleanup()
 
@@ -271,6 +350,36 @@ def test_frozen_image_cannot_reenter_a_later_batch() -> None:
         store.append(_record(2, "images/a.png", FeedbackOutcome.CORRECTED))
         assert store.available_records(MODEL, campaign_id=CAMPAIGN) == []
         assert not store.status(MODEL, config, campaign_id=CAMPAIGN).ready
+    finally:
+        tempdir.cleanup()
+
+
+def test_include_assigned_projects_latest_review_for_a_frozen_image() -> None:
+    tempdir, store = _store()
+    try:
+        config = HumanLoopConfig(enabled=True, threshold=1, minimum_corrected=0)
+        store.append(_record(1, "images/a.png", FeedbackOutcome.ACCEPTED))
+        store.freeze_batch(
+            MODEL,
+            config,
+            batch_id="first",
+            campaign_id=CAMPAIGN,
+            created_at=STARTED,
+        )
+        store.append(_record(2, "images/a.png", FeedbackOutcome.CORRECTED))
+
+        available = store.authoritative_records(MODEL, campaign_id=CAMPAIGN)
+        audit_projection = store.authoritative_records(
+            MODEL,
+            campaign_id=CAMPAIGN,
+            include_assigned=True,
+        )
+
+        assert available == []
+        assert [record.feedback_session_id for record in audit_projection] == [
+            "session-002"
+        ]
+        assert audit_projection[0].outcome is FeedbackOutcome.CORRECTED
     finally:
         tempdir.cleanup()
 

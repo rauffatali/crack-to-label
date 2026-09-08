@@ -26,8 +26,11 @@ import {
 } from '../lib/modelPresentation'
 import { loadWebSession } from '../lib/sessionPersistence'
 import {
+  clearTrainerDraftRestoreRequest,
   currentHumanLoopHandoffId,
   loadTrainerDraft,
+  peekTrainerDraft,
+  requestTrainerDraftRestore,
   saveTrainerDraft,
 } from '../lib/trainerDraftPersistence.mjs'
 import type {
@@ -47,6 +50,7 @@ import type {
 } from '../types'
 
 type TrainerTab = 'new-training' | 'training-runs'
+type DraftRestoreState = 'available' | 'restored' | 'none'
 
 const TABS: ReadonlyArray<{ id: TrainerTab; label: string }> = [
   { id: 'new-training', label: 'New Training' },
@@ -82,6 +86,16 @@ function displayIdentifier(value: string): string {
 function formatMemory(value: number | null): string {
   if (!value || value <= 0) return 'Unknown'
   return `${(value / (1024 ** 3)).toFixed(1)} GiB`
+}
+
+function draftParameterSummary(parameters: Record<string, unknown>): string {
+  const parts: string[] = []
+  if (parameters.model_size != null) parts.push(`size ${String(parameters.model_size)}`)
+  if (parameters.epochs != null) parts.push(`${String(parameters.epochs)} epochs`)
+  if (parameters.image_size != null) parts.push(`${String(parameters.image_size)}px`)
+  if (parameters.batch_size != null) parts.push(`batch ${String(parameters.batch_size)}`)
+  if (parameters.device != null) parts.push(`device ${String(parameters.device)}`)
+  return parts.length > 0 ? parts.join(' · ') : 'Saved editable settings available'
 }
 
 function validatedRestoredParameters(
@@ -532,13 +546,18 @@ function NewTrainingPanel({
   const filterPanelId = useId()
   const initialSession = useRef(loadWebSession()).current
   const initialHandoffId = useRef(currentHumanLoopHandoffId()).current
+  const availableTrainerDraft = useRef(
+    peekTrainerDraft(initialSession?.datasetPath ?? '', initialHandoffId),
+  ).current
   const restoredTrainerDraft = useRef(
     loadTrainerDraft(initialSession?.datasetPath ?? '', initialHandoffId),
   ).current
   const restoredParameters = useRef<Record<string, unknown> | null>(
     restoredTrainerDraft?.parameters ?? null,
   )
-  const [showRestoreNotice, setShowRestoreNotice] = useState(Boolean(restoredTrainerDraft))
+  const [draftRestoreState, setDraftRestoreState] = useState<DraftRestoreState>(
+    restoredTrainerDraft ? 'restored' : availableTrainerDraft ? 'available' : 'none',
+  )
   const [filtersExpanded, setFiltersExpanded] = useState(false)
   const [selectedBackendId, setSelectedBackendId] = useState(
     restoredTrainerDraft?.selectedBackendId ?? '',
@@ -585,6 +604,10 @@ function NewTrainingPanel({
   const [materializationBusy, setMaterializationBusy] = useState(false)
   const [materializationError, setMaterializationError] = useState<string | null>(null)
   const validatedContextKey = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (restoredTrainerDraft) clearTrainerDraftRestoreRequest()
+  }, [restoredTrainerDraft])
 
   useEffect(() => {
     let active = true
@@ -649,6 +672,9 @@ function NewTrainingPanel({
 
   const families = capabilities?.model_families ?? []
   const selectedFamily = families.find((family) => family.family_id === selectedFamilyId) ?? null
+  const restoreFamily = availableTrainerDraft?.selectedFamilyId
+    ? families.find((family) => family.family_id === availableTrainerDraft.selectedFamilyId) ?? null
+    : null
   const availableBackendIds = useMemo(() => backendIds(families), [families])
   const effectiveBackendId = (
     selectedBackendId === 'all' || availableBackendIds.includes(selectedBackendId)
@@ -819,6 +845,7 @@ function NewTrainingPanel({
   }, [finalizedDigest])
 
   useEffect(() => {
+    if (draftRestoreState === 'available') return
     const datasetPath = initialSession?.datasetPath?.trim()
     if (!datasetPath || !dataContext) return
     saveTrainerDraft({
@@ -836,6 +863,7 @@ function NewTrainingPanel({
   }, [
     baseCheckpointId,
     dataContext,
+    draftRestoreState,
     effectiveBackendId,
     effectiveCategoryId,
     initialHandoffId,
@@ -1193,6 +1221,19 @@ function NewTrainingPanel({
     )
   }
 
+  const restorePreviousSetup = () => {
+    if (!requestTrainerDraftRestore()) {
+      setDraftError('The saved setup could not be restored from this browser session.')
+      return
+    }
+    window.location.reload()
+  }
+
+  const startFresh = () => {
+    clearTrainerDraftRestoreRequest()
+    setDraftRestoreState('none')
+  }
+
   if (loading) {
     return <div className="panel p-4 text-sm text-gray-300" role="status">Loading Trainer capabilities…</div>
   }
@@ -1226,16 +1267,46 @@ function NewTrainingPanel({
 
   return (
     <div className="space-y-4">
-      {showRestoreNotice && (
+      {draftRestoreState === 'available' && availableTrainerDraft && (
+        <section className="rounded-lg border border-blue-700/50 bg-blue-950/20 p-4 text-sm text-blue-100" aria-labelledby="previous-training-setup-heading">
+          <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
+            <div className="min-w-0">
+              <strong id="previous-training-setup-heading" className="text-base">Previous training setup available</strong>
+              <p className="mt-1 text-xs leading-5 text-blue-100/75">
+                We found an unfinished configuration for this dataset{initialHandoffId ? ' and Human Loop cycle' : ''}. The normal wizard is shown by default; restore only if you want to continue those choices.
+              </p>
+              <dl className="mt-3 grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1.5 rounded-md border border-blue-800/50 bg-gray-950/25 p-3 text-xs sm:grid-cols-[auto_minmax(8rem,1fr)_auto_minmax(8rem,1fr)]">
+                <dt className="text-blue-200/60">Model</dt>
+                <dd className="font-medium text-gray-100">{restoreFamily?.display_name ?? (availableTrainerDraft.selectedFamilyId ? displayIdentifier(availableTrainerDraft.selectedFamilyId) : 'Not selected')}</dd>
+                <dt className="text-blue-200/60">Training data</dt>
+                <dd className="font-medium text-gray-100">{initialHandoffId ? 'Frozen Human Loop feedback batch' : `${availableTrainerDraft.selectedCandidateIds.length} selected image${availableTrainerDraft.selectedCandidateIds.length === 1 ? '' : 's'}`}</dd>
+                <dt className="text-blue-200/60">Settings</dt>
+                <dd className="font-medium text-gray-100 sm:col-span-3">{draftParameterSummary(availableTrainerDraft.parameters)}</dd>
+              </dl>
+              {initialHandoffId && (
+                <p className="mt-2 text-xs text-blue-100/70">
+                  Human Loop lineage, the parent checkpoint and the frozen feedback dataset remain locked whether you restore or start fresh.
+                </p>
+              )}
+            </div>
+            <div className="flex shrink-0 flex-wrap gap-2">
+              <button type="button" className="btn-primary" onClick={restorePreviousSetup}>Restore previous setup</button>
+              <button type="button" className="btn-secondary" onClick={startFresh}>Start fresh</button>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {draftRestoreState === 'restored' && restoredTrainerDraft && (
         <section className="rounded-lg border border-emerald-700/50 bg-emerald-950/20 p-3 text-sm text-emerald-100" role="status">
           <div className="flex items-start justify-between gap-3">
             <div>
-              <strong>Training draft restored.</strong>
+              <strong>Previous setup restored.</strong>
               <p className="mt-1 text-xs text-emerald-200/80">
-                Model choice, candidate selection and editable parameters were recovered for this exact dataset and Human Loop handoff. Snapshot/run state remains backend-authoritative.
+                Your saved model choice and editable settings are back. Review them before continuing; Human Loop lineage constraints stay unchanged.
               </p>
             </div>
-            <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => setShowRestoreNotice(false)}>Dismiss</button>
+            <button type="button" className="btn-ghost px-2 py-1 text-xs" onClick={() => setDraftRestoreState('none')}>Dismiss</button>
           </div>
         </section>
       )}

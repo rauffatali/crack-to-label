@@ -80,6 +80,12 @@ class _FakeSession:
         self.dataset_path = None
 
 
+class _FailingSession(_FakeSession):
+    def reset(self):
+        self.reset_called = True
+        raise RuntimeError("reset failed")
+
+
 def test_detach_clears_live_session_and_machine_local_dataset_binding(tmp_path, monkeypatch):
     dataset = tmp_path / "dataset"
     dataset.mkdir()
@@ -105,7 +111,7 @@ def test_detach_clears_live_session_and_machine_local_dataset_binding(tmp_path, 
     assert writes == [{"dataset": {"path": ""}}]
 
 
-def test_detach_can_atomically_cancel_active_review_before_reset(tmp_path, monkeypatch):
+def test_detach_can_cancel_active_review_after_reset_commits(tmp_path, monkeypatch):
     root = tmp_path / "miirag"
     dataset = tmp_path / "dataset"
     store, campaign, _session_record = _start_review(root, dataset)
@@ -134,6 +140,72 @@ def test_detach_can_atomically_cancel_active_review_before_reset(tmp_path, monke
     assert load_active_review_session(root) is None
     assert session.reset_called is True
     assert writes == [{"dataset": {"path": ""}}]
+
+
+def test_detach_config_failure_does_not_cancel_active_review(tmp_path, monkeypatch):
+    root = tmp_path / "miirag"
+    dataset = tmp_path / "dataset"
+    store, campaign, session_record = _start_review(root, dataset)
+    session = _FakeSession(dataset)
+
+    monkeypatch.delenv("MIIRAG_DATASET", raising=False)
+    monkeypatch.setattr(control, "experiment_service", lambda: SimpleNamespace(root=root))
+    monkeypatch.setattr(control, "get_session", lambda: session)
+    monkeypatch.setattr(control, "get_workflow_state", lambda: {
+        "state": "REVIEW_IN_PROGRESS",
+        "review_session": session_record,
+        "campaign_id": campaign.campaign_id,
+    })
+    monkeypatch.setattr(control, "resolve_project_config", lambda: {"dataset": {"path": str(dataset)}})
+
+    def fail_write(_patch):
+        raise OSError("read only")
+
+    monkeypatch.setattr(control, "update_local_config", fail_write)
+
+    with pytest.raises(HTTPException) as caught:
+        control.detach_dataset(control.DetachDatasetPayload(cancel_human_loop_review=True))
+
+    assert caught.value.status_code == 500
+    assert session.reset_called is False
+    assert store.active() is not None
+    assert store.active().campaign_id == campaign.campaign_id
+    assert load_active_review_session(root) is not None
+    assert not (root / "campaign_cancellations" / f"{campaign.campaign_id}.json").exists()
+
+
+def test_detach_reset_failure_restores_config_and_does_not_cancel_review(tmp_path, monkeypatch):
+    root = tmp_path / "miirag"
+    dataset = tmp_path / "dataset"
+    store, campaign, session_record = _start_review(root, dataset)
+    session = _FailingSession(dataset)
+    writes = []
+
+    monkeypatch.delenv("MIIRAG_DATASET", raising=False)
+    monkeypatch.setattr(control, "experiment_service", lambda: SimpleNamespace(root=root))
+    monkeypatch.setattr(control, "get_session", lambda: session)
+    monkeypatch.setattr(control, "get_workflow_state", lambda: {
+        "state": "REVIEW_IN_PROGRESS",
+        "review_session": session_record,
+        "campaign_id": campaign.campaign_id,
+    })
+    monkeypatch.setattr(control, "resolve_project_config", lambda: {"dataset": {"path": str(dataset)}})
+    monkeypatch.setattr(control, "update_local_config", lambda patch: writes.append(patch) or patch)
+
+    with pytest.raises(HTTPException) as caught:
+        control.detach_dataset(control.DetachDatasetPayload(cancel_human_loop_review=True))
+
+    assert caught.value.status_code == 500
+    assert "Unable to clear the live dataset session" in str(caught.value.detail)
+    assert session.reset_called is True
+    assert writes == [
+        {"dataset": {"path": ""}},
+        {"dataset": {"path": str(dataset)}},
+    ]
+    assert store.active() is not None
+    assert store.active().campaign_id == campaign.campaign_id
+    assert load_active_review_session(root) is not None
+    assert not (root / "campaign_cancellations" / f"{campaign.campaign_id}.json").exists()
 
 
 def test_detach_refuses_live_candidate_or_training_cycle(tmp_path, monkeypatch):

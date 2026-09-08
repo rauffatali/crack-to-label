@@ -9,13 +9,21 @@ import { loadWebSession } from '../lib/sessionPersistence'
 import { useStore } from '../store'
 import SetupPage from './SetupPage'
 
-function ChoiceCard({ title, description, actionLabel, onClick, primary = false, disabled = false, disabledReason }: { title: string; description: string; actionLabel: string; onClick: () => void; primary?: boolean; disabled?: boolean; disabledReason?: string }) {
+/**
+ * Renders a choice card with descriptive content and an optional action button.
+ *
+ * @param primary - Applies the primary visual style when enabled.
+ * @param disabled - Disables the action button.
+ * @param disabledReason - Explains why the action is unavailable.
+ * @param hideAction - Omits the action button when enabled.
+ */
+function ChoiceCard({ title, description, actionLabel, onClick, primary = false, disabled = false, disabledReason, hideAction = false }: { title: string; description: string; actionLabel: string; onClick: () => void; primary?: boolean; disabled?: boolean; disabledReason?: string; hideAction?: boolean }) {
   return (
     <section className={`flex min-h-[180px] min-w-0 flex-col rounded-xl border p-5 ${primary ? 'border-blue-600/60 bg-blue-950/20' : 'border-gray-700 bg-gray-800/60'}`}>
       <h2 className="text-lg font-semibold text-gray-100">{title}</h2>
       <p className="mt-2 flex-1 text-sm leading-6 text-gray-400">{description}</p>
       {disabled && disabledReason && <p className="mt-3 text-xs leading-5 text-amber-300">{disabledReason}</p>}
-      <button type="button" className={primary ? 'btn-primary mt-5 min-h-11 w-full' : 'btn-secondary mt-5 min-h-11 w-full'} onClick={onClick} disabled={disabled} title={disabled ? disabledReason : undefined}>{actionLabel} →</button>
+      {!hideAction && <button type="button" className={primary ? 'btn-primary mt-5 min-h-11 w-full' : 'btn-secondary mt-5 min-h-11 w-full'} onClick={onClick} disabled={disabled} title={disabled ? disabledReason : undefined}>{actionLabel} →</button>}
     </section>
   )
 }
@@ -49,6 +57,12 @@ async function startHumanLoopReview(): Promise<void> {
   await ensureActiveMiiragModelLoaded()
 }
 
+/**
+ * Provides the project entry screen for annotation, Human Loop review, training, and dataset management.
+ *
+ * @param backendReady - Whether the backend is available for workflow operations.
+ * @param backendInstanceId - Identifier for the active backend instance.
+ */
 export default function SetupEntryPage({ backendReady = true, backendInstanceId = null }: { backendReady?: boolean; backendInstanceId?: string | null }) {
   const navigate = useNavigate()
   const images = useStore((state) => state.images)
@@ -127,10 +141,7 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
   }
 
   const openAnnotateOrReview = () => {
-    if (reviewInProgress) {
-      resumeActiveSession()
-      return
-    }
+    if (reviewInProgress) return
     setReviewChoicesOpen((current) => !current)
   }
 
@@ -157,12 +168,12 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
           <button type="button" className="btn-secondary min-h-11" onClick={() => setSwitchDataset(true)} disabled={datasetSwitchBlocked || reviewStarting} title={datasetSwitchReason}>Change dataset</button>
         </header>
 
-        {hasActiveAnnotationSession && <section className="rounded-xl border border-emerald-800/60 bg-emerald-950/15 p-4"><div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"><div className="min-w-0"><div className="text-[11px] font-semibold uppercase tracking-[0.14em] text-emerald-300">Active annotation session</div><div className="mt-1 text-base font-semibold">Resume where you left off</div>{session?.datasetPath && <div className="mt-1 truncate text-xs text-gray-400" title={session.datasetPath}>{session.datasetPath}</div>}<p className="mt-2 text-sm text-gray-400">An image was already opened in Annotator. Resume directly, or choose a different review mode below.</p></div><button type="button" className="btn-primary min-h-11 shrink-0 px-5" onClick={resumeActiveSession} disabled={reviewStarting}>{reviewInProgress ? 'Continue Human Loop review →' : 'Resume annotation →'}</button></div></section>}
+        {hasActiveAnnotationSession && <section className="rounded-xl border border-emerald-800/60 bg-emerald-950/15 p-4"><div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"><div className="min-w-0"><div className="text-[11px] font-semibold uppercase tracking-[0.14em] text-emerald-300">Active annotation session</div><div className="mt-1 text-base font-semibold">Resume where you left off</div>{session?.datasetPath && <div className="mt-1 truncate text-xs text-gray-400" title={session.datasetPath}>{session.datasetPath}</div>}<p className="mt-2 text-sm text-gray-400">{reviewInProgress ? 'A Human Loop review is active. Continue it from the workflow card below so there is one authoritative review action.' : 'An image was already opened in Annotator. Resume directly, or choose a different review mode below.'}</p></div>{!reviewInProgress && <button type="button" className="btn-primary min-h-11 shrink-0 px-5" onClick={resumeActiveSession} disabled={reviewStarting}>Resume annotation →</button>}</div></section>}
 
         {workflow?.human_loop_enabled && <WorkflowStatusCard hideWhenUnavailable onWorkflowChange={setWorkflow} pollIntervalMs={0} />}
 
         <div className="grid gap-4 md:grid-cols-2">
-          <ChoiceCard title="Annotate or review" description="Use the existing Annotator for normal annotation, or enter it with a Human Loop review campaign that captures feedback against the active model." actionLabel={reviewStarting ? 'Preparing review…' : annotatorActionLabel} onClick={openAnnotateOrReview} disabled={reviewStarting} primary={reviewInProgress || workflow?.state === 'READY_FOR_REVIEW' || !workflow?.human_loop_enabled} />
+          <ChoiceCard title="Annotate or review" description={reviewInProgress ? 'Human Loop review is already active. Use the workflow action above to continue the same model-bound review session.' : 'Use the existing Annotator for normal annotation, or enter it with a Human Loop review campaign that captures feedback against the active model.'} actionLabel={reviewStarting ? 'Preparing review…' : annotatorActionLabel} onClick={openAnnotateOrReview} disabled={reviewStarting} hideAction={reviewInProgress} primary={!reviewInProgress && (workflow?.state === 'READY_FOR_REVIEW' || !workflow?.human_loop_enabled)} />
           <ChoiceCard title="Train a model" description="Create a baseline, run an experiment, reuse a prepared snapshot, or continue the exact frozen Human Loop handoff. Trainer remains the only training workspace." actionLabel={trainerActionLabel} onClick={() => navigate(trainerDestination)} disabled={reviewStarting} />
         </div>
 

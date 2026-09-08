@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link } from 'react-router-dom'
 import {
   api,
   isDatasetValidationJobNotFoundError,
@@ -412,7 +412,6 @@ export default function SetupPage({
   backendReady?: boolean
   backendInstanceId?: string | null
 }) {
-  const navigate = useNavigate()
   const setDataset = useStore((s) => s.setDataset)
 
   // ── Local state ──
@@ -629,13 +628,12 @@ export default function SetupPage({
       if (result.success) {
         const finalLabels =
           inputLabels.length > 0 ? inputLabels : result.labels
-        // Do not block route transition on a second full annotation scan.
-        // LeftPanel refreshes observed class counts after the annotator opens.
+        // Do not block the project-entry transition on a second full annotation scan.
+        // SetupEntryPage becomes authoritative as soon as the dataset enters the store.
         const initialSourceLabels = result.source_labels ?? []
         const stats = result.stats ?? (validationPassed ? validatedStats : null)
         setDataset(datasetPath.trim(), result.images, finalLabels, initialSourceLabels, stats)
         setStatus('success', result.message || 'Dataset loaded successfully.')
-        setTimeout(() => navigate('/annotate'), 400)
       } else {
         setStatus('error', result.message || 'Failed to load dataset.')
       }
@@ -647,7 +645,7 @@ export default function SetupPage({
     } finally {
       setBusyOp(null)
     }
-  }, [datasetPath, labelsInput, navigate, setDataset, validationPassed, validatedStats])
+  }, [datasetPath, labelsInput, setDataset, validationPassed, validatedStats])
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter') {
@@ -873,11 +871,14 @@ export default function SetupPage({
               Loading Dataset…
             </span>
           ) : (
-            '→ Load Dataset & Start Annotating'
+            '→ Load Dataset'
           )}
         </button>
 
         {/* ── Footer note ── */}
+        <p className="text-center text-xs text-gray-600">
+          After loading, choose Annotator, Human Loop, or Trainer from the project entry screen.
+        </p>
         <p className="text-center text-xs text-gray-600">
           You can reload or switch datasets at any time by returning to this page.
         </p>

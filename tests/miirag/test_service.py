@@ -70,6 +70,34 @@ class HumanLoopServiceTests(unittest.TestCase):
         self.assertTrue(second.ready)
         self.assertEqual(second.eligible_records, 2)
 
+    def test_append_feedback_rejects_records_after_target_is_closed(self) -> None:
+        self.service.save_config(HumanLoopConfig(enabled=True, threshold=1, minimum_corrected=0))
+        first = self.service.append_feedback(self._record(1, FeedbackOutcome.ACCEPTED))
+
+        self.assertTrue(first.ready)
+        with self.assertRaisesRegex(ValueError, "feedback target is already reached"):
+            self.service.append_feedback(self._record(2, FeedbackOutcome.ACCEPTED))
+        self.assertEqual(len(self.service.feedback_store.records("yolo11-seg-v0")), 1)
+
+    def test_append_feedback_if_open_uses_explicit_campaign_configuration(self) -> None:
+        self.service.save_config(HumanLoopConfig(enabled=True, threshold=5, minimum_corrected=0))
+        campaign_config = HumanLoopConfig(enabled=True, threshold=1, minimum_corrected=0)
+
+        first_status, first_appended = self.service.append_feedback_if_open(
+            self._record(1, FeedbackOutcome.ACCEPTED),
+            config=campaign_config,
+        )
+        second_status, second_appended = self.service.append_feedback_if_open(
+            self._record(2, FeedbackOutcome.ACCEPTED),
+            config=campaign_config,
+        )
+
+        self.assertTrue(first_appended)
+        self.assertTrue(first_status.ready)
+        self.assertFalse(second_appended)
+        self.assertTrue(second_status.ready)
+        self.assertEqual(len(self.service.feedback_store.records("yolo11-seg-v0")), 1)
+
     def test_freeze_uses_persisted_configuration(self) -> None:
         self.service.save_config(HumanLoopConfig(enabled=True, threshold=2, minimum_corrected=1))
         self.service.append_feedback(self._record(1, FeedbackOutcome.ACCEPTED))

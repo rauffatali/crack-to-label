@@ -4,6 +4,10 @@ JSONL keeps raw feedback auditable, while immutable batch manifests reserve exac
 records for adaptation.  Task Barbosa adds an optional campaign filter: existing
 single-dataset/model pools remain valid, while a model-bound campaign can freeze
 only the feedback collected inside that campaign across enrolled datasets.
+
+Campaign feedback is append-only for audit, but lifecycle counters and training
+batches use one authoritative record per (campaign, dataset, image). The latest
+review for an image wins until the image is frozen into an immutable batch.
 """
 
 from __future__ import annotations
@@ -25,12 +29,54 @@ _SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def _safe_component(value: str) -> str:
+    """
+    Sanitize a path component and append a hash derived from its original value.
+    
+    Args:
+        value: The value to sanitize.
+    
+    Returns:
+        The sanitized path component with a uniqueness-preserving hash suffix.
+    
+    Raises:
+        ValueError: If the value is empty or contains only whitespace.
+    """
     raw = str(value or "").strip()
     if not raw:
         raise ValueError("Model version must not be empty.")
     cleaned = _SAFE_COMPONENT_RE.sub("-", raw).strip("-._") or "model"
     digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
     return f"{cleaned[:80]}-{digest}"
+
+
+def _normalise_image_id(value: str) -> str:
+    """Normalize an image identifier while preserving case-sensitive dataset identity.
+    
+    Returns:
+        The identifier with backslashes converted to forward slashes and leading
+        whitespace or slashes removed.
+    """
+
+    return str(value or "").replace("\\", "/").strip().lstrip("/")
+
+
+def _authoritative_key(record: FeedbackRecord) -> tuple[str, ...]:
+    """Return the lifecycle identity used for latest-review-wins projection.
+
+    New campaign records always carry campaign_id + dataset_id, so the same
+    relative path in two enrolled datasets stays distinct. Legacy records lack
+    that identity; they intentionally remain session-distinct for backwards
+    compatibility rather than being deduplicated on an ambiguous image path.
+    """
+
+    if record.campaign_id is not None and record.dataset_id is not None:
+        return (
+            "campaign-image",
+            str(record.campaign_id),
+            str(record.dataset_id),
+            _normalise_image_id(record.image_id),
+        )
+    return ("legacy-session", record.feedback_session_id)
 
 
 @dataclass(frozen=True)
@@ -103,7 +149,7 @@ class FrozenFeedbackBatch:
 
 
 class FeedbackStore:
-    """Persist feedback and freeze threshold batches under a local directory."""
+    """Persist feedback history and freeze authoritative threshold batches."""
 
     def __init__(self, root: str | Path):
         self.root = Path(root)
@@ -115,9 +161,19 @@ class FeedbackStore:
         return self.records_dir / f"{_safe_component(model_version)}.jsonl"
 
     def _batch_dir(self, model_version: str) -> Path:
+        """Return the directory used to store frozen batch manifests for a model version.
+        
+        Parameters:
+        	model_version (str): Model version identifying the batch directory.
+        
+        Returns:
+        	Path: Path to the model version's batch directory.
+        """
         return self.batches_dir / _safe_component(model_version)
 
     def append(self, record: FeedbackRecord) -> None:
+        """Append raw audit history without rewriting previous image reviews."""
+
         with self._lock:
             path = self._records_path(record.model_version)
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -127,7 +183,37 @@ class FeedbackStore:
                 handle.write(json.dumps(record.to_dict(), sort_keys=True, separators=(",", ":")))
                 handle.write("\n")
 
+    def append_if_open(
+        self,
+        record: FeedbackRecord,
+        config: HumanLoopConfig,
+        *,
+        campaign_id: str | None = None,
+    ) -> tuple[FeedbackPoolStatus, bool]:
+        """
+        Atomically append a feedback record while the configured campaign gate remains open.
+        
+        Parameters:
+            campaign_id (str | None): Optional campaign identifier used to determine the
+                feedback pool; defaults to the record's campaign.
+        
+        Returns:
+            tuple[FeedbackPoolStatus, bool]: The resulting pool status and whether the
+            record was appended.
+        """
+
+        with self._lock:
+            effective_campaign = campaign_id if campaign_id is not None else record.campaign_id
+            before = self.status(record.model_version, config, campaign_id=effective_campaign)
+            if before.ready:
+                return before, False
+            self.append(record)
+            after = self.status(record.model_version, config, campaign_id=effective_campaign)
+            return after, True
+
     def records(self, model_version: str) -> list[FeedbackRecord]:
+        """Return immutable append-only raw history for audit."""
+
         with self._lock:
             path = self._records_path(model_version)
             if not path.exists():
@@ -156,10 +242,62 @@ class FeedbackStore:
             return sorted(batches, key=lambda item: (item.created_at, item.batch_id))
 
     def _assigned_session_ids(self, model_version: str) -> set[str]:
+        """Collect the feedback session identifiers reserved by frozen batches for a model version.
+        
+        Parameters:
+        	model_version (str): Model version whose frozen batches are inspected.
+        
+        Returns:
+        	set[str]: Session identifiers assigned to frozen batches.
+        """
         assigned: set[str] = set()
         for batch in self.frozen_batches(model_version):
             assigned.update(batch.feedback_session_ids)
         return assigned
+
+    def authoritative_records(
+        self,
+        model_version: str,
+        *,
+        campaign_id: str | None = None,
+        include_assigned: bool = False,
+    ) -> list[FeedbackRecord]:
+        """Select the latest authoritative review for each campaign, dataset, and image.
+        
+        Parameters:
+            model_version (str): Model version whose feedback history is projected.
+            campaign_id (str | None): Optional campaign used to filter records.
+            include_assigned (bool): Whether to include records already assigned to a frozen batch.
+        
+        Returns:
+            list[FeedbackRecord]: Authoritative feedback records in their original history order.
+        """
+
+        with self._lock:
+            records = self.records(model_version)
+            if campaign_id is not None:
+                records = [record for record in records if record.campaign_id == str(campaign_id)]
+
+            assigned_ids = self._assigned_session_ids(model_version)
+            assigned_keys = {
+                _authoritative_key(record)
+                for record in records
+                if record.feedback_session_id in assigned_ids
+            }
+
+            latest: dict[tuple[str, ...], tuple[int, FeedbackRecord]] = {}
+            for index, record in enumerate(records):
+                key = _authoritative_key(record)
+                if not include_assigned and (
+                    record.feedback_session_id in assigned_ids or key in assigned_keys
+                ):
+                    continue
+                latest[key] = (index, record)
+
+            return [
+                record
+                for _index, record in sorted(latest.values(), key=lambda item: item[0])
+            ]
 
     def available_records(
         self,
@@ -167,16 +305,13 @@ class FeedbackStore:
         *,
         campaign_id: str | None = None,
     ) -> list[FeedbackRecord]:
-        with self._lock:
-            assigned = self._assigned_session_ids(model_version)
-            records = [
-                record
-                for record in self.records(model_version)
-                if record.feedback_session_id not in assigned
-            ]
-            if campaign_id is not None:
-                records = [record for record in records if record.campaign_id == str(campaign_id)]
-            return records
+        """Return unfrozen authoritative feedback eligible for lifecycle use."""
+
+        return self.authoritative_records(
+            model_version,
+            campaign_id=campaign_id,
+            include_assigned=False,
+        )
 
     def status(
         self,
@@ -185,6 +320,17 @@ class FeedbackStore:
         *,
         campaign_id: str | None = None,
     ) -> FeedbackPoolStatus:
+        """
+        Compute the current feedback pool status for a model and optional campaign.
+        
+        Parameters:
+        	model_version (str): Model version whose feedback records are evaluated.
+        	config (HumanLoopConfig): Threshold and eligibility settings for the feedback pool.
+        	campaign_id (str | None): Optional campaign used to scope the records.
+        
+        Returns:
+        	FeedbackPoolStatus: Pool counts, thresholds, campaign scope, and enablement state.
+        """
         with self._lock:
             all_records = self.records(model_version)
             if campaign_id is not None:
@@ -192,13 +338,20 @@ class FeedbackStore:
             available = self.available_records(model_version, campaign_id=campaign_id)
             eligible = [record for record in available if record.is_training_eligible(config)]
             corrected = [record for record in eligible if record.outcome.is_correction]
+
+            # Lifecycle progress is a bounded gate, not a raw event counter. Old
+            # pre-fix workspaces may already contain more than threshold unique
+            # eligible reviews. Preserve that evidence in total/available records,
+            # but never expose or propagate progress such as 12/10.
+            eligible_progress = min(len(eligible), config.threshold)
+            corrected_progress = min(len(corrected), eligible_progress)
             return FeedbackPoolStatus(
                 model_version=model_version,
                 campaign_id=campaign_id,
                 total_records=len(all_records),
                 available_records=len(available),
-                eligible_records=len(eligible),
-                corrected_records=len(corrected),
+                eligible_records=eligible_progress,
+                corrected_records=corrected_progress,
                 threshold=config.threshold,
                 minimum_corrected=config.minimum_corrected,
                 enabled=config.enabled,
@@ -213,7 +366,23 @@ class FeedbackStore:
         created_at: datetime | None = None,
         campaign_id: str | None = None,
     ) -> FrozenFeedbackBatch:
-        """Reserve one exact threshold-sized batch, optionally from one campaign."""
+        """
+        Reserve and persist an immutable feedback batch that satisfies the configured gate.
+        
+        Parameters:
+            model_version (str): Model version whose feedback records are selected.
+            config (HumanLoopConfig): Threshold and correction requirements for the batch.
+            batch_id (str | None): Optional identifier for the batch.
+            created_at (datetime | None): Optional creation timestamp.
+            campaign_id (str | None): Optional campaign used to scope record selection.
+        
+        Returns:
+            FrozenFeedbackBatch: The persisted batch manifest.
+        
+        Raises:
+            ValueError: If the gate is not ready, the batch identifier is empty or already exists.
+            RuntimeError: If a valid threshold-sized batch cannot be constructed or contains duplicate dataset-image identities.
+        """
 
         with self._lock:
             status = self.status(model_version, config, campaign_id=campaign_id)
@@ -243,6 +412,14 @@ class FeedbackStore:
             correction_count = sum(record.outcome.is_correction for record in selected)
             if len(selected) != config.threshold or correction_count < config.minimum_corrected:
                 raise RuntimeError("Unable to construct a feedback batch satisfying the configured gate.")
+
+            campaign_keys = [
+                _authoritative_key(record)
+                for record in selected
+                if record.campaign_id is not None and record.dataset_id is not None
+            ]
+            if len(campaign_keys) != len(set(campaign_keys)):
+                raise RuntimeError("Authoritative feedback selection contains a duplicate dataset image.")
 
             now = created_at or datetime.now(timezone.utc)
             identifier = batch_id or f"{now.strftime('%Y%m%dT%H%M%SZ')}-{uuid4().hex[:8]}"

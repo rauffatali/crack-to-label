@@ -16,11 +16,11 @@ from pathlib import Path
 import re
 from typing import Any, Awaitable, Callable
 
-from core.miirag import FeedbackRecord, HumanLoopService
+from core.miirag import FeedbackOutcome, FeedbackRecord, HumanLoopConfig, HumanLoopService
 from core.miirag.campaigns import ReviewCampaignStore
 from core.miirag.dataset_roles import canonical_dataset_id, canonical_item_id
 from core.miirag.proposals import PendingProposal, PendingProposalStore, infer_feedback_outcome
-from core.miirag.review_session import load_active_review_session
+from core.miirag.review_session import complete_review_session, load_active_review_session
 from core.miirag.runtime import (
     annotation_snapshot_from_payload,
     annotation_snapshot_from_state,
@@ -120,10 +120,56 @@ def _capture_context(session: Any) -> tuple[HumanLoopService | None, Any | None]
 
 
 def _proposal_store(service: HumanLoopService) -> PendingProposalStore:
+    """Create the pending-proposal store for a human-loop service.
+    
+    Parameters:
+    	service (HumanLoopService): Service whose root directory contains the proposal store.
+    
+    Returns:
+    	PendingProposalStore: Store backed by the service's proposals directory.
+    """
     return PendingProposalStore(service.root / "proposals")
 
 
+def _campaign_config(campaign: Any, service: HumanLoopService) -> HumanLoopConfig:
+    """
+    Reconstruct the human-loop configuration frozen when a campaign started.
+    
+    Parameters:
+    	campaign (Any): Active campaign containing the feedback policy.
+    	service (HumanLoopService): Service providing the current manual-promotion setting.
+    
+    Returns:
+    	HumanLoopConfig: Configuration with the campaign's feedback policy and current manual-promotion setting.
+    """
+
+    current = service.load_config()
+    return HumanLoopConfig(
+        enabled=True,
+        threshold=int(campaign.feedback_target),
+        minimum_corrected=int(campaign.minimum_corrected),
+        eligible_outcomes=frozenset(FeedbackOutcome(value) for value in campaign.eligible_outcomes),
+        manual_promotion=current.manual_promotion,
+    )
+
+
+def _close_ready_review(service: HumanLoopService) -> None:
+    """Complete the active review session and clear pending proposals."""
+
+    complete_review_session(service.root, reason="feedback-target-reached")
+    _proposal_store(service).clear()
+
+
 def _prepare_prediction_context(request_json: dict[str, Any]) -> dict[str, Any] | None:
+    """
+    Prepare the context required to capture an AI prediction for feedback.
+    
+    Parameters:
+        request_json (dict[str, Any]): Prediction request data containing the image index and prompt state.
+    
+    Returns:
+        dict[str, Any] | None: Prediction context for an eligible image, or `None` when capture prerequisites are not met.
+    """
     session = get_session()
     service, campaign = _capture_context(session)
     if service is None:
@@ -161,6 +207,14 @@ def _prepare_prediction_context(request_json: dict[str, Any]) -> dict[str, Any] 
                 model_context.model_version,
                 campaign.model_version,
             )
+            return None
+        feedback = service.feedback_store.status(
+            campaign.model_version,
+            _campaign_config(campaign, service),
+            campaign_id=campaign.campaign_id,
+        )
+        if feedback.ready:
+            _close_ready_review(service)
             return None
         enrolled = next((item for item in campaign.datasets if item.dataset_id == dataset_id), None)
         if enrolled is None:
@@ -257,6 +311,13 @@ def _capture_prediction(
 
 
 def _finalise_annotation_save(image_index: int, request_json: dict[str, Any]) -> None:
+    """
+    Finalize feedback for an image annotation save using its pending proposal.
+    
+    Parameters:
+    	image_index (int): Index of the image whose annotation was saved.
+    	request_json (dict[str, Any]): JSON payload containing the final annotation.
+    """
     session = get_session()
     service, campaign = _capture_context(session)
     if service is None:
@@ -336,8 +397,24 @@ def _finalise_annotation_save(image_index: int, request_json: dict[str, Any]) ->
             "before_annotation": pending.before_annotation.to_dict(),
         },
     )
-    status = service.append_feedback(record)
+    capture_config = _campaign_config(campaign, service) if campaign is not None else None
+    status, appended = service.append_feedback_if_open(record, config=capture_config)
     store.pop(proposal_key)
+
+    if not appended:
+        if campaign is not None:
+            _close_ready_review(service)
+        logger.info(
+            "MIIRAG skipped feedback for %s because the target is already ready (%d/%d).",
+            image_id,
+            status.eligible_records,
+            status.threshold,
+        )
+        return
+
+    if campaign is not None and status.ready:
+        _close_ready_review(service)
+
     logger.info(
         "MIIRAG finalised %s feedback for %s (%d/%d eligible, ready=%s, campaign=%s)",
         inference.outcome.value,
@@ -374,6 +451,14 @@ async def _buffer_request_body(receive: Callable) -> tuple[bytes, Callable]:
 
 
 def _decode_json(raw: bytes) -> Any:
+    """Decode UTF-8 encoded JSON data.
+    
+    Parameters:
+    	raw (bytes): The encoded JSON payload.
+    
+    Returns:
+    	The decoded JSON value, or `None` when the payload is empty, invalid, or not valid UTF-8.
+    """
     if not raw:
         return None
     try:

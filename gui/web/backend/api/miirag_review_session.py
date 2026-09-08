@@ -102,6 +102,16 @@ def _close_stale_campaign(
 
 @router.get("")
 def get_review_session() -> dict[str, Any]:
+    """
+    Retrieve the active Human Loop review session and its campaign status.
+    
+    The response includes dataset identity, campaign compatibility, model version,
+    active session details, feedback progress, and remaining feedback required.
+    Open sessions are completed when the campaign feedback target has been reached.
+    
+    Returns:
+        dict[str, Any]: Review session and campaign status information.
+    """
     dataset, classes, service, store = _context()
     current = load_active_review_session(service.root)
     campaign = store.active()
@@ -113,12 +123,37 @@ def get_review_session() -> dict[str, Any]:
         model_family=campaign.model_family,
         annotation_format="polygon",
     )
+    feedback = None
+    remaining = None
+    model_version = None
+    if campaign is not None:
+        model_version = campaign.model_version
+        feedback_status = service.feedback_store.status(
+            campaign.model_version,
+            _campaign_config(campaign, service),
+            campaign_id=campaign.campaign_id,
+        )
+        feedback = feedback_status.to_dict()
+        remaining = max(0, feedback_status.threshold - feedback_status.eligible_records)
+        # Repair a pre-fix session that remained open after reaching its target.
+        # This is read-side reconciliation only; normal annotation can continue.
+        if feedback_status.ready and current is not None:
+            complete_review_session(service.root, reason="feedback-target-reached")
+            PendingProposalStore(service.root / "proposals").clear()
+            current = None
+            try:
+                store.mark_feedback_ready(campaign.campaign_id)
+            except ValueError:
+                pass
     return {
         "dataset_path": str(dataset),
         "dataset_id": canonical_dataset_id(dataset),
         "campaign_id": None if campaign is None else campaign.campaign_id,
+        "model_version": model_version,
         "compatibility": compatibility,
         "active": current,
+        "feedback": feedback,
+        "remaining_feedback": remaining,
     }
 
 
@@ -126,6 +161,18 @@ def get_review_session() -> dict[str, Any]:
 def start_current_review_session(
     body: StartReviewSessionRequest | None = None,
 ) -> dict[str, Any]:
+    """
+    Start a Human Loop review session for the active segmentation model and dataset.
+    
+    Parameters:
+    	body (StartReviewSessionRequest | None): Optional request containing the expected dataset path.
+    
+    Returns:
+    	dict[str, Any]: Session metadata with campaign dataset count, eligible feedback count, and remaining feedback.
+    
+    Raises:
+    	HTTPException: If the dataset is stale, Human Loop is disabled, no active model exists, storage validation fails, or the feedback target has already been reached.
+    """
     body = body or StartReviewSessionRequest()
     dataset, classes, service, store = _context()
     if body.expected_dataset_path and not _same_dataset(body.expected_dataset_path, dataset):
@@ -182,6 +229,8 @@ def start_current_review_session(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     if feedback.ready:
+        complete_review_session(service.root, reason="feedback-target-reached")
+        PendingProposalStore(service.root / "proposals").clear()
         raise HTTPException(status_code=409, detail="The feedback target is already reached. Prepare the next model instead of starting another review session.")
 
     dataset_id = canonical_dataset_id(dataset)
@@ -204,6 +253,13 @@ def start_current_review_session(
 
 @router.post("/complete")
 def complete_current_review_session() -> dict[str, Any]:
+    """
+    Complete the active Human Loop review session manually.
+    
+    Returns:
+    	dict[str, Any]: A mapping containing whether a review session was completed.
+    """
     _dataset, _classes, service, _store = _context()
     completed = complete_review_session(service.root, reason="manual")
+    PendingProposalStore(service.root / "proposals").clear()
     return {"completed": completed}

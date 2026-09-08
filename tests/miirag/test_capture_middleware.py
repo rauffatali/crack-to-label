@@ -17,7 +17,7 @@ from core.miirag.campaigns import ReviewCampaignStore
 from core.miirag.dataset_roles import canonical_dataset_id
 from core.miirag.lifecycle import ModelVersionEntry, ModelVersionStatus
 from core.miirag.proposals import PendingProposalStore
-from core.miirag.review_session import start_review_session
+from core.miirag.review_session import load_active_review_session, start_review_session
 from gui.web.backend import miirag_capture
 from gui.web.backend.miirag_capture import MIIRAGCaptureMiddleware
 
@@ -30,11 +30,13 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
         self.dataset = Path(self.tempdir.name) / "dataset"
         (self.dataset / "images").mkdir(parents=True)
         self.image_rel = "images/road-001.jpg"
+        self.second_image_rel = "images/road-002.jpg"
         (self.dataset / self.image_rel).write_bytes(b"not-used-by-test")
+        (self.dataset / self.second_image_rel).write_bytes(b"not-used-by-test")
         self.app_state = SimpleNamespace(annotations={})
         self.session = SimpleNamespace(
             dataset_path=self.dataset,
-            images=[self.image_rel],
+            images=[self.image_rel, self.second_image_rel],
             app_state=self.app_state,
             ai_config={
                 "category": "Instance Segmentation",
@@ -80,6 +82,11 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
         self.tempdir.cleanup()
 
     def _enable(self, *, threshold: int = 1) -> None:
+        """Enable Human Loop with the specified feedback threshold.
+        
+        Parameters:
+        	threshold (int): Number of feedback records required to reach the configured target.
+        """
         self.service.save_config(
             HumanLoopConfig(
                 enabled=True,
@@ -88,8 +95,15 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
             )
         )
 
-    def _predict(self, *, empty: bool = False):
-        return self.client.post("/api/ai/predict", json={"image_id": 0, "empty": empty})
+    def _predict(self, *, empty: bool = False, image_id: int = 0):
+        """
+        Submit a prediction request for an image.
+        
+        Parameters:
+        	empty (bool): Whether the prediction should contain no detections.
+        	image_id (int): Identifier of the image to predict.
+        """
+        return self.client.post("/api/ai/predict", json={"image_id": image_id, "empty": empty})
 
     def _save(
         self,
@@ -97,7 +111,20 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
         *,
         box="default",
         force_failure: bool = False,
+        image_id: int = 0,
     ):
+        """
+        Submit polygon and bounding-box annotations for an image.
+        
+        Parameters:
+            polygon: Polygon coordinates to submit, or ``None`` to omit the polygon.
+            box: Bounding-box coordinates to submit, or ``None`` to omit the box.
+            force_failure (bool): Whether to request a simulated downstream failure.
+            image_id (int): Identifier of the image receiving the annotations.
+        
+        Returns:
+            The response from the annotation-save request.
+        """
         resolved_polygon = (
             [[10, 10], [20, 10], [20, 20], [10, 20]]
             if polygon == "default"
@@ -107,7 +134,7 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
         polygons = [] if resolved_polygon is None else [resolved_polygon]
         boxes = [] if resolved_box is None else [resolved_box]
         return self.client.put(
-            "/api/images/0/annotations",
+            f"/api/images/{image_id}/annotations",
             json={
                 "boxes": boxes,
                 "box_labels": ["crack"] * len(boxes),
@@ -116,6 +143,62 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
                 "force_failure": force_failure,
             },
         )
+
+    def _start_clean_campaign(self, *, threshold: int) -> tuple[str, str]:
+        """
+        Configure a clean review campaign for controlled feedback tests.
+        
+        Parameters:
+        	threshold (int): Number of eligible feedback records required to reach the campaign target.
+        
+        Returns:
+        	tuple[str, str]: The campaign ID and canonical dataset ID.
+        """
+        self._enable(threshold=threshold)
+        checkpoint = self.dataset / "active.pt"
+        checkpoint.write_bytes(b"verified-test-checkpoint")
+        self.service.model_registry.register(
+            ModelVersionEntry(
+                version_id="trainer-clean-v0",
+                model_family="yolo-segmentation",
+                adapter_id="ultralytics-yolo-segmentation",
+                checkpoint_path=str(checkpoint.resolve()),
+                parent_version=None,
+                created_at=datetime.now(timezone.utc),
+                status=ModelVersionStatus.ACTIVE,
+                metadata={"baseline": True},
+            )
+        )
+        self.session.ai_config = {
+            "category": "Instance Segmentation",
+            "backend": "ultralytics",
+            "model": "YOLO11 Segmentation",
+            "size": "n",
+            "weights": "custom",
+            "custom_path": str(checkpoint.resolve()),
+        }
+        campaign = ReviewCampaignStore(self.service.root).start(
+            model_version="trainer-clean-v0",
+            model_family="yolo-segmentation",
+            feedback_target=threshold,
+            minimum_corrected=0,
+            eligible_outcomes=("accepted", "corrected", "redrawn"),
+            class_names=("crack",),
+            dataset_path=self.dataset,
+            annotation_format="polygon",
+        )
+        dataset_id = canonical_dataset_id(self.dataset)
+        start_review_session(
+            self.service.root,
+            dataset_path=self.dataset,
+            dataset_id=dataset_id,
+            campaign_id=campaign.campaign_id,
+            model_version="trainer-clean-v0",
+            feedback_target=threshold,
+            starting_feedback_count=0,
+        )
+        miirag_capture.experiment_service = lambda: self.service
+        return campaign.campaign_id, dataset_id
 
     def test_enabled_yolo_segmentation_prediction_then_save_creates_feedback(self) -> None:
         self._enable()
@@ -177,60 +260,46 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
         self.assertEqual(records[0].outcome.value, "corrected")
 
     def test_clean_campaign_unchanged_prediction_increments_accepted_feedback(self) -> None:
-        self._enable()
-        checkpoint = self.dataset / "active.pt"
-        checkpoint.write_bytes(b"verified-test-checkpoint")
-        self.service.model_registry.register(
-            ModelVersionEntry(
-                version_id="trainer-clean-v0",
-                model_family="yolo-segmentation",
-                adapter_id="ultralytics-yolo-segmentation",
-                checkpoint_path=str(checkpoint.resolve()),
-                parent_version=None,
-                created_at=datetime.now(timezone.utc),
-                status=ModelVersionStatus.ACTIVE,
-                metadata={"baseline": True},
-            )
-        )
-        self.session.ai_config = {
-            "category": "Instance Segmentation",
-            "backend": "ultralytics",
-            "model": "YOLO11 Segmentation",
-            "size": "n",
-            "weights": "custom",
-            "custom_path": str(checkpoint.resolve()),
-        }
-        campaign = ReviewCampaignStore(self.service.root).start(
-            model_version="trainer-clean-v0",
-            model_family="yolo-segmentation",
-            feedback_target=1,
-            minimum_corrected=0,
-            eligible_outcomes=("accepted", "corrected", "redrawn"),
-            class_names=("crack",),
-            dataset_path=self.dataset,
-            annotation_format="polygon",
-        )
-        dataset_id = canonical_dataset_id(self.dataset)
-        start_review_session(
-            self.service.root,
-            dataset_path=self.dataset,
-            dataset_id=dataset_id,
-            campaign_id=campaign.campaign_id,
-            model_version="trainer-clean-v0",
-            feedback_target=1,
-            starting_feedback_count=0,
-        )
-        miirag_capture.experiment_service = lambda: self.service
+        campaign_id, _dataset_id = self._start_clean_campaign(threshold=1)
 
         self.assertEqual(self._predict().status_code, 200)
         self.assertEqual(self._save().status_code, 200)
         records = self.service.feedback_store.records("trainer-clean-v0")
         self.assertEqual(len(records), 1)
-        self.assertEqual(records[0].campaign_id, campaign.campaign_id)
+        self.assertEqual(records[0].campaign_id, campaign_id)
         self.assertEqual(records[0].outcome.value, "accepted")
         self.assertTrue(
-            self.service.feedback_status("trainer-clean-v0", campaign_id=campaign.campaign_id).ready
+            self.service.feedback_status("trainer-clean-v0", campaign_id=campaign_id).ready
         )
+
+    def test_reaching_target_closes_review_session_and_later_saves_do_not_overrun(self) -> None:
+        """
+        Verify that reaching the campaign threshold closes the active review session and prevents later saves from adding feedback.
+        """
+        campaign_id, _dataset_id = self._start_clean_campaign(threshold=2)
+
+        self.assertEqual(self._predict(image_id=0).status_code, 200)
+        self.assertEqual(self._save(image_id=0).status_code, 200)
+        after_first = self.service.feedback_status("trainer-clean-v0", campaign_id=campaign_id)
+        self.assertEqual(after_first.eligible_records, 1)
+        self.assertFalse(after_first.ready)
+        self.assertIsNotNone(load_active_review_session(self.service.root))
+
+        self.assertEqual(self._predict(image_id=1).status_code, 200)
+        self.assertEqual(self._save(image_id=1).status_code, 200)
+        at_target = self.service.feedback_status("trainer-clean-v0", campaign_id=campaign_id)
+        self.assertEqual(at_target.eligible_records, 2)
+        self.assertEqual(at_target.threshold, 2)
+        self.assertTrue(at_target.ready)
+        self.assertIsNone(load_active_review_session(self.service.root))
+
+        # Once the target is reached, ordinary Annotator work may continue, but
+        # the closed Human Loop campaign must not consume any additional save.
+        self.assertEqual(self._predict(image_id=0).status_code, 200)
+        self.assertEqual(self._save(image_id=0).status_code, 200)
+        final = self.service.feedback_status("trainer-clean-v0", campaign_id=campaign_id)
+        self.assertEqual(final.eligible_records, 2)
+        self.assertEqual(len(self.service.feedback_store.records("trainer-clean-v0")), 2)
 
     def test_disabled_human_loop_skips_cleanly_without_warning(self) -> None:
         with self.assertNoLogs("gui.web.backend.miirag_capture", level="WARNING"):

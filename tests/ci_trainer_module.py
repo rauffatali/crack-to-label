@@ -1,74 +1,91 @@
-"""Run one Trainer unittest file in a fresh process for portable CI."""
+"""Run one Trainer test file in a fresh process with pytest.
+
+The Trainer suite deliberately launches every ``test_trainer*.py`` module in
+its own Python process so backend singletons and durable-service state cannot
+leak between files. Pytest is the collection engine because the inventory
+contains both ``unittest.TestCase`` classes and ordinary pytest test functions.
+Using unittest discovery here silently skipped pytest-style regressions.
+"""
 
 from __future__ import annotations
 
-import argparse
-import importlib.util
 from pathlib import Path
 import sys
-import unittest
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[1]
 TEST_ROOT = REPOSITORY_ROOT / "tests"
-for import_root in (REPOSITORY_ROOT, TEST_ROOT):
-    if str(import_root) not in sys.path:
-        sys.path.insert(0, str(import_root))
 
-WINDOWS_ONLY_TEST_SUFFIXES = {
+# Running this file directly sets ``sys.path[0]`` to tests/, not the repository
+# root. Preserve the import contract of the old isolated runner so application
+# packages (core/, gui/, models/) and sibling test helpers remain importable
+# while pytest performs collection inside this same process.
+for import_root in (REPOSITORY_ROOT, TEST_ROOT):
+    value = str(import_root)
+    if value not in sys.path:
+        sys.path.insert(0, value)
+
+import pytest
+
+
+WINDOWS_ONLY_TEST_NAMES = (
     "test_forced_windows_process_tree_cancellation_is_allowlisted",
     "test_allowlisted_diagnostic_fault_preserves_authenticated_import_failure",
-}
+)
 
 
-def iter_cases(suite: unittest.TestSuite):
-    for item in suite:
-        if isinstance(item, unittest.TestSuite):
-            yield from iter_cases(item)
-        else:
-            yield item
-
-
-def load_test_file(path: Path):
+def validated_test_file(value: str) -> Path:
+    """
+    Resolve and validate a Trainer test file path.
+    
+    Parameters:
+        value (str): Relative or absolute path to the test file.
+    
+    Returns:
+        Path: The resolved path to an existing Python file within the test directory.
+    
+    Raises:
+        RuntimeError: If the path is outside the test directory, does not exist, or is not a Python file.
+    """
+    path = Path(value)
+    if not path.is_absolute():
+        path = REPOSITORY_ROOT / path
     resolved = path.resolve()
     try:
         resolved.relative_to(TEST_ROOT.resolve())
     except ValueError as exc:
-        raise RuntimeError(f"Trainer CI test path must stay below {TEST_ROOT}: {resolved}") from exc
+        raise RuntimeError(
+            f"Trainer CI test path must stay below {TEST_ROOT}: {resolved}"
+        ) from exc
     if not resolved.is_file() or resolved.suffix != ".py":
         raise RuntimeError(f"Trainer CI test file does not exist: {resolved}")
-    module_name = resolved.stem
-    spec = importlib.util.spec_from_file_location(module_name, resolved)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"Unable to create import specification for {resolved}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[module_name] = module
-    spec.loader.exec_module(module)
-    return module
+    return resolved
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("test_file")
-    args = parser.parse_args()
-    path = Path(args.test_file)
-    if not path.is_absolute():
-        path = REPOSITORY_ROOT / path
-    module = load_test_file(path)
-    discovered = unittest.defaultTestLoader.loadTestsFromModule(module)
-    selected = unittest.TestSuite()
-    skipped: list[str] = []
-    for case in iter_cases(discovered):
-        test_id = case.id()
-        method_name = test_id.rsplit(".", 1)[-1]
-        if sys.platform != "win32" and method_name in WINDOWS_ONLY_TEST_SUFFIXES:
-            skipped.append(test_id)
-            continue
-        selected.addTest(case)
-    for test_id in skipped:
-        print(f"CI platform skip: {test_id} (requires real Windows process/diagnostic semantics)")
-    result = unittest.TextTestRunner(verbosity=1).run(selected)
-    return 0 if result.wasSuccessful() else 1
+    """
+    Run the specified Trainer test file with pytest and return its exit code.
+    
+    Returns:
+    	int: The pytest exit code, or 2 when the required test-file argument is missing.
+    """
+    if len(sys.argv) != 2:
+        print("usage: python tests/ci_trainer_module.py tests/test_trainer_*.py")
+        return 2
+
+    test_file = validated_test_file(sys.argv[1])
+    pytest_args = [str(test_file), "-q"]
+
+    if sys.platform != "win32":
+        expression = " and ".join(f"not {name}" for name in WINDOWS_ONLY_TEST_NAMES)
+        pytest_args.extend(["-k", expression])
+        for name in WINDOWS_ONLY_TEST_NAMES:
+            print(f"CI platform deselection: {name} (requires real Windows semantics)")
+
+    # pytest exit code 5 (no tests collected) is intentionally propagated.
+    # A file named test_trainer*.py must never pass CI while executing zero
+    # tests; this is the guard that closes the previous collection blind spot.
+    return int(pytest.main(pytest_args))
 
 
 if __name__ == "__main__":

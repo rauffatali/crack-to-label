@@ -56,6 +56,9 @@ class SessionState:
 
     # Dataset
     dataset_path: Optional[Path] = None
+    # Changes on every reset so in-flight work cannot write into a detached or
+    # newly reattached dataset session.
+    dataset_generation: str = field(default_factory=lambda: uuid.uuid4().hex)
     images: List[str] = field(
         default_factory=list
     )  # relative paths like "images/img001.jpg"
@@ -483,6 +486,7 @@ class SessionState:
                 else:
                     retired_runner_lock = threading.Lock()
             self.dataset_path = None
+            self.dataset_generation = uuid.uuid4().hex
             self.images = []
             self.labels = []
             self.source_labels = []

@@ -39,8 +39,31 @@ function workflowState() {
 async function installHumanLoopReviewBackend(page: Page) {
   let eligible = 5
   let ready = false
+  let cancelled = false
 
   await page.route('**/api/miirag/workflow-state', async (route) => {
+    if (cancelled) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          ...workflowState(),
+          state: 'READY_FOR_REVIEW',
+          title: 'Ready for a new review session',
+          description: 'Start a new Human Loop review when you are ready.',
+          action: 'start_review',
+          action_label: 'Start review',
+          feedback_count: Math.min(eligible, 10),
+          campaign_remaining: Math.max(0, 10 - eligible),
+          review_session: null,
+          campaign_id: null,
+          campaign_dataset_count: 0,
+          campaign_current_dataset_compatible: null,
+          campaign_current_dataset_enrolled: false,
+        }),
+      })
+      return
+    }
     await route.fulfill({
       status: 200,
       contentType: 'application/json',
@@ -80,15 +103,31 @@ async function installHumanLoopReviewBackend(page: Page) {
       status: 200,
       contentType: 'application/json',
       body: JSON.stringify({
-        campaign_id: CAMPAIGN_ID,
+        campaign_id: cancelled ? null : CAMPAIGN_ID,
         model_version: MODEL_VERSION,
-        active: ready ? null : { review_session_id: 'review-e2e', status: 'active' },
+        active: cancelled || ready ? null : { review_session_id: 'review-e2e', status: 'active' },
         feedback: {
           eligible_records: eligible,
           threshold: 10,
           ready,
         },
         remaining_feedback: Math.max(0, 10 - eligible),
+      }),
+    })
+  })
+
+  await page.route('**/api/miirag/workflow/cancel-review', async (route) => {
+    cancelled = true
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        cancelled: true,
+        review_session_cancelled: true,
+        campaign_cancelled: true,
+        review_session_id: 'review-e2e',
+        campaign_id: CAMPAIGN_ID,
+        message: 'Current Human Loop review cancelled. Feedback and model evidence were preserved for audit.',
       }),
     })
   })
@@ -184,6 +223,79 @@ test.describe('Human Loop review regressions', () => {
     await expect(page.getByText('Continue the review session')).toBeVisible()
     await expect(page.getByRole('button', { name: /Continue reviewing/ })).toHaveCount(1)
     await expect(page.getByText('Human Loop review is already active. Use the workflow action above')).toBeVisible()
+  })
+
+  test('active Human Loop review can be cancelled without deleting the dataset', async ({ page }) => {
+    await installHumanLoopReviewBackend(page)
+    await loadDataset(page)
+
+    await expect(page.getByRole('button', { name: 'Cancel current review' })).toBeVisible()
+    page.once('dialog', async (dialog) => {
+      expect(dialog.type()).toBe('confirm')
+      expect(dialog.message()).toContain('active review session and campaign will be closed')
+      await dialog.accept()
+    })
+
+    const cancelRequest = page.waitForRequest((request) => request.url().endsWith('/api/miirag/workflow/cancel-review'))
+    await page.getByRole('button', { name: 'Cancel current review' }).click()
+    const request = await cancelRequest
+    expect(request.method()).toBe('POST')
+    expect(request.postDataJSON()).toMatchObject({ reason: 'Cancelled by user from Human Loop workflow' })
+
+    await expect(page.getByText('Ready for a new review session')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Cancel current review' })).toHaveCount(0)
+    await expect(page.getByRole('heading', { name: 'What would you like to do?' })).toBeVisible()
+  })
+
+  test('Detach dataset clears browser resume binding and returns to a clean Setup chooser', async ({ page }) => {
+    await installHumanLoopReviewBackend(page)
+    let detachBody: Record<string, unknown> | null = null
+    await page.route('**/api/dataset/detach', async (route) => {
+      detachBody = route.request().postDataJSON() as Record<string, unknown>
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          detached: true,
+          previous_dataset_path: DATASET_PATH,
+          human_loop_cancellation: {
+            cancelled: true,
+            review_session_cancelled: true,
+            campaign_cancelled: true,
+          },
+          message: 'Dataset detached from Setup. Files and experiment evidence were not deleted.',
+        }),
+      })
+    })
+    await loadDataset(page)
+
+    await page.evaluate(() => {
+      window.sessionStorage.setItem('miiragTrainerHandoff', JSON.stringify({ handoff_id: 'stale-handoff' }))
+      window.sessionStorage.setItem('miiragCandidatePreview', 'stale-preview')
+    })
+    const persistedBefore = await page.evaluate(() => window.localStorage.getItem('crackToLabel.web.session.v1'))
+    expect(persistedBefore).not.toBeNull()
+
+    page.once('dialog', async (dialog) => {
+      expect(dialog.type()).toBe('confirm')
+      expect(dialog.message()).toContain('will NOT be deleted')
+      await dialog.accept()
+    })
+    const detachRequest = page.waitForRequest((request) => request.url().endsWith('/api/dataset/detach'))
+    await page.getByRole('button', { name: 'Detach dataset' }).click()
+    await detachRequest
+
+    await expect(page.locator('#dataset-path')).toBeVisible()
+    expect(detachBody).toMatchObject({
+      cancel_human_loop_review: true,
+      reason: 'Dataset detached by user from Setup',
+    })
+    const cleared = await page.evaluate(() => ({
+      dataset: window.localStorage.getItem('crackToLabel.web.session.v1'),
+      handoff: window.sessionStorage.getItem('miiragTrainerHandoff'),
+      preview: window.sessionStorage.getItem('miiragCandidatePreview'),
+    }))
+    expect(cleared).toEqual({ dataset: null, handoff: null, preview: null })
   })
 
   test('Annotator shows bounded Human Loop progress and target completion', async ({ page }) => {

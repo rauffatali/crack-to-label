@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+from threading import Event, Thread
 
 from core.miirag.campaigns import ReviewCampaignStore
 from core.miirag.domain import HumanLoopConfig
@@ -13,6 +14,7 @@ from core.miirag.review_session import (
 from core.miirag.service import HumanLoopService
 from core.miirag.workflow_state import REVIEW_IN_PROGRESS, decide_workflow_state
 from gui.web.backend.api import miirag_review_session as review_api
+from gui.web.backend.api import miirag_session_control as control
 
 
 def test_review_session_is_idempotent_and_dataset_scoped(tmp_path: Path):
@@ -172,3 +174,75 @@ def test_feedback_handoff_closes_review_only_after_handoff_is_durable():
     persist = bridge.index("temporary.replace(path)", bridge.index("def prepare_trainer_adaptation"))
     close = bridge.index('complete_review_session(service.root, reason="feedback-batch-frozen")')
     assert close > persist
+
+
+def test_review_start_and_cancellation_are_serialized(tmp_path: Path, monkeypatch):
+    """Cancellation cannot archive a campaign before its review session is durable."""
+
+    workspace = tmp_path / "output" / "miirag"
+    service = HumanLoopService(workspace)
+    service.save_config(HumanLoopConfig(enabled=True, threshold=5, minimum_corrected=0))
+    checkpoint = tmp_path / "active.pt"
+    checkpoint.write_bytes(b"active")
+    service.model_registry.register(
+        ModelVersionEntry(
+            version_id="active-v0",
+            model_family="yolo-segmentation",
+            adapter_id="ultralytics-yolo-segmentation",
+            checkpoint_path=str(checkpoint),
+            parent_version=None,
+            created_at=datetime.now(timezone.utc),
+            status=ModelVersionStatus.ACTIVE,
+        )
+    )
+    store = ReviewCampaignStore(workspace)
+    monkeypatch.setattr(review_api, "_context", lambda: (tmp_path, ("crack",), service, store))
+
+    entered_session_write = Event()
+    release_session_write = Event()
+    original_start = review_api.start_review_session
+
+    def paused_start(*args, **kwargs):
+        entered_session_write.set()
+        assert release_session_write.wait(timeout=2)
+        return original_start(*args, **kwargs)
+
+    monkeypatch.setattr(review_api, "start_review_session", paused_start)
+    start_errors: list[Exception] = []
+    cancel_errors: list[Exception] = []
+    cancelled: list[dict] = []
+    cancellation_finished = Event()
+
+    def start_review():
+        try:
+            review_api.start_current_review_session()
+        except Exception as exc:  # pragma: no cover - asserted below
+            start_errors.append(exc)
+
+    def cancel_review():
+        try:
+            cancelled.append(control._cancel_review_state(reason="manual", root=workspace))
+        except Exception as exc:  # pragma: no cover - asserted below
+            cancel_errors.append(exc)
+        finally:
+            cancellation_finished.set()
+
+    starter = Thread(target=start_review)
+    starter.start()
+    assert entered_session_write.wait(timeout=2)
+
+    canceller = Thread(target=cancel_review)
+    canceller.start()
+    assert not cancellation_finished.wait(timeout=0.1)
+
+    release_session_write.set()
+    starter.join(timeout=2)
+    canceller.join(timeout=2)
+
+    assert not starter.is_alive()
+    assert not canceller.is_alive()
+    assert start_errors == []
+    assert cancel_errors == []
+    assert cancelled and cancelled[0]["cancelled"] is True
+    assert store.active() is None
+    assert load_active_review_session(workspace) is None

@@ -62,3 +62,13 @@ export function persistCurrentImage(datasetPath: string | null, imageId: number)
     /* ignore */
   }
 }
+
+/** Explicitly forget the browser-side dataset binding after a user detach action. */
+export function clearWebSession(): void {
+  if (typeof localStorage === 'undefined') return
+  try {
+    localStorage.removeItem(STORAGE_KEY)
+  } catch {
+    /* ignore */
+  }
+}

@@ -43,6 +43,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     miirag_lifecycle_guard_dispatch,
     miirag_project,
     miirag_review_session,
+    miirag_session_control,
     miirag_trainer_bridge,
     miirag_trainer_inventory,
     miirag_workflow,
@@ -180,6 +181,9 @@ app.include_router(miirag_trainer_bridge.router)
 # existing Annotator; neither route owns or replaces the Setup dataset session.
 app.include_router(miirag_campaigns.router)
 app.include_router(miirag_review_session.router)
+# Explicit user controls close review/campaign state or detach Setup's live dataset
+# binding without deleting experiment evidence.
+app.include_router(miirag_session_control.router)
 app.include_router(miirag_workflow.router)
 app.include_router(miirag_active_model.router, prefix="/api/miirag")
 

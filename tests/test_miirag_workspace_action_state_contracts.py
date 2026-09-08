@@ -27,7 +27,19 @@ def test_setup_locks_dataset_switch_during_unsafe_or_active_human_loop_work():
     ):
         assert state in source
     assert "annotationSafetyLocksDataset" in source
-    assert "disabled={datasetSwitchBlocked || reviewStarting}" in source
+    assert "disabled={datasetSwitchBlocked || reviewStarting || detaching}" in source
+
+
+def test_setup_exposes_safe_dataset_detach_without_deleting_evidence():
+    source = read("pages/SetupEntryPage.tsx")
+    persistence = read("lib/sessionPersistence.ts")
+    assert "Detach dataset" in source
+    assert "/dataset/detach" in source
+    assert "cancel_human_loop_review: true" in source
+    assert "clearWebSession()" in source
+    assert "window.location.assign('/setup')" in source
+    assert "will NOT be deleted" in source
+    assert "function clearWebSession" in persistence
 
 
 def test_setup_uses_contextual_workspace_actions_without_parallel_human_loop_card():

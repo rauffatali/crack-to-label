@@ -20,6 +20,7 @@ from core.miirag.review_session import (
     start_review_session,
 )
 from core.miirag.service import HumanLoopService
+from core.miirag.workspace_lock import shared_workspace_lock
 from ..services.miirag_campaign_context import (
     experiment_service,
     loaded_class_names,
@@ -193,62 +194,66 @@ def start_current_review_session(
     if active is None:
         raise HTTPException(status_code=409, detail="Choose or train a baseline model before starting feedback review.")
 
-    campaign = store.active()
-    try:
-        if campaign is not None and campaign.model_version != active.version_id:
-            _close_stale_campaign(service, store, campaign)
-            campaign = None
-        if campaign is None:
-            campaign = store.start(
-                model_version=active.version_id,
-                model_family=active.model_family,
-                feedback_target=config.threshold,
-                minimum_corrected=config.minimum_corrected,
-                eligible_outcomes=tuple(sorted(item.value for item in config.eligible_outcomes)),
-                class_names=classes,
-                dataset_path=dataset,
-                annotation_format="polygon",
+    # Campaign enrollment and review-session creation form one lifecycle
+    # transition. Cancellation holds this same lock, so it cannot archive a
+    # campaign between enrollment and the durable session write.
+    with shared_workspace_lock(service.root):
+        campaign = store.active()
+        try:
+            if campaign is not None and campaign.model_version != active.version_id:
+                _close_stale_campaign(service, store, campaign)
+                campaign = None
+            if campaign is None:
+                campaign = store.start(
+                    model_version=active.version_id,
+                    model_family=active.model_family,
+                    feedback_target=config.threshold,
+                    minimum_corrected=config.minimum_corrected,
+                    eligible_outcomes=tuple(sorted(item.value for item in config.eligible_outcomes)),
+                    class_names=classes,
+                    dataset_path=dataset,
+                    annotation_format="polygon",
+                )
+            else:
+                campaign = store.enroll_dataset(
+                    campaign.campaign_id,
+                    dataset,
+                    classes,
+                    task="segmentation",
+                    model_family=active.model_family,
+                    annotation_format="polygon",
+                )
+            feedback = service.feedback_store.status(
+                active.version_id,
+                _campaign_config(campaign, service),
+                campaign_id=campaign.campaign_id,
             )
-        else:
-            campaign = store.enroll_dataset(
-                campaign.campaign_id,
-                dataset,
-                classes,
-                task="segmentation",
-                model_family=active.model_family,
-                annotation_format="polygon",
-            )
-        feedback = service.feedback_store.status(
-            active.version_id,
-            _campaign_config(campaign, service),
-            campaign_id=campaign.campaign_id,
-        )
+            if feedback.ready:
+                campaign = store.mark_feedback_ready(campaign.campaign_id)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
         if feedback.ready:
-            campaign = store.mark_feedback_ready(campaign.campaign_id)
-    except (OSError, ValueError) as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+            complete_review_session(service.root, reason="feedback-target-reached")
+            PendingProposalStore(service.root / "proposals").clear()
+            raise HTTPException(status_code=409, detail="The feedback target is already reached. Prepare the next model instead of starting another review session.")
 
-    if feedback.ready:
-        complete_review_session(service.root, reason="feedback-target-reached")
-        PendingProposalStore(service.root / "proposals").clear()
-        raise HTTPException(status_code=409, detail="The feedback target is already reached. Prepare the next model instead of starting another review session.")
-
-    dataset_id = canonical_dataset_id(dataset)
-    session = start_review_session(
-        service.root,
-        dataset_path=dataset,
-        dataset_id=dataset_id,
-        campaign_id=campaign.campaign_id,
-        model_version=active.version_id,
-        feedback_target=feedback.threshold,
-        starting_feedback_count=feedback.eligible_records,
-    )
-    return {
-        **session,
-        "campaign_dataset_count": len(campaign.datasets),
-        "eligible_feedback": feedback.eligible_records,
-        "remaining_feedback": max(0, feedback.threshold - feedback.eligible_records),
-    }
+        dataset_id = canonical_dataset_id(dataset)
+        session = start_review_session(
+            service.root,
+            dataset_path=dataset,
+            dataset_id=dataset_id,
+            campaign_id=campaign.campaign_id,
+            model_version=active.version_id,
+            feedback_target=feedback.threshold,
+            starting_feedback_count=feedback.eligible_records,
+        )
+        return {
+            **session,
+            "campaign_dataset_count": len(campaign.datasets),
+            "eligible_feedback": feedback.eligible_records,
+            "remaining_feedback": max(0, feedback.threshold - feedback.eligible_records),
+        }
 
 
 @router.post("/complete")

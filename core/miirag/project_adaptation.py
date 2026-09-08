@@ -26,6 +26,7 @@ from .project_config import resolve_project_config
 from .service import HumanLoopService
 from .store import FrozenFeedbackBatch
 from .training import CandidateTrainingCoordinator, CandidateTrainingSpec
+from .workspace_lock import shared_workspace_lock
 
 _SAFE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -54,11 +55,22 @@ def _batch_used(service: HumanLoopService, batch_id: str) -> bool:
     )
 
 
+def _cancelled_campaign_ids(service: HumanLoopService) -> set[str]:
+    """Return cancellation markers used to exclude retired campaign batches."""
+
+    loader = getattr(service.feedback_store, "_cancelled_campaign_ids", None)
+    if not callable(loader):
+        return set()
+    return {str(value) for value in loader() if str(value).strip()}
+
+
 def _recoverable_batch(service: HumanLoopService, model_version: str) -> FrozenFeedbackBatch | None:
+    cancelled = _cancelled_campaign_ids(service)
     unused = [
         batch
         for batch in service.feedback_store.frozen_batches(model_version)
         if not _batch_used(service, batch.batch_id)
+        and (batch.campaign_id is None or str(batch.campaign_id) not in cancelled)
     ]
     return unused[-1] if unused else None
 
@@ -154,8 +166,33 @@ def prepare_configured_adaptation(
     candidate_version: str | None = None,
     batch_id: str | None = None,
 ) -> PreparedAdaptationResult:
-    """Freeze/reuse feedback and build a Trainer-ready dataset without training."""
+    """Prepare one adaptation while holding the canonical workspace transition lock."""
+
     resolved = dict(config or resolve_project_config())
+    dataset_raw = str(dict(resolved.get("dataset") or {}).get("path", "") or "").strip()
+    if not dataset_raw:
+        raise ValueError("Dataset path is not configured.")
+    dataset = Path(dataset_raw).expanduser().resolve()
+    if not dataset.is_dir():
+        raise NotADirectoryError(f"Dataset path is not a directory: {dataset}")
+    workspace = dataset / "output" / "miirag"
+    with shared_workspace_lock(workspace):
+        return _prepare_configured_adaptation_locked(
+            resolved,
+            candidate_version=candidate_version,
+            batch_id=batch_id,
+        )
+
+
+def _prepare_configured_adaptation_locked(
+    config: Mapping[str, Any],
+    *,
+    candidate_version: str | None = None,
+    batch_id: str | None = None,
+) -> PreparedAdaptationResult:
+    """Implementation executed under the workspace transition lock."""
+
+    resolved = dict(config)
     dataset_cfg = dict(resolved.get("dataset") or {})
     profile = dict(resolved.get("dataset_profile") or {})
     adaptation = dict(resolved.get("adaptation") or {})
@@ -200,6 +237,12 @@ def prepare_configured_adaptation(
                     f"corrected={status.corrected_records}/{status.minimum_corrected}."
                 )
             batch = service.freeze_feedback_batch(active.version_id, campaign_id=campaign_id)
+
+    if batch.campaign_id is not None and str(batch.campaign_id) in _cancelled_campaign_ids(service):
+        raise ValueError(
+            f"Frozen feedback batch '{batch.batch_id}' belongs to cancelled Human Loop campaign "
+            f"'{batch.campaign_id}' and cannot be used for adaptation."
+        )
 
     # A supplied/recovered Barbosa batch remains authoritative even after the
     # active campaign has already been archived by an earlier preparation step.

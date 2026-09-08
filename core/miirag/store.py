@@ -31,13 +31,13 @@ _SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 def _safe_component(value: str) -> str:
     """
     Sanitize a path component and append a hash derived from its original value.
-    
+
     Args:
         value: The value to sanitize.
-    
+
     Returns:
         The sanitized path component with a uniqueness-preserving hash suffix.
-    
+
     Raises:
         ValueError: If the value is empty or contains only whitespace.
     """
@@ -51,7 +51,7 @@ def _safe_component(value: str) -> str:
 
 def _normalise_image_id(value: str) -> str:
     """Normalize an image identifier while preserving case-sensitive dataset identity.
-    
+
     Returns:
         The identifier with backslashes converted to forward slashes and leading
         whitespace or slashes removed.
@@ -162,14 +162,38 @@ class FeedbackStore:
 
     def _batch_dir(self, model_version: str) -> Path:
         """Return the directory used to store frozen batch manifests for a model version.
-        
+
         Parameters:
-        	model_version (str): Model version identifying the batch directory.
-        
+            model_version (str): Model version identifying the batch directory.
+
         Returns:
-        	Path: Path to the model version's batch directory.
+            Path: Path to the model version's batch directory.
         """
         return self.batches_dir / _safe_component(model_version)
+
+    def _cancelled_campaign_ids(self) -> set[str]:
+        """Return campaign ids explicitly retired by the user.
+
+        Cancellation markers live beside the feedback store so raw JSONL history
+        remains append-only and auditable while lifecycle projections and future
+        adaptation batches ignore cancelled work.
+        """
+
+        root = self.root.parent / "campaign_cancellations"
+        if not root.is_dir():
+            return set()
+        cancelled: set[str] = set()
+        for path in root.glob("*.json"):
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError, json.JSONDecodeError):
+                continue
+            if not isinstance(payload, dict):
+                continue
+            campaign_id = str(payload.get("campaign_id") or "").strip()
+            if campaign_id:
+                cancelled.add(campaign_id)
+        return cancelled
 
     def append(self, record: FeedbackRecord) -> None:
         """Append raw audit history without rewriting previous image reviews."""
@@ -192,11 +216,11 @@ class FeedbackStore:
     ) -> tuple[FeedbackPoolStatus, bool]:
         """
         Atomically append a feedback record while the configured campaign gate remains open.
-        
+
         Parameters:
             campaign_id (str | None): Optional campaign identifier used to determine the
                 feedback pool; defaults to the record's campaign.
-        
+
         Returns:
             tuple[FeedbackPoolStatus, bool]: The resulting pool status and whether the
             record was appended.
@@ -243,12 +267,12 @@ class FeedbackStore:
 
     def _assigned_session_ids(self, model_version: str) -> set[str]:
         """Collect the feedback session identifiers reserved by frozen batches for a model version.
-        
+
         Parameters:
-        	model_version (str): Model version whose frozen batches are inspected.
-        
+            model_version (str): Model version whose frozen batches are inspected.
+
         Returns:
-        	set[str]: Session identifiers assigned to frozen batches.
+            set[str]: Session identifiers assigned to frozen batches.
         """
         assigned: set[str] = set()
         for batch in self.frozen_batches(model_version):
@@ -263,18 +287,25 @@ class FeedbackStore:
         include_assigned: bool = False,
     ) -> list[FeedbackRecord]:
         """Select the latest authoritative review for each campaign, dataset, and image.
-        
+
         Parameters:
             model_version (str): Model version whose feedback history is projected.
             campaign_id (str | None): Optional campaign used to filter records.
             include_assigned (bool): Whether to include records already assigned to a frozen batch.
-        
+
         Returns:
             list[FeedbackRecord]: Authoritative feedback records in their original history order.
         """
 
         with self._lock:
             records = self.records(model_version)
+            cancelled_campaigns = self._cancelled_campaign_ids()
+            if cancelled_campaigns:
+                records = [
+                    record
+                    for record in records
+                    if record.campaign_id is None or str(record.campaign_id) not in cancelled_campaigns
+                ]
             if campaign_id is not None:
                 records = [record for record in records if record.campaign_id == str(campaign_id)]
 
@@ -322,17 +353,24 @@ class FeedbackStore:
     ) -> FeedbackPoolStatus:
         """
         Compute the current feedback pool status for a model and optional campaign.
-        
+
         Parameters:
-        	model_version (str): Model version whose feedback records are evaluated.
-        	config (HumanLoopConfig): Threshold and eligibility settings for the feedback pool.
-        	campaign_id (str | None): Optional campaign used to scope the records.
-        
+            model_version (str): Model version whose feedback records are evaluated.
+            config (HumanLoopConfig): Threshold and eligibility settings for the feedback pool.
+            campaign_id (str | None): Optional campaign used to scope the records.
+
         Returns:
-        	FeedbackPoolStatus: Pool counts, thresholds, campaign scope, and enablement state.
+            FeedbackPoolStatus: Pool counts, thresholds, campaign scope, and enablement state.
         """
         with self._lock:
             all_records = self.records(model_version)
+            cancelled_campaigns = self._cancelled_campaign_ids()
+            if cancelled_campaigns:
+                all_records = [
+                    record
+                    for record in all_records
+                    if record.campaign_id is None or str(record.campaign_id) not in cancelled_campaigns
+                ]
             if campaign_id is not None:
                 all_records = [record for record in all_records if record.campaign_id == str(campaign_id)]
             available = self.available_records(model_version, campaign_id=campaign_id)
@@ -341,8 +379,8 @@ class FeedbackStore:
 
             # Lifecycle progress is a bounded gate, not a raw event counter. Old
             # pre-fix workspaces may already contain more than threshold unique
-            # eligible reviews. Preserve that evidence in total/available records,
-            # but never expose or propagate progress such as 12/10.
+            # eligible reviews. Preserve that evidence in raw history, but never
+            # expose or propagate progress such as 12/10.
             eligible_progress = min(len(eligible), config.threshold)
             corrected_progress = min(len(corrected), eligible_progress)
             return FeedbackPoolStatus(
@@ -368,17 +406,17 @@ class FeedbackStore:
     ) -> FrozenFeedbackBatch:
         """
         Reserve and persist an immutable feedback batch that satisfies the configured gate.
-        
+
         Parameters:
             model_version (str): Model version whose feedback records are selected.
             config (HumanLoopConfig): Threshold and correction requirements for the batch.
             batch_id (str | None): Optional identifier for the batch.
             created_at (datetime | None): Optional creation timestamp.
             campaign_id (str | None): Optional campaign used to scope record selection.
-        
+
         Returns:
             FrozenFeedbackBatch: The persisted batch manifest.
-        
+
         Raises:
             ValueError: If the gate is not ready, the batch identifier is empty or already exists.
             RuntimeError: If a valid threshold-sized batch cannot be constructed or contains duplicate dataset-image identities.

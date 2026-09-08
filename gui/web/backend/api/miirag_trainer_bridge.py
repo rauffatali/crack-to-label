@@ -27,6 +27,7 @@ from core.miirag.project_adaptation import prepare_configured_adaptation
 from core.miirag.project_config import resolve_project_config
 from core.miirag.review_session import complete_review_session
 from core.miirag.service import HumanLoopService
+from core.miirag.workspace_lock import shared_workspace_lock
 from core.models.weights import get_weights_dir
 from core.trainer.checkpoints import CheckpointReferenceError
 from core.trainer.segmentation_checkpoints import (
@@ -255,51 +256,61 @@ def adopt_baseline_from_trainer(body: AdoptTrainerRunPayload) -> dict[str, Any]:
 
 @router.post("/adaptation/prepare")
 def prepare_trainer_adaptation(body: PrepareAdaptationPayload) -> dict[str, Any]:
-    try:
-        prepared = prepare_configured_adaptation(candidate_version=body.candidate_version, batch_id=body.batch_id)
-        service = _service()
-        active = service.model_registry.get(prepared.parent_version)
-        model_size = str(active.metadata.get("model_size", "nano") or "nano").casefold()
-        if model_size not in {"nano", "small", "medium"}:
-            model_size = "nano"
-        parent_reference = install_miirag_parent_checkpoint(
-            weights_root=get_weights_dir(), source_path=prepared.parent_checkpoint, model_size=model_size,
-        )
-    except (ValueError, FileNotFoundError, NotADirectoryError, CheckpointReferenceError) as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    """Prepare and persist a Trainer handoff as one serialized workspace transition."""
 
-    handoff_id = f"handoff-{uuid4().hex[:12]}"
-    handoff = {
-        "schema_version": 1,
-        "handoff_id": handoff_id,
-        "purpose": "human-loop-adaptation",
-        "created_at": datetime.now(timezone.utc).isoformat(),
-        "source_dataset_path": str(_configured_dataset()),
-        "training_dataset_path": str(prepared.feedback_dataset),
-        "parent_version": prepared.parent_version,
-        "parent_checkpoint_registry_id": parent_reference.registry_id,
-        "parent_checkpoint_sha256": parent_reference.sha256,
-        "model_family_id": SEGMENTATION_FAMILY_ID,
-        "model_size": model_size,
-        "candidate_version": prepared.candidate_version,
-        "batch_id": prepared.batch_id,
-        "train_count": prepared.train_count,
-        "validation_count": prepared.validation_count,
-        "feedback_outcomes": prepared.feedback_outcomes,
-        "experiment_snapshot": str(prepared.experiment_snapshot),
-        "feedback_split": str(prepared.feedback_split),
-        "status": "prepared",
-    }
-    handoff_dir = service.root / "trainer_handoffs"
-    handoff_dir.mkdir(parents=True, exist_ok=True)
-    path = handoff_dir / f"{handoff_id}.json"
-    temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(handoff, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    temporary.replace(path)
-    # Only close the active review after the frozen feedback batch and Trainer
-    # handoff are durable. A failure above therefore leaves the review resumable.
-    complete_review_session(service.root, reason="feedback-batch-frozen")
-    return handoff
+    dataset = _configured_dataset()
+    service = _service(dataset)
+    # The public preparation helper uses the same process-wide RLock internally.
+    # Acquiring it here deliberately extends that transition boundary through
+    # checkpoint installation, durable handoff persistence, and review closure.
+    with shared_workspace_lock(service.root):
+        try:
+            prepared = prepare_configured_adaptation(
+                candidate_version=body.candidate_version,
+                batch_id=body.batch_id,
+            )
+            active = service.model_registry.get(prepared.parent_version)
+            model_size = str(active.metadata.get("model_size", "nano") or "nano").casefold()
+            if model_size not in {"nano", "small", "medium"}:
+                model_size = "nano"
+            parent_reference = install_miirag_parent_checkpoint(
+                weights_root=get_weights_dir(), source_path=prepared.parent_checkpoint, model_size=model_size,
+            )
+        except (ValueError, FileNotFoundError, NotADirectoryError, CheckpointReferenceError) as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+        handoff_id = f"handoff-{uuid4().hex[:12]}"
+        handoff = {
+            "schema_version": 1,
+            "handoff_id": handoff_id,
+            "purpose": "human-loop-adaptation",
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "source_dataset_path": str(dataset),
+            "training_dataset_path": str(prepared.feedback_dataset),
+            "parent_version": prepared.parent_version,
+            "parent_checkpoint_registry_id": parent_reference.registry_id,
+            "parent_checkpoint_sha256": parent_reference.sha256,
+            "model_family_id": SEGMENTATION_FAMILY_ID,
+            "model_size": model_size,
+            "candidate_version": prepared.candidate_version,
+            "batch_id": prepared.batch_id,
+            "train_count": prepared.train_count,
+            "validation_count": prepared.validation_count,
+            "feedback_outcomes": prepared.feedback_outcomes,
+            "experiment_snapshot": str(prepared.experiment_snapshot),
+            "feedback_split": str(prepared.feedback_split),
+            "status": "prepared",
+        }
+        handoff_dir = service.root / "trainer_handoffs"
+        handoff_dir.mkdir(parents=True, exist_ok=True)
+        path = handoff_dir / f"{handoff_id}.json"
+        temporary = path.with_suffix(".json.tmp")
+        temporary.write_text(json.dumps(handoff, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        temporary.replace(path)
+        # Only close the active review after the frozen feedback batch and Trainer
+        # handoff are durable. A failure above therefore leaves the review resumable.
+        complete_review_session(service.root, reason="feedback-batch-frozen")
+        return handoff
 
 
 def _load_handoff(handoff_id: str) -> tuple[dict[str, Any], HumanLoopService]:

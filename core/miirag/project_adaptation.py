@@ -278,8 +278,6 @@ def _prepare_configured_adaptation_locked(
     class_names = tuple(str(item) for item in (profile.get("class_names") or ["crack"]))
     if active_campaign is not None and active_campaign.campaign_id == campaign_id:
         class_names = active_campaign.class_names
-    if len(class_names) != 1:
-        raise ValueError("The current MIIRAG YOLO feedback adapter supports one foreground class.")
 
     feedback_dataset = service.root / "feedback_datasets" / _safe(batch.batch_id)
     preparation_report_path = feedback_dataset / "preparation_report.json"

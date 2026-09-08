@@ -1,0 +1,4 @@
+/* Keep persisted Trainer artifact plots large enough to read without opening them separately. */
+section[aria-label="Training results workspace"] .grid:has(> figure) {
+  grid-template-columns: minmax(0, 1fr) !important;
+}

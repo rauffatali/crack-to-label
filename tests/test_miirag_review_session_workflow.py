@@ -211,6 +211,7 @@ def test_review_start_and_cancellation_are_serialized(tmp_path: Path, monkeypatc
     start_errors: list[Exception] = []
     cancel_errors: list[Exception] = []
     cancelled: list[dict] = []
+    cancellation_finished = Event()
 
     def start_review():
         try:
@@ -223,6 +224,8 @@ def test_review_start_and_cancellation_are_serialized(tmp_path: Path, monkeypatc
             cancelled.append(control._cancel_review_state(reason="manual", root=workspace))
         except Exception as exc:  # pragma: no cover - asserted below
             cancel_errors.append(exc)
+        finally:
+            cancellation_finished.set()
 
     starter = Thread(target=start_review)
     starter.start()
@@ -230,7 +233,7 @@ def test_review_start_and_cancellation_are_serialized(tmp_path: Path, monkeypatc
 
     canceller = Thread(target=cancel_review)
     canceller.start()
-    assert not Event().wait(timeout=0.1) or not cancelled
+    assert not cancellation_finished.wait(timeout=0.1)
 
     release_session_write.set()
     starter.join(timeout=2)

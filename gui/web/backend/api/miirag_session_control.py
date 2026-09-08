@@ -80,6 +80,8 @@ def _restore_file(path: Path, snapshot: bytes | None) -> None:
 
 
 def _restore_snapshots(snapshots: dict[Path, bytes | None]) -> None:
+    """Restore a group of file snapshots and surface any rollback failures."""
+
     failures: list[str] = []
     for path, snapshot in snapshots.items():
         try:
@@ -91,6 +93,8 @@ def _restore_snapshots(snapshots: dict[Path, bytes | None]) -> None:
 
 
 def _write_cancellation_audit(*, root: Path, campaign: Any, completed_campaign: Any, reason: str) -> Path:
+    """Persist the durable user-cancellation marker used by lifecycle filtering."""
+
     audit_dir = root / "campaign_cancellations"
     audit_dir.mkdir(parents=True, exist_ok=True)
     audit = {
@@ -205,11 +209,30 @@ def _cancel_review_state(*, reason: str, root: Path | None = None) -> dict[str, 
 
 
 def _resolved_configured_dataset() -> str:
+    """Return the currently resolved dataset path, or an empty string when unavailable."""
+
     try:
         resolved = resolve_project_config()
     except Exception:
         return ""
     return str(dict(resolved.get("dataset") or {}).get("path", "") or "").strip()
+
+
+def _detach_workspace_root() -> tuple[Path | None, Any | None]:
+    """Resolve the canonical workspace lock shared with adaptation preparation."""
+
+    service = experiment_service()
+    if service is not None:
+        return Path(service.root), service
+    session_path = getattr(get_session(), "dataset_path", None)
+    raw = str(session_path or _resolved_configured_dataset() or "").strip()
+    if not raw:
+        return None, None
+    try:
+        dataset = Path(raw).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError):
+        dataset = Path(raw).expanduser().absolute()
+    return dataset / "output" / "miirag", None
 
 
 @router.post("/api/miirag/workflow/cancel-review")
@@ -220,26 +243,8 @@ def cancel_human_loop_review(body: CancelReviewPayload) -> dict[str, Any]:
     return _cancel_review_state(reason=reason)
 
 
-@router.post("/api/dataset/detach")
-def detach_dataset(body: DetachDatasetPayload) -> dict[str, Any]:
-    """Detach Setup's current dataset from backend state and machine-local config.
-
-    A live/frozen Trainer candidate cycle must be cancelled through the existing
-    Human Loop cycle cancellation first. Active review sessions/campaigns can be
-    cancelled in the same request, but cancellation is deferred until the detach
-    preconditions and live-session reset have succeeded so a failed detach never
-    destroys an otherwise recoverable review state.
-    """
-
-    env_dataset = str(os.environ.get(DATASET_ENV_VAR, "") or "").strip()
-    if env_dataset:
-        raise HTTPException(
-            status_code=409,
-            detail=(
-                f"Cannot detach while {DATASET_ENV_VAR} is set. Unset that environment variable and restart "
-                "the app so the dataset is not immediately rebound."
-            ),
-        )
+def _detach_dataset_locked(body: DetachDatasetPayload, attached_service: Any | None) -> dict[str, Any]:
+    """Commit detach while the canonical workspace transition lock is held."""
 
     workflow = get_workflow_state()
     state = str(workflow.get("state") or "")
@@ -259,7 +264,7 @@ def detach_dataset(body: DetachDatasetPayload) -> dict[str, Any]:
                 status_code=409,
                 detail="Cancel the current Human Loop review/campaign before detaching, or request both atomically.",
             )
-        service = experiment_service()
+        service = attached_service or experiment_service()
         if service is None:
             raise HTTPException(
                 status_code=409,
@@ -286,8 +291,6 @@ def detach_dataset(body: DetachDatasetPayload) -> dict[str, Any]:
     try:
         session.reset()
     except Exception as exc:
-        # Restore the exact raw local file, including the distinction between
-        # an absent local dataset.path and a project-level inherited value.
         try:
             _restore_file(local_config_path, local_config_snapshot)
         except OSError as rollback_exc:
@@ -332,3 +335,26 @@ def detach_dataset(body: DetachDatasetPayload) -> dict[str, Any]:
         "human_loop_cancellation": cancellation,
         "message": "Dataset detached from Setup. Files and experiment evidence were not deleted.",
     }
+
+
+@router.post("/api/dataset/detach")
+def detach_dataset(body: DetachDatasetPayload) -> dict[str, Any]:
+    """Detach the current dataset as one workspace-serialized lifecycle transition."""
+
+    env_dataset = str(os.environ.get(DATASET_ENV_VAR, "") or "").strip()
+    if env_dataset:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Cannot detach while {DATASET_ENV_VAR} is set. Unset that environment variable and restart "
+                "the app so the dataset is not immediately rebound."
+            ),
+        )
+
+    workspace, service = _detach_workspace_root()
+    if workspace is None:
+        return _detach_dataset_locked(body, service)
+    with shared_workspace_lock(workspace):
+        # The workflow/candidate facts are read only after the same lock used by
+        # adaptation preparation has been acquired, closing the TOCTOU window.
+        return _detach_dataset_locked(body, service)

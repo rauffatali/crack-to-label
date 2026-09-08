@@ -44,6 +44,7 @@ class HumanLoopConfigPayload(BaseModel):
         default_factory=lambda: [
             FeedbackOutcome.ACCEPTED,
             FeedbackOutcome.CORRECTED,
+            FeedbackOutcome.REJECTED,
             FeedbackOutcome.REDRAWN,
         ]
     )

@@ -38,6 +38,7 @@ _DEFAULT_ELIGIBLE_OUTCOMES = frozenset(
     {
         FeedbackOutcome.ACCEPTED,
         FeedbackOutcome.CORRECTED,
+        FeedbackOutcome.REJECTED,
         FeedbackOutcome.REDRAWN,
     }
 )
@@ -48,8 +49,8 @@ class HumanLoopConfig:
     """Configuration controlling when a MIIRAG adaptation batch is ready.
 
     The default configuration matches the current capstone plan: the loop is
-    opt-in, the first batch threshold is 50 validated annotations, and rejected
-    proposals are retained for analysis but do not count as supervised examples.
+    opt-in and the first batch threshold is 50 human-reviewed images. Rejected
+    proposals count as explicit negative segmentation examples.
     """
 
     enabled: bool = False
@@ -59,6 +60,14 @@ class HumanLoopConfig:
     manual_promotion: bool = True
 
     def __post_init__(self) -> None:
+        # Rejection is a mandatory Human Loop signal. Persisted settings from
+        # the earlier positive-only policy may omit it, so normalise every
+        # construction path to keep existing workspaces compatible.
+        object.__setattr__(
+            self,
+            "eligible_outcomes",
+            frozenset(self.eligible_outcomes) | {FeedbackOutcome.REJECTED},
+        )
         if self.threshold <= 0:
             raise ValueError("Human Loop threshold must be greater than zero.")
         if self.minimum_corrected < 0:
@@ -165,7 +174,14 @@ class FeedbackRecord:
         is eligible only when it validates an equally empty model proposal.
         """
 
-        if not config.is_outcome_eligible(self.outcome) or self.final_annotation is None:
+        if not config.is_outcome_eligible(self.outcome):
+            return False
+        # A rejected proposal is explicit supervision that none of its proposed
+        # foreground instances belong in the target. It becomes an empty target,
+        # never geometry copied from the model proposal.
+        if self.outcome is FeedbackOutcome.REJECTED:
+            return True
+        if self.final_annotation is None:
             return False
         final = dict(self.final_annotation)
         polygons = list(final.get("polygons") or [])
@@ -178,6 +194,21 @@ class FeedbackRecord:
             return False
         initial = dict(self.initial_proposal or {})
         return not list(initial.get("polygons") or []) and not list(initial.get("boxes") or [])
+
+    @property
+    def training_annotation(self) -> Mapping[str, Any]:
+        """Return the authoritative segmentation target for materialisation."""
+
+        if self.outcome is FeedbackOutcome.REJECTED:
+            return {
+                "boxes": [],
+                "box_labels": [],
+                "polygons": [],
+                "polygon_labels": [],
+            }
+        if self.final_annotation is None:
+            raise ValueError(f"{self.outcome.value} feedback has no final annotation.")
+        return self.final_annotation
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serialisable representation of this record."""

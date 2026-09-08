@@ -27,12 +27,24 @@ function ConnectionBadge({ state }: { state: ConnectionState }) {
   return <div className={`fixed top-2 left-1/2 -translate-x-1/2 z-[200] flex items-center gap-1.5 px-3 py-1 rounded-full border text-xs font-medium shadow-panel ${cls}`}><span className={`inline-block h-2 w-2 rounded-full ${state === 'checking' ? 'bg-amber-400 animate-pulse' : 'bg-red-500'}`} />{label}</div>
 }
 
+/**
+ * Renders a toast notification with severity styling and a dismissal control.
+ *
+ * @param toast - The notification to display
+ * @param onDismiss - Callback invoked with the notification ID when dismissed
+ */
 function ToastItem({ toast, onDismiss }: { toast: Toast; onDismiss: (id: string) => void }) {
   const iconMap: Record<Toast['severity'], string> = { info: 'ℹ', success: '✓', warning: '⚠', error: '✕' }
   const colorMap: Record<Toast['severity'], string> = { info: 'toast-info', success: 'toast-success', warning: 'toast-warning', error: 'toast-error' }
   return <div className={colorMap[toast.severity]}><span className="mt-0.5 flex-shrink-0 text-sm leading-none">{iconMap[toast.severity]}</span><span className="flex-1 leading-snug">{toast.message}</span><button onClick={() => onDismiss(toast.id)} className="flex-shrink-0 opacity-60 hover:opacity-100 transition-opacity text-base leading-none ml-1" aria-label="Dismiss">×</button></div>
 }
 
+/**
+ * Removes duplicate visible toasts while preserving their original order.
+ *
+ * @param toasts - The toasts to deduplicate
+ * @returns The first toast for each unique severity and trimmed message
+ */
 export function dedupeVisibleToasts(toasts: Toast[]): Toast[] {
   const seen = new Set<string>()
   return toasts.filter((toast) => {
@@ -43,6 +55,9 @@ export function dedupeVisibleToasts(toasts: Toast[]): Toast[] {
   })
 }
 
+/**
+ * Displays the current notifications in a fixed container.
+ */
 function ToastContainer() {
   const toasts = useStore((s) => s.toasts)
   const removeToast = useStore((s) => s.removeToast)

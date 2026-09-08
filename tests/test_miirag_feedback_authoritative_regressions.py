@@ -15,6 +15,15 @@ STARTED = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc)
 
 
 def _polygon(seed: int = 0) -> list[list[int]]:
+    """
+    Create a rectangular polygon shifted horizontally by the given seed.
+    
+    Parameters:
+    	seed (int): Horizontal offset applied to the polygon coordinates.
+    
+    Returns:
+    	list[list[int]]: The polygon's four corner coordinates.
+    """
     return [[seed, 0], [seed + 6, 0], [seed + 6, 5], [seed, 5]]
 
 
@@ -26,6 +35,19 @@ def _record(
     polygon: bool = True,
     box_only: bool = False,
 ) -> FeedbackRecord:
+    """
+    Create a deterministic feedback record for an image and review session.
+    
+    Parameters:
+        session (int): Session number used to derive the record identifiers and timestamps.
+        image (str): Image identifier.
+        outcome (FeedbackOutcome): Feedback result for the record.
+        polygon (bool): Whether accepted feedback includes a polygon annotation.
+        box_only (bool): Whether accepted feedback includes only a bounding-box annotation.
+    
+    Returns:
+        FeedbackRecord: A populated feedback record with synthetic identifiers, timestamps, and annotations.
+    """
     final = None
     if outcome is not FeedbackOutcome.REJECTED:
         if box_only:
@@ -60,6 +82,12 @@ def _record(
 
 
 def _store() -> tuple[tempfile.TemporaryDirectory, FeedbackStore]:
+    """
+    Create a temporary directory and feedback store for testing.
+    
+    Returns:
+    	tuple[tempfile.TemporaryDirectory, FeedbackStore]: The temporary directory and feedback store initialized within it.
+    """
     tempdir = tempfile.TemporaryDirectory()
     return tempdir, FeedbackStore(Path(tempdir.name))
 
@@ -282,6 +310,12 @@ def test_append_if_open_never_exceeds_threshold_under_concurrency() -> None:
         ]
 
         def submit(record: FeedbackRecord) -> bool:
+            """
+            Submit feedback while the campaign remains open.
+            
+            Returns:
+                `true` if the record was appended, `false` if submission was rejected because the campaign is closed.
+            """
             _status, appended = store.append_if_open(record, config, campaign_id=CAMPAIGN)
             return appended
 

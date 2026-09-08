@@ -10,6 +10,15 @@ RUNNER = REPOSITORY_ROOT / "tests" / "ci_trainer_module.py"
 
 
 def _run_probe(path: Path) -> subprocess.CompletedProcess[str]:
+    """
+    Run the CI trainer against a probe file.
+    
+    Parameters:
+    	path (Path): Path to the probe file within the repository.
+    
+    Returns:
+    	subprocess.CompletedProcess[str]: The completed process result, including its captured output and exit status.
+    """
     return subprocess.run(
         [sys.executable, str(RUNNER), str(path.relative_to(REPOSITORY_ROOT))],
         cwd=REPOSITORY_ROOT,

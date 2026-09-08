@@ -29,6 +29,18 @@ _SAFE_COMPONENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def _safe_component(value: str) -> str:
+    """
+    Sanitize a path component and append a hash derived from its original value.
+    
+    Args:
+        value: The value to sanitize.
+    
+    Returns:
+        The sanitized path component with a uniqueness-preserving hash suffix.
+    
+    Raises:
+        ValueError: If the value is empty or contains only whitespace.
+    """
     raw = str(value or "").strip()
     if not raw:
         raise ValueError("Model version must not be empty.")
@@ -38,7 +50,12 @@ def _safe_component(value: str) -> str:
 
 
 def _normalise_image_id(value: str) -> str:
-    """Normalise separators without weakening case-sensitive dataset identity."""
+    """Normalize an image identifier while preserving case-sensitive dataset identity.
+    
+    Returns:
+        The identifier with backslashes converted to forward slashes and leading
+        whitespace or slashes removed.
+    """
 
     return str(value or "").replace("\\", "/").strip().lstrip("/")
 
@@ -144,6 +161,14 @@ class FeedbackStore:
         return self.records_dir / f"{_safe_component(model_version)}.jsonl"
 
     def _batch_dir(self, model_version: str) -> Path:
+        """Return the directory used to store frozen batch manifests for a model version.
+        
+        Parameters:
+        	model_version (str): Model version identifying the batch directory.
+        
+        Returns:
+        	Path: Path to the model version's batch directory.
+        """
         return self.batches_dir / _safe_component(model_version)
 
     def append(self, record: FeedbackRecord) -> None:
@@ -165,12 +190,16 @@ class FeedbackStore:
         *,
         campaign_id: str | None = None,
     ) -> tuple[FeedbackPoolStatus, bool]:
-        """Atomically append only while the configured feedback gate is open.
-
-        The check and append share the same workspace lock, so concurrent saves
-        cannot advance an eligible counter beyond its threshold. Rejected or
-        otherwise ineligible reviews may still be recorded before the gate is
-        reached; after the gate is ready, the campaign is closed to all feedback.
+        """
+        Atomically append a feedback record while the configured campaign gate remains open.
+        
+        Parameters:
+            campaign_id (str | None): Optional campaign identifier used to determine the
+                feedback pool; defaults to the record's campaign.
+        
+        Returns:
+            tuple[FeedbackPoolStatus, bool]: The resulting pool status and whether the
+            record was appended.
         """
 
         with self._lock:
@@ -213,6 +242,14 @@ class FeedbackStore:
             return sorted(batches, key=lambda item: (item.created_at, item.batch_id))
 
     def _assigned_session_ids(self, model_version: str) -> set[str]:
+        """Collect the feedback session identifiers reserved by frozen batches for a model version.
+        
+        Parameters:
+        	model_version (str): Model version whose frozen batches are inspected.
+        
+        Returns:
+        	set[str]: Session identifiers assigned to frozen batches.
+        """
         assigned: set[str] = set()
         for batch in self.frozen_batches(model_version):
             assigned.update(batch.feedback_session_ids)
@@ -225,12 +262,15 @@ class FeedbackStore:
         campaign_id: str | None = None,
         include_assigned: bool = False,
     ) -> list[FeedbackRecord]:
-        """Project raw history to the latest authoritative review per image.
-
-        Once an image is included in an immutable frozen batch, no later raw
-        review of that same campaign/dataset/image may re-enter another batch.
-        This preserves batch immutability and prevents the duplicate-image 409
-        from becoming a normal user-facing workflow error.
+        """Select the latest authoritative review for each campaign, dataset, and image.
+        
+        Parameters:
+            model_version (str): Model version whose feedback history is projected.
+            campaign_id (str | None): Optional campaign used to filter records.
+            include_assigned (bool): Whether to include records already assigned to a frozen batch.
+        
+        Returns:
+            list[FeedbackRecord]: Authoritative feedback records in their original history order.
         """
 
         with self._lock:
@@ -280,6 +320,17 @@ class FeedbackStore:
         *,
         campaign_id: str | None = None,
     ) -> FeedbackPoolStatus:
+        """
+        Compute the current feedback pool status for a model and optional campaign.
+        
+        Parameters:
+        	model_version (str): Model version whose feedback records are evaluated.
+        	config (HumanLoopConfig): Threshold and eligibility settings for the feedback pool.
+        	campaign_id (str | None): Optional campaign used to scope the records.
+        
+        Returns:
+        	FeedbackPoolStatus: Pool counts, thresholds, campaign scope, and enablement state.
+        """
         with self._lock:
             all_records = self.records(model_version)
             if campaign_id is not None:
@@ -315,7 +366,23 @@ class FeedbackStore:
         created_at: datetime | None = None,
         campaign_id: str | None = None,
     ) -> FrozenFeedbackBatch:
-        """Reserve one exact threshold-sized authoritative batch."""
+        """
+        Reserve and persist an immutable feedback batch that satisfies the configured gate.
+        
+        Parameters:
+            model_version (str): Model version whose feedback records are selected.
+            config (HumanLoopConfig): Threshold and correction requirements for the batch.
+            batch_id (str | None): Optional identifier for the batch.
+            created_at (datetime | None): Optional creation timestamp.
+            campaign_id (str | None): Optional campaign used to scope record selection.
+        
+        Returns:
+            FrozenFeedbackBatch: The persisted batch manifest.
+        
+        Raises:
+            ValueError: If the gate is not ready, the batch identifier is empty or already exists.
+            RuntimeError: If a valid threshold-sized batch cannot be constructed or contains duplicate dataset-image identities.
+        """
 
         with self._lock:
             status = self.status(model_version, config, campaign_id=campaign_id)

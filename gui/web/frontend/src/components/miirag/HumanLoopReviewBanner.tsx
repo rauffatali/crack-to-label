@@ -15,6 +15,11 @@ type ReviewSessionPayload = {
   remaining_feedback: number | null
 }
 
+/**
+ * Determines the API base URL from runtime configuration, build-time environment configuration, or the default `/api` path.
+ *
+ * @returns The trimmed configured API base URL, or `/api` when no valid configuration is available.
+ */
 function apiBase(): string {
   const injected = (globalThis as unknown as { window?: { ctl?: { apiBase?: unknown } } })?.window?.ctl?.apiBase
   if (typeof injected === 'string' && injected.trim()) return injected.trim()

@@ -3,16 +3,22 @@ type AnnotationGeometry = {
   polygons?: unknown
 }
 
+/**
+ * Converts a numeric-like value to a finite number.
+ *
+ * @param value - The value to convert
+ * @returns The finite numeric value, or `null` if conversion produces a non-finite result
+ */
 function finiteCoordinate(value: unknown): number | null {
   const number = typeof value === 'number' ? value : Number(value)
   return Number.isFinite(number) ? number : null
 }
 
 /**
- * Mirror the backend's serialization-safety geometry checks before a save
- * request leaves the browser. The backend remains authoritative and repeats
- * the validation, but invalid geometry now produces one immediate, actionable
- * error instead of failing later during export/materialization.
+ * Validates annotation geometry before a save request.
+ *
+ * @param annotation - The annotation geometry to validate
+ * @throws Error if a box or polygon contains invalid geometry
  */
 export function validateAnnotationGeometryForSave(annotation: AnnotationGeometry): void {
   const boxes = Array.isArray(annotation.boxes) ? annotation.boxes : []

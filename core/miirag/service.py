@@ -218,6 +218,13 @@ class HumanLoopService:
         *,
         dataset_id: str | None = None,
     ) -> None:
+        """
+        Require an image to belong to the protected training split when applicable.
+        
+        Parameters:
+            image_id (str): Identifier of the image to check.
+            dataset_id (str | None): Dataset identifier associated with the image.
+        """
         if self.feedback_guard is None:
             return
         if dataset_id and dataset_id != canonical_dataset_id(self.experiment_dataset_path):
@@ -230,11 +237,15 @@ class HumanLoopService:
         *,
         config: HumanLoopConfig | None = None,
     ) -> tuple[FeedbackPoolStatus, bool]:
-        """Append one review only while its authoritative feedback gate is open.
-
-        This is the capture-safe API. The status check and append are protected by
-        the shared experiment lock and FeedbackStore's re-entrant lock, so two
-        concurrent annotation saves cannot produce 11/10 or 12/10 progress.
+        """
+        Append a feedback record while the associated feedback gate remains open.
+        
+        Parameters:
+        	record (FeedbackRecord): Feedback record to append.
+        	config (HumanLoopConfig | None): Optional configuration to use instead of the campaign configuration.
+        
+        Returns:
+        	tuple[FeedbackPoolStatus, bool]: The updated feedback-pool status and whether the record was appended.
         """
 
         with self._lock:
@@ -253,7 +264,15 @@ class HumanLoopService:
             return status, appended
 
     def append_feedback(self, record: FeedbackRecord) -> FeedbackPoolStatus:
-        """Persist one feedback record, rejecting writes after the gate closes."""
+        """
+        Persist one feedback record while the feedback target remains open.
+        
+        Returns:
+            FeedbackPoolStatus: The updated feedback-pool status.
+        
+        Raises:
+            ValueError: If the feedback target has already reached its limit.
+        """
 
         status, appended = self.append_feedback_if_open(record)
         if not appended:
@@ -268,6 +287,16 @@ class HumanLoopService:
         *,
         campaign_id: str | None = None,
     ) -> FeedbackPoolStatus:
+        """
+        Get the current feedback-pool status for a model version.
+        
+        Parameters:
+        	model_version (str): Identifier of the model version.
+        	campaign_id (str | None): Optional campaign identifier used to resolve the feedback configuration.
+        
+        Returns:
+        	FeedbackPoolStatus: Current feedback-pool status for the model version.
+        """
         with self._lock:
             return self.feedback_store.status(
                 model_version,
@@ -282,6 +311,17 @@ class HumanLoopService:
         batch_id: str | None = None,
         campaign_id: str | None = None,
     ) -> FrozenFeedbackBatch:
+        """
+        Freeze and return a feedback batch for a model version.
+        
+        Parameters:
+        	model_version (str): Identifier of the model version whose feedback batch is frozen.
+        	batch_id (str | None): Optional identifier for the batch.
+        	campaign_id (str | None): Optional campaign identifier used to resolve feedback settings.
+        
+        Returns:
+        	FrozenFeedbackBatch: The frozen feedback batch.
+        """
         with self._lock:
             return self.feedback_store.freeze_batch(
                 model_version,

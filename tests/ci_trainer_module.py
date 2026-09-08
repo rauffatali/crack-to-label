@@ -35,6 +35,18 @@ WINDOWS_ONLY_TEST_NAMES = (
 
 
 def validated_test_file(value: str) -> Path:
+    """
+    Resolve and validate a Trainer test file path.
+    
+    Parameters:
+        value (str): Relative or absolute path to the test file.
+    
+    Returns:
+        Path: The resolved path to an existing Python file within the test directory.
+    
+    Raises:
+        RuntimeError: If the path is outside the test directory, does not exist, or is not a Python file.
+    """
     path = Path(value)
     if not path.is_absolute():
         path = REPOSITORY_ROOT / path
@@ -51,6 +63,12 @@ def validated_test_file(value: str) -> Path:
 
 
 def main() -> int:
+    """
+    Run the specified Trainer test file with pytest and return its exit code.
+    
+    Returns:
+    	int: The pytest exit code, or 2 when the required test-file argument is missing.
+    """
     if len(sys.argv) != 2:
         print("usage: python tests/ci_trainer_module.py tests/test_trainer_*.py")
         return 2

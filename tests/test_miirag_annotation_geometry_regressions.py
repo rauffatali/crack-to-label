@@ -11,6 +11,15 @@ from gui.web.backend.services.annotation_persistence.annotation_save_transaction
 
 
 def _annotation(*, polygons):
+    """
+    Create an annotation object containing the supplied polygons and no boxes.
+    
+    Parameters:
+        polygons: Polygon geometry assigned to the annotation.
+    
+    Returns:
+        An annotation object with empty boxes and the supplied polygons.
+    """
     return SimpleNamespace(boxes=[], polygons=polygons)
 
 

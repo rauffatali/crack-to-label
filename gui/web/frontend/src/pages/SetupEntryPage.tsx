@@ -9,6 +9,14 @@ import { loadWebSession } from '../lib/sessionPersistence'
 import { useStore } from '../store'
 import SetupPage from './SetupPage'
 
+/**
+ * Renders a choice card with descriptive content and an optional action button.
+ *
+ * @param primary - Applies the primary visual style when enabled.
+ * @param disabled - Disables the action button.
+ * @param disabledReason - Explains why the action is unavailable.
+ * @param hideAction - Omits the action button when enabled.
+ */
 function ChoiceCard({ title, description, actionLabel, onClick, primary = false, disabled = false, disabledReason, hideAction = false }: { title: string; description: string; actionLabel: string; onClick: () => void; primary?: boolean; disabled?: boolean; disabledReason?: string; hideAction?: boolean }) {
   return (
     <section className={`flex min-h-[180px] min-w-0 flex-col rounded-xl border p-5 ${primary ? 'border-blue-600/60 bg-blue-950/20' : 'border-gray-700 bg-gray-800/60'}`}>
@@ -49,6 +57,12 @@ async function startHumanLoopReview(): Promise<void> {
   await ensureActiveMiiragModelLoaded()
 }
 
+/**
+ * Provides the project entry screen for annotation, Human Loop review, training, and dataset management.
+ *
+ * @param backendReady - Whether the backend is available for workflow operations.
+ * @param backendInstanceId - Identifier for the active backend instance.
+ */
 export default function SetupEntryPage({ backendReady = true, backendInstanceId = null }: { backendReady?: boolean; backendInstanceId?: string | null }) {
   const navigate = useNavigate()
   const images = useStore((state) => state.images)

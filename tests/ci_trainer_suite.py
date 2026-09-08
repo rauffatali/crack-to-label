@@ -27,10 +27,23 @@ COVERAGE_SOURCE = "core,models,gui"
 
 
 def trainer_files() -> list[Path]:
+    """Return the sorted Trainer test files found in the test directory.
+    
+    Returns:
+    	list[Path]: Paths matching the `test_trainer*.py` filename pattern.
+    """
     return sorted(TEST_ROOT.glob("test_trainer*.py"))
 
 
 def command_for(relative_path: Path) -> list[str]:
+    """Build the subprocess command for running a Trainer test file.
+    
+    Parameters:
+    	relative_path (Path): Path to the Trainer test file relative to the repository root.
+    
+    Returns:
+    	list[str]: Command arguments for running the test, optionally with coverage collection enabled.
+    """
     if COVERAGE_ENABLED:
         return [
             sys.executable,
@@ -46,6 +59,12 @@ def command_for(relative_path: Path) -> list[str]:
 
 
 def main() -> int:
+    """
+    Run all discovered Trainer test files in isolated subprocesses.
+    
+    Returns:
+        int: 1 if no test files are found or any test fails; otherwise, 0.
+    """
     test_files = trainer_files()
     if not test_files:
         print("No Trainer test files were discovered.")

@@ -50,6 +50,15 @@ def _campaign_config(campaign: ReviewCampaign, service: HumanLoopService) -> Hum
 def _payload(campaign: ReviewCampaign, service: HumanLoopService) -> dict[str, Any]:
     # Raw JSONL remains append-only for audit, but campaign UI/state must never
     # count two outcomes for the same dataset image. Latest review wins.
+    """
+    Build the campaign state payload for the review interface.
+    
+    Parameters:
+    	campaign (ReviewCampaign): Campaign whose state is being reported.
+    
+    Returns:
+    	dict[str, Any]: Serialized campaign data with per-dataset feedback counts, review status, outcome totals, and remaining feedback required.
+    """
     campaign_records = service.feedback_store.authoritative_records(
         campaign.model_version,
         campaign_id=campaign.campaign_id,
@@ -152,6 +161,14 @@ def enroll_current_dataset() -> dict[str, Any]:
 
 @router.post("/complete")
 def complete_campaign() -> dict[str, Any]:
+    """Complete the active Human Loop review campaign.
+    
+    Returns:
+    	dict[str, Any]: The completed campaign serialized as a dictionary.
+    
+    Raises:
+    	HTTPException: If no campaign is active or the campaign cannot be completed.
+    """
     _dataset, _classes, service, store = _context()
     campaign = store.active()
     if campaign is None:

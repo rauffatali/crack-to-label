@@ -120,11 +120,28 @@ def _capture_context(session: Any) -> tuple[HumanLoopService | None, Any | None]
 
 
 def _proposal_store(service: HumanLoopService) -> PendingProposalStore:
+    """Create the pending-proposal store for a human-loop service.
+    
+    Parameters:
+    	service (HumanLoopService): Service whose root directory contains the proposal store.
+    
+    Returns:
+    	PendingProposalStore: Store backed by the service's proposals directory.
+    """
     return PendingProposalStore(service.root / "proposals")
 
 
 def _campaign_config(campaign: Any, service: HumanLoopService) -> HumanLoopConfig:
-    """Use the policy frozen when the active campaign started."""
+    """
+    Reconstruct the human-loop configuration frozen when a campaign started.
+    
+    Parameters:
+    	campaign (Any): Active campaign containing the feedback policy.
+    	service (HumanLoopService): Service providing the current manual-promotion setting.
+    
+    Returns:
+    	HumanLoopConfig: Configuration with the campaign's feedback policy and current manual-promotion setting.
+    """
 
     current = service.load_config()
     return HumanLoopConfig(
@@ -137,13 +154,22 @@ def _campaign_config(campaign: Any, service: HumanLoopService) -> HumanLoopConfi
 
 
 def _close_ready_review(service: HumanLoopService) -> None:
-    """Stop feedback capture without preventing normal annotation work."""
+    """Complete the active review session and clear pending proposals."""
 
     complete_review_session(service.root, reason="feedback-target-reached")
     _proposal_store(service).clear()
 
 
 def _prepare_prediction_context(request_json: dict[str, Any]) -> dict[str, Any] | None:
+    """
+    Prepare the context required to capture an AI prediction for feedback.
+    
+    Parameters:
+        request_json (dict[str, Any]): Prediction request data containing the image index and prompt state.
+    
+    Returns:
+        dict[str, Any] | None: Prediction context for an eligible image, or `None` when capture prerequisites are not met.
+    """
     session = get_session()
     service, campaign = _capture_context(session)
     if service is None:
@@ -285,6 +311,13 @@ def _capture_prediction(
 
 
 def _finalise_annotation_save(image_index: int, request_json: dict[str, Any]) -> None:
+    """
+    Finalize feedback for an image annotation save using its pending proposal.
+    
+    Parameters:
+    	image_index (int): Index of the image whose annotation was saved.
+    	request_json (dict[str, Any]): JSON payload containing the final annotation.
+    """
     session = get_session()
     service, campaign = _capture_context(session)
     if service is None:
@@ -418,6 +451,14 @@ async def _buffer_request_body(receive: Callable) -> tuple[bytes, Callable]:
 
 
 def _decode_json(raw: bytes) -> Any:
+    """Decode UTF-8 encoded JSON data.
+    
+    Parameters:
+    	raw (bytes): The encoded JSON payload.
+    
+    Returns:
+    	The decoded JSON value, or `None` when the payload is empty, invalid, or not valid UTF-8.
+    """
     if not raw:
         return None
     try:

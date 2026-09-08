@@ -82,6 +82,11 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
         self.tempdir.cleanup()
 
     def _enable(self, *, threshold: int = 1) -> None:
+        """Enable Human Loop with the specified feedback threshold.
+        
+        Parameters:
+        	threshold (int): Number of feedback records required to reach the configured target.
+        """
         self.service.save_config(
             HumanLoopConfig(
                 enabled=True,
@@ -91,6 +96,13 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
         )
 
     def _predict(self, *, empty: bool = False, image_id: int = 0):
+        """
+        Submit a prediction request for an image.
+        
+        Parameters:
+        	empty (bool): Whether the prediction should contain no detections.
+        	image_id (int): Identifier of the image to predict.
+        """
         return self.client.post("/api/ai/predict", json={"image_id": image_id, "empty": empty})
 
     def _save(
@@ -101,6 +113,18 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
         force_failure: bool = False,
         image_id: int = 0,
     ):
+        """
+        Submit polygon and bounding-box annotations for an image.
+        
+        Parameters:
+            polygon: Polygon coordinates to submit, or ``None`` to omit the polygon.
+            box: Bounding-box coordinates to submit, or ``None`` to omit the box.
+            force_failure (bool): Whether to request a simulated downstream failure.
+            image_id (int): Identifier of the image receiving the annotations.
+        
+        Returns:
+            The response from the annotation-save request.
+        """
         resolved_polygon = (
             [[10, 10], [20, 10], [20, 20], [10, 20]]
             if polygon == "default"
@@ -121,6 +145,15 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
         )
 
     def _start_clean_campaign(self, *, threshold: int) -> tuple[str, str]:
+        """
+        Configure a clean review campaign for controlled feedback tests.
+        
+        Parameters:
+        	threshold (int): Number of eligible feedback records required to reach the campaign target.
+        
+        Returns:
+        	tuple[str, str]: The campaign ID and canonical dataset ID.
+        """
         self._enable(threshold=threshold)
         checkpoint = self.dataset / "active.pt"
         checkpoint.write_bytes(b"verified-test-checkpoint")
@@ -240,6 +273,9 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
         )
 
     def test_reaching_target_closes_review_session_and_later_saves_do_not_overrun(self) -> None:
+        """
+        Verify that reaching the campaign threshold closes the active review session and prevents later saves from adding feedback.
+        """
         campaign_id, _dataset_id = self._start_clean_campaign(threshold=2)
 
         self.assertEqual(self._predict(image_id=0).status_code, 200)

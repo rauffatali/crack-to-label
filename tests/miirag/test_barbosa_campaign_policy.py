@@ -57,7 +57,7 @@ class BarbosaCampaignPolicyTests(unittest.TestCase):
             assert restored is not None
             self.assertEqual(restored.feedback_target, 12)
             self.assertEqual(restored.minimum_corrected, 3)
-            self.assertEqual(restored.eligible_outcomes, ("accepted", "corrected"))
+            self.assertEqual(restored.eligible_outcomes, ("accepted", "corrected", "rejected"))
             self.assertEqual(restored.annotation_format, "polygon")
             self.assertEqual(campaign.to_dict(), restored.to_dict())
 
@@ -98,7 +98,7 @@ class BarbosaCampaignPolicyTests(unittest.TestCase):
         restored = ReviewCampaign.from_dict(payload)
         self.assertEqual(restored.minimum_corrected, 0)
         self.assertEqual(restored.annotation_format, "polygon")
-        self.assertEqual(restored.eligible_outcomes, ("accepted", "corrected", "redrawn"))
+        self.assertEqual(restored.eligible_outcomes, ("accepted", "corrected", "rejected", "redrawn"))
 
     def test_service_uses_frozen_campaign_policy_after_settings_change(self) -> None:
         with tempfile.TemporaryDirectory() as workspace, tempfile.TemporaryDirectory() as dataset:
@@ -134,7 +134,13 @@ class BarbosaCampaignPolicyTests(unittest.TestCase):
             self.assertEqual(config.minimum_corrected, 4)
             self.assertEqual(
                 config.eligible_outcomes,
-                frozenset({FeedbackOutcome.CORRECTED, FeedbackOutcome.REDRAWN}),
+                frozenset(
+                    {
+                        FeedbackOutcome.CORRECTED,
+                        FeedbackOutcome.REJECTED,
+                        FeedbackOutcome.REDRAWN,
+                    }
+                ),
             )
 
 

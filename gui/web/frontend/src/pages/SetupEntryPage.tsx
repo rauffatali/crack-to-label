@@ -191,8 +191,12 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
         throw new Error(typeof payload?.detail === 'string' ? payload.detail : `Dataset detach failed (${response.status}).`)
       }
       clearWebSession()
-      window.sessionStorage.removeItem('miiragTrainerHandoff')
-      window.sessionStorage.removeItem('miiragCandidatePreview')
+      try {
+        window.sessionStorage.removeItem('miiragTrainerHandoff')
+        window.sessionStorage.removeItem('miiragCandidatePreview')
+      } catch {
+        // Browser storage is only a cache; backend detachment is authoritative.
+      }
       window.location.assign('/setup')
     } catch (caught) {
       addToast(miiragErrorMessage(caught), 'error', 7000)

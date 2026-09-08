@@ -1,10 +1,13 @@
 """Dataset-binding guard for adopting completed Trainer runs as Human Loop baselines.
 
 Setup owns the currently loaded dataset. Human Loop should not force the user to
-configure that same path a second time before baseline adoption. Initial adoption
-and baseline replacement both require a completed verified Trainer run. Replacing
-an active baseline is allowed only before a frozen Trainer/candidate handoff and
-closes the current review context before switching lineage.
+configure that same path a second time before baseline adoption or adaptation.
+Initial adoption and baseline replacement both require a completed verified Trainer
+run. Preparing the next candidate also binds Setup's dataset before delegating to
+the verified Trainer bridge, so feedback-ready Human Loop cycles do not fail merely
+because the legacy machine-local dataset path has not yet been persisted.
+Replacing an active baseline is allowed only before a frozen Trainer/candidate
+handoff and closes the current review context before switching lineage.
 """
 
 from __future__ import annotations
@@ -36,7 +39,7 @@ def _ensure_dataset_binding() -> Path:
 
     Existing MIIRAG dataset identity is never silently overwritten. If no path
     has been configured yet, the dataset currently loaded by Setup becomes the
-    Human Loop dataset and is persisted before model registration.
+    Human Loop dataset and is persisted before model registration or adaptation.
     """
 
     resolved = resolve_project_config()
@@ -55,7 +58,7 @@ def _ensure_dataset_binding() -> Path:
                     status_code=409,
                     detail=(
                         "The dataset loaded in Setup differs from the dataset already bound to Human Loop. "
-                        "Return to Setup and load the Human Loop dataset before adopting a baseline."
+                        "Return to Setup and load the Human Loop dataset before continuing."
                     ),
                 )
         return configured
@@ -63,7 +66,7 @@ def _ensure_dataset_binding() -> Path:
     if not loaded_raw:
         raise HTTPException(
             status_code=409,
-            detail="Load a dataset in Setup before adopting a Human Loop baseline.",
+            detail="Load a dataset in Setup before continuing the Human Loop workflow.",
         )
 
     loaded = Path(loaded_raw).expanduser().resolve(strict=False)
@@ -104,6 +107,21 @@ def adopt_baseline_from_trainer(
 ) -> dict:
     _ensure_dataset_binding()
     return miirag_trainer_bridge.adopt_baseline_from_trainer(body)
+
+
+@router.post("/adaptation/prepare")
+def prepare_trainer_adaptation(
+    body: miirag_trainer_bridge.PrepareAdaptationPayload,
+) -> dict:
+    """Bind the active Setup dataset before freezing feedback for Trainer.
+
+    The legacy bridge still resolves the dataset through project configuration.
+    Persisting the already-loaded Setup dataset here preserves that bridge contract
+    while making the Human Loop flow continuous from review to V1 preparation.
+    """
+
+    _ensure_dataset_binding()
+    return miirag_trainer_bridge.prepare_trainer_adaptation(body)
 
 
 @router.post("/models/baseline/replace-from-trainer")

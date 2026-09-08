@@ -26,6 +26,68 @@ function readinessItems() {
   }))
 }
 
+async function installCurrentAncillaryMocks(page: Page) {
+  await page.route('**/api/miirag/workflow-state', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        schema_version: 1,
+        state: 'NOT_CONFIGURED',
+        title: 'Human Loop not configured',
+        description: 'Human Loop is optional for this dataset.',
+        action: 'configure',
+        action_label: 'Configure Human Loop',
+        destination: '/human-loop',
+        dataset_available: true,
+        dataset_loaded: true,
+        dataset_path: DATASET_PATH,
+        human_loop_enabled: false,
+        active_model_id: null,
+        candidate_model_id: null,
+        feedback_count: 0,
+        feedback_target: 10,
+        review_session: null,
+        training_run_id: null,
+        training_run_status: null,
+        pending_handoff: null,
+        campaign_id: null,
+        campaign_dataset_count: 0,
+        campaign_remaining: 0,
+        campaign_current_dataset_compatible: null,
+        campaign_current_dataset_enrolled: false,
+      }),
+    })
+  })
+
+  await page.route('**/api/annotations/review-index', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ images: [], total_images: 0, unresolved_images: 0 }),
+    })
+  })
+
+  await page.route('**/api/trainer/preparation-progress', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        active: false,
+        operation: null,
+        stage: null,
+        processed: null,
+        total: null,
+        current: null,
+        started_at: null,
+        updated_at: null,
+        completed_at: null,
+        success: null,
+      }),
+    })
+  })
+}
+
 async function installTrainerGoldenReadiness(page: Page) {
   const items = readinessItems()
 
@@ -97,8 +159,6 @@ async function loadDatasetAndOpenTrainer(page: Page) {
   await expect(page.getByRole('heading', { name: 'Dataset Info' })).toBeVisible()
   await page.getByRole('button', { name: /Load Dataset/i }).click()
 
-  // Current product contract: Setup owns project entry. Loading a dataset does
-  // not silently choose Annotator vs Trainer on the user's behalf.
   await expect(page.getByRole('heading', { name: 'What would you like to do?' })).toBeVisible()
   await page.getByRole('button', { name: /Open Trainer/i }).click()
   await page.waitForURL('**/trainer')
@@ -107,6 +167,7 @@ async function loadDatasetAndOpenTrainer(page: Page) {
 test.describe('Trainer golden path', () => {
   test.beforeEach(async ({ page }) => {
     await installMockBackend(page)
+    await installCurrentAncillaryMocks(page)
     await installTrainerGoldenReadiness(page)
   })
 
@@ -135,7 +196,10 @@ test.describe('Trainer golden path', () => {
     await expect(page.getByRole('heading', { name: 'Trainer', exact: true })).toBeVisible()
     await expect(page.getByRole('heading', { name: 'Models & training runs' })).toBeVisible()
 
-    await page.getByRole('button', { name: /Start new training/i }).first().click()
+    const startTraining = page.getByRole('button', { name: /Start new training/i }).first()
+    await expect(startTraining).toBeVisible()
+    await expect(startTraining).toBeEnabled()
+    await startTraining.click()
     await expect(page.getByText(/Viewing step 1 of 5/i)).toBeVisible()
 
     await page.getByLabel('Model display name').fill(MODEL_NAME)
@@ -144,14 +208,14 @@ test.describe('Trainer golden path', () => {
 
     await expect(page.getByText(/Viewing step 2 of 5/i)).toBeVisible()
     await page.getByRole('button', { name: 'Select YOLO11 Detection' }).click()
-    await page.getByRole('button', { name: 'Continue →' }).click()
+    await page.getByRole('button', { name: /^Continue/ }).click()
 
     await expect(page.getByText(/Viewing step 3 of 5/i)).toBeVisible()
     await page.getByRole('button', { name: 'Select all' }).click()
     await expect(page.getByText('10 selected', { exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Validate training draft' }).click()
     await expect(page.getByRole('heading', { name: 'Split and snapshot plan' })).toBeVisible()
-    await page.getByRole('button', { name: 'Continue →' }).click()
+    await page.getByRole('button', { name: /^Continue/ }).click()
 
     await expect(page.getByText(/Viewing step 4 of 5/i)).toBeVisible()
     await expect(page.getByLabel('Base checkpoint')).toHaveValue('builtin:yolo11-detection:nano')

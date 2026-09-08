@@ -48,19 +48,22 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _cancel_review_state(*, reason: str) -> dict[str, Any]:
+def _cancel_review_state(*, reason: str, root: Path | None = None) -> dict[str, Any]:
     """Close the active review session/campaign while preserving audit evidence."""
 
-    service = experiment_service()
-    if service is None:
-        return {
-            "cancelled": False,
-            "review_session_cancelled": False,
-            "campaign_cancelled": False,
-            "message": "No Human Loop experiment is currently attached.",
-        }
+    if root is None:
+        service = experiment_service()
+        if service is None:
+            return {
+                "cancelled": False,
+                "review_session_cancelled": False,
+                "campaign_cancelled": False,
+                "message": "No Human Loop experiment is currently attached.",
+            }
+        root = Path(service.root)
+    else:
+        root = Path(root)
 
-    root = service.root
     store = ReviewCampaignStore(root)
     review_session = load_active_review_session(root)
     campaign = store.active()
@@ -125,7 +128,9 @@ def detach_dataset(body: DetachDatasetPayload) -> dict[str, Any]:
 
     A live/frozen Trainer candidate cycle must be cancelled through the existing
     Human Loop cycle cancellation first. Active review sessions/campaigns can be
-    cancelled atomically when ``cancel_human_loop_review`` is true.
+    cancelled in the same request, but cancellation is deferred until the detach
+    preconditions and live-session reset have succeeded so a failed detach never
+    destroys an otherwise recoverable review state.
     """
 
     env_dataset = str(os.environ.get(DATASET_ENV_VAR, "") or "").strip()
@@ -147,14 +152,20 @@ def detach_dataset(body: DetachDatasetPayload) -> dict[str, Any]:
         )
 
     has_review_state = bool(workflow.get("review_session") or workflow.get("campaign_id"))
-    cancellation = None
+    cancellation_root: Path | None = None
     if has_review_state:
         if not body.cancel_human_loop_review:
             raise HTTPException(
                 status_code=409,
                 detail="Cancel the current Human Loop review/campaign before detaching, or request both atomically.",
             )
-        cancellation = _cancel_review_state(reason=str(body.reason))
+        service = experiment_service()
+        if service is None:
+            raise HTTPException(
+                status_code=409,
+                detail="The active Human Loop review cannot be resolved safely for cancellation.",
+            )
+        cancellation_root = Path(service.root)
 
     session = get_session()
     previous_dataset = getattr(session, "dataset_path", None)
@@ -169,11 +180,16 @@ def detach_dataset(body: DetachDatasetPayload) -> dict[str, Any]:
         session.reset()
     except Exception as exc:
         # Restore the previous machine-local path if live session cleanup failed.
+        # Crucially, no Human Loop cancellation has happened yet.
         try:
             update_local_config({"dataset": {"path": previous_configured_dataset}})
         except OSError:
             pass
         raise HTTPException(status_code=500, detail=f"Unable to clear the live dataset session: {exc}") from exc
+
+    cancellation = None
+    if cancellation_root is not None:
+        cancellation = _cancel_review_state(reason=str(body.reason), root=cancellation_root)
 
     return {
         "detached": True,

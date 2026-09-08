@@ -118,6 +118,7 @@ class ProjectConfigTests(unittest.TestCase):
         self.assertTrue(defaults["enabled"])
         self.assertEqual(defaults["threshold"], 50)
         self.assertIn("corrected", defaults["eligible_outcomes"])
+        self.assertIn("rejected", defaults["eligible_outcomes"])
 
     def test_profile_listing_is_sorted(self) -> None:
         (self.profiles / "another.yaml").write_text("id: another\n", encoding="utf-8")

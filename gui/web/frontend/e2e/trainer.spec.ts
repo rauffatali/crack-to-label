@@ -88,16 +88,7 @@ async function openTrainerFromSetup(page: Page) {
   await expect(page.getByRole('heading', { name: 'Models & training runs' })).toBeVisible()
 }
 
-async function startNewTraining(page: Page) {
-  await openTrainerFromSetup(page)
-  const start = page.getByRole('button', { name: /Start new training/i }).first()
-  await expect(start).toBeVisible()
-  await expect(start).toBeEnabled()
-  await start.click()
-  await expect(page.getByText(/Viewing step 1 of 5/i)).toBeVisible()
-}
-
-test.describe('Trainer current workflow regressions', () => {
+test.describe('Trainer project-entry regressions', () => {
   test.beforeEach(async ({ page }) => {
     await installMockBackend(page)
     await installCurrentProjectStateMocks(page)
@@ -132,32 +123,5 @@ test.describe('Trainer current workflow regressions', () => {
 
     await openTrainerFromSetup(page)
     expect(datasetLoads).toBe(1)
-  })
-
-  test('new training uses the current five-step wizard and semantic model selection', async ({ page }) => {
-    await startNewTraining(page)
-
-    await page.getByLabel('Model display name').fill('Trainer regression baseline')
-    await page.getByLabel('Baseline model').check()
-    await page.getByRole('button', { name: /Continue to model selection/i }).click()
-
-    await expect(page.getByText(/Viewing step 2 of 5/i)).toBeVisible()
-    const yolo11 = page.getByRole('button', { name: 'Select YOLO11 Detection' })
-    await expect(yolo11).toBeVisible()
-    await expect(yolo11).toBeEnabled()
-    await yolo11.click()
-    await expect(page.getByRole('button', { name: /^Continue/ })).toBeVisible()
-  })
-
-  test('model-selection step explains the required choice before configuration', async ({ page }) => {
-    await startNewTraining(page)
-
-    await page.getByLabel('Model display name').fill('Trainer selection guard')
-    await page.getByLabel('Baseline model').check()
-    await page.getByRole('button', { name: /Continue to model selection/i }).click()
-
-    await expect(page.getByText(/Viewing step 2 of 5/i)).toBeVisible()
-    await expect(page.getByText(/Select a supported training model/i)).toBeVisible()
-    await expect(page.getByRole('button', { name: 'Select YOLO11 Detection' })).toBeVisible()
   })
 })

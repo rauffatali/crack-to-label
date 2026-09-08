@@ -25,6 +25,7 @@ from core.miirag.project_config import (
     resolve_project_config,
     update_local_config,
 )
+from core.miirag.proposals import PendingProposalStore
 from core.miirag.review_session import (
     active_path as review_active_path,
     complete_review_session,
@@ -257,6 +258,7 @@ def _detach_dataset_locked(body: DetachDatasetPayload, attached_service: Any | N
         )
 
     has_review_state = bool(workflow.get("review_session") or workflow.get("campaign_id"))
+    service = attached_service or experiment_service()
     cancellation_root: Path | None = None
     if has_review_state:
         if not body.cancel_human_loop_review:
@@ -264,7 +266,6 @@ def _detach_dataset_locked(body: DetachDatasetPayload, attached_service: Any | N
                 status_code=409,
                 detail="Cancel the current Human Loop review/campaign before detaching, or request both atomically.",
             )
-        service = attached_service or experiment_service()
         if service is None:
             raise HTTPException(
                 status_code=409,
@@ -278,6 +279,14 @@ def _detach_dataset_locked(body: DetachDatasetPayload, attached_service: Any | N
     previous_configured_dataset = _resolved_configured_dataset()
     local_config_path = Path(DEFAULT_LOCAL_CONFIG)
     local_config_snapshot = _snapshot_file(local_config_path)
+
+    proposal_store: PendingProposalStore | None = None
+    proposal_path: Path | None = None
+    proposal_snapshot: bytes | None = None
+    if service is not None:
+        proposal_store = PendingProposalStore(Path(service.root) / "proposals")
+        proposal_path = proposal_store.path
+        proposal_snapshot = _snapshot_file(proposal_path)
 
     try:
         update_local_config({"dataset": {"path": ""}})
@@ -303,6 +312,31 @@ def _detach_dataset_locked(body: DetachDatasetPayload, attached_service: Any | N
             ) from exc
         raise HTTPException(status_code=500, detail=f"Unable to clear the live dataset session: {exc}") from exc
 
+    pending_proposals_cleared = 0
+    if proposal_store is not None:
+        try:
+            pending_proposals_cleared = proposal_store.clear()
+        except Exception as proposal_exc:
+            rollback_failures: list[str] = []
+            try:
+                _restore_file(local_config_path, local_config_snapshot)
+            except OSError as rollback_exc:
+                rollback_failures.append(f"local configuration: {rollback_exc}")
+            if proposal_path is not None:
+                try:
+                    _restore_file(proposal_path, proposal_snapshot)
+                except OSError as rollback_exc:
+                    rollback_failures.append(f"pending proposals: {rollback_exc}")
+            if previous_dataset is not None:
+                try:
+                    _restore_live_dataset_session(Path(previous_dataset), previous_labels)
+                except Exception as rollback_exc:
+                    rollback_failures.append(f"live dataset session: {rollback_exc}")
+            detail = f"Unable to clear dataset-scoped pending proposals safely: {proposal_exc}"
+            if rollback_failures:
+                detail += " Detach rollback was incomplete: " + "; ".join(rollback_failures)
+            raise HTTPException(status_code=500, detail=detail) from proposal_exc
+
     cancellation = None
     if cancellation_root is not None:
         try:
@@ -313,6 +347,11 @@ def _detach_dataset_locked(body: DetachDatasetPayload, attached_service: Any | N
                 _restore_file(local_config_path, local_config_snapshot)
             except OSError as rollback_exc:
                 rollback_failures.append(f"local configuration: {rollback_exc}")
+            if proposal_path is not None:
+                try:
+                    _restore_file(proposal_path, proposal_snapshot)
+                except OSError as rollback_exc:
+                    rollback_failures.append(f"pending proposals: {rollback_exc}")
             if previous_dataset is not None:
                 try:
                     _restore_live_dataset_session(Path(previous_dataset), previous_labels)
@@ -332,6 +371,7 @@ def _detach_dataset_locked(body: DetachDatasetPayload, attached_service: Any | N
         "detached": True,
         "previous_dataset_path": None if previous_dataset is None else str(Path(previous_dataset)),
         "previous_configured_dataset_path": previous_configured_dataset or None,
+        "pending_proposals_cleared": pending_proposals_cleared,
         "human_loop_cancellation": cancellation,
         "message": "Dataset detached from Setup. Files and experiment evidence were not deleted.",
     }

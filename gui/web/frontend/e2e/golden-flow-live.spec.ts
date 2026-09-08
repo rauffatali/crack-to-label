@@ -13,7 +13,7 @@ test.describe('Golden flow (live backend)', () => {
     )
   })
 
-  test('setup → validate → load → annotator → Trainer landing', async ({ page }) => {
+  test('setup → validate → load → project entry → annotator → Trainer landing', async ({ page }) => {
     await page.goto('/setup')
 
     await page.locator('#dataset-path').fill(goldenRoot)
@@ -25,7 +25,15 @@ test.describe('Golden flow (live backend)', () => {
     })
 
     await page.getByRole('button', { name: /Load Dataset/i }).click()
-    await page.waitForURL('**/annotate', { timeout: 120_000 })
+    await expect(page.getByRole('heading', { name: 'What would you like to do?' })).toBeVisible({
+      timeout: 120_000,
+    })
+    await expect(page).toHaveURL(/\/setup$/)
+
+    await page.getByRole('button', { name: /Choose review mode/i }).click()
+    await expect(page.getByRole('heading', { name: 'Choose how this dataset should open' })).toBeVisible()
+    await page.getByRole('button', { name: /Standard annotation.*Open Annotator/i }).click()
+    await page.waitForURL('**/annotate', { timeout: 30_000 })
 
     await expect(page.getByText(/tiny\.png/).first()).toBeVisible({ timeout: 30_000 })
 

@@ -14,11 +14,12 @@ from fastapi.testclient import TestClient
 
 from core.miirag import HumanLoopConfig, HumanLoopService
 from core.miirag.campaigns import ReviewCampaignStore
-from core.miirag.dataset_roles import canonical_dataset_id
+from core.miirag.dataset_roles import canonical_dataset_id, canonical_item_id
 from core.miirag.lifecycle import ModelVersionEntry, ModelVersionStatus
 from core.miirag.proposals import PendingProposalStore
 from core.miirag.review_session import load_active_review_session, start_review_session
 from gui.web.backend import miirag_capture
+from gui.web.backend.api import miirag_session_control
 from gui.web.backend.miirag_capture import MIIRAGCaptureMiddleware
 
 
@@ -271,6 +272,40 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
         self.assertTrue(
             self.service.feedback_status("trainer-clean-v0", campaign_id=campaign_id).ready
         )
+
+    def test_in_flight_prediction_cannot_repopulate_cancelled_review(self) -> None:
+        """A response started before cancellation must not recreate a pending proposal."""
+
+        campaign_id, dataset_id = self._start_clean_campaign(threshold=2)
+        context = miirag_capture._prepare_prediction_context({"image_id": 0})
+        self.assertIsNotNone(context)
+        assert context is not None
+        self.assertEqual(context["campaign_id"], campaign_id)
+
+        original_experiment_service = miirag_session_control.experiment_service
+        miirag_session_control.experiment_service = lambda: self.service
+        try:
+            cancelled = miirag_session_control.cancel_human_loop_review(
+                miirag_session_control.CancelReviewPayload(reason="cancel during inference")
+            )
+        finally:
+            miirag_session_control.experiment_service = original_experiment_service
+
+        self.assertTrue(cancelled["cancelled"])
+        miirag_capture._capture_prediction(
+            {
+                "boxes": [[10, 10, 20, 20]],
+                "labels": ["crack", "crack"],
+                "scores": [0.9],
+                "polygons": [[[10, 10], [20, 10], [20, 20], [10, 20]]],
+            },
+            **context,
+        )
+
+        proposal_key = canonical_item_id(dataset_id, self.image_rel)
+        self.assertIsNone(PendingProposalStore(self.service.root / "proposals").get(proposal_key))
+        self.assertIsNone(ReviewCampaignStore(self.service.root).active())
+        self.assertIsNone(load_active_review_session(self.service.root))
 
     def test_reaching_target_closes_review_session_and_later_saves_do_not_overrun(self) -> None:
         """

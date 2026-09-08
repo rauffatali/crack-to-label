@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -106,6 +108,37 @@ class HumanLoopServiceTests(unittest.TestCase):
         batch = self.service.freeze_feedback_batch("yolo11-seg-v0", batch_id="batch-001")
         self.assertEqual(len(batch.feedback_session_ids), 2)
         self.assertFalse(self.service.feedback_status("yolo11-seg-v0").ready)
+
+    def test_cancelled_campaign_feedback_is_audit_only_and_cannot_be_frozen(self) -> None:
+        self.service.save_config(HumanLoopConfig(enabled=True, threshold=2, minimum_corrected=0))
+        campaign_id = "campaign-cancelled"
+        for index in (1, 2):
+            self.service.feedback_store.append(
+                replace(
+                    self._record(index, FeedbackOutcome.ACCEPTED),
+                    campaign_id=campaign_id,
+                    dataset_id="dataset-a",
+                )
+            )
+
+        before = self.service.feedback_status("yolo11-seg-v0")
+        self.assertTrue(before.ready)
+        self.assertEqual(before.eligible_records, 2)
+
+        cancellation_dir = self.root / "campaign_cancellations"
+        cancellation_dir.mkdir(parents=True)
+        (cancellation_dir / f"{campaign_id}.json").write_text(
+            json.dumps({"schema_version": 1, "campaign_id": campaign_id}) + "\n",
+            encoding="utf-8",
+        )
+
+        after = self.service.feedback_status("yolo11-seg-v0")
+        self.assertFalse(after.ready)
+        self.assertEqual(after.available_records, 0)
+        self.assertEqual(after.eligible_records, 0)
+        self.assertEqual(len(self.service.feedback_store.records("yolo11-seg-v0")), 2)
+        with self.assertRaisesRegex(ValueError, "Feedback threshold is not ready"):
+            self.service.freeze_feedback_batch("yolo11-seg-v0", batch_id="cancelled-must-not-freeze")
 
 
 if __name__ == "__main__":  # pragma: no cover

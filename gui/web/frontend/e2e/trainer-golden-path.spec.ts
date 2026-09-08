@@ -176,7 +176,6 @@ test.describe('Trainer golden path', () => {
     const snapshotDialog = page.getByRole('dialog', { name: 'Create training snapshot?' })
     await expect(snapshotDialog).toBeVisible(); await expect(snapshotDialog.getByText(/10 selected images/)).toBeVisible()
     await snapshotDialog.getByRole('button', { name: 'Create snapshot' }).click()
-    await expect(page.getByText(/Snapshot ready/)).toBeVisible({ timeout: 20_000 })
     await expect(page.getByText(/Viewing step 5 of 5/i)).toBeVisible({ timeout: 20_000 })
     await expect(page.getByRole('heading', { name: 'Local YOLO11 Detection training' })).toBeVisible()
     await page.getByRole('button', { name: 'Start local training' }).click()

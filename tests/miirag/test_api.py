@@ -132,6 +132,7 @@ class MiiragApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.json()["enabled"])
         self.assertEqual(response.json()["threshold"], 2)
+        self.assertIn("rejected", response.json()["eligible_outcomes"])
 
         restored = self.client.get("/api/miirag/config")
         self.assertEqual(restored.status_code, 200)
@@ -163,6 +164,7 @@ class MiiragApiTests(unittest.TestCase):
             },
         )
         self.assertEqual(config.status_code, 200)
+        self.assertIn("rejected", config.json()["eligible_outcomes"])
 
         first = self.client.post("/api/miirag/feedback", json=self._feedback_payload(1, "accepted"))
         self.assertEqual(first.status_code, 201)

@@ -2,9 +2,9 @@
 
 The builder consumes only feedback records referenced by one immutable frozen
 batch and one verified train/validation split manifest. Final human-validated
-polygon geometry becomes the supervised target. A validated empty annotation is
-also a legitimate negative segmentation example and is materialized as an empty
-YOLO label file; rejected feedback remains excluded.
+polygon geometry becomes the supervised target. Validated empty annotations and
+rejected proposals are legitimate negative segmentation examples and are
+materialized as empty YOLO label files.
 """
 
 from __future__ import annotations
@@ -118,12 +118,7 @@ def _records_for_batch(feedback_store: FeedbackStore, batch: FrozenFeedbackBatch
         record = by_session[session_id]
         if record.model_version != batch.model_version:
             raise ValueError(f"Feedback session '{session_id}' belongs to a different model version.")
-        if not record.outcome.contains_validated_annotation:
-            raise ValueError(
-                f"Feedback session '{session_id}' has outcome '{record.outcome.value}' and cannot provide a supervised segmentation target."
-            )
-        if record.final_annotation is None:
-            raise ValueError(f"Feedback session '{session_id}' has no final annotation.")
+        record.training_annotation
         selected[session_id] = record
     return selected
 
@@ -205,7 +200,7 @@ def prepare_feedback_yolo_dataset(
                 image_path = root / image_rel
                 if not image_path.is_file():
                     raise FileNotFoundError(f"Feedback source image is missing: {image_path}")
-                snapshot = AnnotationSnapshot.from_dict(dict(record.final_annotation or {}))
+                snapshot = AnnotationSnapshot.from_dict(dict(record.training_annotation))
                 with Image.open(image_path) as image:
                     width, height = ImageOps.exif_transpose(image).size
                 lines = _yolo_lines(snapshot, width=int(width), height=int(height), class_names=class_names)

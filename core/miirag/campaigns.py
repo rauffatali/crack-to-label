@@ -19,13 +19,13 @@ from .dataset_roles import DatasetIdentity, DatasetRole, compatibility_errors
 from .workspace_lock import shared_workspace_lock
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 ACTIVE = "active"
 FEEDBACK_READY = "feedback_ready"
 FROZEN = "frozen"
 COMPLETED = "completed"
 _ACTIVE_STATUSES = {ACTIVE, FEEDBACK_READY}
-_DEFAULT_ELIGIBLE_OUTCOMES = ("accepted", "corrected", "redrawn")
+_DEFAULT_ELIGIBLE_OUTCOMES = ("accepted", "corrected", "rejected", "redrawn")
 
 
 def _now() -> str:
@@ -117,6 +117,13 @@ class ReviewCampaign:
     annotation_format: str = "polygon"
 
     def __post_init__(self) -> None:
+        # Rejected images are mandatory negative supervision for every Human
+        # Loop campaign, including campaigns restored from older schemas.
+        object.__setattr__(
+            self,
+            "eligible_outcomes",
+            _normalise_outcomes((*self.eligible_outcomes, "rejected")),
+        )
         if not self.campaign_id.strip() or not self.model_version.strip():
             raise ValueError("Campaign and model identifiers must not be empty.")
         if self.feedback_target <= 0:
@@ -155,7 +162,7 @@ class ReviewCampaign:
     @classmethod
     def from_dict(cls, value: dict[str, Any]) -> "ReviewCampaign":
         version = int(value.get("schema_version", 1) or 1)
-        if version not in {1, SCHEMA_VERSION}:
+        if version not in {1, 2, SCHEMA_VERSION}:
             raise ValueError("Review campaign schema is incompatible.")
         return cls(
             campaign_id=str(value["campaign_id"]),
@@ -165,7 +172,10 @@ class ReviewCampaign:
             feedback_target=int(value["feedback_target"]),
             minimum_corrected=int(value.get("minimum_corrected", 0) or 0),
             eligible_outcomes=_normalise_outcomes(
-                list(value.get("eligible_outcomes") or _DEFAULT_ELIGIBLE_OUTCOMES)
+                [
+                    *list(value.get("eligible_outcomes") or _DEFAULT_ELIGIBLE_OUTCOMES),
+                    "rejected",
+                ]
             ),
             annotation_format=str(value.get("annotation_format") or "polygon"),
             class_names=_normalise_classes(list(value.get("class_names") or [])),

@@ -167,6 +167,114 @@ class FeedbackYoloDatasetTests(unittest.TestCase):
         self.assertTrue(label_path.is_file())
         self.assertEqual(label_path.read_text(encoding="utf-8"), "")
 
+    def test_rejected_proposal_materializes_as_empty_yolo_negative_label(self) -> None:
+        store = FeedbackStore(self.miirag / "rejected_feedback")
+        Image.new("RGB", (100, 50), "black").save(self.root / "images" / "rejected.png")
+        rejected = FeedbackRecord(
+            feedback_session_id="rejected-1",
+            proposal_id="false-positive-proposal",
+            image_id="images/rejected.png",
+            model_version="rejected-v0",
+            outcome=FeedbackOutcome.REJECTED,
+            initial_proposal={
+                "boxes": [],
+                "box_labels": [],
+                "polygons": [[[10, 5], [30, 5], [30, 20], [10, 20]]],
+                "polygon_labels": ["crack"],
+            },
+            final_annotation=None,
+            started_at=self.now,
+            completed_at=self.now + timedelta(seconds=1),
+        )
+        store.append(rejected)
+        accepted = FeedbackRecord(
+            feedback_session_id="accepted-with-rejected-1",
+            proposal_id="accepted-proposal",
+            image_id="images/1.png",
+            model_version="rejected-v0",
+            outcome=FeedbackOutcome.ACCEPTED,
+            initial_proposal={"boxes": [], "polygons": []},
+            final_annotation={"boxes": [], "polygons": []},
+            started_at=self.now,
+            completed_at=self.now + timedelta(seconds=1),
+        )
+        store.append(accepted)
+        batch = FrozenFeedbackBatch(
+            batch_id="rejected-batch",
+            model_version="rejected-v0",
+            created_at=self.now,
+            feedback_session_ids=("rejected-1", "accepted-with-rejected-1"),
+            threshold=2,
+            corrected_records=0,
+        )
+        split = build_feedback_split_manifest(batch, created_at=self.now)
+        output = self.miirag / "rejected_output"
+
+        report = prepare_feedback_yolo_dataset(self.root, store, batch, split, output)
+
+        self.assertEqual(report["outcomes"], {"accepted": 1, "rejected": 1})
+        row = next(item for item in report["records"] if item["outcome"] == "rejected")
+        self.assertTrue(row["negative_example"])
+        self.assertEqual(row["polygon_count"], 0)
+        role_dir = "train" if row["role"] == "train" else "val"
+        label_path = output / "labels" / role_dir / f"{Path(row['materialized_image']).stem}.txt"
+        self.assertEqual(label_path.read_text(encoding="utf-8"), "")
+
+    def test_rejected_proposal_preserves_preexisting_human_polygon(self) -> None:
+        store = FeedbackStore(self.miirag / "rejected_with_existing_feedback")
+        Image.new("RGB", (100, 50), "black").save(self.root / "images" / "retained.png")
+        retained = {
+            "boxes": [],
+            "box_labels": [],
+            "polygons": [[[60, 5], [80, 5], [80, 20], [60, 20]]],
+            "polygon_labels": ["crack"],
+        }
+        rejected = FeedbackRecord(
+            feedback_session_id="rejected-retained",
+            proposal_id="false-positive-with-existing",
+            image_id="images/retained.png",
+            model_version="rejected-retained-v0",
+            outcome=FeedbackOutcome.REJECTED,
+            initial_proposal={"boxes": [], "polygons": [[[10, 5], [30, 5], [30, 20], [10, 20]]]},
+            final_annotation=retained,
+            started_at=self.now,
+            completed_at=self.now + timedelta(seconds=1),
+        )
+        store.append(rejected)
+        accepted = FeedbackRecord(
+            feedback_session_id="accepted-companion",
+            proposal_id="accepted-companion-proposal",
+            image_id="images/1.png",
+            model_version="rejected-retained-v0",
+            outcome=FeedbackOutcome.ACCEPTED,
+            initial_proposal={"boxes": [], "polygons": []},
+            final_annotation={"boxes": [], "polygons": []},
+            started_at=self.now,
+            completed_at=self.now + timedelta(seconds=1),
+        )
+        store.append(accepted)
+        batch = FrozenFeedbackBatch(
+            batch_id="rejected-retained-batch",
+            model_version="rejected-retained-v0",
+            created_at=self.now,
+            feedback_session_ids=("rejected-retained", "accepted-companion"),
+            threshold=2,
+            corrected_records=0,
+        )
+        split = build_feedback_split_manifest(batch, created_at=self.now)
+        output = self.miirag / "rejected_retained_output"
+
+        report = prepare_feedback_yolo_dataset(self.root, store, batch, split, output)
+
+        row = next(item for item in report["records"] if item["outcome"] == "rejected")
+        self.assertFalse(row["negative_example"])
+        self.assertEqual(row["polygon_count"], 1)
+        role_dir = "train" if row["role"] == "train" else "val"
+        label_path = output / "labels" / role_dir / f"{Path(row['materialized_image']).stem}.txt"
+        label = label_path.read_text(encoding="utf-8")
+        self.assertIn("0 0.60000000 0.10000000", label)
+        self.assertNotIn("0 0.10000000 0.10000000", label)
+
     def test_zero_area_final_polygon_is_rejected(self) -> None:
         bad_store = FeedbackStore(self.miirag / "bad_feedback")
         bad = FeedbackRecord(

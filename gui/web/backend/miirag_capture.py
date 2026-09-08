@@ -434,7 +434,10 @@ def _finalise_annotation_save(image_index: int, request_json: dict[str, Any]) ->
         dataset_id=None if not record_dataset_id else str(record_dataset_id),
         outcome=inference.outcome,
         initial_proposal=pending.initial_proposal.to_dict(),
-        final_annotation=(None if inference.outcome.value == "rejected" else final_snapshot.to_dict()),
+        # Keep the complete human-saved state even for rejection. Rejection
+        # removes the AI proposal, not necessarily annotations that existed
+        # before inference; materialisation must preserve those valid targets.
+        final_annotation=final_snapshot.to_dict(),
         started_at=pending.created_at,
         completed_at=completed_at,
         edit_count=None,

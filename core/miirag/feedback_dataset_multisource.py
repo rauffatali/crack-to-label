@@ -115,7 +115,7 @@ def prepare_multisource_feedback_yolo_dataset(
                 image_path = source_root / image_rel
                 if not image_path.is_file():
                     raise FileNotFoundError(f"Feedback source image is missing: {image_path}")
-                snapshot = AnnotationSnapshot.from_dict(dict(record.final_annotation or {}))
+                snapshot = AnnotationSnapshot.from_dict(dict(record.training_annotation))
                 with Image.open(image_path) as image:
                     width, height = ImageOps.exif_transpose(image).size
                 lines = _yolo_lines(snapshot, width=int(width), height=int(height), class_names=class_names)

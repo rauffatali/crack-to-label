@@ -109,9 +109,9 @@ def test_latest_outcome_is_authoritative_but_raw_history_is_append_only() -> Non
         assert authoritative[0].feedback_session_id == "session-002"
         assert authoritative[0].outcome is FeedbackOutcome.REJECTED
         assert status.available_records == 1
-        assert status.eligible_records == 0
+        assert status.eligible_records == 1
         assert status.corrected_records == 0
-        assert not status.ready
+        assert status.ready
     finally:
         tempdir.cleanup()
 
@@ -194,7 +194,7 @@ def test_legacy_records_with_the_same_image_remain_session_distinct() -> None:
         tempdir.cleanup()
 
 
-def test_latest_rejection_removes_previously_eligible_image_from_gate() -> None:
+def test_latest_rejection_keeps_image_eligible_as_negative_feedback() -> None:
     tempdir, store = _store()
     try:
         config = HumanLoopConfig(enabled=True, threshold=1, minimum_corrected=0)
@@ -209,8 +209,8 @@ def test_latest_rejection_removes_previously_eligible_image_from_gate() -> None:
         assert len(authoritative) == 1
         assert authoritative[0].outcome is FeedbackOutcome.REJECTED
         assert status.available_records == 1
-        assert status.eligible_records == 0
-        assert not status.ready
+        assert status.eligible_records == 1
+        assert status.ready
     finally:
         tempdir.cleanup()
 

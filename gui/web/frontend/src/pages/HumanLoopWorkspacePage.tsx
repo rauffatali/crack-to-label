@@ -212,14 +212,11 @@ export default function HumanLoopWorkspacePage() {
   const candidate = dashboard?.models.find((model) => model.status === 'candidate' && !isBaseline(model)) ?? null
   const evaluation = candidate && dashboard ? dashboard.evaluations[candidate.version_id] ?? null : null
   const feedback = dashboard?.feedback ?? null
+  const feedbackRemaining = feedback ? Math.max(0, feedback.threshold - feedback.eligible_records) : null
   const unregisteredRuns = runs.filter((run) => !run.registered_version)
   const exactHandoffRun = handoff?.trainer_run_id
     ? unregisteredRuns.find((run) => run.run_id === handoff.trainer_run_id) ?? null
     : null
-  const lastFeedbackAt = analytics?.recent
-    .map((record) => record.completed_at)
-    .filter(Boolean)
-    .sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? null
   const policyLocked = Boolean(workflow && LOCKED_CYCLE_STATES.has(workflow.state))
   const lineageMutationLocked = Boolean(workflow && LOCKED_CYCLE_STATES.has(workflow.state))
   const baselineReplacementLocked = Boolean(
@@ -390,7 +387,7 @@ export default function HumanLoopWorkspacePage() {
         enabled: settings.enabled,
         threshold: settings.threshold,
         minimum_corrected: settings.minimum_corrected,
-        eligible_outcomes: settings.eligible_outcomes,
+        eligible_outcomes: OUTCOMES.filter((outcome) => outcome === 'rejected' || settings.eligible_outcomes.includes(outcome)),
         manual_promotion: settings.manual_promotion,
       })
       setSettingsDirty(false)
@@ -447,7 +444,7 @@ export default function HumanLoopWorkspacePage() {
 
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <Stat label="Active model" value={baseline?.version_id || 'No baseline'} good={Boolean(baseline)} detail={baseline ? `${meta(baseline, 'model_size') || 'YOLO'} · ${formatRelativeTime(baseline.created_at)}` : 'Choose or train V0'} />
-            <Stat label="Feedback" value={feedback ? `${feedback.eligible_records} / ${feedback.threshold}` : 'Not collecting'} good={feedback?.ready} detail={lastFeedbackAt ? `Last review ${formatRelativeTime(lastFeedbackAt)}` : undefined} />
+            <Stat label="Feedback" value={feedback ? `${feedback.eligible_records} / ${feedback.threshold}` : 'Not collecting'} good={feedback?.ready} detail={feedbackRemaining != null ? `${feedbackRemaining} remaining in current review cycle` : undefined} />
             <Stat label="Candidate" value={candidate?.version_id || 'None'} detail={candidate ? `Registered ${formatRelativeTime(candidate.created_at)}` : workflow?.training_run_status === 'COMPLETED' ? 'Trainer run ready to attach' : 'Never active automatically'} />
             <Stat label="Evaluation" value={evaluation ? (evaluation.passed ? 'PASS' : 'FAIL') : 'Not evaluated'} good={evaluation?.passed} detail={evaluation ? formatRelativeTime(evaluation.evaluated_at) : undefined} />
           </div>
@@ -515,13 +512,29 @@ export default function HumanLoopWorkspacePage() {
         </>}
 
         {tab === 'feedback' && <>
-          <Section title="Feedback signals" description="Accepted can validate either kept geometry or a correct no-detection result. Rejected proposals remain negative/error evidence and are never converted into fake positive geometry.">
+          <Section
+            title="Current review cycle"
+            description="This progress belongs only to the active Human Loop review cycle. Feedback from earlier cycles is preserved below as model history but does not count toward this target."
+          >
+            {feedback ? <>
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                <Stat label="Reviewed" value={`${feedback.eligible_records} / ${feedback.threshold}`} good={feedback.ready} detail="Eligible reviews in this cycle" />
+                <Stat label="Remaining" value={String(feedbackRemaining ?? 0)} detail="Until feedback target" />
+                <Stat label="Corrected / redrawn" value={String(feedback.corrected_records)} detail={`Minimum required: ${feedback.minimum_corrected}`} />
+                <Stat label="Cycle status" value={feedback.ready ? 'Ready' : 'Collecting'} good={feedback.ready} detail={feedback.ready ? 'Ready for the next Human Loop stage' : 'Continue reviewing in Annotator'} />
+              </div>
+              {feedback.eligible_records === 0 && <p className="mt-4 text-sm text-gray-400">No feedback has been collected in the current review cycle yet.</p>}
+            </> : <p className="text-sm text-gray-400">No active feedback cycle is currently collecting reviews.</p>}
+          </Section>
+
+          <Section title={`Model feedback history${baseline ? ` — ${baseline.version_id}` : ''}`} description="Lifetime feedback for the active model across previous and current review cycles. These records are kept for auditability and trend analysis; they are not the current-cycle counter.">
+            <div className="mb-4 text-sm text-gray-400">{analytics ? `${analytics.total_records} total review${analytics.total_records === 1 ? '' : 's'} recorded for this model.` : 'No model feedback history is available yet.'}</div>
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">{OUTCOMES.map((outcome) => <div key={outcome} className="rounded-lg border border-gray-700 bg-gray-900/40 p-3"><div className="flex justify-between gap-2"><div className="font-semibold">{COPY[outcome].label}</div><div className="text-xl font-bold">{analytics?.outcomes[outcome] ?? 0}</div></div><div className="mt-2 text-xs text-blue-200">{COPY[outcome].role}</div></div>)}</div>
           </Section>
-          <Section title="Human effort" description="These measures track whether model suggestions reduce reviewer work over future versions.">
+          <Section title="Lifetime human effort" description="These measures aggregate feedback for the active model across review cycles so you can track whether model suggestions reduce reviewer work over future versions.">
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4"><Stat label="Acceptance rate" value={pct(analytics?.rates.acceptance_rate)} /><Stat label="Correction rate" value={pct(analytics?.rates.correction_rate)} /><Stat label="Redraw rate" value={pct(analytics?.rates.redraw_rate)} /><Stat label="Median review time" value={analytics?.effort.median_duration_seconds != null ? `${analytics.effort.median_duration_seconds.toFixed(1)}s` : '—'} /></div>
           </Section>
-          <Section title="Recent reviews">
+          <Section title="Recent reviews across all cycles" description="Most recent persisted feedback for the active model, including reviews from earlier Human Loop cycles.">
             <div className="overflow-x-auto">{analytics?.recent.length ? <table className="w-full min-w-[620px] text-left text-sm"><thead className="text-xs uppercase text-gray-500"><tr><th className="py-2 pr-3">Time</th><th className="py-2 pr-3">Image</th><th className="py-2 pr-3">Outcome</th><th className="py-2 pr-3">Duration</th><th className="py-2">Training role</th></tr></thead><tbody className="divide-y divide-gray-800">{analytics.recent.map((record) => <tr key={record.feedback_session_id}><td className="py-2 pr-3 text-xs text-gray-400">{formatTimestamp(record.completed_at)}</td><td className="py-2 pr-3">{record.image_id}</td><td className="py-2 pr-3">{COPY[record.outcome].label}</td><td className="py-2 pr-3">{record.duration_seconds.toFixed(1)}s</td><td className="py-2">{record.eligible_for_supervised_batch ? 'Supervised' : record.outcome === 'rejected' ? 'Negative signal' : 'Not eligible'}</td></tr>)}</tbody></table> : <p className="text-sm text-gray-400">No feedback recorded for the active model yet.</p>}</div>
           </Section>
         </>}
@@ -544,7 +557,10 @@ export default function HumanLoopWorkspacePage() {
               <label><span className="mb-1 block text-xs font-medium">Feedback threshold</span><input type="number" min={1} className="input w-full" value={settings.threshold} onChange={(event) => { setSettings({ ...settings, threshold: Number(event.target.value) }); setSettingsDirty(true) }} /></label>
               <label><span className="mb-1 block text-xs font-medium">Minimum corrected/redrawn</span><input type="number" min={0} className="input w-full" value={settings.minimum_corrected} onChange={(event) => { setSettings({ ...settings, minimum_corrected: Number(event.target.value) }); setSettingsDirty(true) }} /></label>
             </div>
-            <div className="mt-5 grid gap-2 sm:grid-cols-3">{OUTCOMES.filter((outcome) => outcome !== 'rejected').map((outcome) => <label key={outcome} className="flex gap-3 rounded-lg border border-gray-700 bg-gray-900/40 p-3"><input type="checkbox" className="mt-0.5 h-4 w-4" checked={settings.eligible_outcomes.includes(outcome)} onChange={(event) => { const next = event.target.checked ? [...settings.eligible_outcomes, outcome] : settings.eligible_outcomes.filter((item) => item !== outcome); setSettings({ ...settings, eligible_outcomes: next }); setSettingsDirty(true) }} /><div><div className="text-sm font-medium">{COPY[outcome].label}</div><div className="mt-1 text-xs text-gray-500">{COPY[outcome].role}</div></div></label>)}</div>
+            <div className="mt-5 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">{OUTCOMES.map((outcome) => {
+              const required = outcome === 'rejected'
+              return <label key={outcome} className="flex gap-3 rounded-lg border border-gray-700 bg-gray-900/40 p-3"><input type="checkbox" className="mt-0.5 h-4 w-4" checked={required || settings.eligible_outcomes.includes(outcome)} disabled={required} onChange={(event) => { if (required) return; const next = event.target.checked ? [...settings.eligible_outcomes, outcome] : settings.eligible_outcomes.filter((item) => item !== outcome); setSettings({ ...settings, eligible_outcomes: next }); setSettingsDirty(true) }} /><div><div className="text-sm font-medium">{COPY[outcome].label}{required ? ' · required' : ''}</div><div className="mt-1 text-xs text-gray-500">{required ? 'Mandatory negative/error signal for every Human Loop cycle' : COPY[outcome].role}</div></div></label>
+            })}</div>
             <label className="mt-5 flex gap-3 rounded-lg border border-gray-700 bg-gray-900/40 p-3"><input type="checkbox" className="mt-0.5 h-4 w-4" checked={settings.manual_promotion} onChange={(event) => { setSettings({ ...settings, manual_promotion: event.target.checked }); setSettingsDirty(true) }} /><div><div className="text-sm font-medium">Require human promotion decision</div><div className="mt-1 text-xs text-gray-500">Passing evaluation never activates a candidate automatically.</div></div></label>
           </fieldset>
           <div className="mt-5 flex items-center gap-3"><button className="btn-primary" disabled={!settingsDirty || busy || policyLocked || !policyValid} onClick={() => void savePolicy()}>{busy ? 'Saving…' : 'Save policy'}</button>{settingsDirty && !policyLocked && <span className="text-xs text-amber-300">Unsaved changes</span>}</div>

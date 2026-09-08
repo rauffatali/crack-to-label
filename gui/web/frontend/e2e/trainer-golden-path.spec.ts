@@ -164,7 +164,7 @@ test.describe('Trainer golden path', () => {
     await page.getByRole('button', { name: 'Select all' }).click()
     await expect(page.getByText('10 selected', { exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Validate training draft' }).click()
-    await expect(page.getByRole('heading', { name: 'Split and snapshot plan' })).toBeVisible()
+    await expect(page.getByText('Draft is ready for split and snapshot planning.')).toBeVisible()
     await page.getByRole('button', { name: /^Continue/ }).click()
     await expect(page.getByText(/Viewing step 4 of 5/i)).toBeVisible()
     await expect(page.getByLabel('Base checkpoint')).toHaveValue('builtin:yolo11-detection:nano')

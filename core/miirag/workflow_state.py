@@ -63,9 +63,10 @@ def decide_workflow_state(
     """Return the single recommended Human Loop lifecycle state.
 
     Candidate/evaluation facts outrank feedback. A persisted Trainer handoff
-    outranks feedback-ready because its membership is already frozen. An active
-    review session keeps the user in REVIEW_IN_PROGRESS even before the first
-    eligible feedback record is written.
+    outranks feedback-ready because its membership is already frozen. Only an
+    active review session keeps the user in REVIEW_IN_PROGRESS. Historical
+    feedback may remain on disk after a review is cancelled and must never, by
+    itself, make the UI look as though that cancelled review is still active.
     """
 
     if not human_loop_enabled:
@@ -159,7 +160,7 @@ def decide_workflow_state(
             "/human-loop",
         )
 
-    if review_session_active or feedback_eligible > 0:
+    if review_session_active:
         remaining = max(0, feedback_threshold - feedback_eligible)
         return WorkflowDecision(
             REVIEW_IN_PROGRESS,

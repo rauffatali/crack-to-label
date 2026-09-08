@@ -7,7 +7,9 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
+from core.miirag.campaigns import ReviewCampaignStore
 from core.miirag.proposals import AnnotationSnapshot, PendingProposal, PendingProposalStore
+from core.miirag.review_session import load_active_review_session, start_review_session
 from gui.web.backend.api import miirag_session_control as control
 
 
@@ -51,6 +53,78 @@ def _setup(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(control, "_resolved_configured_dataset", lambda: str(dataset))
     monkeypatch.setattr(control, "update_local_config", lambda _patch: None)
     return dataset, workspace, service, session
+
+
+def _start_review(workspace: Path, dataset: Path):
+    store = ReviewCampaignStore(workspace)
+    campaign = store.start(
+        model_version="V0",
+        model_family="yolo-segmentation",
+        feedback_target=5,
+        class_names=["crack"],
+        dataset_path=dataset,
+        task="segmentation",
+        annotation_format="polygon",
+    )
+    review = start_review_session(
+        workspace,
+        dataset_path=dataset,
+        model_version="V0",
+        feedback_target=5,
+        starting_feedback_count=0,
+        campaign_id=campaign.campaign_id,
+        dataset_id=campaign.datasets[0].dataset_id,
+    )
+    return store, campaign, review
+
+
+def test_cancel_review_clears_unresolved_pending_proposals(tmp_path, monkeypatch) -> None:
+    """Cancelled review proposals must not leak into a later campaign on the same image."""
+
+    dataset, workspace, _service, _session = _setup(tmp_path, monkeypatch)
+    campaign_store, campaign, review = _start_review(workspace, dataset)
+    proposal_store = PendingProposalStore(workspace / "proposals")
+    proposal = _proposal()
+    proposal_store.put(proposal)
+
+    result = control.cancel_human_loop_review(control.CancelReviewPayload(reason="restart review"))
+
+    assert result["cancelled"] is True
+    assert result["review_session_id"] == review["review_session_id"]
+    assert result["campaign_id"] == campaign.campaign_id
+    assert result["pending_proposals_cleared"] == 1
+    assert campaign_store.active() is None
+    assert load_active_review_session(workspace) is None
+    assert proposal_store.get(proposal.image_id) is None
+
+
+def test_cancel_review_restores_proposals_and_review_state_if_cleanup_fails(tmp_path, monkeypatch) -> None:
+    """Proposal cleanup is inside the same rollback boundary as campaign/session cancellation."""
+
+    dataset, workspace, _service, _session = _setup(tmp_path, monkeypatch)
+    campaign_store, campaign, review = _start_review(workspace, dataset)
+    proposal_store = PendingProposalStore(workspace / "proposals")
+    proposal = _proposal()
+    proposal_store.put(proposal)
+    original = proposal_store.path.read_bytes()
+
+    def fail_after_delete(self) -> int:
+        self.path.unlink(missing_ok=True)
+        raise OSError("proposal cleanup failed")
+
+    monkeypatch.setattr(PendingProposalStore, "clear", fail_after_delete)
+
+    with pytest.raises(HTTPException) as caught:
+        control.cancel_human_loop_review(control.CancelReviewPayload(reason="restart review"))
+
+    assert caught.value.status_code == 500
+    assert "Unable to cancel the Human Loop review safely" in str(caught.value.detail)
+    assert campaign_store.active().campaign_id == campaign.campaign_id
+    assert load_active_review_session(workspace)["review_session_id"] == review["review_session_id"]
+    assert proposal_store.path.read_bytes() == original
+    restored = proposal_store.get(proposal.image_id)
+    assert restored is not None
+    assert restored.proposal_id == proposal.proposal_id
 
 
 def test_detach_clears_dataset_scoped_pending_proposals(tmp_path, monkeypatch) -> None:

@@ -31,6 +31,7 @@ class MultiSourceFeedbackDatasetTests(unittest.TestCase):
             for index, dataset in enumerate((left, right), start=1):
                 session_id = f"session-{index}"
                 session_ids.append(session_id)
+                outcome = FeedbackOutcome.REJECTED if index == 2 else FeedbackOutcome.CORRECTED
                 store.append(FeedbackRecord(
                     feedback_session_id=session_id,
                     proposal_id=f"proposal-{index}",
@@ -38,9 +39,13 @@ class MultiSourceFeedbackDatasetTests(unittest.TestCase):
                     model_version="v0",
                     campaign_id="campaign-v0",
                     dataset_id=canonical_dataset_id(dataset),
-                    outcome=FeedbackOutcome.CORRECTED,
+                    outcome=outcome,
                     initial_proposal={"boxes": [], "box_labels": [], "polygons": [[[5, 5], [20, 5], [20, 20], [5, 20]]], "polygon_labels": ["crack"]},
-                    final_annotation={"boxes": [], "box_labels": [], "polygons": [[[6, 6], [21, 6], [21, 21], [6, 21]]], "polygon_labels": ["crack"]},
+                    final_annotation=(
+                        None
+                        if outcome is FeedbackOutcome.REJECTED
+                        else {"boxes": [], "box_labels": [], "polygons": [[[6, 6], [21, 6], [21, 21], [6, 21]]], "polygon_labels": ["crack"]}
+                    ),
                     started_at=now + timedelta(seconds=index),
                     completed_at=now + timedelta(seconds=index + 1),
                     metadata={"source_dataset_path": str(dataset)},
@@ -53,7 +58,7 @@ class MultiSourceFeedbackDatasetTests(unittest.TestCase):
                 created_at=now,
                 feedback_session_ids=tuple(session_ids),
                 threshold=2,
-                corrected_records=2,
+                corrected_records=1,
             )
             split = build_feedback_split_manifest(batch, created_at=now)
             output = root / "prepared"
@@ -67,6 +72,12 @@ class MultiSourceFeedbackDatasetTests(unittest.TestCase):
             self.assertEqual({Path(row["source_dataset_path"]) for row in rows}, {left.resolve(), right.resolve()})
             # Same original filename from two datasets must never collide in the frozen view.
             self.assertEqual(len({row["materialized_image"] for row in rows}), 2)
+            rejected_row = next(row for row in rows if row["outcome"] == "rejected")
+            self.assertTrue(rejected_row["negative_example"])
+            self.assertEqual(rejected_row["polygon_count"], 0)
+            role_dir = "train" if rejected_row["role"] == "train" else "val"
+            rejected_label = output / "labels" / role_dir / f"{Path(rejected_row['materialized_image']).stem}.txt"
+            self.assertEqual(rejected_label.read_text(encoding="utf-8"), "")
             persisted = json.loads((output / "preparation_report.json").read_text(encoding="utf-8"))
             self.assertEqual(persisted["datasets"], report["datasets"])
 

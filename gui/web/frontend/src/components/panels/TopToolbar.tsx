@@ -186,12 +186,12 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
         </ToolBtn>
 
         <ToolBtn
-          label="MIIRAG experiment"
-          active={location.pathname === '/miirag'}
-          onClick={() => navigate('/miirag')}
+          label="Human Loop"
+          active={location.pathname === '/human-loop'}
+          onClick={() => navigate('/human-loop')}
         >
           <IcoRobot />
-          <span className="hidden sm:inline">MIIRAG</span>
+          <span className="hidden sm:inline">Human Loop</span>
         </ToolBtn>
 
         <span className="flex-1" />

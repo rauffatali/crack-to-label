@@ -19,8 +19,18 @@ from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel, Field
 
 from core.miirag.campaigns import ReviewCampaignStore
-from core.miirag.project_config import DATASET_ENV_VAR, resolve_project_config, update_local_config
-from core.miirag.review_session import complete_review_session, load_active_review_session
+from core.miirag.project_config import (
+    DATASET_ENV_VAR,
+    DEFAULT_LOCAL_CONFIG,
+    resolve_project_config,
+    update_local_config,
+)
+from core.miirag.review_session import (
+    active_path as review_active_path,
+    complete_review_session,
+    load_active_review_session,
+)
+from core.miirag.workspace_lock import shared_workspace_lock
 from ..session import get_session
 from ..services.miirag_campaign_context import experiment_service
 from .miirag_workflow import get_workflow_state
@@ -48,8 +58,58 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _snapshot_file(path: Path) -> bytes | None:
+    """Capture exact file bytes, using ``None`` to represent an absent file."""
+
+    try:
+        return path.read_bytes() if path.is_file() else None
+    except OSError as exc:
+        raise HTTPException(status_code=500, detail=f"Unable to snapshot state before mutation: {path}: {exc}") from exc
+
+
+def _restore_file(path: Path, snapshot: bytes | None) -> None:
+    """Restore a previously captured file exactly and atomically when possible."""
+
+    if snapshot is None:
+        path.unlink(missing_ok=True)
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_suffix(path.suffix + ".rollback.tmp")
+    temporary.write_bytes(snapshot)
+    temporary.replace(path)
+
+
+def _restore_snapshots(snapshots: dict[Path, bytes | None]) -> None:
+    failures: list[str] = []
+    for path, snapshot in snapshots.items():
+        try:
+            _restore_file(path, snapshot)
+        except OSError as exc:
+            failures.append(f"{path}: {exc}")
+    if failures:
+        raise RuntimeError("; ".join(failures))
+
+
+def _write_cancellation_audit(*, root: Path, campaign: Any, completed_campaign: Any, reason: str) -> Path:
+    audit_dir = root / "campaign_cancellations"
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    audit = {
+        "schema_version": 1,
+        "campaign_id": campaign.campaign_id,
+        "model_version": campaign.model_version,
+        "cancelled_at": _now(),
+        "reason": str(reason),
+        "preserved_campaign": completed_campaign.to_dict(),
+    }
+    destination = audit_dir / f"{campaign.campaign_id}.json"
+    temporary = destination.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(audit, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.replace(destination)
+    return destination
+
+
 def _cancel_review_state(*, reason: str, root: Path | None = None) -> dict[str, Any]:
-    """Close the active review session/campaign while preserving audit evidence."""
+    """Atomically close active review/campaign state while preserving audit evidence."""
 
     if root is None:
         service = experiment_service()
@@ -65,44 +125,65 @@ def _cancel_review_state(*, reason: str, root: Path | None = None) -> dict[str, 
         root = Path(root)
 
     store = ReviewCampaignStore(root)
-    review_session = load_active_review_session(root)
-    campaign = store.active()
+    with shared_workspace_lock(root):
+        review_session = load_active_review_session(root)
+        campaign = store.active()
+        if review_session is None and campaign is None:
+            return {
+                "cancelled": False,
+                "review_session_cancelled": False,
+                "campaign_cancelled": False,
+                "review_session_id": None,
+                "campaign_id": None,
+                "message": "There is no active Human Loop review session or campaign to cancel.",
+            }
 
-    completed_session = complete_review_session(root, reason="cancelled-by-user")
-    completed_campaign = None
-    if campaign is not None:
+        watched: set[Path] = set()
+        if review_session is not None:
+            watched.add(review_active_path(root))
+            watched.add(root / "review_sessions" / f"{review_session['review_session_id']}.json")
+        if campaign is not None:
+            watched.add(store.active_path)
+            watched.add(root / "campaigns" / f"{campaign.campaign_id}.json")
+            watched.add(root / "campaign_cancellations" / f"{campaign.campaign_id}.json")
+        snapshots = {path: _snapshot_file(path) for path in watched}
+
+        completed_session = None
+        completed_campaign = None
         try:
-            completed_campaign = store.complete(campaign.campaign_id)
-        except ValueError as exc:
-            raise HTTPException(status_code=409, detail=str(exc)) from exc
+            completed_session = complete_review_session(root, reason="cancelled-by-user")
+            if campaign is not None:
+                completed_campaign = store.complete(campaign.campaign_id)
+                _write_cancellation_audit(
+                    root=root,
+                    campaign=campaign,
+                    completed_campaign=completed_campaign,
+                    reason=reason,
+                )
+        except Exception as exc:
+            try:
+                _restore_snapshots(snapshots)
+            except Exception as rollback_exc:
+                raise HTTPException(
+                    status_code=500,
+                    detail=(
+                        "Human Loop cancellation failed and rollback could not fully restore the active state: "
+                        f"{rollback_exc}"
+                    ),
+                ) from exc
+            if isinstance(exc, HTTPException):
+                raise
+            if isinstance(exc, ValueError):
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            raise HTTPException(status_code=500, detail=f"Unable to cancel the Human Loop review safely: {exc}") from exc
 
-        audit_dir = root / "campaign_cancellations"
-        audit_dir.mkdir(parents=True, exist_ok=True)
-        audit = {
-            "schema_version": 1,
-            "campaign_id": campaign.campaign_id,
-            "model_version": campaign.model_version,
-            "cancelled_at": _now(),
-            "reason": str(reason),
-            "preserved_campaign": completed_campaign.to_dict(),
-        }
-        destination = audit_dir / f"{campaign.campaign_id}.json"
-        temporary = destination.with_suffix(".json.tmp")
-        temporary.write_text(json.dumps(audit, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        temporary.replace(destination)
-
-    cancelled = review_session is not None or campaign is not None
     return {
-        "cancelled": cancelled,
+        "cancelled": True,
         "review_session_cancelled": review_session is not None,
         "campaign_cancelled": campaign is not None,
         "review_session_id": None if completed_session is None else completed_session.get("review_session_id"),
         "campaign_id": None if completed_campaign is None else completed_campaign.campaign_id,
-        "message": (
-            "Current Human Loop review cancelled. Feedback and model evidence were preserved for audit."
-            if cancelled
-            else "There is no active Human Loop review session or campaign to cancel."
-        ),
+        "message": "Current Human Loop review cancelled. Feedback and model evidence were preserved for audit.",
     }
 
 
@@ -170,26 +251,47 @@ def detach_dataset(body: DetachDatasetPayload) -> dict[str, Any]:
     session = get_session()
     previous_dataset = getattr(session, "dataset_path", None)
     previous_configured_dataset = _resolved_configured_dataset()
+    local_config_path = Path(DEFAULT_LOCAL_CONFIG)
+    local_config_snapshot = _snapshot_file(local_config_path)
 
     try:
         update_local_config({"dataset": {"path": ""}})
     except OSError as exc:
+        try:
+            _restore_file(local_config_path, local_config_snapshot)
+        except OSError:
+            pass
         raise HTTPException(status_code=500, detail=f"Unable to clear the machine-local dataset binding: {exc}") from exc
 
     try:
         session.reset()
     except Exception as exc:
-        # Restore the previous machine-local path if live session cleanup failed.
-        # Crucially, no Human Loop cancellation has happened yet.
+        # Restore the exact raw local file, including the distinction between
+        # an absent local dataset.path and a project-level inherited value.
         try:
-            update_local_config({"dataset": {"path": previous_configured_dataset}})
-        except OSError:
-            pass
+            _restore_file(local_config_path, local_config_snapshot)
+        except OSError as rollback_exc:
+            raise HTTPException(
+                status_code=500,
+                detail=(
+                    f"Unable to clear the live dataset session: {exc}. "
+                    f"The local dataset binding also could not be restored: {rollback_exc}"
+                ),
+            ) from exc
         raise HTTPException(status_code=500, detail=f"Unable to clear the live dataset session: {exc}") from exc
 
     cancellation = None
     if cancellation_root is not None:
-        cancellation = _cancel_review_state(reason=str(body.reason), root=cancellation_root)
+        try:
+            cancellation = _cancel_review_state(reason=str(body.reason), root=cancellation_root)
+        except HTTPException:
+            # Session cleanup has already committed, but preserve the exact local
+            # binding so a restart can recover the still-active Human Loop state.
+            try:
+                _restore_file(local_config_path, local_config_snapshot)
+            except OSError:
+                pass
+            raise
 
     return {
         "detached": True,

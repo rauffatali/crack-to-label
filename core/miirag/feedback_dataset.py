@@ -72,6 +72,64 @@ def _class_id(label: str, class_names: Sequence[str]) -> int:
         raise ValueError(f"Feedback polygon label '{cleaned}' is not in class_names={names}.") from exc
 
 
+def _recover_blank_polygon_labels(
+    record: FeedbackRecord,
+    snapshot: AnnotationSnapshot,
+    class_names: Sequence[str],
+) -> AnnotationSnapshot:
+    """Repair legacy capture records only when their class can be inferred safely.
+
+    Older Human Loop captures could persist polygon geometry with an empty label
+    while retaining the same class on the companion box or the model proposal.
+    Multi-class data must never guess a class. We therefore repair a blank label
+    only when index-aligned evidence or all available non-empty evidence agrees
+    on exactly one valid dataset class.
+    """
+
+    if not snapshot.polygons or all(str(label or "").strip() for label in snapshot.polygon_labels):
+        return snapshot
+
+    valid = {str(name).strip().casefold(): str(name).strip() for name in class_names if str(name).strip()}
+    reference = AnnotationSnapshot.from_dict(dict(record.initial_proposal or {}))
+
+    def accepted(value: str | None) -> str | None:
+        cleaned = str(value or "").strip()
+        return valid.get(cleaned.casefold()) if cleaned else None
+
+    all_evidence: set[str] = set()
+    for value in (*snapshot.box_labels, *reference.box_labels, *reference.polygon_labels):
+        resolved = accepted(value)
+        if resolved:
+            all_evidence.add(resolved)
+
+    recovered = list(snapshot.polygon_labels)
+    for index, raw in enumerate(recovered):
+        if str(raw or "").strip():
+            continue
+
+        candidates: set[str] = set()
+        if len(snapshot.boxes) == len(snapshot.polygons) and index < len(snapshot.box_labels):
+            resolved = accepted(snapshot.box_labels[index])
+            if resolved:
+                candidates.add(resolved)
+        if len(reference.polygons) == len(snapshot.polygons) and index < len(reference.polygon_labels):
+            resolved = accepted(reference.polygon_labels[index])
+            if resolved:
+                candidates.add(resolved)
+
+        if len(candidates) == 1:
+            recovered[index] = next(iter(candidates))
+        elif not candidates and len(all_evidence) == 1:
+            recovered[index] = next(iter(all_evidence))
+
+    return AnnotationSnapshot.from_geometry(
+        boxes=snapshot.boxes,
+        box_labels=snapshot.box_labels,
+        polygons=snapshot.polygons,
+        polygon_labels=recovered,
+    )
+
+
 def _yolo_lines(
     snapshot: AnnotationSnapshot,
     *,
@@ -201,9 +259,15 @@ def prepare_feedback_yolo_dataset(
                 if not image_path.is_file():
                     raise FileNotFoundError(f"Feedback source image is missing: {image_path}")
                 snapshot = AnnotationSnapshot.from_dict(dict(record.training_annotation))
+                snapshot = _recover_blank_polygon_labels(record, snapshot, class_names)
                 with Image.open(image_path) as image:
                     width, height = ImageOps.exif_transpose(image).size
-                lines = _yolo_lines(snapshot, width=int(width), height=int(height), class_names=class_names)
+                try:
+                    lines = _yolo_lines(snapshot, width=int(width), height=int(height), class_names=class_names)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Feedback session '{session_id}' for image '{image_rel}' cannot be materialized: {exc}"
+                    ) from exc
 
                 destination_name = destination_names[session_id]
                 destination_image = image_dir / destination_name

@@ -203,7 +203,7 @@ test.describe('Trainer golden path', () => {
     await trainingDialog.getByRole('button', { name: 'Unload model and start training' }).click()
     await expect(page.getByText('Training completed')).toBeVisible({ timeout: 30_000 })
     await expect(page.getByText('Verified', { exact: true }).last()).toBeVisible()
-    await expect(page.getByText(/No model was registered or activated|not registered and not activated/i)).toBeVisible()
+    await expect(page.getByText(/This checkpoint has not been evaluated independently, registered in Model Lake, or activated\./i)).toBeVisible()
     await page.getByRole('button', { name: 'Back to models' }).click()
     await expect(page.getByRole('heading', { name: 'Models & training runs' })).toBeVisible()
     expect(criticalRequests).toContain('/api/trainer/draft/validate')

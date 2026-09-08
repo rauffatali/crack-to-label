@@ -71,6 +71,16 @@ function formatMetric(value: number | null | undefined): string {
   return value == null || !Number.isFinite(value) ? '—' : value.toFixed(4)
 }
 
+function formatTrendAxisValue(value: number): string {
+  const magnitude = Math.abs(value)
+  if (magnitude === 0) return '0'
+  if (magnitude >= 1000 || magnitude < 0.001) return value.toExponential(2)
+  if (magnitude >= 100) return value.toFixed(0)
+  if (magnitude >= 10) return value.toFixed(1)
+  if (magnitude >= 1) return value.toFixed(2)
+  return value.toFixed(4)
+}
+
 function formatBytes(value: number): string {
   if (!Number.isFinite(value) || value < 0) return '—'
   const mb = value / (1024 * 1024)
@@ -119,11 +129,20 @@ function TrendChart({ rows, keys, title }: { rows: TrendRow[]; keys: string[]; t
   const all = series.flatMap((item) => item.points)
   const minX = Math.min(...all.map((point) => point.x))
   const maxX = Math.max(...all.map((point) => point.x))
-  const minY = Math.min(...all.map((point) => point.y))
-  const maxY = Math.max(...all.map((point) => point.y))
+  const rawMinY = Math.min(...all.map((point) => point.y))
+  const rawMaxY = Math.max(...all.map((point) => point.y))
   const xRange = Math.max(1, maxX - minX)
+  const rawYRange = Math.max(1e-9, rawMaxY - rawMinY)
+  const yPadding = rawYRange * 0.08
+  const minY = rawMinY - yPadding
+  const maxY = rawMaxY + yPadding
   const yRange = Math.max(1e-9, maxY - minY)
+  const yTicks = Array.from({ length: 5 }, (_, index) => maxY - (index / 4) * yRange)
   const palette = ['currentColor', '#60a5fa', '#34d399', '#fbbf24']
+  const plotLeft = 86
+  const plotRight = 742
+  const plotTop = 18
+  const plotBottom = 214
   return (
     <div className="rounded-xl border border-gray-700 bg-gray-900/45 p-3 sm:p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -132,19 +151,29 @@ function TrendChart({ rows, keys, title }: { rows: TrendRow[]; keys: string[]; t
           {series.map((item) => <span key={item.key}>{humanizeKey(item.key)}</span>)}
         </div>
       </div>
-      <svg viewBox="0 0 720 220" role="img" aria-label={`${title} by epoch`} className="mt-3 h-auto w-full text-violet-300">
-        <line x1="45" y1="10" x2="45" y2="190" stroke="currentColor" opacity="0.18" />
-        <line x1="45" y1="190" x2="710" y2="190" stroke="currentColor" opacity="0.18" />
+      <svg viewBox="0 0 780 252" role="img" aria-label={`${title} by epoch`} className="mt-3 h-auto w-full text-violet-300">
+        {yTicks.map((tick, index) => {
+          const y = plotTop + (index / 4) * (plotBottom - plotTop)
+          return (
+            <g key={`${title}-y-${index}`}>
+              <line x1={plotLeft} y1={y} x2={plotRight} y2={y} stroke="currentColor" opacity={index === 4 ? 0.22 : 0.1} />
+              <text x={plotLeft - 10} y={y + 4} textAnchor="end" fontSize="11" fill="currentColor" opacity="0.78">
+                {formatTrendAxisValue(tick)}
+              </text>
+            </g>
+          )
+        })}
+        <line x1={plotLeft} y1={plotTop} x2={plotLeft} y2={plotBottom} stroke="currentColor" opacity="0.22" />
         {series.map((item, seriesIndex) => {
           const points = item.points.map((point) => {
-            const x = 45 + ((point.x - minX) / xRange) * 660
-            const y = 185 - ((point.y - minY) / yRange) * 165
+            const x = plotLeft + ((point.x - minX) / xRange) * (plotRight - plotLeft)
+            const y = plotBottom - ((point.y - minY) / yRange) * (plotBottom - plotTop)
             return `${x.toFixed(1)},${y.toFixed(1)}`
           }).join(' ')
           return <polyline key={item.key} points={points} fill="none" stroke={palette[seriesIndex % palette.length]} strokeWidth="2.2" vectorEffect="non-scaling-stroke" />
         })}
-        <text x="45" y="210" fontSize="11" fill="currentColor" opacity="0.65">Epoch {minX}</text>
-        <text x="650" y="210" fontSize="11" fill="currentColor" opacity="0.65">Epoch {maxX}</text>
+        <text x={plotLeft} y="241" fontSize="11" fill="currentColor" opacity="0.72">Epoch {minX}</text>
+        <text x={plotRight} y="241" textAnchor="end" fontSize="11" fill="currentColor" opacity="0.72">Epoch {maxX}</text>
       </svg>
     </div>
   )

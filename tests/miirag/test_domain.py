@@ -87,6 +87,29 @@ class FeedbackRecordTests(unittest.TestCase):
         )
         self.assertTrue(config.is_outcome_eligible(FeedbackOutcome.REJECTED))
 
+    def test_rejected_preserves_retained_human_annotation_as_training_target(self) -> None:
+        record = self._record(FeedbackOutcome.REJECTED)
+        retained = {"boxes": [], "polygons": [[[20, 20], [30, 20], [25, 30]]]}
+        record = FeedbackRecord.from_dict(
+            {
+                **record.to_dict(),
+                "final_annotation": retained,
+            }
+        )
+        self.assertEqual(record.training_annotation, retained)
+        self.assertNotEqual(record.training_annotation, record.initial_proposal)
+
+    def test_legacy_rejected_recovers_preexisting_annotation_from_metadata(self) -> None:
+        record = self._record(FeedbackOutcome.REJECTED)
+        retained = {"boxes": [], "polygons": [[[20, 20], [30, 20], [25, 30]]]}
+        record = FeedbackRecord.from_dict(
+            {
+                **record.to_dict(),
+                "metadata": {"before_annotation": retained},
+            }
+        )
+        self.assertEqual(record.training_annotation, retained)
+
     def test_accepted_empty_prediction_is_valid_negative_training_example(self) -> None:
         started = datetime.now(timezone.utc)
         record = FeedbackRecord(

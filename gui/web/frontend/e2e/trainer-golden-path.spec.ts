@@ -73,6 +73,24 @@ async function installCurrentAncillaryMocks(page: Page) {
   await page.route('**/api/trainer/adapters/ultralytics-yolo-detection/recommendation', async (route) => {
     await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(recommendationResponse) })
   })
+  await page.route('**/api/trainer/snapshots/*/execution-configuration', async (route) => {
+    const snapshotId = new URL(route.request().url()).pathname.split('/').at(-2) ?? ''
+    await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({
+      schema_version: 1,
+      snapshot_id: snapshotId,
+      specification_digest: `sha256:${'e'.repeat(64)}`,
+      model_family_id: 'yolo11-detection',
+      training_adapter_id: 'ultralytics-yolo-detection',
+      parameters: recommendationResponse.recommended_parameters,
+      checkpoint_reference_id: 'builtin:yolo11-detection:nano',
+      checkpoint: {
+        registry_id: 'builtin:yolo11-detection:nano',
+        display_name: 'YOLO11 Nano — local',
+        family_id: 'yolo11-detection',
+        model_size: 'nano',
+      },
+    }) })
+  })
 }
 
 async function installTrainerGoldenReadiness(page: Page) {

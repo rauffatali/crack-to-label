@@ -18,7 +18,7 @@ class HumanLoopConfigTests(unittest.TestCase):
         self.assertTrue(config.is_outcome_eligible(FeedbackOutcome.ACCEPTED))
         self.assertTrue(config.is_outcome_eligible(FeedbackOutcome.CORRECTED))
         self.assertTrue(config.is_outcome_eligible(FeedbackOutcome.REDRAWN))
-        self.assertFalse(config.is_outcome_eligible(FeedbackOutcome.REJECTED))
+        self.assertTrue(config.is_outcome_eligible(FeedbackOutcome.REJECTED))
         self.assertTrue(config.manual_promotion)
 
     def test_configuration_round_trip_preserves_values(self) -> None:
@@ -71,7 +71,21 @@ class FeedbackRecordTests(unittest.TestCase):
     def test_rejected_record_can_have_no_final_annotation(self) -> None:
         record = self._record(FeedbackOutcome.REJECTED)
         self.assertIsNone(record.final_annotation)
-        self.assertFalse(record.is_training_eligible(HumanLoopConfig()))
+        self.assertTrue(record.is_training_eligible(HumanLoopConfig()))
+        self.assertEqual(record.training_annotation["polygons"], [])
+        self.assertEqual(record.training_annotation["boxes"], [])
+        self.assertNotEqual(record.training_annotation, record.initial_proposal)
+
+    def test_rejected_is_mandatory_when_loading_legacy_settings(self) -> None:
+        config = HumanLoopConfig.from_dict(
+            {
+                "enabled": True,
+                "threshold": 2,
+                "eligible_outcomes": ["accepted", "corrected", "redrawn"],
+                "minimum_corrected": 0,
+            }
+        )
+        self.assertTrue(config.is_outcome_eligible(FeedbackOutcome.REJECTED))
 
     def test_accepted_empty_prediction_is_valid_negative_training_example(self) -> None:
         started = datetime.now(timezone.utc)

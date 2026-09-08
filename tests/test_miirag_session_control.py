@@ -143,6 +143,7 @@ def test_cancel_review_rolls_back_when_audit_write_fails(tmp_path, monkeypatch):
 class _FakeSession:
     def __init__(self, dataset: Path):
         self.dataset_path = dataset
+        self.labels = ["crack"]
         self.reset_called = False
 
     def reset(self):
@@ -301,6 +302,82 @@ def test_detach_reset_failure_restores_existing_local_file_byte_for_byte(tmp_pat
         control.detach_dataset(control.DetachDatasetPayload())
 
     assert local_config.read_bytes() == original
+
+
+def test_detach_cancellation_failure_restores_live_session_and_local_binding(tmp_path, monkeypatch):
+    root = tmp_path / "miirag"
+    dataset = tmp_path / "dataset"
+    _store, campaign, session_record = _start_review(root, dataset)
+    session = _FakeSession(dataset)
+    local_config = _isolate_local_config(tmp_path, monkeypatch)
+    local_config.parent.mkdir(parents=True)
+    original = b"dataset:\n  path: C:/original\n  profile: custom\n"
+    local_config.write_bytes(original)
+    restored = []
+
+    monkeypatch.delenv("MIIRAG_DATASET", raising=False)
+    monkeypatch.setattr(control, "experiment_service", lambda: SimpleNamespace(root=root))
+    monkeypatch.setattr(control, "get_session", lambda: session)
+    monkeypatch.setattr(control, "get_workflow_state", lambda: {
+        "state": "REVIEW_IN_PROGRESS",
+        "review_session": session_record,
+        "campaign_id": campaign.campaign_id,
+    })
+    monkeypatch.setattr(control, "resolve_project_config", lambda: {"dataset": {"path": str(dataset)}})
+    monkeypatch.setattr(
+        control,
+        "_cancel_review_state",
+        lambda **_kwargs: (_ for _ in ()).throw(HTTPException(status_code=500, detail="audit failed")),
+    )
+    monkeypatch.setattr(
+        control,
+        "_restore_live_dataset_session",
+        lambda path, labels: restored.append((Path(path), list(labels))),
+    )
+
+    with pytest.raises(HTTPException) as caught:
+        control.detach_dataset(control.DetachDatasetPayload(cancel_human_loop_review=True))
+
+    assert caught.value.status_code == 500
+    assert str(caught.value.detail) == "audit failed"
+    assert session.reset_called is True
+    assert local_config.read_bytes() == original
+    assert restored == [(dataset, ["crack"])]
+
+
+def test_detach_cancellation_failure_reports_incomplete_live_session_rollback(tmp_path, monkeypatch):
+    root = tmp_path / "miirag"
+    dataset = tmp_path / "dataset"
+    _store, campaign, session_record = _start_review(root, dataset)
+    session = _FakeSession(dataset)
+    _isolate_local_config(tmp_path, monkeypatch)
+
+    monkeypatch.delenv("MIIRAG_DATASET", raising=False)
+    monkeypatch.setattr(control, "experiment_service", lambda: SimpleNamespace(root=root))
+    monkeypatch.setattr(control, "get_session", lambda: session)
+    monkeypatch.setattr(control, "get_workflow_state", lambda: {
+        "state": "REVIEW_IN_PROGRESS",
+        "review_session": session_record,
+        "campaign_id": campaign.campaign_id,
+    })
+    monkeypatch.setattr(control, "resolve_project_config", lambda: {"dataset": {"path": str(dataset)}})
+    monkeypatch.setattr(
+        control,
+        "_cancel_review_state",
+        lambda **_kwargs: (_ for _ in ()).throw(HTTPException(status_code=500, detail="audit failed")),
+    )
+    monkeypatch.setattr(
+        control,
+        "_restore_live_dataset_session",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError("reload failed")),
+    )
+
+    with pytest.raises(HTTPException) as caught:
+        control.detach_dataset(control.DetachDatasetPayload(cancel_human_loop_review=True))
+
+    assert caught.value.status_code == 500
+    assert "Detach rollback was incomplete" in str(caught.value.detail)
+    assert "live dataset session: reload failed" in str(caught.value.detail)
 
 
 def test_detach_refuses_live_candidate_or_training_cycle(tmp_path, monkeypatch):

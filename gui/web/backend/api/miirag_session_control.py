@@ -131,7 +131,7 @@ def _restore_live_dataset_session(dataset_path: Path, labels: list[str]) -> None
 
 
 def _cancel_review_state(*, reason: str, root: Path | None = None) -> dict[str, Any]:
-    """Atomically close active review/campaign state while preserving audit evidence."""
+    """Atomically close active review/campaign state and discard unresolved proposals."""
 
     if root is None:
         service = experiment_service()
@@ -140,6 +140,7 @@ def _cancel_review_state(*, reason: str, root: Path | None = None) -> dict[str, 
                 "cancelled": False,
                 "review_session_cancelled": False,
                 "campaign_cancelled": False,
+                "pending_proposals_cleared": 0,
                 "message": "No Human Loop experiment is currently attached.",
             }
         root = Path(service.root)
@@ -147,6 +148,7 @@ def _cancel_review_state(*, reason: str, root: Path | None = None) -> dict[str, 
         root = Path(root)
 
     store = ReviewCampaignStore(root)
+    proposal_store = PendingProposalStore(root / "proposals")
     with shared_workspace_lock(root):
         review_session = load_active_review_session(root)
         campaign = store.active()
@@ -155,12 +157,13 @@ def _cancel_review_state(*, reason: str, root: Path | None = None) -> dict[str, 
                 "cancelled": False,
                 "review_session_cancelled": False,
                 "campaign_cancelled": False,
+                "pending_proposals_cleared": 0,
                 "review_session_id": None,
                 "campaign_id": None,
                 "message": "There is no active Human Loop review session or campaign to cancel.",
             }
 
-        watched: set[Path] = set()
+        watched: set[Path] = {proposal_store.path}
         if review_session is not None:
             watched.add(review_active_path(root))
             watched.add(root / "review_sessions" / f"{review_session['review_session_id']}.json")
@@ -172,6 +175,7 @@ def _cancel_review_state(*, reason: str, root: Path | None = None) -> dict[str, 
 
         completed_session = None
         completed_campaign = None
+        pending_proposals_cleared = 0
         try:
             completed_session = complete_review_session(root, reason="cancelled-by-user")
             if campaign is not None:
@@ -182,6 +186,7 @@ def _cancel_review_state(*, reason: str, root: Path | None = None) -> dict[str, 
                     completed_campaign=completed_campaign,
                     reason=reason,
                 )
+            pending_proposals_cleared = proposal_store.clear()
         except Exception as exc:
             try:
                 _restore_snapshots(snapshots)
@@ -203,6 +208,7 @@ def _cancel_review_state(*, reason: str, root: Path | None = None) -> dict[str, 
         "cancelled": True,
         "review_session_cancelled": review_session is not None,
         "campaign_cancelled": campaign is not None,
+        "pending_proposals_cleared": pending_proposals_cleared,
         "review_session_id": None if completed_session is None else completed_session.get("review_session_id"),
         "campaign_id": None if completed_campaign is None else completed_campaign.campaign_id,
         "message": "Current Human Loop review cancelled. Feedback and model evidence were preserved for audit.",

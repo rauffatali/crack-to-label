@@ -26,6 +26,13 @@ function workflowApiBase(): string {
   return '/api'
 }
 
+function datasetDisplayName(path: string): string {
+  const normalized = path.replace(/[\\/]+$/, '')
+  if (!normalized) return 'Loaded dataset'
+  const parts = normalized.split(/[\\/]/).filter(Boolean)
+  return parts[parts.length - 1] ?? 'Loaded dataset'
+}
+
 export default function SetupEntryPage({ backendReady = true, backendInstanceId = null }: { backendReady?: boolean; backendInstanceId?: string | null }) {
   const navigate = useNavigate()
   const images = useStore((state) => state.images)
@@ -84,6 +91,8 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
   const trainerDestination = workflow?.state === 'TRAINING_IN_PROGRESS' ? workflow.destination : '/trainer'
   const trainerActionLabel = workflow?.state === 'TRAINING_IN_PROGRESS' ? workflow.action_label : 'Open Trainer'
   const reviewInProgress = workflow?.state === 'REVIEW_IN_PROGRESS'
+  const activeDatasetPath = session?.datasetPath?.trim() || workflow?.dataset_path?.trim() || ''
+  const activeDatasetName = datasetDisplayName(activeDatasetPath)
 
   const enterStandardAnnotator = () => {
     allowAnnotatorEntry('standard')
@@ -137,17 +146,30 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
   return (
     <div className="h-full min-h-0 overflow-y-auto bg-gray-900 text-gray-100">
       <main className="mx-auto max-w-5xl space-y-5 px-4 py-7 sm:px-6 lg:py-10">
-        <header className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
-          <div>
-            <div className="text-xs font-semibold uppercase tracking-[0.16em] text-blue-300">Setup · Project entry</div>
-            <h1 className="mt-2 text-2xl font-bold tracking-tight">What would you like to do?</h1>
-            <p className="mt-2 max-w-3xl text-sm leading-6 text-gray-400">Setup owns the dataset. Choose annotation/review work or training; Human Loop is a review mode around the existing Annotator, not a parallel annotation application.</p>
-          </div>
-          <div className="flex flex-wrap gap-2">
-            <button type="button" className="btn-secondary min-h-11" onClick={() => setSwitchDataset(true)} disabled={datasetSwitchBlocked || removing} title={datasetSwitchReason}>Change dataset</button>
-            <button type="button" className="min-h-11 rounded-md border border-red-800/70 bg-red-950/20 px-4 text-sm font-medium text-red-200 transition hover:border-red-600 hover:bg-red-950/35 disabled:cursor-not-allowed disabled:opacity-60" onClick={() => void removeCurrentDataset()} disabled={removeBlocked || removing} title={removeReason}>{removing ? 'Removing…' : 'Remove dataset'}</button>
-          </div>
+        <header>
+          <div className="text-xs font-semibold uppercase tracking-[0.16em] text-blue-300">Setup · Project entry</div>
+          <h1 className="mt-2 text-2xl font-bold tracking-tight">What would you like to do?</h1>
+          <p className="mt-2 max-w-3xl text-sm leading-6 text-gray-400">Setup owns the dataset. Choose annotation/review work or training; Human Loop is a review mode around the existing Annotator, not a parallel annotation application.</p>
         </header>
+
+        <section className="rounded-xl border border-gray-700 bg-gray-800/30 p-4 sm:p-5" aria-labelledby="dataset-heading">
+          <div className="text-xs font-semibold uppercase tracking-[0.14em] text-blue-300">Dataset</div>
+          <h2 id="dataset-heading" className="mt-1 text-lg font-semibold">Current dataset</h2>
+          <p className="mt-1 text-sm text-gray-400">This dataset is currently loaded in Setup and shared by Annotator, Human Loop, and Trainer.</p>
+
+          <div className="mt-4 flex flex-col gap-4 rounded-xl border border-gray-700 bg-gray-900/35 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              <div className="text-[11px] font-semibold uppercase tracking-[0.14em] text-gray-500">Dataset name</div>
+              <div className="mt-1 text-base font-semibold text-gray-100">{activeDatasetName}</div>
+              <div className="mt-3 text-[11px] font-semibold uppercase tracking-[0.14em] text-gray-500">Path</div>
+              <div className="mt-1 break-all font-mono text-xs text-gray-400" title={activeDatasetPath}>{activeDatasetPath || 'Dataset path unavailable'}</div>
+            </div>
+            <div className="flex shrink-0 flex-wrap gap-2 sm:flex-col sm:items-stretch">
+              <button type="button" className="btn-secondary min-h-11 min-w-36" onClick={() => setSwitchDataset(true)} disabled={datasetSwitchBlocked || removing} title={datasetSwitchReason}>Change dataset</button>
+              <button type="button" className="min-h-11 min-w-36 rounded-md border border-red-800/70 bg-red-950/20 px-4 text-sm font-medium text-red-200 transition hover:border-red-600 hover:bg-red-950/35 disabled:cursor-not-allowed disabled:opacity-60" onClick={() => void removeCurrentDataset()} disabled={removeBlocked || removing} title={removeReason}>{removing ? 'Removing…' : 'Remove dataset'}</button>
+            </div>
+          </div>
+        </section>
 
         <section className="rounded-xl border border-gray-700 bg-gray-800/30 p-4 sm:p-5" aria-labelledby="annotation-review-heading">
           <div className="mb-4">
@@ -165,7 +187,7 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
               <button type="button" className="btn-primary mt-4 min-h-11 w-full" onClick={enterStandardAnnotator} disabled={reviewInProgress || removing} title={reviewInProgress ? 'Finish or cancel the active Human Loop review first.' : undefined}>{standardActionLabel} →</button>
             </section>
 
-            <div className="min-w-0 [&>section]:h-full [&>section]:min-h-[210px]">
+            <div className="min-w-0 [&>section]:h-full [&>section]:min-h-[210px] [&>section>div]:h-full [&>section>div]:flex-col [&>section>div]:items-stretch sm:[&>section>div]:flex-col sm:[&>section>div]:items-stretch [&>section>div>div:first-child]:flex-1 [&>section>div>div:last-child]:mt-auto [&>section>div>div:last-child]:pt-4 [&>section>div>div:last-child>button:first-child]:w-full">
               {workflow?.human_loop_enabled ? (
                 <WorkflowStatusCard compact hideWhenUnavailable onWorkflowChange={setWorkflow} pollIntervalMs={0} />
               ) : (

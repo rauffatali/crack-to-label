@@ -180,12 +180,19 @@ def validate_project_config(config: Mapping[str, Any]) -> None:
 
 def human_loop_defaults(config: Mapping[str, Any]) -> dict[str, Any]:
     values = dict(config.get("human_loop") or {})
+    outcomes = [
+        str(item)
+        for item in (
+            values.get("eligible_outcomes")
+            or ["accepted", "corrected", "rejected", "redrawn"]
+        )
+    ]
+    if "rejected" not in outcomes:
+        outcomes.append("rejected")
     return {
         "enabled": bool(values.get("enabled", False)),
         "threshold": int(values.get("threshold", 50)),
-        "eligible_outcomes": list(
-            values.get("eligible_outcomes") or ["accepted", "corrected", "redrawn"]
-        ),
+        "eligible_outcomes": outcomes,
         "minimum_corrected": int(values.get("minimum_corrected", 1)),
         "manual_promotion": bool(values.get("manual_promotion", True)),
     }

@@ -37,6 +37,7 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
         self.app_state = SimpleNamespace(annotations={})
         self.session = SimpleNamespace(
             dataset_path=self.dataset,
+            dataset_generation="dataset-generation-1",
             images=[self.image_rel, self.second_image_rel],
             app_state=self.app_state,
             ai_config={
@@ -335,6 +336,31 @@ class MIIRAGCaptureMiddlewareTests(unittest.TestCase):
         final = self.service.feedback_status("trainer-clean-v0", campaign_id=campaign_id)
         self.assertEqual(final.eligible_records, 2)
         self.assertEqual(len(self.service.feedback_store.records("trainer-clean-v0")), 2)
+
+    def test_campaignless_in_flight_prediction_is_invalid_after_dataset_generation_changes(self) -> None:
+        """Detach/reattach must invalidate a response captured by the previous dataset session."""
+
+        self._enable(threshold=2)
+        context = miirag_capture._prepare_prediction_context({"image_id": 0})
+        self.assertIsNotNone(context)
+        assert context is not None
+        self.assertIsNone(context["campaign_id"])
+        self.assertIsNone(context["review_session_id"])
+
+        # Keep the same path to model a rapid detach and reattach. The generation,
+        # rather than path equality, must reject the old inference response.
+        self.session.dataset_generation = "dataset-generation-2"
+        miirag_capture._capture_prediction(
+            {
+                "boxes": [[10, 10, 20, 20]],
+                "labels": ["crack", "crack"],
+                "scores": [0.9],
+                "polygons": [[[10, 10], [20, 10], [20, 20], [10, 20]]],
+            },
+            **context,
+        )
+
+        self.assertIsNone(PendingProposalStore(self.service.root / "proposals").get(self.image_rel))
 
     def test_disabled_human_loop_skips_cleanly_without_warning(self) -> None:
         with self.assertNoLogs("gui.web.backend.miirag_capture", level="WARNING"):

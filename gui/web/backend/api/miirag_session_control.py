@@ -243,7 +243,9 @@ def detach_dataset(body: DetachDatasetPayload) -> dict[str, Any]:
 
     workflow = get_workflow_state()
     state = str(workflow.get("state") or "")
-    if state in _LOCKED_DETACH_STATES:
+    pending_handoff = workflow.get("pending_handoff")
+    candidate_model_id = str(workflow.get("candidate_model_id") or "").strip()
+    if state in _LOCKED_DETACH_STATES or bool(pending_handoff) or bool(candidate_model_id):
         raise HTTPException(
             status_code=409,
             detail="Cancel the current frozen Trainer/candidate cycle before detaching the dataset.",

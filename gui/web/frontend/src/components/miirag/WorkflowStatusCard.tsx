@@ -95,8 +95,15 @@ function humanStateLabel(state: WorkflowState): string {
   return labels[state]
 }
 
-function cycleCancellationAvailable(state: WorkflowState): boolean {
+function frozenCycleCancellationAvailable(state: WorkflowState): boolean {
   return state === 'TRAINING_IN_PROGRESS' || state === 'CANDIDATE_READY' || state === 'DECISION_REQUIRED'
+}
+
+function reviewCancellationAvailable(workflow: WorkflowResponse): boolean {
+  if (!workflow.campaign_id && !workflow.review_session) return false
+  return workflow.state === 'READY_FOR_REVIEW'
+    || workflow.state === 'REVIEW_IN_PROGRESS'
+    || workflow.state === 'FEEDBACK_READY'
 }
 
 export default function WorkflowStatusCard({
@@ -189,7 +196,9 @@ export default function WorkflowStatusCard({
         : 'Current dataset compatible · enroll before review'
     : null
   const cancellationRequested = String(workflow.pending_handoff?.status ?? '') === 'cancellation_requested'
-  const canCancelCycle = cycleCancellationAvailable(workflow.state)
+  const canCancelFrozenCycle = frozenCycleCancellationAvailable(workflow.state)
+  const canCancelReview = reviewCancellationAvailable(workflow)
+  const canCancelCurrent = canCancelFrozenCycle || canCancelReview
 
   const runAction = async () => {
     if (actionBusy) return
@@ -241,12 +250,16 @@ export default function WorkflowStatusCard({
   }
 
   const cancelCurrentCycle = async () => {
-    if (actionBusy || !canCancelCycle || cancellationRequested) return
+    if (actionBusy || !canCancelCurrent || cancellationRequested) return
     const trainingWarning = workflow.state === 'TRAINING_IN_PROGRESS'
       ? '\n\nIf Trainer is still running, a safe cancellation will be requested first and the dataset will remain locked until the worker stops.'
       : ''
+    const reviewWarning = canCancelReview
+      ? '\n\nThe active review session and campaign will be closed. Existing feedback and audit evidence remain on disk.'
+      : ''
     const confirmed = window.confirm(
-      'Cancel current Human Loop cycle?\n\nExisting feedback, training runs, checkpoints and evaluation evidence will be kept for audit. The current active model will remain unchanged.'
+      'Cancel current Human Loop work?\n\nThe current active model will remain unchanged.'
+      + reviewWarning
       + trainingWarning,
     )
     if (!confirmed) return
@@ -255,7 +268,10 @@ export default function WorkflowStatusCard({
     setActionError(null)
     setActionNotice(null)
     try {
-      const response = await fetch(`${resolveApiBase()}/miirag/workflow/cancel-cycle`, {
+      const endpoint = canCancelReview
+        ? `${resolveApiBase()}/miirag/workflow/cancel-review`
+        : `${resolveApiBase()}/miirag/workflow/cancel-cycle`
+      const response = await fetch(endpoint, {
         method: 'POST',
         headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
         body: JSON.stringify({ reason: 'Cancelled by user from Human Loop workflow' }),
@@ -267,13 +283,13 @@ export default function WorkflowStatusCard({
         message?: unknown
       } | null
       if (!response.ok) {
-        throw new Error(typeof payload?.detail === 'string' ? payload.detail : `Cycle cancellation failed (${response.status}).`)
+        throw new Error(typeof payload?.detail === 'string' ? payload.detail : `Human Loop cancellation failed (${response.status}).`)
       }
       const message = typeof payload?.message === 'string'
         ? payload.message
         : payload?.cancellation_pending
           ? 'Trainer cancellation was requested. Waiting for the worker to stop safely.'
-          : 'Current Human Loop cycle cancelled.'
+          : 'Current Human Loop work cancelled.'
       setActionNotice(message)
       if (payload?.cancelled) {
         window.sessionStorage.removeItem(HANDOFF_STORAGE_KEY)
@@ -284,7 +300,7 @@ export default function WorkflowStatusCard({
         void ensureActiveMiiragModelLoaded().catch(() => undefined)
       }
     } catch (caught) {
-      setActionError(caught instanceof Error ? caught.message : 'The current Human Loop cycle could not be cancelled.')
+      setActionError(caught instanceof Error ? caught.message : 'The current Human Loop work could not be cancelled.')
     } finally {
       setActionBusy(false)
     }
@@ -322,14 +338,14 @@ export default function WorkflowStatusCard({
           >
             {actionBusy ? 'Working…' : `${workflow.action_label} →`}
           </button>
-          {canCancelCycle && (
+          {canCancelCurrent && (
             <button
               type="button"
               className="min-h-10 rounded-md border border-red-800/70 bg-red-950/20 px-4 text-xs font-medium text-red-200 transition hover:border-red-600 hover:bg-red-950/35 disabled:cursor-not-allowed disabled:opacity-60"
               disabled={actionBusy || cancellationRequested}
               onClick={() => void cancelCurrentCycle()}
             >
-              {cancellationRequested ? 'Cancellation requested' : 'Cancel current cycle'}
+              {cancellationRequested ? 'Cancellation requested' : canCancelReview ? 'Cancel current review' : 'Cancel current cycle'}
             </button>
           )}
         </div>

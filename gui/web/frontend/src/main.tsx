@@ -7,6 +7,7 @@ import TrainerActivityOverlay from './components/trainer/TrainerActivityOverlay'
 import 'leaflet/dist/leaflet.css'
 import './index.css'
 import './trainerStatusMotion.css'
+import './training-results-overrides.css'
 
 ReactDOM.createRoot(document.getElementById('root')!).render(
   <BrowserRouter>

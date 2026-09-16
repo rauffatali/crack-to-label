@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 from pathlib import Path
 import tempfile
 import unittest
@@ -23,10 +24,14 @@ class TransactionalDatasetLoadTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory(prefix="ctl-dataset-load-")
         self.root = Path(self.temp.name)
         self.session = get_session()
+        self.original_settings = copy.deepcopy(self.session.settings)
         self.session.reset()
+        self.session.clear_hf_session()
 
     def tearDown(self) -> None:
         self.session.reset()
+        self.session.settings = copy.deepcopy(self.original_settings)
+        self.session.clear_hf_session()
         self.temp.cleanup()
 
     def make_dataset(self, name: str, *, image_count: int = 1) -> Path:

@@ -1,0 +1,244 @@
+"""Regression coverage for Sync export → Trainer app-output discovery."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from types import SimpleNamespace
+import tempfile
+import unittest
+
+from PIL import Image
+
+from core.io.utils import resolve_dataset_export_dir
+from core.trainer.readiness import (
+    APP_OUTPUT,
+    APPROVED_FOR_TRAINING,
+    SOURCE_DATASET,
+    build_readiness_report,
+    content_record_path,
+    set_approval,
+)
+from gui.web.backend.api import trainer
+from gui.web.backend.services.trainer_output_registration import (
+    install_export_training_registration,
+    register_synced_yolo_outputs_for_training,
+)
+from gui.web.backend.session import get_session
+
+
+class ExportTrainerHandoffTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory(prefix="ctl-export-trainer-")
+        self.dataset = Path(self.temp.name) / "dataset"
+        image_dir = self.dataset / "images"
+        image_dir.mkdir(parents=True)
+        self.rel_path = "images/crack-01.png"
+        Image.new("RGB", (100, 80), (30, 40, 50)).save(
+            self.dataset / self.rel_path
+        )
+        self.labels = ["crack"]
+        self.session = get_session()
+        self.session.reset()
+
+    def tearDown(self) -> None:
+        self.session.reset()
+        self.temp.cleanup()
+
+    def write_synced_segmentation(self) -> Path:
+        output_root = Path(
+            resolve_dataset_export_dir(
+                str(self.dataset),
+                self.rel_path,
+                "output",
+                use_split_dirs=True,
+            )
+        )
+        yolo_dir = output_root / "mask" / "yolo"
+        yolo_dir.mkdir(parents=True, exist_ok=True)
+        path = yolo_dir / "crack-01.txt"
+        path.write_text(
+            "0 0.10 0.10 0.80 0.10 0.80 0.80 0.10 0.80\n",
+            encoding="utf-8",
+        )
+        return path
+
+    def attach_dataset_session(self) -> None:
+        # Trainer selection only needs the loaded dataset identity, ordered image
+        # membership and class map.  Keep this regression independent from the
+        # annotation controller so it tests the actual selection endpoint logic.
+        self.session.dataset_path = self.dataset
+        self.session.images = [self.rel_path]
+        self.session.labels = list(self.labels)
+        self.session.app_state = object()
+
+    def test_synced_yolo_seg_becomes_approvable_then_selectable_app_output_only(self) -> None:
+        self.write_synced_segmentation()
+
+        registered = register_synced_yolo_outputs_for_training(
+            dataset_path=str(self.dataset),
+            image_files=[self.rel_path],
+            class_labels=self.labels,
+            include_bbox=False,
+            include_segmentation=True,
+        )
+
+        self.assertEqual(registered, 1)
+        self.assertTrue(content_record_path(self.dataset, self.rel_path).is_file())
+
+        app_report = build_readiness_report(
+            self.dataset,
+            [self.rel_path],
+            self.labels,
+            annotation_source=APP_OUTPUT,
+            page_size=20,
+        )
+        self.assertEqual(app_report.candidate_images, 1)
+        self.assertEqual(len(app_report.items), 1)
+        item = app_report.items[0]
+        self.assertEqual(item.source_domain, APP_OUTPUT)
+        self.assertTrue(item.eligible)
+        self.assertTrue(item.can_approve)
+        self.assertFalse(item.selectable)
+        self.assertIn("polygons", item.representations)
+
+        # Generated app output must never leak into source-dataset provenance.
+        source_report = build_readiness_report(
+            self.dataset,
+            [self.rel_path],
+            self.labels,
+            annotation_source=SOURCE_DATASET,
+            page_size=20,
+        )
+        self.assertEqual(source_report.candidate_images, 0)
+
+        self.attach_dataset_session()
+        before_approval = trainer.trainer_readiness_selection(
+            annotation_source=APP_OUTPUT,
+            mode="all",
+            count=None,
+        )
+        self.assertEqual(before_approval.available_selectable, 0)
+        self.assertEqual(before_approval.stable_ids, [])
+
+        set_approval(
+            self.dataset,
+            self.rel_path,
+            state=APPROVED_FOR_TRAINING,
+            class_labels=self.labels,
+            reviewer="regression-test",
+        )
+        approved_report = build_readiness_report(
+            self.dataset,
+            [self.rel_path],
+            self.labels,
+            annotation_source=APP_OUTPUT,
+            page_size=20,
+        )
+        approved = approved_report.items[0]
+        self.assertTrue(approved.selectable)
+        self.assertEqual(approved.approval_state, APPROVED_FOR_TRAINING)
+
+        selection = trainer.trainer_readiness_selection(
+            annotation_source=APP_OUTPUT,
+            mode="all",
+            count=None,
+        )
+        self.assertEqual(selection.available_selectable, 1)
+        self.assertEqual(selection.stable_ids, [approved.stable_id])
+
+    def test_web_sync_wrapper_registers_successful_yolo_seg_output(self) -> None:
+        self.write_synced_segmentation()
+        calls: list[dict] = []
+
+        def fake_sync_dataset_exports(**kwargs):
+            calls.append(dict(kwargs))
+            return [("yolo_seg", True, None)]
+
+        module = SimpleNamespace(sync_dataset_exports=fake_sync_dataset_exports)
+        install_export_training_registration(module)
+
+        results = module.sync_dataset_exports(
+            dataset_path=str(self.dataset),
+            image_files=[self.rel_path],
+            class_labels=self.labels,
+            export_yolo_bbox=False,
+            export_yolo_seg=True,
+        )
+
+        self.assertEqual(results, [("yolo_seg", True, None)])
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(content_record_path(self.dataset, self.rel_path).is_file())
+
+        report = build_readiness_report(
+            self.dataset,
+            [self.rel_path],
+            self.labels,
+            annotation_source=APP_OUTPUT,
+            page_size=20,
+        )
+        self.assertEqual(report.candidate_images, 1)
+        self.assertTrue(report.items[0].can_approve)
+        self.assertFalse(report.items[0].selectable)
+
+    def test_web_sync_wrapper_does_not_register_after_export_failure(self) -> None:
+        self.write_synced_segmentation()
+
+        def fake_sync_dataset_exports(**_kwargs):
+            return [("yolo_seg", False, RuntimeError("synthetic export failure"))]
+
+        module = SimpleNamespace(sync_dataset_exports=fake_sync_dataset_exports)
+        install_export_training_registration(module)
+        results = module.sync_dataset_exports(
+            dataset_path=str(self.dataset),
+            image_files=[self.rel_path],
+            class_labels=self.labels,
+            export_yolo_bbox=False,
+            export_yolo_seg=True,
+        )
+
+        self.assertFalse(results[0][1])
+        self.assertFalse(content_record_path(self.dataset, self.rel_path).exists())
+
+    def test_reexport_changes_content_digest_and_stales_old_approval(self) -> None:
+        yolo_path = self.write_synced_segmentation()
+        register_synced_yolo_outputs_for_training(
+            dataset_path=str(self.dataset),
+            image_files=[self.rel_path],
+            class_labels=self.labels,
+            include_bbox=False,
+            include_segmentation=True,
+        )
+        set_approval(
+            self.dataset,
+            self.rel_path,
+            state=APPROVED_FOR_TRAINING,
+            class_labels=self.labels,
+            reviewer="regression-test",
+        )
+
+        yolo_path.write_text(
+            "0 0.20 0.20 0.70 0.20 0.70 0.70 0.20 0.70\n",
+            encoding="utf-8",
+        )
+        register_synced_yolo_outputs_for_training(
+            dataset_path=str(self.dataset),
+            image_files=[self.rel_path],
+            class_labels=self.labels,
+            include_bbox=False,
+            include_segmentation=True,
+        )
+
+        report = build_readiness_report(
+            self.dataset,
+            [self.rel_path],
+            self.labels,
+            annotation_source=APP_OUTPUT,
+            page_size=20,
+        )
+        item = report.items[0]
+        self.assertFalse(item.selectable)
+        self.assertEqual(report.stale_approval_images, 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

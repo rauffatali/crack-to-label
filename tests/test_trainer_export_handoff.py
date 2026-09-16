@@ -10,6 +10,7 @@ import unittest
 from PIL import Image
 
 from core.io.utils import resolve_dataset_export_dir
+from core.trainer.planning import DERIVED_FROM_POLYGON
 from core.trainer.readiness import (
     APP_OUTPUT,
     APPROVED_FOR_TRAINING,
@@ -18,6 +19,7 @@ from core.trainer.readiness import (
     content_record_path,
     set_approval,
 )
+from core.trainer.snapshot_materialization import _load_geometry
 from gui.web.backend.api import trainer
 from gui.web.backend.services.trainer_output_registration import (
     install_export_training_registration,
@@ -145,6 +147,22 @@ class ExportTrainerHandoffTests(unittest.TestCase):
         )
         self.assertEqual(selection.available_selectable, 1)
         self.assertEqual(selection.stable_ids, [approved.stable_id])
+
+        # Snapshot materialization must consume the exact generated app-output
+        # YOLO segmentation rather than falling back to source-dataset files.
+        geometry, labels, source_format, source_digest = _load_geometry(
+            dataset_root=self.dataset,
+            rel_path=self.rel_path,
+            annotation_source=APP_OUTPUT,
+            provenance=DERIVED_FROM_POLYGON,
+            class_labels=self.labels,
+            width=100,
+            height=80,
+        )
+        self.assertEqual(source_format, "YOLO_SEG")
+        self.assertEqual(labels, ["crack"])
+        self.assertEqual(geometry, [[10.0, 8.0, 80.0, 64.0]])
+        self.assertTrue(str(source_digest).startswith("sha256:"))
 
     def test_web_sync_wrapper_registers_successful_yolo_seg_output(self) -> None:
         self.write_synced_segmentation()

@@ -75,6 +75,9 @@ from gui.web.backend.prediction_diagnostics import PredictionDiagnosticsMiddlewa
 from gui.web.backend.services.trainer_dataset_context import (  # noqa: E402
     install_trainer_planning_context,
 )
+from gui.web.backend.services.trainer_output_registration import (  # noqa: E402
+    install_export_training_registration,
+)
 
 # Clean COMPLETED/COMPLETED Trainer pairs are read-only state. Install this
 # before any run service is constructed so ordinary polling never re-enters the
@@ -83,6 +86,9 @@ install_passive_completed_run_policy()
 # Human Loop feedback batches are Trainer inputs, not annotation sessions.
 # Install the Trainer-only planning view before any Trainer request is served.
 install_trainer_planning_context(trainer)
+# Successful web Sync exports become canonical Trainer app-output content while
+# retaining the existing explicit approval gate.  Core export remains generic.
+install_export_training_registration(export)
 
 logging.basicConfig(
     level=logging.INFO,

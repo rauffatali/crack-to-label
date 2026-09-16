@@ -122,7 +122,10 @@ class TransactionalDatasetLoadTests(unittest.TestCase):
         generation = self.session.dataset_generation
         controller = self.session.controller
 
-        equivalent = dataset / "."
+        # Preserve a genuine syntactic difference so this exercises canonical
+        # identity rather than Path's automatic removal of a trailing '.'.
+        equivalent = dataset.parent / dataset.name / ".." / dataset.name
+        self.assertNotEqual(str(equivalent), str(dataset))
         response = self.load(equivalent)
 
         self.assertTrue(response.success)

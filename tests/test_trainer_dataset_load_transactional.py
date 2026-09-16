@@ -14,6 +14,10 @@ from gui.web.backend.schemas import DatasetLoadRequest
 from gui.web.backend.session import get_session
 
 
+class _DummyRunner:
+    pass
+
+
 class TransactionalDatasetLoadTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp = tempfile.TemporaryDirectory(prefix="ctl-dataset-load-")
@@ -77,6 +81,34 @@ class TransactionalDatasetLoadTests(unittest.TestCase):
         self.assertIsNotNone(self.session.controller)
         self.assertNotEqual(self.session.dataset_generation, first_generation)
 
+    def test_successful_replacement_retires_runner_and_preserves_user_session_state(self) -> None:
+        first = self.make_dataset("first")
+        second = self.make_dataset("second")
+        self.load(first)
+
+        runner = _DummyRunner()
+        self.session.set_ai_runner(runner, {"model": "synthetic-runner"})
+        self.session.prediction_lock_for(runner)
+        self.session.settings["ai"]["confidence"] = 0.73
+        self.session.set_hf_session(
+            "synthetic-test-token",
+            source="test",
+            account="test-account",
+        )
+
+        with patch("models.base.dispose_model_runner") as dispose:
+            response = self.load(second)
+
+        self.assertTrue(response.success)
+        dispose.assert_called_once()
+        self.assertIs(dispose.call_args.args[0], runner)
+        self.assertIsNone(self.session.ai_runner)
+        self.assertIsNone(self.session.ai_config)
+        self.assertEqual(self.session.settings["ai"]["confidence"], 0.73)
+        self.assertEqual(self.session.hf_token, "synthetic-test-token")
+        self.assertEqual(self.session.hf_token_source, "test")
+        self.assertEqual(self.session.hf_account, "test-account")
+
     def test_failed_replacement_preserves_previous_usable_session(self) -> None:
         first = self.make_dataset("first")
         second = self.make_dataset("second")
@@ -85,14 +117,18 @@ class TransactionalDatasetLoadTests(unittest.TestCase):
         previous_state = self.session.app_state
         previous_controller = self.session.controller
         previous_images = list(self.session.images)
+        runner = _DummyRunner()
+        self.session.set_ai_runner(runner, {"model": "synthetic-runner"})
+        self.session.prediction_lock_for(runner)
 
-        with patch.object(
-            dataset_load_dispatch.legacy,
-            "AnnotationController",
-            side_effect=RuntimeError("synthetic controller failure"),
-        ):
-            with self.assertRaises(Exception):
-                self.load(second)
+        with patch("models.base.dispose_model_runner") as dispose:
+            with patch.object(
+                dataset_load_dispatch.legacy,
+                "AnnotationController",
+                side_effect=RuntimeError("synthetic controller failure"),
+            ):
+                with self.assertRaises(Exception):
+                    self.load(second)
 
         self.assertTrue(self.session.is_loaded())
         self.assertEqual(self.session.dataset_path, first.resolve())
@@ -100,6 +136,8 @@ class TransactionalDatasetLoadTests(unittest.TestCase):
         self.assertIs(self.session.app_state, previous_state)
         self.assertIs(self.session.controller, previous_controller)
         self.assertEqual(self.session.images, previous_images)
+        self.assertIs(self.session.ai_runner, runner)
+        dispose.assert_not_called()
 
     def test_empty_skip_validation_target_does_not_replace_loaded_dataset(self) -> None:
         first = self.make_dataset("first")
@@ -131,6 +169,21 @@ class TransactionalDatasetLoadTests(unittest.TestCase):
         self.assertTrue(response.success)
         self.assertEqual(self.session.dataset_generation, generation)
         self.assertIs(self.session.controller, controller)
+
+    def test_main_routes_transactional_loader_before_legacy_loader(self) -> None:
+        # FastAPI/Starlette dispatches the first matching route.  The production
+        # app intentionally keeps the legacy dataset router for every other
+        # endpoint, so verify the transactional /load override is actually first.
+        from gui.web.backend import main
+
+        matching = [
+            route
+            for route in main.app.routes
+            if getattr(route, "path", None) == "/api/dataset/load"
+            and "POST" in (getattr(route, "methods", set()) or set())
+        ]
+        self.assertGreaterEqual(len(matching), 2)
+        self.assertIs(matching[0].endpoint, dataset_load_dispatch.load_dataset)
 
 
 if __name__ == "__main__":

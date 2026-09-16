@@ -33,6 +33,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     annotations,
     collector,
     dataset,
+    dataset_load_dispatch,
     export,
     images,
     miirag,
@@ -130,6 +131,10 @@ app.add_middleware(
 # therefore share the first result instead of resetting progress or rescanning data.
 # The cached Finalize route also reuses the exact prepared plan instead of
 # rescanning the dataset.
+#
+# Dataset load replacement is transactional and intentionally mounted before the
+# legacy dataset router so a failed switch cannot destroy the active session.
+app.include_router(dataset_load_dispatch.router)
 app.include_router(dataset.router)
 app.include_router(images.router)
 app.include_router(annotations.router)

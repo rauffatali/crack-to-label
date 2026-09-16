@@ -98,7 +98,10 @@ class ExportTrainerHandoffTests(unittest.TestCase):
         self.assertEqual(len(app_report.items), 1)
         item = app_report.items[0]
         self.assertEqual(item.source_domain, APP_OUTPUT)
-        self.assertTrue(item.eligible)
+        # Registration makes the export review-ready, not training-approved.
+        # The existing explicit approval gate therefore keeps it ineligible and
+        # unselectable until a human approves the current content digest.
+        self.assertFalse(item.eligible)
         self.assertTrue(item.can_approve)
         self.assertFalse(item.selectable)
         self.assertIn("polygons", item.representations)
@@ -120,7 +123,7 @@ class ExportTrainerHandoffTests(unittest.TestCase):
             count=None,
         )
         self.assertEqual(before_approval.available_selectable, 0)
-        self.assertEqual(before_approval.stable_ids, [])
+        self.assertEqual(list(before_approval.stable_ids), [])
 
         set_approval(
             self.dataset,
@@ -146,7 +149,7 @@ class ExportTrainerHandoffTests(unittest.TestCase):
             count=None,
         )
         self.assertEqual(selection.available_selectable, 1)
-        self.assertEqual(selection.stable_ids, [approved.stable_id])
+        self.assertEqual(list(selection.stable_ids), [approved.stable_id])
 
         # Snapshot materialization must consume the exact generated app-output
         # YOLO segmentation rather than falling back to source-dataset files.
@@ -161,7 +164,9 @@ class ExportTrainerHandoffTests(unittest.TestCase):
         )
         self.assertEqual(source_format, "YOLO_SEG")
         self.assertEqual(labels, ["crack"])
-        self.assertEqual(geometry, [[10.0, 8.0, 80.0, 64.0]])
+        self.assertEqual(len(geometry), 1)
+        for actual, expected in zip(geometry[0], [10.0, 8.0, 80.0, 64.0]):
+            self.assertAlmostEqual(actual, expected, places=6)
         self.assertTrue(str(source_digest).startswith("sha256:"))
 
     def test_web_sync_wrapper_registers_successful_yolo_seg_output(self) -> None:

@@ -1,7 +1,7 @@
 """Bridge successful app exports into Trainer's canonical app-output metadata.
 
 The export files themselves remain app output; they are never reclassified as
-source-dataset annotations.  Registration only creates Trainer content records,
+source-dataset annotations. Registration only creates Trainer content records,
 so the existing explicit approval gate still decides whether a candidate is
 selectable for training.
 """
@@ -13,18 +13,19 @@ import logging
 from pathlib import Path
 from typing import Any, Callable, Iterable, Sequence
 
-from PIL import Image
-
-from core.io.data_loader import find_output_annotation_files, load_yolo_annotations
-from core.io.image import exif_transpose
-from core.state.app import ImageAnnotation
-from core.trainer.readiness import normalize_rel_path, write_content_record
-
 logger = logging.getLogger(__name__)
 
 
 def _image_size(dataset_root: Path, rel_path: str) -> tuple[int, int]:
-    """Return the displayed image size used by annotation coordinates."""
+    """Return the displayed image size used by annotation coordinates.
+
+    Keep image/core imports lazy so importing the FastAPI app does not make this
+    optional export-to-Trainer bridge a new backend startup dependency.
+    """
+    from PIL import Image
+
+    from core.io.image import exif_transpose
+
     with Image.open(dataset_root / rel_path) as raw:
         corrected = exif_transpose(raw)
         try:
@@ -40,15 +41,17 @@ def _reviewed_annotation(
     box_labels: Iterable[str],
     polygons: Iterable[Iterable[Iterable[float]]],
     polygon_labels: Iterable[str],
-) -> ImageAnnotation:
+) -> Any:
     """Build metadata for an export that passed the Sync review gate.
 
     ``POST /api/export/sync`` already invokes the exporter with
-    ``export_block_on_unresolved_review=True``.  A successful Sync therefore
-    represents resolved content, but it is *not* training approval.  Marking the
+    ``export_block_on_unresolved_review=True``. A successful Sync therefore
+    represents resolved content, but it is *not* training approval. Marking the
     content as reviewed makes the existing Trainer "Approve" action available;
     no approval manifest is created here.
     """
+    from core.state.app import ImageAnnotation
+
     raw_box_labels = [str(value or "") for value in box_labels]
     box_values: list[list[float]] = []
     box_label_values: list[str] = []
@@ -89,7 +92,7 @@ def _reviewed_annotation(
     )
     annotation.ensure_label_lengths()
     # ``ensure_label_lengths`` can fill missing status arrays using model
-    # defaults.  Reassert the successful-Sync review state after normalization.
+    # defaults. Reassert the successful-Sync review state after normalization.
     annotation.box_needs_review = [False] * len(annotation.boxes or [])
     annotation.polygon_needs_review = [False] * len(annotation.polygons or [])
     annotation.box_review_status = ["reviewed"] * len(annotation.boxes or [])
@@ -107,12 +110,19 @@ def register_synced_yolo_outputs_for_training(
 ) -> int:
     """Write canonical Trainer content records for successful YOLO exports.
 
-    Returns the number of image records written.  Existing approval manifests
+    Returns the number of image records written. Existing approval manifests
     are deliberately untouched: if exported bytes change, the new content digest
     naturally makes a prior approval stale until a human approves the new state.
     """
     if not include_bbox and not include_segmentation:
         return 0
+
+    # These dependencies are needed only when a successful YOLO Sync actually
+    # reaches registration. Keeping them lazy preserves the backend's existing
+    # degraded-mode startup behavior when optional export/core dependencies are
+    # unavailable.
+    from core.io.data_loader import find_output_annotation_files, load_yolo_annotations
+    from core.trainer.readiness import normalize_rel_path, write_content_record
 
     dataset_root = Path(dataset_path)
     labels = [str(value or "").strip() for value in class_labels]
@@ -178,13 +188,13 @@ def register_synced_yolo_outputs_for_training(
 def install_export_training_registration(export_module: Any) -> None:
     """Install the Sync→Trainer handoff around the web export module once.
 
-    The core exporter remains generic.  The web orchestration layer adds Trainer
-    metadata only after every requested export part has succeeded.  A metadata
+    The core exporter remains generic. The web orchestration layer adds Trainer
+    metadata only after every requested export part has succeeded. A metadata
     failure is appended to the export results so the existing job UI reports a
     real failure instead of silently leaving an undiscoverable training export.
 
     The web export module deliberately remains importable when optional export
-    dependencies are unavailable.  In that degraded mode there is no callable
+    dependencies are unavailable. In that degraded mode there is no callable
     ``sync_dataset_exports`` to wrap, so installation must be a no-op rather
     than turning an optional capability failure into a backend startup failure.
     """

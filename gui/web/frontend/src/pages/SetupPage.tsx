@@ -616,7 +616,8 @@ export default function SetupPage({
     try {
       const inputLabels = parseLabels(labelsInput)
       const result = await api.loadDataset(datasetPath.trim(), {
-        // Path has already been validated on this screen; avoid rescanning.
+        // Reuse a completed preflight when available; otherwise the load
+        // endpoint performs authoritative validation itself.
         skipValidation: validationPassed,
         // Large datasets can exceed the default client timeout.
         timeoutMs: 30 * 60 * 1000,
@@ -765,6 +766,9 @@ export default function SetupPage({
                 )}
               </button>
             </div>
+            <p className="text-[11px] text-gray-500">
+              Validation is an optional preflight. Load Dataset will validate automatically when needed.
+            </p>
           </div>
         </Card>
 
@@ -854,16 +858,12 @@ export default function SetupPage({
         <ProgressBanner progress={busyOp === 'validate' ? validateProgress : null} message={statusType === 'idle' ? statusMessage : ''} />
         <StatusBanner type={statusType} message={statusMessage} />
 
-        {/* ── Load button (CTk parity: validate path before starting) ── */}
+        {/* ── Load button: validation preflight is optional ── */}
         <button
           className="btn-primary w-full py-2.5 text-base font-semibold"
           onClick={handleLoad}
-          disabled={busy || !datasetPath.trim() || !validationPassed}
-          title={
-            !validationPassed && datasetPath.trim()
-              ? 'Validate the dataset path first'
-              : undefined
-          }
+          disabled={busy || !backendReady || !datasetPath.trim()}
+          title={!backendReady ? 'Wait for the backend to finish starting' : undefined}
         >
           {busyOp === 'load' ? (
             <span className="flex items-center justify-center gap-2">

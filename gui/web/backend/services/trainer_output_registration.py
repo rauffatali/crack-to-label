@@ -1,0 +1,201 @@
+"""Bridge successful app exports into Trainer's canonical app-output metadata.
+
+The export files themselves remain app output; they are never reclassified as
+source-dataset annotations.  Registration only creates Trainer content records,
+so the existing explicit approval gate still decides whether a candidate is
+selectable for training.
+"""
+
+from __future__ import annotations
+
+from functools import wraps
+import logging
+from pathlib import Path
+from typing import Any, Callable, Iterable, Sequence
+
+from PIL import Image
+
+from core.io.data_loader import find_output_annotation_files, load_yolo_annotations
+from core.io.image import exif_transpose
+from core.state.app import ImageAnnotation
+from core.trainer.readiness import write_content_record
+
+logger = logging.getLogger(__name__)
+
+
+def _image_size(dataset_root: Path, rel_path: str) -> tuple[int, int]:
+    """Return the displayed image size used by annotation coordinates."""
+    with Image.open(dataset_root / rel_path) as raw:
+        corrected = exif_transpose(raw)
+        try:
+            return int(corrected.width), int(corrected.height)
+        finally:
+            if corrected is not raw:
+                corrected.close()
+
+
+def _reviewed_annotation(
+    *,
+    boxes: Iterable[Iterable[float]],
+    box_labels: Iterable[str],
+    polygons: Iterable[Iterable[Iterable[float]]],
+    polygon_labels: Iterable[str],
+) -> ImageAnnotation:
+    """Build metadata for an export that passed the Sync review gate.
+
+    ``POST /api/export/sync`` already invokes the exporter with
+    ``export_block_on_unresolved_review=True``.  A successful Sync therefore
+    represents resolved content, but it is *not* training approval.  Marking the
+    content as reviewed makes the existing Trainer "Approve" action available;
+    no approval manifest is created here.
+    """
+    box_values = [[float(value) for value in list(box)[:4]] for box in boxes]
+    box_label_values = [str(value or "") for value in box_labels]
+    polygon_values = [
+        [
+            [float(point[0]), float(point[1])]
+            for point in polygon
+            if isinstance(point, (list, tuple)) and len(point) >= 2
+        ]
+        for polygon in polygons
+    ]
+    polygon_values = [polygon for polygon in polygon_values if len(polygon) >= 3]
+    polygon_label_values = [str(value or "") for value in polygon_labels]
+
+    annotation = ImageAnnotation(
+        boxes=box_values,
+        labels=box_label_values[: len(box_values)],
+        polygons=polygon_values,
+        polygon_labels=polygon_label_values[: len(polygon_values)],
+        box_needs_review=[False] * len(box_values),
+        polygon_needs_review=[False] * len(polygon_values),
+        box_review_status=["reviewed"] * len(box_values),
+        polygon_review_status=["reviewed"] * len(polygon_values),
+    )
+    annotation.ensure_label_lengths()
+    # ``ensure_label_lengths`` can fill missing status arrays using model
+    # defaults.  Reassert the successful-Sync review state after normalization.
+    annotation.box_needs_review = [False] * len(annotation.boxes or [])
+    annotation.polygon_needs_review = [False] * len(annotation.polygons or [])
+    annotation.box_review_status = ["reviewed"] * len(annotation.boxes or [])
+    annotation.polygon_review_status = ["reviewed"] * len(annotation.polygons or [])
+    return annotation
+
+
+def register_synced_yolo_outputs_for_training(
+    *,
+    dataset_path: str,
+    image_files: Sequence[str],
+    class_labels: Sequence[str],
+    include_bbox: bool,
+    include_segmentation: bool,
+) -> int:
+    """Write canonical Trainer content records for successful YOLO exports.
+
+    Returns the number of image records written.  Existing approval manifests
+    are deliberately untouched: if exported bytes change, the new content digest
+    naturally makes a prior approval stale until a human approves the new state.
+    """
+    if not include_bbox and not include_segmentation:
+        return 0
+
+    dataset_root = Path(dataset_path)
+    labels = [str(value or "").strip() for value in class_labels]
+    registered = 0
+
+    for rel_path in image_files:
+        output_files = find_output_annotation_files(rel_path, dataset_path)
+        has_bbox = include_bbox and "YOLO_BBOX" in output_files
+        has_seg = include_segmentation and "YOLO_SEG" in output_files
+        if not has_bbox and not has_seg:
+            continue
+
+        width, height = _image_size(dataset_root, rel_path)
+        if width <= 0 or height <= 0:
+            raise RuntimeError(f"Could not determine image size for '{rel_path}'.")
+
+        boxes: list[list[float]] = []
+        box_labels: list[str] = []
+        polygons: list = []
+        polygon_labels: list[str] = []
+
+        if has_bbox:
+            bbox_path = output_files["YOLO_BBOX"][0]
+            loaded_boxes, loaded_labels, _, _ = load_yolo_annotations(
+                bbox_path,
+                width,
+                height,
+                labels,
+                labels_from_dataset=bool(labels),
+            )
+            boxes = [list(box) for box in (loaded_boxes or [])]
+            box_labels = [str(value or "") for value in (loaded_labels or [])]
+
+        if has_seg:
+            seg_path = output_files["YOLO_SEG"][0]
+            _, _, loaded_polygons, loaded_polygon_labels = load_yolo_annotations(
+                seg_path,
+                width,
+                height,
+                labels,
+                labels_from_dataset=bool(labels),
+            )
+            polygons = list(loaded_polygons or [])
+            polygon_labels = [
+                str(value or "") for value in (loaded_polygon_labels or [])
+            ]
+
+        annotation = _reviewed_annotation(
+            boxes=boxes,
+            box_labels=box_labels,
+            polygons=polygons,
+            polygon_labels=polygon_labels,
+        )
+        write_content_record(dataset_root, rel_path, annotation, labels)
+        registered += 1
+
+    return registered
+
+
+def install_export_training_registration(export_module: Any) -> None:
+    """Install the Sync→Trainer handoff around the web export module once.
+
+    The core exporter remains generic.  The web orchestration layer adds Trainer
+    metadata only after every requested export part has succeeded.  A metadata
+    failure is appended to the export results so the existing job UI reports a
+    real failure instead of silently leaving an undiscoverable training export.
+    """
+    current: Callable[..., Any] = export_module.sync_dataset_exports
+    if bool(getattr(current, "_trainer_registration_installed", False)):
+        return
+
+    @wraps(current)
+    def wrapped(*args: Any, **kwargs: Any):
+        results = list(current(*args, **kwargs))
+        if any(not bool(item[1]) for item in results):
+            return results
+
+        include_bbox = bool(kwargs.get("export_yolo_bbox", False))
+        include_segmentation = bool(kwargs.get("export_yolo_seg", False))
+        if not include_bbox and not include_segmentation:
+            return results
+
+        try:
+            count = register_synced_yolo_outputs_for_training(
+                dataset_path=str(kwargs["dataset_path"]),
+                image_files=list(kwargs.get("image_files") or []),
+                class_labels=list(kwargs.get("class_labels") or []),
+                include_bbox=include_bbox,
+                include_segmentation=include_segmentation,
+            )
+            logger.info(
+                "Registered %d synced YOLO image(s) as Trainer app output.",
+                count,
+            )
+        except Exception as exc:
+            logger.exception("Could not register synced YOLO output with Trainer")
+            results.append(("trainer_app_output_registration", False, exc))
+        return results
+
+    wrapped._trainer_registration_installed = True  # type: ignore[attr-defined]
+    export_module.sync_dataset_exports = wrapped

@@ -13,6 +13,21 @@ test.describe('Golden flow (live backend)', () => {
     )
   })
 
+  test('setup can load directly without a validation preflight', async ({ page }) => {
+    await page.goto('/setup')
+    await page.locator('#dataset-path').fill(goldenRoot)
+
+    const loadButton = page.getByRole('button', { name: /Load Dataset/i })
+    await expect(loadButton).toBeEnabled()
+    await expect(page.getByText('Validation is an optional preflight', { exact: false })).toBeVisible()
+
+    await loadButton.click()
+    await expect(page.getByRole('heading', { name: 'What would you like to do?' })).toBeVisible({
+      timeout: 120_000,
+    })
+    await expect(page).toHaveURL(/\/setup$/)
+  })
+
   test('setup → validate → load → project entry → annotator → Trainer landing', async ({ page }) => {
     await page.goto('/setup')
 

@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from PIL import Image
 
@@ -221,6 +222,73 @@ class ExportTrainerHandoffTests(unittest.TestCase):
 
         self.assertFalse(results[0][1])
         self.assertFalse(content_record_path(self.dataset, self.rel_path).exists())
+
+    def test_web_sync_wrapper_surfaces_registration_failure(self) -> None:
+        def fake_sync_dataset_exports(**_kwargs):
+            return [("yolo_seg", True, None)]
+
+        module = SimpleNamespace(sync_dataset_exports=fake_sync_dataset_exports)
+        install_export_training_registration(module)
+
+        with patch(
+            "gui.web.backend.services.trainer_output_registration."
+            "register_synced_yolo_outputs_for_training",
+            side_effect=RuntimeError("synthetic registration failure"),
+        ):
+            results = module.sync_dataset_exports(
+                dataset_path=str(self.dataset),
+                image_files=[self.rel_path],
+                class_labels=self.labels,
+                export_yolo_bbox=False,
+                export_yolo_seg=True,
+            )
+
+        self.assertEqual(results[0], ("yolo_seg", True, None))
+        self.assertEqual(results[-1][0], "trainer_app_output_registration")
+        self.assertFalse(results[-1][1])
+        self.assertIsInstance(results[-1][2], RuntimeError)
+
+    def test_web_sync_wrapper_ignores_non_yolo_exports(self) -> None:
+        calls: list[dict] = []
+
+        def fake_sync_dataset_exports(**kwargs):
+            calls.append(dict(kwargs))
+            return [("coco", True, None)]
+
+        module = SimpleNamespace(sync_dataset_exports=fake_sync_dataset_exports)
+        install_export_training_registration(module)
+        # Installing twice must stay idempotent and must not stack wrappers.
+        install_export_training_registration(module)
+
+        results = module.sync_dataset_exports(
+            dataset_path=str(self.dataset),
+            image_files=[self.rel_path],
+            class_labels=self.labels,
+            export_yolo_bbox=False,
+            export_yolo_seg=False,
+            export_coco=True,
+        )
+
+        self.assertEqual(results, [("coco", True, None)])
+        self.assertEqual(len(calls), 1)
+        self.assertFalse(content_record_path(self.dataset, self.rel_path).exists())
+
+    def test_main_installs_export_training_registration(self) -> None:
+        # Production wiring matters: helper-level tests alone would not catch a
+        # missing installation call in the FastAPI entry point.
+        from gui.web.backend import main
+        from gui.web.backend.api import export as export_api
+
+        self.assertIsNotNone(main.app)
+        self.assertTrue(
+            bool(
+                getattr(
+                    export_api.sync_dataset_exports,
+                    "_trainer_registration_installed",
+                    False,
+                )
+            )
+        )
 
     def test_reexport_changes_content_digest_and_stales_old_approval(self) -> None:
         yolo_path = self.write_synced_segmentation()

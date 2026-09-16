@@ -18,7 +18,7 @@ from PIL import Image
 from core.io.data_loader import find_output_annotation_files, load_yolo_annotations
 from core.io.image import exif_transpose
 from core.state.app import ImageAnnotation
-from core.trainer.readiness import write_content_record
+from core.trainer.readiness import normalize_rel_path, write_content_record
 
 logger = logging.getLogger(__name__)
 
@@ -49,24 +49,39 @@ def _reviewed_annotation(
     content as reviewed makes the existing Trainer "Approve" action available;
     no approval manifest is created here.
     """
-    box_values = [[float(value) for value in list(box)[:4]] for box in boxes]
-    box_label_values = [str(value or "") for value in box_labels]
-    polygon_values = [
-        [
+    raw_box_labels = [str(value or "") for value in box_labels]
+    box_values: list[list[float]] = []
+    box_label_values: list[str] = []
+    for index, box in enumerate(boxes):
+        values = list(box)
+        if len(values) < 4:
+            continue
+        box_values.append([float(value) for value in values[:4]])
+        box_label_values.append(
+            raw_box_labels[index] if index < len(raw_box_labels) else ""
+        )
+
+    raw_polygon_labels = [str(value or "") for value in polygon_labels]
+    polygon_values: list[list[list[float]]] = []
+    polygon_label_values: list[str] = []
+    for index, polygon in enumerate(polygons):
+        points = [
             [float(point[0]), float(point[1])]
             for point in polygon
             if isinstance(point, (list, tuple)) and len(point) >= 2
         ]
-        for polygon in polygons
-    ]
-    polygon_values = [polygon for polygon in polygon_values if len(polygon) >= 3]
-    polygon_label_values = [str(value or "") for value in polygon_labels]
+        if len(points) < 3:
+            continue
+        polygon_values.append(points)
+        polygon_label_values.append(
+            raw_polygon_labels[index] if index < len(raw_polygon_labels) else ""
+        )
 
     annotation = ImageAnnotation(
         boxes=box_values,
-        labels=box_label_values[: len(box_values)],
+        labels=box_label_values,
         polygons=polygon_values,
-        polygon_labels=polygon_label_values[: len(polygon_values)],
+        polygon_labels=polygon_label_values,
         box_needs_review=[False] * len(box_values),
         polygon_needs_review=[False] * len(polygon_values),
         box_review_status=["reviewed"] * len(box_values),
@@ -103,7 +118,10 @@ def register_synced_yolo_outputs_for_training(
     labels = [str(value or "").strip() for value in class_labels]
     registered = 0
 
-    for rel_path in image_files:
+    for raw_rel_path in image_files:
+        # Use the same bounded image identity accepted by Trainer metadata.
+        # Reject traversal before opening either the image or generated output.
+        rel_path = normalize_rel_path(str(raw_rel_path))
         output_files = find_output_annotation_files(rel_path, dataset_path)
         has_bbox = include_bbox and "YOLO_BBOX" in output_files
         has_seg = include_segmentation and "YOLO_SEG" in output_files
@@ -164,8 +182,19 @@ def install_export_training_registration(export_module: Any) -> None:
     metadata only after every requested export part has succeeded.  A metadata
     failure is appended to the export results so the existing job UI reports a
     real failure instead of silently leaving an undiscoverable training export.
+
+    The web export module deliberately remains importable when optional export
+    dependencies are unavailable.  In that degraded mode there is no callable
+    ``sync_dataset_exports`` to wrap, so installation must be a no-op rather
+    than turning an optional capability failure into a backend startup failure.
     """
-    current: Callable[..., Any] = export_module.sync_dataset_exports
+    current_object = getattr(export_module, "sync_dataset_exports", None)
+    if not callable(current_object):
+        logger.warning(
+            "Trainer export registration was not installed because Sync export is unavailable."
+        )
+        return
+    current: Callable[..., Any] = current_object
     if bool(getattr(current, "_trainer_registration_installed", False)):
         return
 

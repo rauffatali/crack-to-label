@@ -28,6 +28,26 @@ test.describe('Golden flow (live backend)', () => {
     await expect(page).toHaveURL(/\/setup$/)
   })
 
+  test('successful load after Change dataset returns to project entry', async ({ page }) => {
+    await page.goto('/setup')
+    await page.locator('#dataset-path').fill(goldenRoot)
+    await page.getByRole('button', { name: /Load Dataset/i }).click()
+    await expect(page.getByRole('heading', { name: 'What would you like to do?' })).toBeVisible({
+      timeout: 120_000,
+    })
+
+    await page.getByRole('button', { name: 'Change dataset' }).click()
+    await expect(page.getByRole('button', { name: /Keep current dataset/i })).toBeVisible()
+    await expect(page.getByRole('button', { name: /Load Dataset/i })).toBeVisible()
+
+    await page.getByRole('button', { name: /Load Dataset/i }).click()
+    await expect(page.getByRole('heading', { name: 'What would you like to do?' })).toBeVisible({
+      timeout: 120_000,
+    })
+    await expect(page.getByRole('button', { name: /Keep current dataset/i })).toHaveCount(0)
+    await expect(page).toHaveURL(/\/setup$/)
+  })
+
   test('setup → validate → load → project entry → annotator → Trainer landing', async ({ page }) => {
     await page.goto('/setup')
 

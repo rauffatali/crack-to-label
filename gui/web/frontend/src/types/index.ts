@@ -74,9 +74,9 @@ export interface DatasetValidateJobStatus {
 }
 
 export interface DatasetInfoResponse {
-  success: boolean;
-  message: string;
-  images: ImageInfo[];
+  path: string;
+  name: string;
+  total_images: number;
   labels: string[];
   stats: DatasetStats | null;
 }

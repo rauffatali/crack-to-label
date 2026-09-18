@@ -934,6 +934,8 @@ def _minimal_stats_from_images(dataset_path: Path, images: List[str]) -> Dataset
     total = int(len(images or []))
     source_annotated = 0
     app_annotated = 0
+    output_paths: Dict[str, set[str]] = {key: set() for key in _ANNOTATION_KEYS}
+    has_output = False
     try:
         source_annotated, app_annotated, output_paths, has_output = (
             _collect_annotation_domain_inventory(
@@ -941,7 +943,7 @@ def _minimal_stats_from_images(dataset_path: Path, images: List[str]) -> Dataset
             )
         )
     except Exception:
-        pass
+        logger.debug("Could not build minimal dataset annotation inventory", exc_info=True)
     return DatasetStats(
         total_images=total,
         annotated_images=min(source_annotated, total),

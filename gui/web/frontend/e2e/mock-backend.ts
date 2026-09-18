@@ -192,7 +192,8 @@ export async function installMockBackend(
 ): Promise<void> {
   const tinyPng = readTinyPng()
   const validateJobId = 'e2e-validate-job'
-  const responseStats = { ...stats, ...statsOverride }
+  const exportJobId = 'e2e-export-job'
+  let responseStats: Record<string, unknown> = { ...stats, ...statsOverride }
   let snapshotRecord: Record<string, unknown> | null = null
   let snapshotPolls = 0
   let runRecord: Record<string, unknown> | null = null
@@ -1024,7 +1025,48 @@ export async function installMockBackend(
         }
 
         if (p === '/api/export/formats' && method === 'GET') {
-          return json({ formats: ['yolo_bbox', 'coco'] })
+          return json({ formats: ['yolo_bbox', 'yolo_seg', 'coco'] })
+        }
+
+        if (p === '/api/export/sync' && method === 'POST') {
+          return json({ job_id: exportJobId })
+        }
+
+        if (p === `/api/export/status/${exportJobId}` && method === 'GET') {
+          const totalImages = Number(responseStats.total_images ?? 1)
+          responseStats = {
+            ...responseStats,
+            app_annotated_images: 1,
+            has_app_output: true,
+            app_progress: {
+              processed_images: 1,
+              remaining_images: Math.max(0, totalImages - 1),
+              progress_percent: totalImages > 0 ? (100 / totalImages) : 0,
+              formats: ['YOLO_SEG'],
+              bbox_files: 0,
+              polygon_files: 1,
+              mask_files: 0,
+              total_boxes: 0,
+              total_polygons: 1,
+              formats_breakdown: { YOLO_SEG: { count: 1, polygons: 1 } },
+            },
+          }
+          return json({
+            progress: 1,
+            message: 'Export complete (mock).',
+            done: true,
+            error: null,
+          })
+        }
+
+        if (p === '/api/dataset/info' && method === 'GET') {
+          return json({
+            path: 'D:\\\\e2e\\\\fixture\\\\dataset',
+            name: 'dataset',
+            total_images: Number(responseStats.total_images ?? 1),
+            labels: ['crack'],
+            stats: responseStats,
+          })
         }
 
         if (p === '/api/dataset/validate' && method === 'POST') {

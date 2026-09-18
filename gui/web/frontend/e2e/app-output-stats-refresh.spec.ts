@@ -36,7 +36,7 @@ test('successful Sync export refreshes Annotator app-output count', async ({ pag
   await page.getByRole('button', { name: /Open Annotator/i }).first().click()
   await page.waitForURL('**/annotate')
 
-  const appOutputStat = page.getByText('app output', { exact: true }).locator('..')
+  const appOutputStat = page.getByText('App Output', { exact: true }).locator('..')
   await expect(appOutputStat.getByText('0', { exact: true })).toBeVisible()
 
   await page.getByRole('checkbox', { name: 'YOLO Seg' }).check()

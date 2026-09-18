@@ -55,6 +55,7 @@ export default function RightPanel() {
   const generateBoxesFromInstances = useStore((s) => s.generateBoxesFromInstances)
   const pushHistory = useStore((s) => s.pushHistory)
   const markDirty = useStore((s) => s.markDirty)
+  const saveCurrentAnnotations = useStore((s) => s.saveCurrentAnnotations)
   const addToast = useStore((s) => s.addToast)
   const refreshDatasetStats = useStore((s) => s.refreshDatasetStats)
   const selectedExportFormats = useStore((s) => s.selectedExportFormats)
@@ -711,17 +712,25 @@ export default function RightPanel() {
   }
 
   const runExport = async () => {
-    if (dirtyAnnotations || savingAnnotations) {
-      addToast('Save the current annotation before Sync export.', 'warning', 4000)
-      return
-    }
+    if (savingAnnotations || exporting) return
+
     const formatsToExport = [...annotationFormats, metadataFormatKey]
     if (formatsToExport.length === 0) {
       addToast('Select at least one export format.', 'warning')
       return
     }
+
+    if (dirtyAnnotations) {
+      setJobMsg('Saving current annotation…')
+      const saved = await saveCurrentAnnotations()
+      if (!saved) {
+        setJobMsg('')
+        return
+      }
+    }
+
     setExporting(true)
-    setJobMsg('Starting…')
+    setJobMsg('Starting Sync…')
     lastExportFormatsRef.current = [...formatsToExport]
     try {
       const { job_id } = await api.syncExport(formatsToExport, saveSeverityAnnotations)
@@ -1358,20 +1367,21 @@ export default function RightPanel() {
           type="button"
           className="btn-primary w-full text-xs py-2"
           onClick={() => void runExport()}
-          disabled={exporting || dirtyAnnotations || savingAnnotations}
+          disabled={exporting || savingAnnotations}
           title={
-            dirtyAnnotations || savingAnnotations
-              ? 'Save the current annotation before Sync export.'
-              : undefined
+            dirtyAnnotations
+              ? 'Save the current annotation, then Sync the selected export formats.'
+              : 'Sync the selected export formats across the dataset.'
           }
         >
-          {exporting ? 'Exporting…' : 'Sync export'}
+          {exporting
+            ? 'Syncing…'
+            : savingAnnotations
+              ? 'Saving…'
+              : dirtyAnnotations
+                ? 'Save & Sync'
+                : 'Sync export'}
         </button>
-        {(dirtyAnnotations || savingAnnotations) && (
-          <p className="text-[10px] text-amber-300">
-            Save the current annotation before Sync export.
-          </p>
-        )}
         {jobMsg && <p className="text-[10px] text-gray-500 font-mono leading-snug break-words">{jobMsg}</p>}
       </div>
       {showAIInfo && aiInfoPos && (

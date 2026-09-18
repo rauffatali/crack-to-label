@@ -203,6 +203,29 @@ class ExportTrainerHandoffTests(unittest.TestCase):
             {},
         )
 
+        non_empty = ImageAnnotation(
+            polygons=[[(10, 10), (80, 10), (80, 70), (10, 70)]],
+            polygon_labels=["crack"],
+            polygon_needs_review=[False],
+            polygon_review_status=["reviewed"],
+        )
+        write_content_record(
+            self.dataset,
+            self.rel_path,
+            non_empty,
+            self.labels,
+        )
+        # A content record created by a non-empty save/Sync must not let a stale
+        # empty AppState cache suppress that non-empty content.
+        self.assertEqual(
+            export_api._collect_export_overrides(
+                session,
+                str(self.dataset),
+                [self.rel_path],
+            ),
+            {},
+        )
+
         write_content_record(
             self.dataset,
             self.rel_path,

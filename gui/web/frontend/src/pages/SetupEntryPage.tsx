@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 
 import WorkflowStatusCard, { type WorkflowResponse } from '../components/miirag/WorkflowStatusCard'
@@ -36,26 +36,16 @@ function datasetDisplayName(path: string): string {
 export default function SetupEntryPage({ backendReady = true, backendInstanceId = null }: { backendReady?: boolean; backendInstanceId?: string | null }) {
   const navigate = useNavigate()
   const images = useStore((state) => state.images)
-  const datasetVersion = useStore((state) => state.datasetVersion)
   const dirty = useStore((state) => state.dirtyAnnotations)
   const saving = useStore((state) => state.savingAnnotations)
   const preview = useStore((state) => state.samPreview)
   const addToast = useStore((state) => state.addToast)
   const [switchDataset, setSwitchDataset] = useState(false)
-  const switchStartDatasetVersionRef = useRef<number | null>(null)
   const [removing, setRemoving] = useState(false)
   const [workflow, setWorkflow] = useState<WorkflowResponse | null>(null)
   const session = loadWebSession()
   const hasActiveDataset = images.length > 0
   const hasActiveAnnotationSession = hasActiveDataset && session?.lastImageId != null
-
-  useEffect(() => {
-    if (!switchDataset || switchStartDatasetVersionRef.current === null) return
-    if (datasetVersion !== switchStartDatasetVersionRef.current) {
-      switchStartDatasetVersionRef.current = null
-      setSwitchDataset(false)
-    }
-  }, [datasetVersion, switchDataset])
 
   useEffect(() => {
     if (!hasActiveDataset || !backendReady) return
@@ -95,7 +85,7 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
       : undefined
 
   if (!hasActiveDataset || switchDataset) {
-    return <div className="h-full min-h-0 overflow-y-auto bg-gray-900">{hasActiveDataset && <div className="mx-auto max-w-xl px-4 pt-5"><button className="btn-secondary" type="button" onClick={() => { switchStartDatasetVersionRef.current = null; setSwitchDataset(false) }}>← Keep current dataset</button></div>}<SetupPage backendReady={backendReady} backendInstanceId={backendInstanceId} /></div>
+    return <div className="h-full min-h-0 overflow-y-auto bg-gray-900">{hasActiveDataset && <div className="mx-auto max-w-xl px-4 pt-5"><button className="btn-secondary" type="button" onClick={() => setSwitchDataset(false)}>← Keep current dataset</button></div>}<SetupPage backendReady={backendReady} backendInstanceId={backendInstanceId} onDatasetLoaded={() => setSwitchDataset(false)} /></div>
   }
 
   const trainerDestination = workflow?.state === 'TRAINING_IN_PROGRESS' ? workflow.destination : '/trainer'
@@ -175,7 +165,7 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
               <div className="mt-1 break-all font-mono text-xs text-gray-400" title={activeDatasetPath}>{activeDatasetPath || 'Dataset path unavailable'}</div>
             </div>
             <div className="flex shrink-0 flex-wrap gap-2 sm:flex-col sm:items-stretch">
-              <button type="button" className="btn-secondary min-h-11 min-w-36" onClick={() => { switchStartDatasetVersionRef.current = datasetVersion; setSwitchDataset(true) }} disabled={datasetSwitchBlocked || removing} title={datasetSwitchReason}>Change dataset</button>
+              <button type="button" className="btn-secondary min-h-11 min-w-36" onClick={() => setSwitchDataset(true)} disabled={datasetSwitchBlocked || removing} title={datasetSwitchReason}>Change dataset</button>
               <button type="button" className="min-h-11 min-w-36 rounded-md border border-red-800/70 bg-red-950/20 px-4 text-sm font-medium text-red-200 transition hover:border-red-600 hover:bg-red-950/35 disabled:cursor-not-allowed disabled:opacity-60" onClick={() => void removeCurrentDataset()} disabled={removeBlocked || removing} title={removeReason}>{removing ? 'Removing…' : 'Remove dataset'}</button>
             </div>
           </div>

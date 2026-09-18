@@ -19,9 +19,11 @@ from core.trainer.readiness import (
     build_readiness_report,
     content_record_path,
     set_approval,
+    write_content_record,
 )
 from core.trainer.snapshot_materialization import _load_geometry
-from gui.web.backend.api import dataset as dataset_api, trainer
+from core.state.app import ImageAnnotation
+from gui.web.backend.api import dataset as dataset_api, export as export_api, trainer
 from gui.web.backend.services.trainer_output_registration import (
     install_export_training_registration,
     register_synced_yolo_outputs_for_training,
@@ -183,6 +185,38 @@ class ExportTrainerHandoffTests(unittest.TestCase):
         self.assertEqual(stats["app_progress"]["processed_images"], 1)
         self.assertEqual(stats["app_progress"]["remaining_images"], 0)
         self.assertEqual(stats["app_progress"]["progress_percent"], 100.0)
+
+    def test_saved_empty_app_output_overrides_source_during_sync(self) -> None:
+        empty = ImageAnnotation()
+        abs_path = str(self.dataset / self.rel_path)
+        session = SimpleNamespace(
+            app_state=SimpleNamespace(annotations={abs_path: empty}),
+            controller=SimpleNamespace(non_empty_annotations=lambda: {}),
+        )
+
+        self.assertEqual(
+            export_api._collect_export_overrides(
+                session,
+                str(self.dataset),
+                [self.rel_path],
+            ),
+            {},
+        )
+
+        write_content_record(
+            self.dataset,
+            self.rel_path,
+            empty,
+            self.labels,
+        )
+        overrides = export_api._collect_export_overrides(
+            session,
+            str(self.dataset),
+            [self.rel_path],
+        )
+
+        self.assertEqual(list(overrides), [abs_path])
+        self.assertIs(overrides[abs_path], empty)
 
     def test_web_sync_wrapper_registers_successful_yolo_seg_output(self) -> None:
         self.write_synced_segmentation()

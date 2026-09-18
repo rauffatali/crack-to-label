@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
+from core.io.utils import resolve_dataset_export_dir
 from gui.web.backend.api import dataset_load_dispatch
 from gui.web.backend.schemas import DatasetLoadRequest
 from gui.web.backend.session import get_session
@@ -174,6 +175,40 @@ class TransactionalDatasetLoadTests(unittest.TestCase):
         self.assertTrue(response.success)
         self.assertEqual(self.session.dataset_generation, generation)
         self.assertIs(self.session.controller, controller)
+
+    def test_same_dataset_fast_path_refreshes_cached_app_output_stats(self) -> None:
+        dataset = self.make_dataset("same-stats")
+        initial = self.load(dataset)
+        self.assertIsNotNone(initial.stats)
+        self.assertEqual(initial.stats.app_annotated_images, 0)
+
+        output_root = Path(
+            resolve_dataset_export_dir(
+                str(dataset.resolve()),
+                "images/image-0.png",
+                "output",
+                use_split_dirs=True,
+            )
+        )
+        yolo_dir = output_root / "mask" / "yolo"
+        yolo_dir.mkdir(parents=True, exist_ok=True)
+        (yolo_dir / "image-0.txt").write_text(
+            "0 0.10 0.10 0.80 0.10 0.80 0.80 0.10 0.80\n",
+            encoding="utf-8",
+        )
+
+        stale = copy.deepcopy(initial.stats)
+        with patch.object(
+            dataset_load_dispatch.legacy,
+            "_latest_cached_validation_stats",
+            return_value=stale,
+        ):
+            refreshed = self.load(dataset)
+
+        self.assertTrue(refreshed.success)
+        self.assertIsNotNone(refreshed.stats)
+        self.assertEqual(refreshed.stats.app_annotated_images, 1)
+        self.assertEqual(refreshed.stats.app_progress.processed_images, 1)
 
     def test_minimal_stats_fallback_survives_inventory_failure(self) -> None:
         dataset = self.make_dataset("stats-fallback")

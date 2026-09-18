@@ -241,6 +241,8 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
         stats = legacy._latest_cached_validation_stats(dataset_path)
         if stats is None:
             stats = legacy._minimal_stats_from_images(dataset_path, images)
+        else:
+            stats = legacy._apply_precise_annotated_count(stats, dataset_path, images)
     else:
         stats = legacy._build_dataset_stats_from_index(index)
         if stats is None:

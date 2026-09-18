@@ -142,7 +142,7 @@ def _collect_export_overrides(session, dataset_path: str, image_files: List[str]
         overrides = {}
 
     try:
-        from core.trainer.readiness import content_record_path, normalize_rel_path
+        from core.trainer.readiness import load_content_record, normalize_rel_path
 
         dataset_root = Path(dataset_path)
         image_set = {normalize_rel_path(str(value)) for value in image_files}
@@ -158,7 +158,16 @@ def _collect_export_overrides(session, dataset_path: str, image_files: List[str]
                 continue
             if rel_path not in image_set:
                 continue
-            if content_record_path(dataset_root, rel_path).is_file():
+            try:
+                content = load_content_record(dataset_root, rel_path)
+            except Exception:
+                logger.debug(
+                    "Could not inspect Trainer content metadata for '%s'.",
+                    rel_path,
+                    exc_info=True,
+                )
+                continue
+            if content is not None and int(content.get("annotation_count", 0) or 0) == 0:
                 overrides[abs_path] = annotation
     except Exception:
         # Trainer metadata is optional to the exporter. If it cannot be read,

@@ -652,10 +652,13 @@ export default function RightPanel() {
             clearInterval(t)
             setExporting(false)
             setJobId(null)
+            // A failed multi-format job may still have changed some on-disk
+            // outputs. Refresh the sidebar best-effort for either outcome, but
+            // never delay the completion toast on this filesystem scan.
+            void refreshDatasetStats()
             if (st.error) {
               addToast(st.message || 'Export finished with errors', 'warning', 6000)
             } else {
-              await refreshDatasetStats()
               const f = lastExportFormatsRef.current || []
               const hasCoco = f.includes('coco')
               const hasYolo = f.includes('yolo_bbox') || f.includes('yolo_seg') || f.includes('yolo')
@@ -684,7 +687,7 @@ export default function RightPanel() {
       }, 400)
       return () => clearInterval(t)
     },
-    [addToast, refreshDatasetStats],
+    [addToast, refreshDatasetStats, polygons],
   )
 
   useEffect(() => {

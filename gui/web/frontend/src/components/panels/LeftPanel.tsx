@@ -209,7 +209,7 @@ function DatasetInfo() {
             <p className="text-lg font-bold text-blue-400 leading-none">
               {stats?.app_annotated_images ?? 0}
             </p>
-            <p className="text-[10px] text-gray-500 mt-0.5">app output</p>
+            <p className="text-[10px] text-gray-500 mt-0.5">App Output</p>
           </div>
         </div>
 

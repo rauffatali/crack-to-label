@@ -408,9 +408,11 @@ type BusyOp = 'validate' | 'load' | 'extract' | 'defaults' | null
 export default function SetupPage({
   backendReady = true,
   backendInstanceId = null,
+  onDatasetLoaded,
 }: {
   backendReady?: boolean
   backendInstanceId?: string | null
+  onDatasetLoaded?: () => void
 }) {
   const setDataset = useStore((s) => s.setDataset)
 
@@ -635,6 +637,7 @@ export default function SetupPage({
         const stats = result.stats ?? (validationPassed ? validatedStats : null)
         setDataset(datasetPath.trim(), result.images, finalLabels, initialSourceLabels, stats)
         setStatus('success', result.message || 'Dataset loaded successfully.')
+        onDatasetLoaded?.()
       } else {
         setStatus('error', result.message || 'Failed to load dataset.')
       }
@@ -646,7 +649,7 @@ export default function SetupPage({
     } finally {
       setBusyOp(null)
     }
-  }, [datasetPath, labelsInput, setDataset, validationPassed, validatedStats])
+  }, [datasetPath, labelsInput, onDatasetLoaded, setDataset, validationPassed, validatedStats])
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter') {

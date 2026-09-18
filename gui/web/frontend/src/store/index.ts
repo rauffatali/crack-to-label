@@ -28,6 +28,7 @@ import { orderSamPreviewPolygons } from '../lib/samPreviewGeometry';
 
 const MAX_HISTORY = 50;
 let navigateRequestSeq = 0;
+let datasetStatsRequestSeq = 0;
 
 function uuid(): string {
   return crypto.randomUUID();
@@ -1190,12 +1191,14 @@ export const useStore = create<AppStore>()(
       const datasetPath = get().datasetPath
       const datasetVersion = get().datasetVersion
       if (!datasetPath) return
+      const requestSeq = ++datasetStatsRequestSeq
       try {
         const info = await api.getDatasetInfo()
-        // Ignore a late response from a dataset that was switched or reloaded
-        // while this best-effort stats request was in flight.
+        // Ignore stale responses: the latest refresh wins, and a dataset
+        // switch/reload invalidates every in-flight result from its predecessor.
         if (
-          get().datasetPath !== datasetPath
+          requestSeq !== datasetStatsRequestSeq
+          || get().datasetPath !== datasetPath
           || get().datasetVersion !== datasetVersion
         ) return
         if (info.stats) set({ stats: info.stats })

@@ -382,7 +382,7 @@ function DatasetStatsPanel({ stats }: { stats: DatasetStats }) {
               : 'text-gray-400 hover:bg-gray-800 hover:text-gray-200'
           }`}
         >
-          App Output
+          Saved App Output
         </button>
       </div>
 

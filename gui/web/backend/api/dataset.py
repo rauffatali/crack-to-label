@@ -1999,6 +1999,11 @@ def dataset_info() -> dict:
         logger.warning("get_dataset_info raised: %s", exc)
 
     stats = _build_dataset_stats(info)
+    images = list(session.images or [])
+    if stats is None:
+        stats = _minimal_stats_from_images(dataset_path, images)
+    else:
+        stats = _apply_precise_annotated_count(stats, dataset_path, images)
 
     return {
         "path": str(dataset_path),

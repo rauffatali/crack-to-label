@@ -56,6 +56,7 @@ export default function RightPanel() {
   const pushHistory = useStore((s) => s.pushHistory)
   const markDirty = useStore((s) => s.markDirty)
   const addToast = useStore((s) => s.addToast)
+  const refreshDatasetStats = useStore((s) => s.refreshDatasetStats)
   const selectedExportFormats = useStore((s) => s.selectedExportFormats)
   const setSelectedExportFormats = useStore((s) => s.setSelectedExportFormats)
   const saveSeverityAnnotations = useStore((s) => s.saveSeverityAnnotations)
@@ -654,6 +655,7 @@ export default function RightPanel() {
             if (st.error) {
               addToast(st.message || 'Export finished with errors', 'warning', 6000)
             } else {
+              await refreshDatasetStats()
               const f = lastExportFormatsRef.current || []
               const hasCoco = f.includes('coco')
               const hasYolo = f.includes('yolo_bbox') || f.includes('yolo_seg') || f.includes('yolo')
@@ -682,7 +684,7 @@ export default function RightPanel() {
       }, 400)
       return () => clearInterval(t)
     },
-    [addToast],
+    [addToast, refreshDatasetStats],
   )
 
   useEffect(() => {

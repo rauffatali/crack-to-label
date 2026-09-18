@@ -31,7 +31,7 @@ const SOURCES: ReadonlyArray<{
   value: TrainingAnnotationSource
   label: string
 }> = [
-  { value: 'app_output', label: 'App annotations' },
+  { value: 'app_output', label: 'App Output' },
   { value: 'source_dataset', label: 'Source dataset' },
 ]
 
@@ -571,7 +571,7 @@ export default function TrainingDataPanel({
         <div className="mt-3 rounded-lg border border-gray-700 bg-gray-900/50 p-3 text-sm text-gray-400">
           {source === 'app_output' ? (
             <>
-              <p>No app annotations are available for training.</p>
+              <p>No App Output annotations are available for training.</p>
               <p className="mt-1">Annotate and save images in the app, or explicitly confirm empty images, to create training candidates.</p>
             </>
           ) : <p>No source annotations were found in the supported dataset formats.</p>}
@@ -582,7 +582,7 @@ export default function TrainingDataPanel({
           className="mt-3 grid min-h-[14.5rem] content-start grid-cols-[repeat(auto-fill,minmax(13.75rem,1fr))] gap-2 overflow-y-auto overflow-x-hidden pr-1 focus-visible:ring-2 focus-visible:ring-blue-400"
           style={{ maxHeight: 'clamp(18rem, 45vh, 25rem)' }}
           tabIndex={0}
-          aria-label={`${source === 'app_output' ? 'App annotation' : 'Source dataset'} candidates`}
+          aria-label={`${source === 'app_output' ? 'App Output' : 'Source dataset'} candidates`}
           data-testid="training-candidate-grid"
         >
           {report.items.map((item) => {

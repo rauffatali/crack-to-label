@@ -105,6 +105,7 @@ test('Save & Sync aborts Sync when the automatic save fails', async ({ page }) =
   })
 
   await page.getByRole('button', { name: 'Save & Sync' }).click()
-  await expect.poll(() => syncRequests).toBe(0)
+  await page.waitForTimeout(600)
+  expect(syncRequests).toBe(0)
   await expect(page.getByRole('button', { name: 'Save & Sync' })).toBeEnabled()
 })

@@ -1653,6 +1653,8 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
         stats = _latest_cached_validation_stats(dataset_path)
         if stats is None:
             stats = _minimal_stats_from_images(dataset_path, images)
+        else:
+            stats = _apply_precise_annotated_count(stats, dataset_path, images)
     else:
         # Prefer index-derived stats (single scan, includes masks reliably).
         stats = _build_dataset_stats_from_index(index)

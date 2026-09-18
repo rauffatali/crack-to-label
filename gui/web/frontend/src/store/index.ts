@@ -1188,12 +1188,16 @@ export const useStore = create<AppStore>()(
 
     refreshDatasetStats: async () => {
       const datasetPath = get().datasetPath
+      const datasetVersion = get().datasetVersion
       if (!datasetPath) return
       try {
         const info = await api.getDatasetInfo()
-        // Ignore a late response from a dataset that was switched while this
-        // lightweight stats request was in flight.
-        if (get().datasetPath !== datasetPath) return
+        // Ignore a late response from a dataset that was switched or reloaded
+        // while this best-effort stats request was in flight.
+        if (
+          get().datasetPath !== datasetPath
+          || get().datasetVersion !== datasetVersion
+        ) return
         if (info.stats) set({ stats: info.stats })
       } catch {
         // Stats refresh is best-effort and must never turn a successful save

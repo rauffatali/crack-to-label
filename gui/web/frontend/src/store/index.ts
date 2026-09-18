@@ -934,6 +934,8 @@ export interface AppStore {
     sourceLabels: string[],
     stats: DatasetStats | null,
   ) => void;
+  /** Refresh current dataset stats without replacing the loaded dataset. */
+  refreshDatasetStats: () => Promise<void>;
   /** Refresh image list/stats after external dataset changes (collector). */
   rescanDataset: () => Promise<void>;
   setLabels: (labels: string[]) => void;
@@ -1182,6 +1184,21 @@ export const useStore = create<AppStore>()(
       });
       // Warm review index early so filtering is responsive when dialog opens.
       void get().loadReviewIndex();
+    },
+
+    refreshDatasetStats: async () => {
+      const datasetPath = get().datasetPath
+      if (!datasetPath) return
+      try {
+        const info = await api.getDatasetInfo()
+        // Ignore a late response from a dataset that was switched while this
+        // lightweight stats request was in flight.
+        if (get().datasetPath !== datasetPath) return
+        if (info.stats) set({ stats: info.stats })
+      } catch {
+        // Stats refresh is best-effort and must never turn a successful save
+        // or export into a user-visible failure.
+      }
     },
 
     rescanDataset: async () => {
@@ -1592,6 +1609,7 @@ export const useStore = create<AppStore>()(
             [currentImageId]: summary,
           },
         }));
+        void get().refreshDatasetStats();
         return true;
       } catch (err: unknown) {
         const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to save annotations';

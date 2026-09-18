@@ -47,7 +47,7 @@ test('Dataset Info separates source data from app progress without another reque
   await page.getByRole('button', { name: /Validate Path/i }).click()
 
   const sourceTab = page.getByRole('tab', { name: 'Source Dataset' })
-  const appTab = page.getByRole('tab', { name: 'App Output' })
+  const appTab = page.getByRole('tab', { name: 'Saved App Output' })
   await expect(sourceTab).toHaveAttribute('aria-selected', 'true')
   await expect(page.getByText('2478', { exact: true })).toHaveCount(3)
   await expect(page.getByText('IMAGE_MASK', { exact: true })).toBeVisible()

@@ -175,6 +175,25 @@ class TransactionalDatasetLoadTests(unittest.TestCase):
         self.assertEqual(self.session.dataset_generation, generation)
         self.assertIs(self.session.controller, controller)
 
+    def test_minimal_stats_fallback_survives_inventory_failure(self) -> None:
+        dataset = self.make_dataset("stats-fallback")
+
+        with patch.object(
+            dataset_load_dispatch.legacy,
+            "_collect_annotation_domain_inventory",
+            side_effect=RuntimeError("synthetic inventory failure"),
+        ):
+            stats = dataset_load_dispatch.legacy._minimal_stats_from_images(
+                dataset.resolve(),
+                ["images/0.png"],
+            )
+
+        self.assertEqual(stats.total_images, 1)
+        self.assertEqual(stats.annotated_images, 0)
+        self.assertEqual(stats.app_annotated_images, 0)
+        self.assertFalse(stats.has_app_output)
+        self.assertEqual(stats.app_progress.processed_images, 0)
+
     def test_main_routes_transactional_loader_before_legacy_loader(self) -> None:
         # FastAPI/Starlette dispatches the first matching route.  The production
         # app intentionally keeps the legacy dataset router for every other

@@ -281,7 +281,7 @@ test.describe('Trainer current Setup entry regressions', () => {
     await page.getByLabel('Number of candidates to select').press('Enter')
     await expect(page.getByText('2 selected', { exact: true })).toBeVisible()
 
-    await page.getByRole('button', { name: 'App Output' }).click()
+    await page.getByRole('button', { name: 'Saved App Output' }).click()
     await expect(page.getByText('3 selected', { exact: true })).toBeVisible()
     await page.getByRole('button', { name: 'Source dataset' }).click()
     await expect(page.getByText('2 selected', { exact: true })).toBeVisible()

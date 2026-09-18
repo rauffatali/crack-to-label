@@ -206,7 +206,7 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
 
         {datasetSwitchBlocked && datasetSwitchReason && <p className="text-center text-xs text-amber-300">Dataset switching is locked: {datasetSwitchReason}</p>}
         {removeBlocked && removeReason && <p className="text-center text-xs text-amber-300">Dataset removal is locked: {removeReason}</p>}
-        <p className="text-center text-xs text-gray-600">Remove clears only the app binding. Dataset files and MIIRAG/Trainer evidence stay on disk.</p>
+        <p className="text-center text-xs text-gray-600">Remove clears only the app binding. Dataset files and Human Loop/Trainer evidence stay on disk.</p>
       </main>
     </div>
   )

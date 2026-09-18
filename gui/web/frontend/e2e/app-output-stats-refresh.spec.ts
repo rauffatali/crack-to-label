@@ -39,6 +39,19 @@ test('successful Sync export refreshes Annotator app-output count', async ({ pag
   const appOutputStat = page.getByText('App Output', { exact: true }).locator('..')
   await expect(appOutputStat.getByText('0', { exact: true })).toBeVisible()
 
+  await page.evaluate(() => {
+    const store = (window as any).__crackToLabelStore
+    if (!store) throw new Error('Store debug hook is unavailable')
+    store.setState({ dirtyAnnotations: true })
+  })
+  await expect(page.getByRole('button', { name: 'Sync export' })).toBeDisabled()
+  await expect(page.getByText('Save the current annotation before Sync export.')).toBeVisible()
+
+  await page.evaluate(() => {
+    const store = (window as any).__crackToLabelStore
+    if (!store) throw new Error('Store debug hook is unavailable')
+    store.setState({ dirtyAnnotations: false })
+  })
   await page.getByRole('checkbox', { name: 'YOLO Seg' }).check()
   await page.getByRole('button', { name: 'Sync export' }).click()
 

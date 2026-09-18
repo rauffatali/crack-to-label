@@ -1578,6 +1578,15 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
         stats_cached = _latest_cached_validation_stats(dataset_path)
         if stats_cached is None:
             stats_cached = _minimal_stats_from_images(dataset_path, list(session.images or []))
+        else:
+            # Validation-job stats are a snapshot. Recompute the live annotation
+            # domains so reloading the same dataset cannot regress App Output
+            # counts after annotations were saved or synced.
+            stats_cached = _apply_precise_annotated_count(
+                stats_cached,
+                dataset_path,
+                list(session.images or []),
+            )
         return DatasetLoadResponse(
             success=True,
             message=f"Loaded {len(session.images)} image(s) from '{dataset_path.name}'.",

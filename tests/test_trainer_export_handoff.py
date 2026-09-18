@@ -21,7 +21,7 @@ from core.trainer.readiness import (
     set_approval,
 )
 from core.trainer.snapshot_materialization import _load_geometry
-from gui.web.backend.api import trainer
+from gui.web.backend.api import dataset as dataset_api, trainer
 from gui.web.backend.services.trainer_output_registration import (
     install_export_training_registration,
     register_synced_yolo_outputs_for_training,
@@ -169,6 +169,20 @@ class ExportTrainerHandoffTests(unittest.TestCase):
         for actual, expected in zip(geometry[0], [10.0, 8.0, 80.0, 64.0]):
             self.assertAlmostEqual(actual, expected, places=6)
         self.assertTrue(str(source_digest).startswith("sha256:"))
+
+    def test_dataset_info_reports_current_app_output_after_sync(self) -> None:
+        self.write_synced_segmentation()
+        self.attach_dataset_session()
+
+        info = dataset_api.dataset_info()
+        stats = info["stats"]
+
+        self.assertIsNotNone(stats)
+        self.assertEqual(stats["app_annotated_images"], 1)
+        self.assertTrue(stats["has_app_output"])
+        self.assertEqual(stats["app_progress"]["processed_images"], 1)
+        self.assertEqual(stats["app_progress"]["remaining_images"], 0)
+        self.assertEqual(stats["app_progress"]["progress_percent"], 100.0)
 
     def test_web_sync_wrapper_registers_successful_yolo_seg_output(self) -> None:
         self.write_synced_segmentation()

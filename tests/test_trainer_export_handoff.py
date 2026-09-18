@@ -172,6 +172,46 @@ class ExportTrainerHandoffTests(unittest.TestCase):
             self.assertAlmostEqual(actual, expected, places=6)
         self.assertTrue(str(source_digest).startswith("sha256:"))
 
+    def test_dataset_info_counts_canonical_trainer_app_output_without_file_discovery(self) -> None:
+        annotation = ImageAnnotation(
+            polygons=[[(10, 10), (80, 10), (80, 70), (10, 70)]],
+            polygon_labels=["crack"],
+            polygon_needs_review=[False],
+            polygon_review_status=["reviewed"],
+        )
+        write_content_record(
+            self.dataset,
+            self.rel_path,
+            annotation,
+            self.labels,
+        )
+        self.attach_dataset_session()
+
+        # Reproduce the UI/Trainer inconsistency directly: Trainer can see the
+        # canonical record even when legacy generated-file discovery yields
+        # nothing. The sidebar must still count the same App Output candidate.
+        with patch.object(
+            dataset_api,
+            "find_output_annotation_files",
+            return_value={},
+        ):
+            info = dataset_api.dataset_info()
+
+        stats = info["stats"]
+        self.assertIsNotNone(stats)
+        self.assertEqual(stats["app_annotated_images"], 1)
+        self.assertEqual(stats["app_progress"]["processed_images"], 1)
+        self.assertEqual(stats["app_progress"]["progress_percent"], 100.0)
+
+        report = build_readiness_report(
+            self.dataset,
+            [self.rel_path],
+            self.labels,
+            annotation_source=APP_OUTPUT,
+            page_size=20,
+        )
+        self.assertEqual(report.candidate_images, 1)
+
     def test_dataset_info_reports_current_app_output_after_sync(self) -> None:
         self.write_synced_segmentation()
         self.attach_dataset_session()

@@ -26,10 +26,12 @@ from core.trainer.snapshot_materialization import _load_geometry
 from core.state.app import ImageAnnotation
 from gui.web.backend.api import (
     dataset as dataset_api,
+    dataset_load_dispatch,
     export as export_api,
     trainer,
     trainer_readiness_dispatch,
 )
+from gui.web.backend.schemas import DatasetLoadRequest
 from gui.web.backend.services.trainer_output_registration import (
     install_export_training_registration,
     reconcile_existing_app_outputs_for_training,
@@ -86,8 +88,17 @@ class ExportTrainerHandoffTests(unittest.TestCase):
     def test_trainer_discovers_preexisting_output_without_trainer_metadata(self) -> None:
         """Loading a dataset with legacy /output must populate Saved App Output."""
         self.write_synced_segmentation()
-        self.attach_dataset_session()
         self.assertFalse(content_record_path(self.dataset, self.rel_path).exists())
+
+        loaded = dataset_load_dispatch.load_dataset(
+            DatasetLoadRequest(
+                path=str(self.dataset),
+                skip_validation=True,
+                labels=self.labels,
+                reset_annotations=True,
+            )
+        )
+        self.assertTrue(loaded.success)
 
         response = trainer_readiness_dispatch.trainer_readiness(
             annotation_source=APP_OUTPUT,

@@ -97,6 +97,7 @@ from ..schemas import (
     TrainingRealPreflightResponse,
 )
 from ..services.annotation_persistence.save_coordination import dataset_export_lock
+from ..services.trainer_output_registration import reconcile_existing_app_outputs_for_training
 from ..session import get_session
 
 logger = logging.getLogger(__name__)
@@ -939,6 +940,29 @@ def trainer_run_logs(
         raise _execution_error(exc) from exc
 
 
+def _reconcile_app_output_readiness(session: object, annotation_source: str) -> int:
+    """Backfill missing canonical metadata for existing Saved App Output.
+
+    The reconciliation is intentionally approval-neutral and runs under the
+    same dataset export lock used by Save/Sync so Trainer cannot index a partial
+    export while those operations are mutating /output.
+    """
+    if annotation_source != "app_output" or not session.is_loaded():
+        return 0
+    with dataset_export_lock(str(session.dataset_path)):
+        count = reconcile_existing_app_outputs_for_training(
+            dataset_path=str(session.dataset_path),
+            image_files=list(session.images or []),
+            class_labels=list(session.labels or []),
+        )
+    if count:
+        logger.info(
+            "Reconciled %d pre-existing Saved App Output image(s) for Trainer.",
+            count,
+        )
+    return count
+
+
 def _readiness_response(
     *,
     annotation_source: str = "app_output",
@@ -947,6 +971,8 @@ def _readiness_response(
 ) -> TrainingReadinessResponse:
     session = get_session()
     loaded = session.is_loaded()
+    if loaded:
+        _reconcile_app_output_readiness(session, annotation_source)
     report = build_readiness_report(
         session.dataset_path if loaded else None,
         list(session.images or []) if loaded else [],
@@ -991,7 +1017,7 @@ def trainer_readiness(
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=200)] = 50,
 ) -> TrainingReadinessResponse:
-    """Report one deterministic, source-specific candidate page without writing."""
+    """Report one deterministic candidate page after approval-neutral app-output indexing."""
     try:
         return _readiness_response(
             annotation_source=annotation_source,
@@ -1025,6 +1051,8 @@ def trainer_readiness_selection(
         raise HTTPException(status_code=422, detail="Select first N requires a positive integer.")
     session = get_session()
     loaded = session.is_loaded()
+    if loaded:
+        _reconcile_app_output_readiness(session, annotation_source)
     report = build_readiness_report(
         session.dataset_path if loaded else None,
         list(session.images or []) if loaded else [],

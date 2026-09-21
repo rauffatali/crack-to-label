@@ -11,7 +11,7 @@ from __future__ import annotations
 from functools import wraps
 import logging
 from pathlib import Path
-from typing import Any, Callable, Iterable, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -98,6 +98,172 @@ def _reviewed_annotation(
     annotation.box_review_status = ["reviewed"] * len(annotation.boxes or [])
     annotation.polygon_review_status = ["reviewed"] * len(annotation.polygons or [])
     return annotation
+
+
+_SUPPORTED_DISCOVERY_PRIORITY = (
+    "YOLO_SEG",
+    "COCO_SEG",
+    "YOLO_BBOX",
+    "VOC",
+    "COCO",
+)
+
+
+def _annotation_from_existing_output(
+    *,
+    dataset_root: Path,
+    rel_path: str,
+    class_labels: Sequence[str],
+    output_files: Mapping[str, tuple[str, str]],
+) -> Any | None:
+    """Load one deterministic Trainer-supported representation from /output.
+
+    Legacy app output can predate Trainer content metadata.  Prefer segmentation
+    geometry when it exists because Trainer can use polygons directly for
+    segmentation and can deterministically derive detection boxes from them.
+    Otherwise fall back to one explicit-box representation.  Choosing one
+    representation family avoids stacking stale duplicate export formats that
+    may have been generated at different times.
+    """
+    from core.io.data_loader import (
+        load_coco_annotations,
+        load_voc_annotations,
+        load_yolo_annotations,
+    )
+
+    chosen = next(
+        (name for name in _SUPPORTED_DISCOVERY_PRIORITY if name in output_files),
+        None,
+    )
+    if chosen is None:
+        return None
+
+    width, height = _image_size(dataset_root, rel_path)
+    if width <= 0 or height <= 0:
+        return None
+
+    path = str(output_files[chosen][0])
+    labels = [str(value or "").strip() for value in class_labels]
+    boxes: list[list[float]] = []
+    box_labels: list[str] = []
+    polygons: list = []
+    polygon_labels: list[str] = []
+
+    if chosen == "YOLO_SEG":
+        _, _, loaded_polygons, loaded_polygon_labels = load_yolo_annotations(
+            path,
+            width,
+            height,
+            labels,
+            labels_from_dataset=bool(labels),
+        )
+        polygons = list(loaded_polygons or [])
+        polygon_labels = [str(value or "") for value in (loaded_polygon_labels or [])]
+    elif chosen == "YOLO_BBOX":
+        loaded_boxes, loaded_labels, _, _ = load_yolo_annotations(
+            path,
+            width,
+            height,
+            labels,
+            labels_from_dataset=bool(labels),
+        )
+        boxes = [list(box) for box in (loaded_boxes or [])]
+        box_labels = [str(value or "") for value in (loaded_labels or [])]
+    elif chosen == "COCO_SEG":
+        _, _, loaded_polygons, loaded_polygon_labels = load_coco_annotations(
+            path,
+            rel_path,
+            include_segmentation_bboxes=False,
+        )
+        polygons = list(loaded_polygons or [])
+        polygon_labels = [str(value or "") for value in (loaded_polygon_labels or [])]
+    elif chosen == "COCO":
+        loaded_boxes, loaded_labels, _, _ = load_coco_annotations(
+            path,
+            rel_path,
+            include_segmentation_bboxes=False,
+        )
+        boxes = [list(box) for box in (loaded_boxes or [])]
+        box_labels = [str(value or "") for value in (loaded_labels or [])]
+    elif chosen == "VOC":
+        loaded_boxes, loaded_labels, _, _ = load_voc_annotations(path)
+        boxes = [list(box) for box in (loaded_boxes or [])]
+        box_labels = [str(value or "") for value in (loaded_labels or [])]
+
+    if not boxes and not polygons:
+        return None
+
+    return _reviewed_annotation(
+        boxes=boxes,
+        box_labels=box_labels,
+        polygons=polygons,
+        polygon_labels=polygon_labels,
+    )
+
+
+def reconcile_existing_app_outputs_for_training(
+    *,
+    dataset_path: str,
+    image_files: Sequence[str],
+    class_labels: Sequence[str],
+) -> int:
+    """Backfill missing Trainer metadata from valid pre-existing app output.
+
+    This is deliberately *missing-record only*.  A canonical record written by
+    Save or Sync remains authoritative, including an intentional saved-empty
+    record.  No approval manifest is created or changed here.
+
+    Returns the number of canonical content records created.
+    """
+    from core.io.data_loader import find_output_annotation_files
+    from core.trainer.readiness import (
+        content_record_path,
+        normalize_rel_path,
+        write_content_record,
+    )
+
+    dataset_root = Path(dataset_path)
+    labels = [str(value or "").strip() for value in class_labels]
+    directory_cache: dict[str, frozenset[str]] = {}
+    registered = 0
+
+    for raw_rel_path in image_files:
+        rel_path = normalize_rel_path(str(raw_rel_path))
+
+        # Never resurrect stale files over canonical Save semantics.  This also
+        # preserves explicit saved-empty records.
+        if content_record_path(dataset_root, rel_path).is_file():
+            continue
+
+        output_files = find_output_annotation_files(
+            rel_path,
+            dataset_path,
+            directory_cache=directory_cache,
+        )
+        if not output_files:
+            continue
+
+        try:
+            annotation = _annotation_from_existing_output(
+                dataset_root=dataset_root,
+                rel_path=rel_path,
+                class_labels=labels,
+                output_files=output_files,
+            )
+        except Exception:
+            logger.warning(
+                "Could not reconcile existing app output for '%s'.",
+                rel_path,
+                exc_info=True,
+            )
+            continue
+        if annotation is None:
+            continue
+
+        write_content_record(dataset_root, rel_path, annotation, labels)
+        registered += 1
+
+    return registered
 
 
 def register_synced_yolo_outputs_for_training(

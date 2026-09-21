@@ -18,14 +18,21 @@ from core.trainer.readiness import (
     SOURCE_DATASET,
     build_readiness_report,
     content_record_path,
+    load_content_record,
     set_approval,
     write_content_record,
 )
 from core.trainer.snapshot_materialization import _load_geometry
 from core.state.app import ImageAnnotation
-from gui.web.backend.api import dataset as dataset_api, export as export_api, trainer
+from gui.web.backend.api import (
+    dataset as dataset_api,
+    export as export_api,
+    trainer,
+    trainer_readiness_dispatch,
+)
 from gui.web.backend.services.trainer_output_registration import (
     install_export_training_registration,
+    reconcile_existing_app_outputs_for_training,
     register_synced_yolo_outputs_for_training,
 )
 from gui.web.backend.session import get_session
@@ -75,6 +82,76 @@ class ExportTrainerHandoffTests(unittest.TestCase):
         self.session.images = [self.rel_path]
         self.session.labels = list(self.labels)
         self.session.app_state = object()
+
+    def test_trainer_discovers_preexisting_output_without_trainer_metadata(self) -> None:
+        """Loading a dataset with legacy /output must populate Saved App Output."""
+        self.write_synced_segmentation()
+        self.attach_dataset_session()
+        self.assertFalse(content_record_path(self.dataset, self.rel_path).exists())
+
+        response = trainer_readiness_dispatch.trainer_readiness(
+            annotation_source=APP_OUTPUT,
+            page=1,
+            page_size=20,
+        )
+
+        self.assertTrue(content_record_path(self.dataset, self.rel_path).is_file())
+        self.assertEqual(response.candidate_images, 1)
+        self.assertEqual(len(response.items), 1)
+        item = response.items[0]
+        self.assertEqual(item.source_domain, APP_OUTPUT)
+        self.assertTrue(item.can_approve)
+        self.assertFalse(item.selectable)
+        self.assertIsNone(item.approval_state)
+        self.assertIn("polygons", item.representations)
+
+        # Discovery is not approval.  Only the existing explicit approval step
+        # makes the candidate selectable.
+        set_approval(
+            self.dataset,
+            self.rel_path,
+            state=APPROVED_FOR_TRAINING,
+            class_labels=self.labels,
+            reviewer="regression-test",
+        )
+        selection = trainer_readiness_dispatch.trainer_readiness_selection(
+            annotation_source=APP_OUTPUT,
+            mode="all",
+            count=None,
+        )
+        self.assertEqual(selection.available_selectable, 1)
+        self.assertEqual(list(selection.stable_ids), [item.stable_id])
+
+        # App output must remain separate from source-dataset provenance.
+        source_report = build_readiness_report(
+            self.dataset,
+            [self.rel_path],
+            self.labels,
+            annotation_source=SOURCE_DATASET,
+            page_size=20,
+        )
+        self.assertEqual(source_report.candidate_images, 0)
+
+    def test_preexisting_output_reconciliation_preserves_saved_empty_record(self) -> None:
+        """File fallback must never resurrect annotations over canonical Save state."""
+        self.write_synced_segmentation()
+        write_content_record(
+            self.dataset,
+            self.rel_path,
+            ImageAnnotation(),
+            self.labels,
+        )
+
+        registered = reconcile_existing_app_outputs_for_training(
+            dataset_path=str(self.dataset),
+            image_files=[self.rel_path],
+            class_labels=self.labels,
+        )
+
+        self.assertEqual(registered, 0)
+        record = load_content_record(self.dataset, self.rel_path)
+        self.assertIsNotNone(record)
+        self.assertEqual(int(record.get("annotation_count", -1)), 0)
 
     def test_synced_yolo_seg_becomes_approvable_then_selectable_app_output_only(self) -> None:
         self.write_synced_segmentation()
@@ -304,11 +381,10 @@ class ExportTrainerHandoffTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertTrue(content_record_path(self.dataset, self.rel_path).is_file())
 
-        report = build_readiness_report(
-            self.dataset,
-            [self.rel_path],
-            self.labels,
+        self.attach_dataset_session()
+        report = trainer_readiness_dispatch.trainer_readiness(
             annotation_source=APP_OUTPUT,
+            page=1,
             page_size=20,
         )
         self.assertEqual(report.candidate_images, 1)

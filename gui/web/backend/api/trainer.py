@@ -7,7 +7,7 @@ import logging
 import os
 from pathlib import Path
 import threading
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query
 
@@ -940,7 +940,7 @@ def trainer_run_logs(
         raise _execution_error(exc) from exc
 
 
-def _reconcile_app_output_readiness(session: object, annotation_source: str) -> int:
+def _reconcile_app_output_readiness(session: Any, annotation_source: str) -> int:
     """Backfill missing canonical metadata for existing Saved App Output.
 
     The reconciliation is intentionally approval-neutral and runs under the

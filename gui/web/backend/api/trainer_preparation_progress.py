@@ -446,7 +446,15 @@ def _run(body: TrainingSnapshotPlanRequest, operation: str) -> TrainingSnapshotP
         return TrainingSnapshotPlanResponse.model_validate(
             _instrumented_planner(body, operation)
         )
-    except (SnapshotPlanningError, CheckpointReferenceError) as exc:
+    except SnapshotPlanningError as exc:
+        detail: dict[str, Any] = {
+            "code": "SNAPSHOT_PREFLIGHT_BLOCKED",
+            "message": str(exc),
+        }
+        if exc.preflight:
+            detail["preflight"] = dict(exc.preflight)
+        raise HTTPException(status_code=422, detail=detail) from exc
+    except CheckpointReferenceError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         legacy.logger.exception("Progress-aware Trainer preparation failed")

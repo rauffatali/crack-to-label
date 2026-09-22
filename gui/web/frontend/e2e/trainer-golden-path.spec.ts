@@ -100,6 +100,7 @@ async function installTrainerGoldenReadiness(page: Page) {
       schema_version: 2, dataset_loaded: true, annotation_source: 'app_output',
       class_map_digest: 'trainer-e2e-digest', total_images: items.length,
       candidate_images: items.length, annotated_images: items.length, approved_images: items.length,
+      approvable_images: 0, revokable_images: items.length,
       eligible_images: items.length, warning_images: 0, stale_approval_images: 0,
       confirmed_empty_images: 0, ineligible_images: 0,
       representation_counts: { boxes: items.length, polygons: 0, masks: 0, confirmed_empty: 0 },

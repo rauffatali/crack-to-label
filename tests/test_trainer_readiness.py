@@ -119,6 +119,57 @@ class TrainerReadinessTests(unittest.TestCase):
         self.assertEqual(revoked.revokable_images, 0)
         self.assertEqual(revoked.eligible_images, 0)
 
+    def test_bulk_approval_rolls_back_when_a_later_split_manifest_write_fails(self):
+        rel_paths = ["train/images/a.png", "val/images/b.png"]
+        for rel in rel_paths:
+            image = self.root / rel
+            image.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (12, 8), "white").save(image)
+            write_content_record(
+                self.root,
+                rel,
+                self.reviewed_annotation(),
+                self.labels,
+            )
+        self.assertNotEqual(
+            approval_manifest_path(self.root, rel_paths[0]),
+            approval_manifest_path(self.root, rel_paths[1]),
+        )
+
+        original_write = readiness_module._write_json_atomic
+        writes = 0
+
+        def fail_second_manifest(path, value):
+            nonlocal writes
+            writes += 1
+            if writes == 2:
+                raise OSError("synthetic second-manifest failure")
+            return original_write(path, value)
+
+        with patch.object(
+            readiness_module,
+            "_write_json_atomic",
+            side_effect=fail_second_manifest,
+        ):
+            with self.assertRaises(TrainingReadinessError):
+                bulk_set_approvals(
+                    self.root,
+                    rel_paths,
+                    state=APPROVED_FOR_TRAINING,
+                    class_labels=self.labels,
+                    reviewer="bulk-reviewer",
+                )
+
+        report = build_readiness_report(
+            self.root,
+            rel_paths,
+            self.labels,
+            page_size=2,
+        )
+        self.assertEqual(report.eligible_images, 0)
+        self.assertEqual(report.revokable_images, 0)
+        self.assertEqual(report.approvable_images, 2)
+
     def test_digests_are_deterministic_and_class_order_is_significant(self):
         annotation = self.reviewed_annotation()
         self.assertEqual(annotation_digest(annotation), annotation_digest(annotation))

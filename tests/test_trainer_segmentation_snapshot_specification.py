@@ -15,6 +15,7 @@ from core.trainer.segmentation_snapshot_specification import (
     SEGMENTATION_CONVERSION_POLICY_VERSION,
     plan_segmentation_snapshot_specification,
 )
+from core.trainer.snapshot_specification import SnapshotPlanningError
 from models.train.ultralytics import SEGMENTATION_ADAPTER_ID, SEGMENTATION_FAMILY_ID
 
 
@@ -115,6 +116,55 @@ class SegmentationSnapshotSpecificationTests(unittest.TestCase):
         self.assertIn(
             "SPECIFICATION_INPUTS_CHANGED",
             {item["code"] for item in changed["blocking_reasons"]},
+        )
+
+    def test_too_few_non_test_segmentation_images_exposes_preflight(self):
+        (self.root / "test" / "images").mkdir(parents=True)
+        (self.root / "test" / "masks").mkdir(parents=True)
+        protected = "test/images/heldout-only.png"
+        Image.new("RGB", (48, 32), "white").save(self.root / protected)
+        mask = np.zeros((32, 48), dtype=np.uint8)
+        mask[5:15, 5:20] = 255
+        Image.fromarray(mask).save(
+            self.root / "test" / "masks" / "heldout-only.png"
+        )
+        images = [self.images[0], protected]
+        selected = [stable_image_id(item) for item in images]
+        draft = validate_training_draft(
+            dataset_root=self.root,
+            images=images,
+            class_labels=self.labels,
+            family_id=SEGMENTATION_FAMILY_ID,
+            annotation_source="source_dataset",
+            selected_candidate_ids=selected,
+            parameters={"pretrained": False, "epochs": 2},
+        )
+
+        with self.assertRaises(SnapshotPlanningError) as raised:
+            plan_segmentation_snapshot_specification(
+                dataset_root=self.root,
+                images=images,
+                class_labels=self.labels,
+                family_id=SEGMENTATION_FAMILY_ID,
+                adapter_id=SEGMENTATION_ADAPTER_ID,
+                annotation_source="source_dataset",
+                selected_candidate_ids=selected,
+                parameters={"pretrained": False, "epochs": 2},
+                split_policy="generated_deterministic",
+                base_checkpoint_registry_id=None,
+                weights_root=self.weights,
+                snapshot_root=self.snapshots,
+                expected_draft_digest=draft["draft_digest"],
+            )
+
+        summary = raised.exception.preflight
+        self.assertEqual(summary["selected_images"], 2)
+        self.assertEqual(summary["test_split_excluded"], 1)
+        self.assertEqual(summary["duplicate_content_excluded"], 0)
+        self.assertEqual(summary["usable_images"], 1)
+        self.assertEqual(
+            summary["exclusion_preview"][0]["reason_code"],
+            "TEST_SPLIT_EXCLUDED",
         )
 
     def test_test_split_candidate_is_excluded(self):

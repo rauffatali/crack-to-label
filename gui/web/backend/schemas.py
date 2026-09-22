@@ -204,8 +204,6 @@ class TrainingBulkApprovalResponse(BaseModel):
     action: Literal["approve", "revoke"]
     expected_count: int
     affected_count: int
-    remaining_approvable: int
-    remaining_revokable: int
     message: str
 
 

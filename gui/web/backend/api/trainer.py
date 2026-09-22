@@ -1187,21 +1187,11 @@ def update_training_approvals_bulk(
             else:
                 affected = bulk_revoke_approvals(session.dataset_path, rel_paths)
 
-            refreshed = build_readiness_report(
-                session.dataset_path,
-                list(session.images or []),
-                list(session.labels or []),
-                annotation_source="app_output",
-                page=1,
-                page_size=max(1, len(session.images or [])),
-            )
         return TrainingBulkApprovalResponse(
             success=True,
             action=body.action,
             expected_count=body.expected_count,
             affected_count=affected,
-            remaining_approvable=refreshed.approvable_images,
-            remaining_revokable=refreshed.revokable_images,
             message=(
                 f"Approved {affected} Saved App Output image(s)."
                 if body.action == "approve"

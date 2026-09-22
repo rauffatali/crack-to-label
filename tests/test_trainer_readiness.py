@@ -10,8 +10,10 @@ import unittest
 from unittest.mock import patch
 
 from PIL import Image
+from fastapi import HTTPException
 
 from core.state.app import ImageAnnotation
+import core.trainer.readiness as readiness_module
 from core.trainer.readiness import (
     APPROVED_FOR_TRAINING,
     CONFIRMED_EMPTY,
@@ -19,6 +21,8 @@ from core.trainer.readiness import (
     annotation_digest,
     approval_manifest_path,
     build_readiness_report,
+    bulk_revoke_approvals,
+    bulk_set_approvals,
     class_map_digest,
     content_record_path,
     revoke_approval,
@@ -26,7 +30,7 @@ from core.trainer.readiness import (
     write_content_record,
 )
 from gui.web.backend.api import trainer as trainer_api
-from gui.web.backend.schemas import TrainingApprovalRequest
+from gui.web.backend.schemas import TrainingApprovalRequest, TrainingBulkApprovalRequest
 
 
 class TrainerReadinessTests(unittest.TestCase):
@@ -50,6 +54,70 @@ class TrainerReadinessTests(unittest.TestCase):
             box_needs_review=[False],
             box_review_status=["reviewed"],
         )
+
+    def test_bulk_approval_writes_shared_manifest_once_and_preserves_explicit_gate(self):
+        rel_paths = [self.rel]
+        for index in range(1, 4):
+            rel = f"images/sample-{index}.png"
+            Image.new("RGB", (12, 8), "white").save(self.root / rel)
+            rel_paths.append(rel)
+        for rel in rel_paths:
+            write_content_record(
+                self.root,
+                rel,
+                self.reviewed_annotation(),
+                self.labels,
+            )
+
+        before = build_readiness_report(
+            self.root,
+            rel_paths,
+            self.labels,
+            page_size=len(rel_paths),
+        )
+        self.assertEqual(before.approvable_images, 4)
+        self.assertEqual(before.revokable_images, 0)
+        self.assertEqual(before.eligible_images, 0)
+
+        original_write = readiness_module._write_json_atomic
+        with patch.object(
+            readiness_module,
+            "_write_json_atomic",
+            wraps=original_write,
+        ) as writer:
+            affected = bulk_set_approvals(
+                self.root,
+                rel_paths,
+                state=APPROVED_FOR_TRAINING,
+                class_labels=self.labels,
+                reviewer="bulk-reviewer",
+            )
+
+        self.assertEqual(affected, 4)
+        # All unsplit image approvals share one canonical approval manifest.
+        # Bulk review must therefore avoid four repeated manifest rewrites.
+        self.assertEqual(writer.call_count, 1)
+
+        approved = build_readiness_report(
+            self.root,
+            rel_paths,
+            self.labels,
+            page_size=len(rel_paths),
+        )
+        self.assertEqual(approved.approvable_images, 0)
+        self.assertEqual(approved.revokable_images, 4)
+        self.assertEqual(approved.eligible_images, 4)
+
+        self.assertEqual(bulk_revoke_approvals(self.root, rel_paths), 4)
+        revoked = build_readiness_report(
+            self.root,
+            rel_paths,
+            self.labels,
+            page_size=len(rel_paths),
+        )
+        self.assertEqual(revoked.approvable_images, 4)
+        self.assertEqual(revoked.revokable_images, 0)
+        self.assertEqual(revoked.eligible_images, 0)
 
     def test_digests_are_deterministic_and_class_order_is_significant(self):
         annotation = self.reviewed_annotation()
@@ -218,6 +286,65 @@ class TrainerReadinessApiTests(unittest.TestCase):
             response = trainer_api.trainer_readiness()
         self.assertFalse(response.dataset_loaded)
         self.assertEqual(response.items, [])
+
+    def test_bulk_api_requires_current_confirmed_count_and_never_silently_approves(self):
+        with tempfile.TemporaryDirectory(prefix="ctl-trainer-bulk-api-") as temp:
+            root = Path(temp)
+            rel_paths = ["images/a.png", "images/b.png"]
+            for rel in rel_paths:
+                image = root / rel
+                image.parent.mkdir(parents=True, exist_ok=True)
+                Image.new("RGB", (8, 8), "white").save(image)
+                write_content_record(
+                    root,
+                    rel,
+                    TrainerReadinessTests.reviewed_annotation(),
+                    ["crack"],
+                )
+            session = SimpleNamespace(
+                is_loaded=lambda: True,
+                dataset_path=root,
+                images=rel_paths,
+                labels=["crack"],
+            )
+
+            with patch.object(trainer_api, "get_session", return_value=session):
+                with self.assertRaises(HTTPException) as stale:
+                    trainer_api.update_training_approvals_bulk(
+                        TrainingBulkApprovalRequest(
+                            action="approve",
+                            expected_count=1,
+                            confirmation=True,
+                            reviewer="reviewer",
+                        )
+                    )
+                self.assertEqual(stale.exception.status_code, 409)
+                unchanged = build_readiness_report(root, rel_paths, ["crack"], page_size=2)
+                self.assertEqual(unchanged.approved_images, 0)
+
+                approved = trainer_api.update_training_approvals_bulk(
+                    TrainingBulkApprovalRequest(
+                        action="approve",
+                        expected_count=2,
+                        confirmation=True,
+                        reviewer="reviewer",
+                    )
+                )
+                self.assertEqual(approved.affected_count, 2)
+                after_approve = build_readiness_report(root, rel_paths, ["crack"], page_size=2)
+                self.assertEqual(after_approve.eligible_images, 2)
+
+                revoked = trainer_api.update_training_approvals_bulk(
+                    TrainingBulkApprovalRequest(
+                        action="revoke",
+                        expected_count=2,
+                        confirmation=True,
+                        reviewer="reviewer",
+                    )
+                )
+                self.assertEqual(revoked.affected_count, 2)
+                after_revoke = build_readiness_report(root, rel_paths, ["crack"], page_size=2)
+                self.assertEqual(after_revoke.eligible_images, 0)
 
     def test_api_approval_and_revocation_return_current_item(self):
         with tempfile.TemporaryDirectory(prefix="ctl-trainer-api-") as temp:

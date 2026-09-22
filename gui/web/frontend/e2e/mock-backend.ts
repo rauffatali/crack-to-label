@@ -165,6 +165,8 @@ export const trainerReadiness = {
   candidate_images: 0,
   annotated_images: 0,
   approved_images: 0,
+  approvable_images: 0,
+  revokable_images: 0,
   eligible_images: 0,
   warning_images: 0,
   stale_approval_images: 0,

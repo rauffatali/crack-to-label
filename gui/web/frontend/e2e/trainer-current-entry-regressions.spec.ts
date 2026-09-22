@@ -174,6 +174,8 @@ function readiness(source: 'app_output' | 'source_dataset') {
     candidate_images: 3,
     annotated_images: 3,
     approved_images: source === 'app_output' ? 3 : 0,
+    approvable_images: 0,
+    revokable_images: source === 'app_output' ? 3 : 0,
     eligible_images: 3,
     warning_images: 0,
     stale_approval_images: 0,

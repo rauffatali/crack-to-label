@@ -73,6 +73,50 @@ MIN_VALIDATION_INSTANCES_WARNING = 2
 class SnapshotPlanningError(ValueError):
     """A snapshot planning request cannot produce a safe specification."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        preflight: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.preflight = dict(preflight or {})
+
+
+def candidate_preflight_summary(
+    candidates: Sequence["PlanningCandidate"],
+    exclusions: Sequence[tuple[str, str]],
+    eligible: Sequence["PlanningCandidate"],
+    *,
+    preview_limit: int = 100,
+) -> dict[str, Any]:
+    """Expose bounded, actionable exclusion counts without re-hashing candidates."""
+    by_id = {candidate.stable_id: candidate for candidate in candidates}
+    reason_counts = Counter(reason for _, reason in exclusions)
+    preview = []
+    for stable_id, reason in exclusions[: max(0, preview_limit)]:
+        candidate = by_id.get(stable_id)
+        preview.append(
+            {
+                "stable_id": stable_id,
+                "rel_path": candidate.rel_path if candidate else None,
+                "original_split": candidate.original_split if candidate else None,
+                "reason_code": reason,
+            }
+        )
+    return {
+        "selected_images": len(candidates),
+        "compatible_images": len(candidates),
+        "usable_images": len(eligible),
+        "excluded_images": len(exclusions),
+        "test_split_excluded": int(reason_counts.get("TEST_SPLIT_EXCLUDED", 0)),
+        "duplicate_content_excluded": int(
+            reason_counts.get("DUPLICATE_IMAGE_CONTENT", 0)
+        ),
+        "exclusion_preview": preview,
+        "exclusion_preview_truncated": len(exclusions) > len(preview),
+    }
+
 
 def _json_value(value: Any) -> Any:
     if is_dataclass(value):
@@ -955,9 +999,11 @@ def plan_snapshot_specification(
             continue
         content_owner[candidate.image_content_digest] = candidate.stable_id
         eligible.append(candidate)
+    preflight = candidate_preflight_summary(candidates, exclusions, eligible)
     if len(eligible) < 2:
         raise SnapshotPlanningError(
-            "At least two non-test, distinct compatible images are required."
+            "At least two non-test, distinct compatible images are required.",
+            preflight=preflight,
         )
 
     split_started = time.perf_counter()
@@ -1267,6 +1313,11 @@ def plan_snapshot_specification(
             "training_images": len(train_ids),
             "validation_images": len(validation_ids),
             "excluded_images": len(exclusions),
+            "test_split_excluded": preflight["test_split_excluded"],
+            "duplicate_content_excluded": preflight["duplicate_content_excluded"],
+            "usable_images": preflight["usable_images"],
+            "exclusion_preview": preflight["exclusion_preview"],
+            "exclusion_preview_truncated": preflight["exclusion_preview_truncated"],
             "confirmed_empty_train": train_empty,
             "confirmed_empty_validation": validation_empty,
         },

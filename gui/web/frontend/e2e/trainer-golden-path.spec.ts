@@ -155,6 +155,197 @@ test.describe('Trainer golden path', () => {
     await installTrainerGoldenReadiness(page)
   })
 
+  test('bulk Saved App Output approval requires an explicit count confirmation', async ({ page }) => {
+    const baseItems = readinessItems()
+    let approved = false
+    let receivedBulkCount: number | null = null
+
+    await page.route('**/api/trainer/readiness?**', async (route) => {
+      const source = new URL(route.request().url()).searchParams.get('annotation_source') ?? 'app_output'
+      if (source !== 'app_output') {
+        await route.fallback()
+        return
+      }
+      const items = baseItems.map((item) => ({
+        ...item,
+        state: approved ? 'selectable' : 'ineligible',
+        eligible: approved,
+        selectable: approved,
+        approval_state: approved ? 'approved_for_training' : null,
+        can_approve: !approved,
+        reason_codes: approved ? [] : ['approval_required'],
+        reasons: approved ? [] : ['Explicit training approval is required.'],
+      }))
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          schema_version: 2,
+          dataset_loaded: true,
+          annotation_source: 'app_output',
+          class_map_digest: 'trainer-e2e-digest',
+          total_images: items.length,
+          candidate_images: items.length,
+          annotated_images: items.length,
+          approved_images: approved ? items.length : 0,
+          approvable_images: approved ? 0 : items.length,
+          revokable_images: approved ? items.length : 0,
+          eligible_images: approved ? items.length : 0,
+          warning_images: 0,
+          stale_approval_images: 0,
+          confirmed_empty_images: 0,
+          ineligible_images: approved ? 0 : items.length,
+          representation_counts: { boxes: items.length, polygons: 0, masks: 0, confirmed_empty: 0 },
+          ordering: { key: 'normalized_relative_path', direction: 'ascending', version: 1 },
+          page: 1,
+          page_size: 25,
+          total_pages: 1,
+          items,
+        }),
+      })
+    })
+    await page.route('**/api/trainer/readiness/bulk-approval', async (route) => {
+      const body = route.request().postDataJSON() as {
+        action: string
+        expected_count: number
+        confirmation: boolean
+      }
+      receivedBulkCount = body.expected_count
+      expect(body.action).toBe('approve')
+      expect(body.confirmation).toBe(true)
+      expect(body.expected_count).toBe(baseItems.length)
+      approved = true
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          success: true,
+          action: 'approve',
+          expected_count: baseItems.length,
+          affected_count: baseItems.length,
+          message: `Approved ${baseItems.length} Saved App Output image(s).`,
+        }),
+      })
+    })
+
+    await loadDatasetAndOpenTrainer(page)
+    const startTraining = page.getByRole('button', { name: /Start new training/i }).first()
+    await startTraining.click()
+    await page.getByLabel('Model display name').fill('Bulk approval regression')
+    await page.getByLabel('Baseline model').check()
+    await page.getByRole('button', { name: /Continue to model selection/i }).click()
+    await selectYolo11AndContinue(page)
+
+    const bulkApprove = page.getByRole('button', { name: /Approve all reviewed (10)/ })
+    await expect(bulkApprove).toBeVisible()
+    await bulkApprove.click()
+
+    const confirmation = page.getByRole('alertdialog', { name: 'Confirm bulk training approval' })
+    await expect(confirmation).toContainText('Approve 10 reviewed Saved App Output images for training?')
+    expect(receivedBulkCount).toBeNull()
+    await confirmation.getByRole('button', { name: 'Confirm' }).click()
+
+    await expect(page.getByRole('button', { name: /Revoke approvals (10)/ })).toBeEnabled()
+    expect(receivedBulkCount).toBe(10)
+  })
+
+  test('failed split preparation shows actionable exclusion counts and affected images', async ({ page }) => {
+    await page.route('**/api/trainer/split/plan', async (route) => {
+      await route.fulfill({
+        status: 422,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          detail: {
+            code: 'SNAPSHOT_PREFLIGHT_BLOCKED',
+            message: 'At least two non-test, distinct compatible images are required.',
+            preflight: {
+              selected_images: 10,
+              compatible_images: 10,
+              usable_images: 1,
+              excluded_images: 9,
+              test_split_excluded: 8,
+              duplicate_content_excluded: 1,
+              exclusion_preview: [
+                {
+                  stable_id: 'protected-id',
+                  rel_path: 'test/images/protected.png',
+                  original_split: 'test',
+                  reason_code: 'TEST_SPLIT_EXCLUDED',
+                },
+                {
+                  stable_id: 'duplicate-id',
+                  rel_path: 'images/duplicate.png',
+                  original_split: null,
+                  reason_code: 'DUPLICATE_IMAGE_CONTENT',
+                },
+              ],
+              exclusion_preview_truncated: false,
+            },
+          },
+        }),
+      })
+    })
+
+    await loadDatasetAndOpenTrainer(page)
+    const startTraining = page.getByRole('button', { name: /Start new training/i }).first()
+    await startTraining.click()
+    await page.getByLabel('Model display name').fill('Preflight regression')
+    await page.getByLabel('Baseline model').check()
+    await page.getByRole('button', { name: /Continue to model selection/i }).click()
+    await selectYolo11AndContinue(page)
+    await page.getByRole('button', { name: 'Select all' }).click()
+    await page.getByRole('button', { name: 'Validate training draft' }).click()
+    await expect(page.getByText('Draft is ready for split and snapshot planning.')).toBeVisible()
+    await page.getByRole('button', { name: /^Continue/ }).click()
+    await expect(page.getByText(/Viewing step 4 of 5/i)).toBeVisible()
+
+    const summary = page.getByTestId('trainer-split-preflight-summary')
+    await expect(summary).toBeVisible()
+    await expect(summary).toContainText('Protected test excluded')
+    await expect(summary).toContainText('Duplicate image content excluded')
+    await expect(summary).toContainText('test/images/protected.png')
+    await expect(summary).toContainText('images/duplicate.png')
+    await expect(summary.getByText('1', { exact: true })).toBeVisible()
+  })
+
+  test('split controls stay locked while preparation is in flight', async ({ page }) => {
+    let releasePreparation: (() => void) | null = null
+    const preparationGate = new Promise<void>((resolve) => {
+      releasePreparation = resolve
+    })
+    await page.route('**/api/trainer/split/plan', async (route) => {
+      await preparationGate
+      await route.fallback()
+    })
+
+    await loadDatasetAndOpenTrainer(page)
+    const startTraining = page.getByRole('button', { name: /Start new training/i }).first()
+    await startTraining.click()
+    await page.getByLabel('Model display name').fill('Split lock regression')
+    await page.getByLabel('Baseline model').check()
+    await page.getByRole('button', { name: /Continue to model selection/i }).click()
+    await selectYolo11AndContinue(page)
+    await page.getByRole('button', { name: 'Select all' }).click()
+    await page.getByRole('button', { name: 'Validate training draft' }).click()
+    await expect(page.getByText('Draft is ready for split and snapshot planning.')).toBeVisible()
+    await page.getByRole('button', { name: /^Continue/ }).click()
+    await expect(page.getByText(/Viewing step 4 of 5/i)).toBeVisible()
+
+    await expect(page.getByTestId('trainer-split-controls-locked')).toBeVisible()
+    await expect(page.getByLabel('Split policy')).toBeDisabled()
+    await expect(page.getByLabel('Validation percent')).toBeDisabled()
+    await expect(page.getByLabel('Deterministic seed')).toBeDisabled()
+    const policyBefore = await page.getByLabel('Split policy').inputValue()
+
+    releasePreparation?.()
+
+    await expect(page.getByTestId('trainer-split-controls-locked')).toHaveCount(0)
+    await expect(page.getByLabel('Split policy')).toBeEnabled()
+    await expect(page.getByLabel('Validation percent')).toBeEnabled()
+    await expect(page.getByLabel('Deterministic seed')).toBeEnabled()
+    await expect(page.getByLabel('Split policy')).toHaveValue(policyBefore)
+  })
+
   test('Setup → Trainer wizard → immutable snapshot → local training → completed model', async ({ page }) => {
     const criticalRequests: string[] = []
     await page.route('**/api/trainer/**', async (route) => {

@@ -137,6 +137,8 @@ export default function TrainingDataPanel({
   const [actionError, setActionError] = useState<string | null>(null)
   const [selectionBusy, setSelectionBusy] = useState(false)
   const [selectionMessage, setSelectionMessage] = useState<string | null>(null)
+  const [bulkBusy, setBulkBusy] = useState(false)
+  const [bulkConfirmation, setBulkConfirmation] = useState<'approve' | 'revoke' | null>(null)
   const [exactCounts, setExactCounts] = useState<Record<TrainingAnnotationSource, string>>({
     app_output: '',
     source_dataset: '',
@@ -299,6 +301,34 @@ export default function TrainingDataPanel({
       )
     } finally {
       setPendingImageId(null)
+    }
+  }
+
+  const applyBulkApproval = async (action: 'approve' | 'revoke') => {
+    if (!report || source !== 'app_output') return
+    const expectedCount = action === 'approve'
+      ? report.approvable_images
+      : report.revokable_images
+    if (expectedCount < 1) {
+      setBulkConfirmation(null)
+      return
+    }
+    setBulkBusy(true)
+    setActionError(null)
+    try {
+      const response = await api.updateTrainingApprovalsBulk(action, expectedCount)
+      setSelectionMessage(response.message)
+      setBulkConfirmation(null)
+      await load()
+    } catch (caught: unknown) {
+      setActionError(
+        (caught as { friendlyMessage?: string })?.friendlyMessage
+        ?? 'Bulk training approval could not be updated.',
+      )
+      setBulkConfirmation(null)
+      await load()
+    } finally {
+      setBulkBusy(false)
     }
   }
 
@@ -492,10 +522,30 @@ export default function TrainingDataPanel({
                       </button>
                     </form>
                   <div className="flex flex-wrap items-center gap-2" data-testid="training-bulk-actions">
+                    {source === 'app_output' && (
+                      <>
+                        <button
+                          type="button"
+                          className="btn-secondary h-9 px-3 text-xs"
+                          disabled={humanLoopHandoff || selectionBusy || bulkBusy || report.approvable_images === 0}
+                          onClick={() => setBulkConfirmation('approve')}
+                        >
+                          Approve all reviewed ({report.approvable_images.toLocaleString()})
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost h-9 px-3 text-xs"
+                          disabled={humanLoopHandoff || selectionBusy || bulkBusy || report.revokable_images === 0}
+                          onClick={() => setBulkConfirmation('revoke')}
+                        >
+                          Revoke approvals ({report.revokable_images.toLocaleString()})
+                        </button>
+                      </>
+                    )}
                     <button
                       type="button"
                       className="btn-secondary h-9 px-3 text-xs"
-                      disabled={humanLoopHandoff || selectionBusy}
+                      disabled={humanLoopHandoff || selectionBusy || bulkBusy}
                       onClick={() => { void applySelection('all') }}
                     >
                       Select all
@@ -534,6 +584,42 @@ export default function TrainingDataPanel({
                     )}
                   </div>
                   </div>
+                  {source === 'app_output' && bulkConfirmation && report && (
+                    <div
+                      className="mt-2 rounded-md border border-amber-700/60 bg-amber-950/25 p-3 text-xs text-amber-100"
+                      role="alertdialog"
+                      aria-label="Confirm bulk training approval"
+                    >
+                      <p className="font-medium">
+                        {bulkConfirmation === 'approve'
+                          ? `Approve ${report.approvable_images.toLocaleString()} reviewed Saved App Output image${report.approvable_images === 1 ? '' : 's'} for training?`
+                          : `Revoke approval from ${report.revokable_images.toLocaleString()} Saved App Output image${report.revokable_images === 1 ? '' : 's'}?`}
+                      </p>
+                      <p className="mt-1 text-amber-200/80">
+                        {bulkConfirmation === 'approve'
+                          ? 'This records explicit approval for the current annotation and class-map digests. It does not select images or start training.'
+                          : 'This removes training approval only. Saved annotations and candidate files are not deleted.'}
+                      </p>
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          className="btn-primary h-8 px-3 text-xs"
+                          disabled={bulkBusy}
+                          onClick={() => { void applyBulkApproval(bulkConfirmation) }}
+                        >
+                          {bulkBusy ? 'Applying…' : 'Confirm'}
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-secondary h-8 px-3 text-xs"
+                          disabled={bulkBusy}
+                          onClick={() => setBulkConfirmation(null)}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
                   <p id="trainer-select-first-available" className="text-[0.6875rem] text-gray-500">
                     Up to {report.eligible_images.toLocaleString()} candidates; larger values select all available.
                   </p>

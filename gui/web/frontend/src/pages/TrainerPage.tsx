@@ -1016,6 +1016,7 @@ function NewTrainingPanel({
   }
 
   const changeBaseCheckpoint = (value: string | null) => {
+    if (splitControlsLocked) return
     setBaseCheckpointId(value)
     if (finalizedDigest) setFinalizedStaleReason('Base checkpoint changed.')
   }

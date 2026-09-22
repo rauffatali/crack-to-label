@@ -305,7 +305,7 @@ test.describe('Trainer golden path', () => {
     await expect(summary).toContainText('Duplicate image content excluded')
     await expect(summary).toContainText('test/images/protected.png')
     await expect(summary).toContainText('images/duplicate.png')
-    await expect(summary.getByText('1', { exact: true })).toBeVisible()
+    await expect(summary).toContainText(/Usable for train\/validation split\s*1/)
   })
 
   test('split controls stay locked while preparation is in flight', async ({ page }) => {

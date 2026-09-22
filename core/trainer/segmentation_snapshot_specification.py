@@ -59,6 +59,7 @@ from .snapshot_specification import (
     SnapshotPlanningError,
     SplitMembership,
     _approval_digest,
+    candidate_preflight_summary,
     _coverage,
     _generated_split,
     _preserved_split,
@@ -289,9 +290,11 @@ def plan_segmentation_snapshot_specification(
             continue
         content_owner[candidate.image_content_digest] = candidate.stable_id
         eligible.append(candidate)
+    preflight = candidate_preflight_summary(candidates, exclusions, eligible)
     if len(eligible) < 2:
         raise SnapshotPlanningError(
-            "At least two non-test, distinct compatible images are required."
+            "At least two non-test, distinct compatible images are required.",
+            preflight=preflight,
         )
 
     split_started = time.perf_counter()
@@ -569,6 +572,11 @@ def plan_segmentation_snapshot_specification(
         "training_images": len(train_ids),
         "validation_images": len(validation_ids),
         "excluded_images": len(exclusions),
+        "test_split_excluded": preflight["test_split_excluded"],
+        "duplicate_content_excluded": preflight["duplicate_content_excluded"],
+        "usable_images": preflight["usable_images"],
+        "exclusion_preview": preflight["exclusion_preview"],
+        "exclusion_preview_truncated": preflight["exclusion_preview_truncated"],
         "confirmed_empty_train": sum(
             item.confirmed_empty for item in eligible if item.stable_id in train_set
         ),

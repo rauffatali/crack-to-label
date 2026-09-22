@@ -771,8 +771,6 @@ export interface TrainingBulkApprovalResponse {
   action: 'approve' | 'revoke';
   expected_count: number;
   affected_count: number;
-  remaining_approvable: number;
-  remaining_revokable: number;
   message: string;
 }
 

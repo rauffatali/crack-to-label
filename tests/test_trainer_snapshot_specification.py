@@ -247,6 +247,33 @@ class SnapshotPlanningFixture(unittest.TestCase):
         reasons = [value[1] for value in result["specification"]["excluded_candidates"]]
         self.assertIn("DUPLICATE_IMAGE_CONTENT", reasons)
 
+    def test_too_few_usable_images_reports_test_and_duplicate_exclusions(self):
+        usable = self.source_image("images/usable.png", color=(11, 22, 33))
+        duplicate = self.source_image("images/duplicate.png", color=(11, 22, 33))
+        protected = self.source_image("test/images/protected.png", color=(44, 55, 66))
+        images = [usable, duplicate, protected]
+        selected, draft = self.draft(images)
+
+        with self.assertRaises(SnapshotPlanningError) as raised:
+            self.plan(
+                images,
+                selected=selected,
+                draft_digest=draft["draft_digest"],
+            )
+
+        summary = raised.exception.preflight
+        self.assertEqual(summary["selected_images"], 3)
+        self.assertEqual(summary["compatible_images"], 3)
+        self.assertEqual(summary["test_split_excluded"], 1)
+        self.assertEqual(summary["duplicate_content_excluded"], 1)
+        self.assertEqual(summary["usable_images"], 1)
+        preview = {
+            (item["rel_path"], item["reason_code"])
+            for item in summary["exclusion_preview"]
+        }
+        self.assertIn((protected, "TEST_SPLIT_EXCLUDED"), preview)
+        self.assertIn((duplicate, "DUPLICATE_IMAGE_CONTENT"), preview)
+
     def test_confirmed_empty_distribution_is_deterministic_and_bounded(self):
         def candidate(index: int, empty: bool) -> PlanningCandidate:
             return PlanningCandidate(

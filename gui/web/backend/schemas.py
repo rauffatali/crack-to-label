@@ -154,6 +154,8 @@ class TrainingReadinessResponse(BaseModel):
     candidate_images: int
     annotated_images: int
     approved_images: int
+    approvable_images: int
+    revokable_images: int
     eligible_images: int
     warning_images: int
     stale_approval_images: int
@@ -187,6 +189,24 @@ class TrainingApprovalRequest(BaseModel):
 class TrainingApprovalResponse(BaseModel):
     success: bool
     item: TrainingReadinessItem
+
+
+class TrainingBulkApprovalRequest(BaseModel):
+    action: Literal["approve", "revoke"]
+    expected_count: int = Field(ge=0)
+    confirmation: Literal[True]
+    reviewer: str = Field(default="local_user", max_length=120)
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class TrainingBulkApprovalResponse(BaseModel):
+    success: bool
+    action: Literal["approve", "revoke"]
+    expected_count: int
+    affected_count: int
+    remaining_approvable: int
+    remaining_revokable: int
+    message: str
 
 
 class TrainingPlanningRequest(BaseModel):

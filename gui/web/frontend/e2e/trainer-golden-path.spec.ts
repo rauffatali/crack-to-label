@@ -335,6 +335,7 @@ test.describe('Trainer golden path', () => {
     await expect(page.getByLabel('Split policy')).toBeDisabled()
     await expect(page.getByLabel('Validation percent')).toBeDisabled()
     await expect(page.getByLabel('Deterministic seed')).toBeDisabled()
+    await expect(page.getByLabel('Base checkpoint')).toBeDisabled()
     const policyBefore = await page.getByLabel('Split policy').inputValue()
 
     releasePreparation?.()
@@ -343,6 +344,7 @@ test.describe('Trainer golden path', () => {
     await expect(page.getByLabel('Split policy')).toBeEnabled()
     await expect(page.getByLabel('Validation percent')).toBeEnabled()
     await expect(page.getByLabel('Deterministic seed')).toBeEnabled()
+    await expect(page.getByLabel('Base checkpoint')).toBeEnabled()
     await expect(page.getByLabel('Split policy')).toHaveValue(policyBefore)
   })
 

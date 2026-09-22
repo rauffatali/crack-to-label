@@ -92,6 +92,8 @@ class ReadinessReport:
     candidate_images: int
     annotated_images: int
     approved_images: int
+    approvable_images: int
+    revokable_images: int
     eligible_images: int
     warning_images: int
     stale_approval_images: int
@@ -319,7 +321,7 @@ def load_approval_manifest(dataset_root: Path, rel_path: str) -> dict[str, Any]:
     return value
 
 
-def set_approval(
+def _build_approval_record(
     dataset_root: Path,
     rel_path: str,
     *,
@@ -327,7 +329,8 @@ def set_approval(
     class_labels: Sequence[str],
     reviewer: str,
     note: str | None = None,
-) -> dict[str, Any]:
+) -> tuple[str, dict[str, Any]]:
+    """Validate one approval and return its normalized identity + digest-bound record."""
     normalized = normalize_rel_path(rel_path)
     if state not in APPROVAL_STATES:
         raise TrainingReadinessError("Training approval state is invalid.")
@@ -359,8 +362,6 @@ def set_approval(
             "Resolve annotation review status before approving this image."
         )
 
-    manifest = load_approval_manifest(dataset_root, normalized)
-    approvals = dict(manifest["approvals"])
     record = {
         "state": state,
         "annotation_digest": str(content["annotation_digest"]),
@@ -370,6 +371,28 @@ def set_approval(
     }
     if note and str(note).strip():
         record["note"] = str(note).strip()[:500]
+    return normalized, record
+
+
+def set_approval(
+    dataset_root: Path,
+    rel_path: str,
+    *,
+    state: str,
+    class_labels: Sequence[str],
+    reviewer: str,
+    note: str | None = None,
+) -> dict[str, Any]:
+    normalized, record = _build_approval_record(
+        dataset_root,
+        rel_path,
+        state=state,
+        class_labels=class_labels,
+        reviewer=reviewer,
+        note=note,
+    )
+    manifest = load_approval_manifest(dataset_root, normalized)
+    approvals = dict(manifest["approvals"])
     approvals[normalized] = record
     next_manifest = {
         "schema_version": APPROVAL_MANIFEST_SCHEMA_VERSION,
@@ -393,6 +416,87 @@ def revoke_approval(dataset_root: Path, rel_path: str) -> bool:
     }
     _write_json_atomic(approval_manifest_path(dataset_root, normalized), next_manifest)
     return True
+
+
+def bulk_set_approvals(
+    dataset_root: Path,
+    rel_paths: Sequence[str],
+    *,
+    state: str,
+    class_labels: Sequence[str],
+    reviewer: str,
+    note: str | None = None,
+) -> int:
+    """Apply digest-bound approvals efficiently, writing each shared manifest once.
+
+    Every candidate is validated before any manifest is changed. This preserves
+    the same approval rules as the single-image path while avoiding the O(N^2)
+    repeated read/sort/write behavior that thousands of one-image requests would
+    otherwise cause on shared approval manifests.
+    """
+    prepared: list[tuple[str, dict[str, Any], Path]] = []
+    for rel_path in rel_paths:
+        normalized, record = _build_approval_record(
+            dataset_root,
+            rel_path,
+            state=state,
+            class_labels=class_labels,
+            reviewer=reviewer,
+            note=note,
+        )
+        prepared.append(
+            (normalized, record, approval_manifest_path(dataset_root, normalized))
+        )
+
+    grouped: dict[Path, list[tuple[str, dict[str, Any]]]] = {}
+    for normalized, record, manifest_path in prepared:
+        grouped.setdefault(manifest_path, []).append((normalized, record))
+
+    for manifest_path, records in grouped.items():
+        representative = records[0][0]
+        manifest = load_approval_manifest(dataset_root, representative)
+        approvals = dict(manifest["approvals"])
+        for normalized, record in records:
+            approvals[normalized] = record
+        next_manifest = {
+            "schema_version": APPROVAL_MANIFEST_SCHEMA_VERSION,
+            "approvals": {key: approvals[key] for key in sorted(approvals)},
+        }
+        _write_json_atomic(manifest_path, next_manifest)
+    return len(prepared)
+
+
+def bulk_revoke_approvals(
+    dataset_root: Path,
+    rel_paths: Sequence[str],
+) -> int:
+    """Revoke many approvals with one manifest rewrite per canonical output root."""
+    normalized_paths = [normalize_rel_path(rel_path) for rel_path in rel_paths]
+    grouped: dict[Path, list[str]] = {}
+    for normalized in normalized_paths:
+        grouped.setdefault(
+            approval_manifest_path(dataset_root, normalized), []
+        ).append(normalized)
+
+    revoked = 0
+    for manifest_path, paths in grouped.items():
+        representative = paths[0]
+        manifest = load_approval_manifest(dataset_root, representative)
+        approvals = dict(manifest["approvals"])
+        changed = False
+        for normalized in paths:
+            if normalized in approvals:
+                approvals.pop(normalized, None)
+                revoked += 1
+                changed = True
+        if not changed:
+            continue
+        next_manifest = {
+            "schema_version": APPROVAL_MANIFEST_SCHEMA_VERSION,
+            "approvals": {key: approvals[key] for key in sorted(approvals)},
+        }
+        _write_json_atomic(manifest_path, next_manifest)
+    return revoked
 
 
 def _item(
@@ -947,6 +1051,8 @@ def build_readiness_report(
             candidate_images=0,
             annotated_images=0,
             approved_images=0,
+            approvable_images=0,
+            revokable_images=0,
             eligible_images=0,
             warning_images=0,
             stale_approval_images=0,
@@ -1012,6 +1118,24 @@ def build_readiness_report(
             is not None
         ]
     eligible = sum(1 for item in items if item.selectable)
+    approvable = (
+        sum(
+            1
+            for item in items
+            if item.can_approve
+            and not (
+                item.selectable
+                and item.approval_state == APPROVED_FOR_TRAINING
+            )
+        )
+        if annotation_source == APP_OUTPUT
+        else 0
+    )
+    revokable = (
+        sum(1 for item in items if item.approval_state is not None)
+        if annotation_source == APP_OUTPUT
+        else 0
+    )
     confirmed_empty = sum(1 for item in items if item.confirmed_empty)
     warnings = sum(1 for item in items if item.state == "selectable_with_warning")
     stale = sum(1 for item in items if item.state == "invalidated")
@@ -1036,6 +1160,8 @@ def build_readiness_report(
             1 for item in items if item.annotation_count > 0 and not item.confirmed_empty
         ),
         approved_images=approved,
+        approvable_images=approvable,
+        revokable_images=revokable,
         eligible_images=eligible,
         warning_images=warnings,
         stale_approval_images=stale,

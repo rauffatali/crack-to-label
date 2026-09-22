@@ -1043,6 +1043,22 @@ export interface TrainingSnapshotSpecification {
   created_at: string;
 }
 
+export interface TrainingSnapshotPreflightSummary {
+  selected_images: number;
+  compatible_images: number;
+  usable_images: number;
+  excluded_images: number;
+  test_split_excluded: number;
+  duplicate_content_excluded: number;
+  exclusion_preview: Array<{
+    stable_id: string;
+    rel_path: string | null;
+    original_split: string | null;
+    reason_code: 'TEST_SPLIT_EXCLUDED' | 'DUPLICATE_IMAGE_CONTENT' | string;
+  }>;
+  exclusion_preview_truncated: boolean;
+}
+
 export interface TrainingSnapshotPlanResponse {
   schema_version: number;
   specification_state: TrainingSnapshotSpecificationState;
@@ -1058,6 +1074,11 @@ export interface TrainingSnapshotPlanResponse {
     training_images: number;
     validation_images: number;
     excluded_images: number;
+    usable_images?: number;
+    test_split_excluded?: number;
+    duplicate_content_excluded?: number;
+    exclusion_preview?: TrainingSnapshotPreflightSummary['exclusion_preview'];
+    exclusion_preview_truncated?: boolean;
     confirmed_empty_train: number;
     confirmed_empty_validation: number;
   };

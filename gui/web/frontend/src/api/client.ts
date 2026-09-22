@@ -37,6 +37,7 @@ import type {
   TrainingAdapterParametersResponse,
   TrainingConfigurationRecommendationResponse,
   TrainingApprovalResponse,
+  TrainingBulkApprovalResponse,
   TrainingAnnotationSource,
   TrainingApprovalState,
   TrainingReadinessResponse,
@@ -498,6 +499,22 @@ async function updateTrainingApproval(
 async function revokeTrainingApproval(imageId: number): Promise<TrainingApprovalResponse> {
   const { data } = await http.delete<TrainingApprovalResponse>(
     `/trainer/images/${imageId}/approval`,
+  );
+  return data;
+}
+
+async function updateTrainingApprovalsBulk(
+  action: 'approve' | 'revoke',
+  expectedCount: number,
+): Promise<TrainingBulkApprovalResponse> {
+  const { data } = await http.post<TrainingBulkApprovalResponse>(
+    '/trainer/readiness/bulk-approval',
+    {
+      action,
+      expected_count: expectedCount,
+      confirmation: true,
+      reviewer: 'local_user',
+    },
   );
   return data;
 }
@@ -1038,6 +1055,7 @@ export const api = {
   getTrainingSelection,
   updateTrainingApproval,
   revokeTrainingApproval,
+  updateTrainingApprovalsBulk,
   getTrainingAdapterParameters,
   getTrainingConfigurationRecommendation,
   validateTrainingCompatibility,

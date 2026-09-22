@@ -418,6 +418,34 @@ def revoke_approval(dataset_root: Path, rel_path: str) -> bool:
     return True
 
 
+def _commit_approval_manifest_updates(
+    updates: Sequence[tuple[Path, bool, dict[str, Any], dict[str, Any]]],
+) -> None:
+    """Commit multiple approval manifests with best-effort rollback on failure."""
+    written: list[tuple[Path, bool, dict[str, Any]]] = []
+    try:
+        for path, existed, previous, next_manifest in updates:
+            _write_json_atomic(path, next_manifest)
+            written.append((path, existed, previous))
+    except Exception as exc:
+        rollback_error: Exception | None = None
+        for path, existed, previous in reversed(written):
+            try:
+                if existed:
+                    _write_json_atomic(path, previous)
+                else:
+                    path.unlink(missing_ok=True)
+            except Exception as rollback_exc:
+                rollback_error = rollback_exc
+        if rollback_error is not None:
+            raise TrainingReadinessError(
+                "Bulk training approval failed and its rollback could not be completed safely."
+            ) from rollback_error
+        raise TrainingReadinessError(
+            "Bulk training approval was not saved; the previous approval state was restored."
+        ) from exc
+
+
 def bulk_set_approvals(
     dataset_root: Path,
     rel_paths: Sequence[str],
@@ -452,8 +480,10 @@ def bulk_set_approvals(
     for normalized, record, manifest_path in prepared:
         grouped.setdefault(manifest_path, []).append((normalized, record))
 
+    updates: list[tuple[Path, bool, dict[str, Any], dict[str, Any]]] = []
     for manifest_path, records in grouped.items():
         representative = records[0][0]
+        existed = manifest_path.is_file()
         manifest = load_approval_manifest(dataset_root, representative)
         approvals = dict(manifest["approvals"])
         for normalized, record in records:
@@ -462,7 +492,8 @@ def bulk_set_approvals(
             "schema_version": APPROVAL_MANIFEST_SCHEMA_VERSION,
             "approvals": {key: approvals[key] for key in sorted(approvals)},
         }
-        _write_json_atomic(manifest_path, next_manifest)
+        updates.append((manifest_path, existed, manifest, next_manifest))
+    _commit_approval_manifest_updates(updates)
     return len(prepared)
 
 
@@ -479,8 +510,10 @@ def bulk_revoke_approvals(
         ).append(normalized)
 
     revoked = 0
+    updates: list[tuple[Path, bool, dict[str, Any], dict[str, Any]]] = []
     for manifest_path, paths in grouped.items():
         representative = paths[0]
+        existed = manifest_path.is_file()
         manifest = load_approval_manifest(dataset_root, representative)
         approvals = dict(manifest["approvals"])
         changed = False
@@ -495,7 +528,8 @@ def bulk_revoke_approvals(
             "schema_version": APPROVAL_MANIFEST_SCHEMA_VERSION,
             "approvals": {key: approvals[key] for key in sorted(approvals)},
         }
-        _write_json_atomic(manifest_path, next_manifest)
+        updates.append((manifest_path, existed, manifest, next_manifest))
+    _commit_approval_manifest_updates(updates)
     return revoked
 
 

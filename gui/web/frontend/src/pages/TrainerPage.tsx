@@ -42,6 +42,7 @@ import type {
   TrainingBaseCheckpointAcquisition,
   TrainingBaseCheckpointReference,
   TrainingSnapshotPlanResponse,
+  TrainingSnapshotPreflightSummary,
   TrainingSnapshotRecord,
   TrainingSnapshotVerifyResponse,
   TrainingSplitPolicy,
@@ -74,6 +75,18 @@ const STATUS_PRIORITY: Readonly<Record<TrainingStatus, number>> = {
 }
 
 const ALL_CATEGORIES = 'all'
+
+const ACTIVE_SNAPSHOT_STATES = new Set<TrainingSnapshotRecord['state']>([
+  'QUEUED',
+  'REVALIDATING',
+  'STAGING',
+  'COPYING_IMAGES',
+  'WRITING_ANNOTATIONS',
+  'WRITING_MANIFESTS',
+  'VERIFYING',
+  'PROMOTING',
+  'CANCELLING',
+])
 
 function displayIdentifier(value: string): string {
   return value
@@ -594,6 +607,8 @@ function NewTrainingPanel({
   const [snapshotPlan, setSnapshotPlan] = useState<TrainingSnapshotPlanResponse | null>(null)
   const [snapshotPlanning, setSnapshotPlanning] = useState(false)
   const [snapshotError, setSnapshotError] = useState<string | null>(null)
+  const [snapshotPreflight, setSnapshotPreflight] =
+    useState<TrainingSnapshotPreflightSummary | null>(null)
   const [finalizingSpecification, setFinalizingSpecification] = useState(false)
   const [finalizedDigest, setFinalizedDigest] = useState<string | null>(null)
   const [finalizedStaleReason, setFinalizedStaleReason] = useState<string | null>(null)
@@ -604,6 +619,15 @@ function NewTrainingPanel({
   const [materializationBusy, setMaterializationBusy] = useState(false)
   const [materializationError, setMaterializationError] = useState<string | null>(null)
   const validatedContextKey = useRef<string | null>(null)
+  const splitControlsLocked = (
+    snapshotPlanning
+    || finalizingSpecification
+    || materializationBusy
+    || Boolean(
+      materializedSnapshot
+      && ACTIVE_SNAPSHOT_STATES.has(materializedSnapshot.state),
+    )
+  )
 
   useEffect(() => {
     if (restoredTrainerDraft) clearTrainerDraftRestoreRequest()
@@ -614,19 +638,8 @@ function NewTrainingPanel({
     void api.listTrainingSnapshots()
       .then((response) => {
         if (!active || response.snapshots.length === 0) return
-        const activeStates = new Set([
-          'QUEUED',
-          'REVALIDATING',
-          'STAGING',
-          'COPYING_IMAGES',
-          'WRITING_ANNOTATIONS',
-          'WRITING_MANIFESTS',
-          'VERIFYING',
-          'PROMOTING',
-          'CANCELLING',
-        ])
         setMaterializedSnapshot(
-          response.snapshots.find((item) => activeStates.has(item.state))
+          response.snapshots.find((item) => ACTIVE_SNAPSHOT_STATES.has(item.state))
           ?? response.snapshots[0],
         )
       })
@@ -638,18 +651,7 @@ function NewTrainingPanel({
 
   useEffect(() => {
     if (!materializedSnapshot) return
-    const activeStates = new Set([
-      'QUEUED',
-      'REVALIDATING',
-      'STAGING',
-      'COPYING_IMAGES',
-      'WRITING_ANNOTATIONS',
-      'WRITING_MANIFESTS',
-      'VERIFYING',
-      'PROMOTING',
-      'CANCELLING',
-    ])
-    if (!activeStates.has(materializedSnapshot.state)) return
+    if (!ACTIVE_SNAPSHOT_STATES.has(materializedSnapshot.state)) return
     let active = true
     const poll = window.setInterval(() => {
       void api.getTrainingSnapshot(materializedSnapshot.snapshot_id)
@@ -928,6 +930,7 @@ function NewTrainingPanel({
     const timer = window.setTimeout(() => {
       setSnapshotPlanning(true)
       setSnapshotError(null)
+      setSnapshotPreflight(null)
       void api.planTrainingSnapshot({
         family_id: selectedFamily.family_id,
         adapter_id: selectedFamily.training_adapter_id!,
@@ -943,6 +946,7 @@ function NewTrainingPanel({
       }).then((result) => {
         if (!active) return
         setSnapshotPlan(result)
+        setSnapshotPreflight(null)
         const nextDigest = result.specification.integrity.specification_digest
         if (finalizedDigest && finalizedDigest !== nextDigest) {
           setFinalizedStaleReason(
@@ -952,6 +956,22 @@ function NewTrainingPanel({
       }).catch((caught: unknown) => {
         if (!active) return
         setSnapshotPlan(null)
+        const detail = (
+          caught as {
+            response?: {
+              data?: {
+                detail?: {
+                  preflight?: TrainingSnapshotPreflightSummary
+                }
+              }
+            }
+          }
+        )?.response?.data?.detail
+        setSnapshotPreflight(
+          detail?.preflight && typeof detail.preflight === 'object'
+            ? detail.preflight
+            : null,
+        )
         setSnapshotError(
           (caught as { friendlyMessage?: string })?.friendlyMessage
           ?? 'Snapshot split planning failed.',
@@ -978,6 +998,7 @@ function NewTrainingPanel({
     name: 'validation_percent' | 'seed',
     value: number,
   ) => {
+    if (splitControlsLocked) return
     const nextParameters = { ...parameters, [name]: value }
     setParameters(nextParameters)
     setDraftStale(true)
@@ -989,6 +1010,7 @@ function NewTrainingPanel({
   }
 
   const changeSplitPolicy = (value: TrainingSplitPolicy) => {
+    if (splitControlsLocked) return
     setSplitPolicy(value)
     if (finalizedDigest) setFinalizedStaleReason('Split policy changed.')
   }
@@ -1488,6 +1510,8 @@ function NewTrainingPanel({
           plan={snapshotPlan}
           planning={snapshotPlanning}
           error={snapshotError}
+          preflight={snapshotPreflight}
+          controlsLocked={splitControlsLocked}
           finalizedDigest={finalizedDigest}
           finalizedStaleReason={finalizedStaleReason}
           finalizing={finalizingSpecification}

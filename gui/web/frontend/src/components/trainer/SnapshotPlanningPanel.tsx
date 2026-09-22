@@ -5,6 +5,7 @@ import type {
   TrainingBaseCheckpointReference,
   TrainingDraftValidationResponse,
   TrainingSnapshotPlanResponse,
+  TrainingSnapshotPreflightSummary,
   TrainingSplitPolicy,
 } from '../../types'
 
@@ -47,6 +48,8 @@ export default function SnapshotPlanningPanel({
   plan,
   planning,
   error,
+  preflight,
+  controlsLocked,
   finalizedDigest,
   finalizedStaleReason,
   finalizing,
@@ -69,6 +72,8 @@ export default function SnapshotPlanningPanel({
   plan: TrainingSnapshotPlanResponse | null
   planning: boolean
   error: string | null
+  preflight: TrainingSnapshotPreflightSummary | null
+  controlsLocked: boolean
   finalizedDigest: string | null
   finalizedStaleReason: string | null
   finalizing: boolean
@@ -196,6 +201,7 @@ export default function SnapshotPlanningPanel({
                 <select
                   className="input mt-1 w-full"
                   value={splitPolicy}
+                  disabled={controlsLocked}
                   onChange={(event) => onSplitPolicyChange(event.target.value as TrainingSplitPolicy)}
                 >
                   <option value="respect_existing">
@@ -217,7 +223,7 @@ export default function SnapshotPlanningPanel({
                 min={5}
                 max={50}
                 step={1}
-                disabled={frozenSplitActive || splitPolicy !== 'generated_deterministic'}
+                disabled={controlsLocked || frozenSplitActive || splitPolicy !== 'generated_deterministic'}
                 value={Number(parameters.validation_percent ?? 20)}
                 onChange={(event) => onPlanningParameterChange(
                   'validation_percent',
@@ -234,7 +240,7 @@ export default function SnapshotPlanningPanel({
                 min={0}
                 max={2147483647}
                 step={1}
-                disabled={frozenSplitActive}
+                disabled={controlsLocked || frozenSplitActive}
                 value={Number(parameters.seed ?? 42)}
                 onChange={(event) => onPlanningParameterChange('seed', Number(event.target.value))}
               />
@@ -244,7 +250,7 @@ export default function SnapshotPlanningPanel({
               Base checkpoint
               <select
                 className="input mt-1 w-full"
-                disabled={!pretrained || compatibleCheckpoints.length === 0}
+                disabled={controlsLocked || !pretrained || compatibleCheckpoints.length === 0}
                 value={pretrained ? baseCheckpointId ?? '' : 'from_scratch'}
                 onChange={(event) => onBaseCheckpointChange(event.target.value || null)}
               >
@@ -260,6 +266,18 @@ export default function SnapshotPlanningPanel({
               </select>
             </label>
           </fieldset>
+
+          {controlsLocked && (
+            <p
+              className="mt-2 rounded-md border border-blue-700/50 bg-blue-950/20 p-2 text-xs text-blue-100"
+              role="status"
+              data-testid="trainer-split-controls-locked"
+            >
+              Split and checkpoint controls are temporarily locked while Trainer is planning,
+              finalizing, or materializing the current snapshot. The current plan stays visible
+              until that operation finishes.
+            </p>
+          )}
 
           {pretrained && compatibleCheckpoints.length === 0 && (
             <div className="mt-3 rounded-md border border-amber-700/70 bg-amber-950/20 p-3 text-sm text-amber-100" role="status">
@@ -341,6 +359,47 @@ export default function SnapshotPlanningPanel({
           )}
 
           {error && <p className="mt-3 text-sm text-red-300" role="alert">{error}</p>}
+          {preflight && (
+            <div
+              className="mt-3 rounded-md border border-amber-700/60 bg-amber-950/20 p-3 text-sm text-amber-100"
+              data-testid="trainer-split-preflight-summary"
+            >
+              <h3 className="font-semibold">Selected-image preflight</h3>
+              <dl className="mt-2 grid max-w-xl grid-cols-[minmax(0,1fr)_auto] gap-x-4 gap-y-1 text-xs">
+                <dt className="text-gray-300">Selected compatible images</dt>
+                <dd>{preflight.compatible_images.toLocaleString()}</dd>
+                <dt className="text-gray-300">Protected test excluded</dt>
+                <dd>{preflight.test_split_excluded.toLocaleString()}</dd>
+                <dt className="text-gray-300">Duplicate image content excluded</dt>
+                <dd>{preflight.duplicate_content_excluded.toLocaleString()}</dd>
+                <dt className="font-medium text-amber-100">Usable for train/validation split</dt>
+                <dd className="font-semibold">{preflight.usable_images.toLocaleString()}</dd>
+              </dl>
+              {preflight.exclusion_preview.length > 0 && (
+                <div className="mt-3">
+                  <p className="text-xs font-medium">Affected images</p>
+                  <ul className="mt-1 max-h-40 space-y-1 overflow-y-auto text-xs text-amber-100/85">
+                    {preflight.exclusion_preview.slice(0, 12).map((item) => (
+                      <li key={item.stable_id} className="break-all">
+                        <span className="font-mono">{item.rel_path ?? item.stable_id}</span>
+                        {' — '}
+                        {item.reason_code === 'TEST_SPLIT_EXCLUDED'
+                          ? 'protected test split'
+                          : item.reason_code === 'DUPLICATE_IMAGE_CONTENT'
+                            ? 'duplicate image content'
+                            : displayIdentifier(item.reason_code)}
+                      </li>
+                    ))}
+                  </ul>
+                  {(preflight.exclusion_preview.length > 12 || preflight.exclusion_preview_truncated) && (
+                    <p className="mt-1 text-[0.6875rem] text-amber-200/70">
+                      More excluded images exist; the summary count above is authoritative.
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
           {planning && <p className="mt-3 text-sm text-gray-300" role="status">Planning deterministic split…</p>}
 
           {plan && (

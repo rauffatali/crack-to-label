@@ -735,6 +735,8 @@ export interface TrainingReadinessResponse {
   candidate_images: number;
   annotated_images: number;
   approved_images: number;
+  approvable_images: number;
+  revokable_images: number;
   eligible_images: number;
   warning_images: number;
   stale_approval_images: number;
@@ -762,6 +764,16 @@ export interface TrainingSelectionResponse {
 export interface TrainingApprovalResponse {
   success: boolean;
   item: TrainingReadinessItem;
+}
+
+export interface TrainingBulkApprovalResponse {
+  success: boolean;
+  action: 'approve' | 'revoke';
+  expected_count: number;
+  affected_count: number;
+  remaining_approvable: number;
+  remaining_revokable: number;
+  message: string;
 }
 
 export type TrainingCompatibilityStatus =

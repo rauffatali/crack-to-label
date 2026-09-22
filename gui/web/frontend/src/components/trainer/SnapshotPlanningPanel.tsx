@@ -418,6 +418,24 @@ export default function SnapshotPlanningPanel({
                     <dd>{plan.split_summary.validation_images}</dd>
                     <dt className="text-gray-400">Excluded images</dt>
                     <dd>{plan.split_summary.excluded_images}</dd>
+                    {(plan.split_summary.test_split_excluded ?? 0) > 0 && (
+                      <>
+                        <dt className="text-gray-400">Protected test excluded</dt>
+                        <dd>{plan.split_summary.test_split_excluded}</dd>
+                      </>
+                    )}
+                    {(plan.split_summary.duplicate_content_excluded ?? 0) > 0 && (
+                      <>
+                        <dt className="text-gray-400">Duplicate content excluded</dt>
+                        <dd>{plan.split_summary.duplicate_content_excluded}</dd>
+                      </>
+                    )}
+                    {plan.split_summary.usable_images != null && (
+                      <>
+                        <dt className="font-medium text-gray-200">Usable after exclusions</dt>
+                        <dd className="font-medium text-gray-100">{plan.split_summary.usable_images}</dd>
+                      </>
+                    )}
                     <dt className="text-gray-400">Confirmed empty</dt>
                     <dd>
                       {plan.split_summary.confirmed_empty_train} train /{' '}
@@ -448,6 +466,34 @@ export default function SnapshotPlanningPanel({
                   </dl>
                 </div>
               </div>
+
+              {(plan.split_summary.exclusion_preview?.length ?? 0) > 0 && (
+                <div className="mt-3 rounded-md border border-amber-800/50 bg-amber-950/15 p-3 text-xs text-amber-100">
+                  <h3 className="font-semibold">Excluded selected images</h3>
+                  <p className="mt-1 text-amber-200/75">
+                    These selected images remain outside the training snapshot.
+                  </p>
+                  <ul className="mt-2 max-h-40 space-y-1 overflow-y-auto">
+                    {(plan.split_summary.exclusion_preview ?? []).slice(0, 12).map((item) => (
+                      <li key={item.stable_id} className="break-all">
+                        <span className="font-mono">{item.rel_path ?? item.stable_id}</span>
+                        {' — '}
+                        {item.reason_code === 'TEST_SPLIT_EXCLUDED'
+                          ? 'protected test split'
+                          : item.reason_code === 'DUPLICATE_IMAGE_CONTENT'
+                            ? 'duplicate image content'
+                            : displayIdentifier(item.reason_code)}
+                      </li>
+                    ))}
+                  </ul>
+                  {((plan.split_summary.exclusion_preview?.length ?? 0) > 12
+                    || plan.split_summary.exclusion_preview_truncated) && (
+                    <p className="mt-1 text-[0.6875rem] text-amber-200/70">
+                      More exclusions exist; the counts in the split plan are authoritative.
+                    </p>
+                  )}
+                </div>
+              )}
 
               <div className="mt-3 rounded-md border border-gray-700 p-3">
                 <h3 className="text-sm font-semibold text-gray-100">Per-class coverage</h3>

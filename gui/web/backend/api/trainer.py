@@ -32,8 +32,11 @@ from core.trainer.planning import (
 )
 from core.trainer.readiness import (
     TrainingReadinessError,
+    APPROVED_FOR_TRAINING,
     build_app_readiness_item,
     build_readiness_report,
+    bulk_revoke_approvals,
+    bulk_set_approvals,
     revoke_approval,
     set_approval,
 )
@@ -66,6 +69,8 @@ from ..schemas import (
     TrainingConfigurationRecommendationResponse,
     TrainingApprovalRequest,
     TrainingApprovalResponse,
+    TrainingBulkApprovalRequest,
+    TrainingBulkApprovalResponse,
     TrainingReadinessItem,
     TrainingReadinessResponse,
     TrainingSelectionResponse,
@@ -1110,6 +1115,108 @@ def update_training_approval(
         raise HTTPException(
             status_code=500,
             detail="Training approval could not be saved.",
+        ) from exc
+
+
+def _bulk_approval_targets(session: Any, action: str):
+    report = build_readiness_report(
+        session.dataset_path,
+        list(session.images or []),
+        list(session.labels or []),
+        annotation_source="app_output",
+        page=1,
+        page_size=max(1, len(session.images or [])),
+    )
+    if action == "approve":
+        return report, [
+            item.rel_path
+            for item in report.items
+            if item.can_approve
+            and not (
+                item.selectable
+                and item.approval_state == APPROVED_FOR_TRAINING
+            )
+        ]
+    return report, [
+        item.rel_path for item in report.items if item.approval_state is not None
+    ]
+
+
+@router.post(
+    "/readiness/bulk-approval",
+    response_model=TrainingBulkApprovalResponse,
+)
+def update_training_approvals_bulk(
+    body: TrainingBulkApprovalRequest,
+) -> TrainingBulkApprovalResponse:
+    """Apply one confirmed bulk approval/revocation decision to Saved App Output."""
+    session = get_session()
+    if not session.is_loaded():
+        raise HTTPException(status_code=400, detail="No dataset loaded.")
+
+    # Repair legacy output metadata before counting targets. The mutation itself
+    # is then recalculated under the same export lock as Save/Sync.
+    _reconcile_app_output_readiness(session, "app_output")
+    try:
+        with dataset_export_lock(str(session.dataset_path)):
+            report, rel_paths = _bulk_approval_targets(session, body.action)
+            actual_count = len(rel_paths)
+            if actual_count != body.expected_count:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "BULK_APPROVAL_COUNT_CHANGED",
+                        "message": (
+                            "Saved App Output changed after confirmation. "
+                            "Review the updated count and confirm again."
+                        ),
+                        "expected_count": body.expected_count,
+                        "actual_count": actual_count,
+                    },
+                )
+
+            if body.action == "approve":
+                affected = bulk_set_approvals(
+                    session.dataset_path,
+                    rel_paths,
+                    state=APPROVED_FOR_TRAINING,
+                    class_labels=list(session.labels or []),
+                    reviewer=body.reviewer,
+                    note=body.note,
+                )
+            else:
+                affected = bulk_revoke_approvals(session.dataset_path, rel_paths)
+
+            refreshed = build_readiness_report(
+                session.dataset_path,
+                list(session.images or []),
+                list(session.labels or []),
+                annotation_source="app_output",
+                page=1,
+                page_size=max(1, len(session.images or [])),
+            )
+        return TrainingBulkApprovalResponse(
+            success=True,
+            action=body.action,
+            expected_count=body.expected_count,
+            affected_count=affected,
+            remaining_approvable=refreshed.approvable_images,
+            remaining_revokable=refreshed.revokable_images,
+            message=(
+                f"Approved {affected} Saved App Output image(s)."
+                if body.action == "approve"
+                else f"Revoked approval from {affected} Saved App Output image(s)."
+            ),
+        )
+    except HTTPException:
+        raise
+    except TrainingReadinessError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("Bulk training approval update failed")
+        raise HTTPException(
+            status_code=500,
+            detail="Bulk training approval could not be completed safely.",
         ) from exc
 
 

@@ -1589,33 +1589,77 @@ export const useStore = create<AppStore>()(
     },
 
     saveCurrentAnnotations: async () => {
-      const { currentImageId, boxes, polygons, selectedExportFormats, saveSeverityAnnotations, images } = get();
+      const start = get();
+      const {
+        currentImageId,
+        boxes,
+        polygons,
+        selectedExportFormats,
+        saveSeverityAnnotations,
+        images,
+        datasetVersion,
+      } = start;
       if (currentImageId === null) return false;
+      // Do not allow overlapping annotation PUTs for the same client session.
+      // Navigation/Save & Sync can safely retry after the in-flight save finishes.
+      if (start.savingAnnotations) return false;
       if ((selectedExportFormats || []).length === 0) {
         get().addToast('Select at least one export format before saving annotations.', 'warning');
         return false;
       }
+
+      // Freeze the exact payload being persisted. The user is still allowed to
+      // edit the canvas while the request is in flight; those newer edits must
+      // remain dirty instead of being accidentally re-baselined by this save.
+      const saved = snapshot(boxes, polygons);
+      const savedFingerprint = annotationFingerprint(saved.boxes, saved.polygons);
+
       set({ savingAnnotations: true });
       try {
         await api.saveAnnotations(
           currentImageId,
-          toBackend(boxes, polygons),
+          toBackend(saved.boxes, saved.polygons),
           selectedExportFormats,
           saveSeverityAnnotations,
         );
         const relPath = images.find((img) => img.id === currentImageId)?.rel_path ?? '';
-        const summary = summarizeImageFromShapes(currentImageId, relPath, boxes, polygons);
-        const saved = snapshot(boxes, polygons);
-        set((s) => ({
-          dirtyAnnotations: false,
-          savingAnnotations: false,
-          history: [saved],
-          historyIndex: 0,
-          reviewIndexByImageId: {
-            ...s.reviewIndexByImageId,
-            [currentImageId]: summary,
-          },
-        }));
+        const summary = summarizeImageFromShapes(
+          currentImageId,
+          relPath,
+          saved.boxes,
+          saved.polygons,
+        );
+
+        set((s) => {
+          // A dataset/image transition should never let an old response rewrite
+          // the newly active annotation state. Normal navigation awaits Save,
+          // but this guard also protects programmatic/session transitions.
+          const sameTarget = (
+            s.datasetVersion === datasetVersion
+            && s.currentImageId === currentImageId
+          );
+          if (!sameTarget) {
+            return { savingAnnotations: false };
+          }
+
+          const currentFingerprint = annotationFingerprint(s.boxes, s.polygons);
+          const editedDuringSave = currentFingerprint !== savedFingerprint;
+          const current = editedDuringSave ? snapshot(s.boxes, s.polygons) : saved;
+
+          return {
+            dirtyAnnotations: editedDuringSave,
+            savingAnnotations: false,
+            // The completed PUT becomes the new undo/save baseline. If the user
+            // edited again while it was running, preserve that newer state as
+            // the current history entry so Undo returns to what was actually saved.
+            history: editedDuringSave ? [saved, current] : [saved],
+            historyIndex: editedDuringSave ? 1 : 0,
+            reviewIndexByImageId: {
+              ...s.reviewIndexByImageId,
+              [currentImageId]: summary,
+            },
+          };
+        });
         void get().refreshDatasetStats();
         return true;
       } catch (err: unknown) {

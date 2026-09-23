@@ -4,7 +4,7 @@ import { useNavigate } from 'react-router-dom'
 import WorkflowStatusCard, { type WorkflowResponse } from '../components/miirag/WorkflowStatusCard'
 import { allowAnnotatorEntry } from '../lib/annotatorEntryIntent'
 import { clearWebSession, loadWebSession } from '../lib/sessionPersistence'
-import { useStore } from '../store'
+import { selectHasUnsavedChanges, useStore } from '../store'
 import SetupPage from './SetupPage'
 
 function ChoiceCard({ title, description, actionLabel, onClick, primary = false, disabled = false, disabledReason }: { title: string; description: string; actionLabel: string; onClick: () => void; primary?: boolean; disabled?: boolean; disabledReason?: string }) {
@@ -36,7 +36,7 @@ function datasetDisplayName(path: string): string {
 export default function SetupEntryPage({ backendReady = true, backendInstanceId = null }: { backendReady?: boolean; backendInstanceId?: string | null }) {
   const navigate = useNavigate()
   const images = useStore((state) => state.images)
-  const dirty = useStore((state) => state.dirtyAnnotations)
+  const hasUnsavedChanges = useStore(selectHasUnsavedChanges)
   const saving = useStore((state) => state.savingAnnotations)
   const preview = useStore((state) => state.samPreview)
   const addToast = useStore((state) => state.addToast)
@@ -74,7 +74,7 @@ export default function SetupEntryPage({ backendReady = true, backendInstanceId 
   }, [backendReady, backendInstanceId, hasActiveDataset])
 
   const lifecycleLocksDataset = Boolean(workflow && ['FEEDBACK_READY', 'TRAINING_IN_PROGRESS', 'CANDIDATE_READY', 'DECISION_REQUIRED'].includes(workflow.state))
-  const annotationSafetyLocksDataset = dirty || saving || Boolean(preview)
+  const annotationSafetyLocksDataset = hasUnsavedChanges || saving || Boolean(preview)
   const datasetSwitchBlocked = lifecycleLocksDataset || annotationSafetyLocksDataset
   const datasetSwitchReason = annotationSafetyLocksDataset ? 'Save or cancel annotation edits and previews before changing the dataset.' : lifecycleLocksDataset ? 'Finish the frozen feedback/training/candidate cycle before changing the dataset.' : undefined
   const removeBlocked = annotationSafetyLocksDataset || Boolean(workflow && ['TRAINING_IN_PROGRESS', 'CANDIDATE_READY', 'DECISION_REQUIRED'].includes(workflow.state))

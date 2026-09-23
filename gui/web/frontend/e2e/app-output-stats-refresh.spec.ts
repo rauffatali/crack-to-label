@@ -54,7 +54,9 @@ test('successful Sync export refreshes Annotator app-output count', async ({ pag
   await page.evaluate(() => {
     const store = (window as any).__crackToLabelStore
     if (!store) throw new Error('Store debug hook is unavailable')
-    store.setState({ dirtyAnnotations: true })
+    const state = store.getState()
+    state.addBox({ x1: 1, y1: 1, x2: 8, y2: 8, label: 'crack' })
+    state.pushHistory()
   })
 
   const saveAndSync = page.getByRole('button', { name: 'Save & Sync' })
@@ -101,7 +103,9 @@ test('Save & Sync aborts Sync when the automatic save fails', async ({ page }) =
   await page.evaluate(() => {
     const store = (window as any).__crackToLabelStore
     if (!store) throw new Error('Store debug hook is unavailable')
-    store.setState({ dirtyAnnotations: true })
+    const state = store.getState()
+    state.addBox({ x1: 1, y1: 1, x2: 8, y2: 8, label: 'crack' })
+    state.pushHistory()
   })
 
   await page.getByRole('button', { name: 'Save & Sync' }).click()
@@ -109,3 +113,99 @@ test('Save & Sync aborts Sync when the automatic save fails', async ({ page }) =
   expect(syncRequests).toBe(0)
   await expect(page.getByRole('button', { name: 'Save & Sync' })).toBeEnabled()
 })
+
+test('Save & Sync preserves edits made while Save is in flight and blocks stale Sync', async ({ page }) => {
+  await installMockBackend(page)
+
+  let firstSaveStartedResolve: (() => void) | null = null
+  let releaseFirstSaveResolve: (() => void) | null = null
+  const firstSaveStarted = new Promise<void>((resolve) => { firstSaveStartedResolve = resolve })
+  const releaseFirstSave = new Promise<void>((resolve) => { releaseFirstSaveResolve = resolve })
+  let saveRequests = 0
+  let syncRequests = 0
+
+  await page.route('**/api/images/1/annotations', async (route) => {
+    if (route.request().method() !== 'PUT') {
+      await route.fallback()
+      return
+    }
+    saveRequests += 1
+    if (saveRequests === 1) {
+      firstSaveStartedResolve?.()
+      await releaseFirstSave
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ success: true, message: 'Annotations saved.' }),
+    })
+  })
+
+  page.on('request', (request) => {
+    if (
+      request.method() === 'POST'
+      && new URL(request.url()).pathname === '/api/export/sync'
+    ) {
+      syncRequests += 1
+    }
+  })
+
+  await page.goto('/setup')
+  await page.locator('#dataset-path').fill('D:\\e2e\\fixture\\dataset')
+  await page.getByRole('button', { name: /Load Dataset/i }).click()
+  await expect(page.getByRole('heading', { name: 'What would you like to do?' })).toBeVisible()
+  await page.getByRole('button', { name: /Open Annotator/i }).first().click()
+  await page.waitForURL('**/annotate')
+  await page.getByRole('checkbox', { name: 'YOLO Seg' }).check()
+
+  // A1: this exact snapshot should be the payload of the first Save.
+  await page.evaluate(() => {
+    const store = (window as any).__crackToLabelStore
+    if (!store) throw new Error('Store debug hook is unavailable')
+    const state = store.getState()
+    state.addBox({ x1: 1, y1: 1, x2: 8, y2: 8, label: 'crack' })
+    state.pushHistory()
+  })
+
+  await expect(page.getByRole('button', { name: 'Save & Sync' })).toBeEnabled()
+  await page.getByRole('button', { name: 'Save & Sync' }).click()
+  await firstSaveStarted
+
+  // A2: a newer edit arrives while the A1 PUT is deliberately held open.
+  await page.evaluate(() => {
+    const store = (window as any).__crackToLabelStore
+    const state = store.getState()
+    state.addBox({ x1: 10, y1: 10, x2: 18, y2: 18, label: 'crack' })
+    state.pushHistory()
+  })
+  releaseFirstSaveResolve?.()
+
+  await expect(page.getByText('Newer edits are still unsaved. Save & Sync again when ready.')).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Save & Sync' })).toBeEnabled()
+  expect(syncRequests).toBe(0)
+  expect(saveRequests).toBe(1)
+
+  const afterFirstSave = await page.evaluate(() => {
+    const store = (window as any).__crackToLabelStore
+    const state = store.getState()
+    return {
+      boxes: state.boxes.length,
+      dirty: state.dirtyAnnotations,
+      historyLength: state.history.length,
+      historyIndex: state.historyIndex,
+    }
+  })
+  expect(afterFirstSave).toEqual({
+    boxes: 2,
+    dirty: true,
+    historyLength: 2,
+    historyIndex: 1,
+  })
+
+  // A second explicit Save & Sync persists A2; only then may dataset Sync start.
+  await page.getByRole('button', { name: 'Save & Sync' }).click()
+  await expect.poll(() => saveRequests).toBe(2)
+  await expect.poll(() => syncRequests).toBe(1)
+  await expect(page.getByRole('button', { name: 'Sync export' })).toBeVisible()
+})
+

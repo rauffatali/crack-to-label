@@ -119,6 +119,41 @@ class FrozenSplitManifestTests(unittest.TestCase):
                 source_kind="test",
             )
 
+    def test_only_human_loop_feedback_may_use_val_only_split_and_confirmed_empty(self):
+        feedback_images = self.images[:2]
+        payload = {
+            "source_count": 2,
+            "source_digest": source_digest(feedback_images),
+            "train": [feedback_images[0]],
+            "validation": [feedback_images[1]],
+            "test": [],
+            "confirmed_empty": [feedback_images[0]],
+            "human_loop": {
+                "batch_id": "batch-1",
+                "feedback_split_digest": "feedback-digest",
+                "model_version": "v0",
+            },
+        }
+        path = self.write(".crack_to_label_training/frozen_split.json", payload)
+        manifest = load_frozen_split_manifest(
+            path,
+            dataset_root=self.root,
+            image_ids=feedback_images,
+            source_kind="trainer_native",
+        )
+        self.assertEqual(manifest.test, ())
+        self.assertEqual(manifest.confirmed_empty, (feedback_images[0],))
+
+        ordinary = dict(payload)
+        ordinary.pop("human_loop")
+        with self.assertRaises(FrozenSplitError):
+            load_frozen_split_manifest(
+                self.write("ordinary-val-only.json", ordinary),
+                dataset_root=self.root,
+                image_ids=feedback_images,
+                source_kind="trainer_native",
+            )
+
     def test_frozen_membership_requires_all_train_and_validation_candidates(self):
         path = self.write("output/miirag/baseline_split.json")
         manifest = load_frozen_split_manifest(

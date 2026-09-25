@@ -152,6 +152,56 @@ def prepare_multisource_feedback_yolo_dataset(
                 "outcomes": dict(sorted(role_outcomes.items())),
             }
 
+        # Publish the exact Human Loop feedback assignment as a dataset-local
+        # authoritative Trainer split.  This is lifecycle evidence, not a new
+        # training engine: Human Loop freezes membership; Trainer still owns
+        # planning, snapshot materialization and execution.
+        role_paths = {
+            "train": [
+                f"images/train/{row['materialized_image']}"
+                for row in mapping_rows
+                if row["role"] == "train"
+            ],
+            "validation": [
+                f"images/val/{row['materialized_image']}"
+                for row in mapping_rows
+                if row["role"] == "validation"
+            ],
+        }
+        all_materialized = sorted(role_paths["train"] + role_paths["validation"])
+        confirmed_empty = sorted(
+            (
+                f"images/train/{row['materialized_image']}"
+                if row["role"] == "train"
+                else f"images/val/{row['materialized_image']}"
+            )
+            for row in mapping_rows
+            if bool(row["negative_example"])
+        )
+        source_digest = hashlib.sha256(
+            "\n".join(all_materialized).encode("utf-8")
+        ).hexdigest()
+        trainer_manifest = {
+            "schema_version": 1,
+            "source_count": len(all_materialized),
+            "source_digest": source_digest,
+            "train": role_paths["train"],
+            "validation": role_paths["validation"],
+            "test": [],
+            "confirmed_empty": confirmed_empty,
+            "human_loop": {
+                "batch_id": batch.batch_id,
+                "feedback_split_digest": split_manifest.source_digest,
+                "model_version": batch.model_version,
+            },
+        }
+        trainer_manifest_path = temporary / ".crack_to_label_training" / "frozen_split.json"
+        trainer_manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        trainer_manifest_path.write_text(
+            json.dumps(trainer_manifest, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8",
+        )
+
         names_lines = ["names:", *[f"  {index}: {name}" for index, name in enumerate(class_names)]]
         (temporary / "data.yaml").write_text(
             "\n".join([f"path: {_yaml_quote(output)}", "train: images/train", "val: images/val", *names_lines, ""]),
@@ -169,6 +219,13 @@ def prepare_multisource_feedback_yolo_dataset(
             "outcomes": dict(sorted(outcome_counts.items())),
             "datasets": dict(sorted(dataset_counts.items())),
             "linkage": linkage,
+            "trainer_frozen_split": {
+                "path": ".crack_to_label_training/frozen_split.json",
+                "source_digest": source_digest,
+                "train_count": len(role_paths["train"]),
+                "validation_count": len(role_paths["validation"]),
+                "confirmed_empty_count": len(confirmed_empty),
+            },
             "records": sorted(mapping_rows, key=lambda item: (item["role"], item["feedback_session_id"])),
         }
         (temporary / "preparation_report.json").write_text(

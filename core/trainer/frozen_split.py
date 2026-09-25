@@ -1,9 +1,10 @@
 """Generic authoritative frozen split manifests for Trainer experiments.
 
 A frozen experiment split is stronger than a generated train/validation split:
-it protects an explicitly held-out test role and preserves exact train/validation
-membership across later training runs.  Discovery is intentionally dataset-local
-so Trainer can reuse a scientific split without depending on MIIRAG runtime code.
+it preserves exact train/validation membership across later training runs and,
+when present, protects an explicitly held-out test role. Dataset-local manifests
+may also declare trusted confirmed-empty negatives so Trainer can retain Human
+Loop hard-negative feedback without treating arbitrary empty labels as training data.
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ class FrozenSplitManifest:
     train: tuple[str, ...]
     validation: tuple[str, ...]
     test: tuple[str, ...]
+    confirmed_empty: tuple[str, ...]
     manifest_digest: str
 
     @property
@@ -68,6 +70,7 @@ class FrozenSplitManifest:
             "train_count": len(self.train),
             "validation_count": len(self.validation),
             "test_count": len(self.test),
+            "confirmed_empty_count": len(self.confirmed_empty),
         }
 
 
@@ -93,10 +96,16 @@ def source_digest(image_ids: Iterable[str]) -> str:
     return hashlib.sha256("\n".join(normalized).encode("utf-8")).hexdigest()
 
 
-def _role(payload: Mapping[str, object], name: str) -> tuple[str, ...]:
+def _role(
+    payload: Mapping[str, object],
+    name: str,
+    *,
+    required: bool = True,
+) -> tuple[str, ...]:
     values = payload.get(name)
-    if not isinstance(values, list) or not values:
-        raise FrozenSplitError(f"Frozen split role '{name}' must be a non-empty list.")
+    if not isinstance(values, list) or (required and not values):
+        qualifier = "a non-empty list" if required else "a list"
+        raise FrozenSplitError(f"Frozen split role '{name}' must be {qualifier}.")
     normalized = tuple(normalize_image_id(value) for value in values)
     if len(normalized) != len(set(normalized)):
         raise FrozenSplitError(f"Frozen split role '{name}' contains duplicate image IDs.")
@@ -106,6 +115,7 @@ def _role(payload: Mapping[str, object], name: str) -> tuple[str, ...]:
 def _semantic_digest(
     *, source_digest_value: str, source_count: int,
     train: Sequence[str], validation: Sequence[str], test: Sequence[str],
+    confirmed_empty: Sequence[str] = (),
 ) -> str:
     semantic = {
         "schema_version": FROZEN_MANIFEST_SCHEMA_VERSION,
@@ -114,6 +124,7 @@ def _semantic_digest(
         "train": sorted(train),
         "validation": sorted(validation),
         "test": sorted(test),
+        "confirmed_empty": sorted(confirmed_empty),
     }
     encoded = json.dumps(
         semantic, sort_keys=True, separators=(",", ":"), ensure_ascii=False
@@ -143,12 +154,25 @@ def load_frozen_split_manifest(
 
     train = _role(payload, "train")
     validation = _role(payload, "validation")
-    test = _role(payload, "test")
+    # Human Loop adaptation datasets intentionally have no protected-test role;
+    # their frozen holdout is the validation partition. Scientific baseline
+    # manifests may still declare a non-empty test partition.
+    test = _role(payload, "test", required=False)
     train_set, validation_set, test_set = set(train), set(validation), set(test)
     if train_set & validation_set or train_set & test_set or validation_set & test_set:
         raise FrozenSplitError("Frozen train, validation, and test roles must not overlap.")
 
     manifest_ids = train_set | validation_set | test_set
+    raw_confirmed_empty = payload.get("confirmed_empty", [])
+    if not isinstance(raw_confirmed_empty, list):
+        raise FrozenSplitError("Frozen split confirmed_empty must be a list.")
+    confirmed_empty = tuple(normalize_image_id(value) for value in raw_confirmed_empty)
+    if len(confirmed_empty) != len(set(confirmed_empty)):
+        raise FrozenSplitError("Frozen split confirmed_empty contains duplicate image IDs.")
+    if not set(confirmed_empty).issubset(manifest_ids):
+        raise FrozenSplitError(
+            "Frozen confirmed-empty images must belong to train, validation, or test membership."
+        )
     try:
         declared_count = int(payload["source_count"])
         declared_digest = str(payload["source_digest"]).strip().lower()
@@ -182,12 +206,14 @@ def load_frozen_split_manifest(
         train=train,
         validation=validation,
         test=test,
+        confirmed_empty=confirmed_empty,
         manifest_digest=_semantic_digest(
             source_digest_value=declared_digest,
             source_count=declared_count,
             train=train,
             validation=validation,
             test=test,
+            confirmed_empty=confirmed_empty,
         ),
     )
 

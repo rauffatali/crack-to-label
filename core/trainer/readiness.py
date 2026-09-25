@@ -16,6 +16,7 @@ from PIL import Image
 
 from core.io.data_loader import find_source_annotation_files
 from core.io.utils import resolve_dataset_export_dir
+from .frozen_split import discover_frozen_split_manifest
 
 TRAINING_READINESS_SCHEMA_VERSION = 2
 CONTENT_RECORD_SCHEMA_VERSION = 1
@@ -966,6 +967,7 @@ def _source_item(
     *,
     duplicate_basenames: set[str],
     directory_cache: dict[str, frozenset[str]],
+    confirmed_empty_paths: set[str] | None = None,
 ) -> ReadinessItem | None:
     normalized = normalize_rel_path(rel_path)
     image_path = dataset_root / Path(normalized)
@@ -1029,11 +1031,29 @@ def _source_item(
         labels.update(next_labels)
         codes.extend(next_codes)
         reasons.extend(next_reasons)
-    blocking = bool(codes) or not representations
-    if not representations and "unsupported_source_format" not in codes:
-        codes.append("no_valid_source_representation")
-        reasons.append("No valid supported source representation was found.")
-        blocking = True
+    authoritative_empty = normalized in (confirmed_empty_paths or set())
+    if authoritative_empty:
+        if representations or instances:
+            codes.append("confirmed_empty_mismatch")
+            reasons.append(
+                "Frozen Human Loop metadata marks this image as a negative example, "
+                "but its source label contains training geometry."
+            )
+            blocking = True
+        elif codes:
+            blocking = True
+        else:
+            # Empty source labels are training evidence only when a trusted
+            # dataset-local frozen manifest explicitly declares the image as a
+            # Human Loop negative. Arbitrary empty label files remain ineligible.
+            representations.add("confirmed_empty")
+            blocking = False
+    else:
+        blocking = bool(codes) or not representations
+        if not representations and "unsupported_source_format" not in codes:
+            codes.append("no_valid_source_representation")
+            reasons.append("No valid supported source representation was found.")
+            blocking = True
     distinct_families = {key[1] for key in processed_paths}
     warning = len(distinct_families) > 1 and not blocking
     if warning:
@@ -1054,7 +1074,7 @@ def _source_item(
         representations=tuple(
             value for value in REPRESENTATION_ORDER if value in representations
         ),
-        confirmed_empty=False,
+        confirmed_empty=authoritative_empty and not blocking,
         can_approve=False,
         can_confirm_empty=False,
         reason_codes=tuple(dict.fromkeys(codes)),
@@ -1136,6 +1156,12 @@ def build_readiness_report(
             basenames[key] = basenames.get(key, 0) + 1
         duplicate_basenames = {key for key, count in basenames.items() if count > 1}
         directory_cache: dict[str, frozenset[str]] = {}
+        frozen_manifest = discover_frozen_split_manifest(root, list(images))
+        confirmed_empty_paths = (
+            set(frozen_manifest.confirmed_empty)
+            if frozen_manifest is not None
+            else set()
+        )
         items = [
             item
             for image_id, rel_path in ordered
@@ -1147,6 +1173,7 @@ def build_readiness_report(
                     class_labels,
                     duplicate_basenames=duplicate_basenames,
                     directory_cache=directory_cache,
+                    confirmed_empty_paths=confirmed_empty_paths,
                 )
             )
             is not None

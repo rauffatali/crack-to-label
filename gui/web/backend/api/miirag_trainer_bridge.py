@@ -514,6 +514,12 @@ def adopt_candidate_from_trainer(body: AdoptCandidatePayload) -> dict[str, Any]:
             "experiment_snapshot": handoff.get("experiment_snapshot"),
             "feedback_split": handoff.get("feedback_split"),
             "feedback_outcomes": handoff.get("feedback_outcomes"),
+            "trainer_feedback_contract": dict(
+                handoff.get("trainer_feedback_contract") or {}
+            ),
+            "trainer_snapshot_specification_digest": run.get(
+                "snapshot_specification_digest"
+            ),
             "handoff_id": body.handoff_id,
         },
     )

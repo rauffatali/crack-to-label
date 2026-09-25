@@ -29,6 +29,12 @@ from core.miirag.review_session import complete_review_session
 from core.miirag.service import HumanLoopService
 from core.miirag.workspace_lock import shared_workspace_lock
 from core.models.weights import get_weights_dir
+from core.io.data_loader import load_images
+from core.trainer.frozen_split import (
+    FROZEN_MANIFEST_SPLIT,
+    discover_frozen_split_manifest,
+)
+from core.trainer.readiness import SOURCE_DATASET, stable_image_id
 from core.trainer.checkpoints import CheckpointReferenceError
 from core.trainer.segmentation_checkpoints import (
     SEGMENTATION_FAMILY_ID,
@@ -189,6 +195,123 @@ def _trainer_run_summary(run: dict[str, Any], registered: dict[str, str]) -> dic
     }
 
 
+def _feedback_training_contract(training_dataset: Path) -> dict[str, Any]:
+    """Freeze the exact Trainer membership expected from one Human Loop batch."""
+    images = [str(value) for value in load_images(str(training_dataset))]
+    manifest = discover_frozen_split_manifest(training_dataset, images)
+    if manifest is None or manifest.source_kind != "trainer_native":
+        raise ValueError(
+            "The prepared Human Loop feedback dataset is missing its authoritative Trainer split."
+        )
+    train_ids = [stable_image_id(value) for value in manifest.train]
+    validation_ids = [stable_image_id(value) for value in manifest.validation]
+    confirmed_empty_ids = [stable_image_id(value) for value in manifest.confirmed_empty]
+    if not train_ids or not validation_ids:
+        raise ValueError("The Human Loop Trainer split must contain train and validation images.")
+    return {
+        "manifest_digest": manifest.manifest_digest,
+        "source_digest": manifest.source_digest,
+        "source_count": manifest.source_count,
+        "train_candidate_ids": train_ids,
+        "validation_candidate_ids": validation_ids,
+        "confirmed_empty_candidate_ids": confirmed_empty_ids,
+    }
+
+
+def _verify_candidate_training_contract(
+    run: dict[str, Any],
+    handoff: dict[str, Any],
+) -> None:
+    """Reject a V1 run unless its immutable Trainer snapshot matches the handoff."""
+    expected = dict(handoff.get("trainer_feedback_contract") or {})
+    if not expected:
+        raise HTTPException(
+            status_code=409,
+            detail="This Human Loop hand-off has no frozen Trainer membership contract.",
+        )
+
+    snapshot_id = str(run.get("snapshot_id") or "").strip()
+    if not snapshot_id:
+        raise HTTPException(status_code=409, detail="The completed Trainer run has no snapshot identity.")
+    run_service = _run_service()
+    snapshot = run_service.snapshot_registry.get_internal(snapshot_id)
+    if not snapshot or str(snapshot.get("state") or "") != "READY":
+        raise HTTPException(
+            status_code=409,
+            detail="The completed Trainer run is not bound to a READY immutable snapshot.",
+        )
+    run_spec_digest = str(run.get("snapshot_specification_digest") or "")
+    snapshot_spec_digest = str(snapshot.get("specification_digest") or "")
+    specification = dict(snapshot.get("finalized_specification") or {})
+    frozen_spec_digest = str(
+        dict(specification.get("integrity") or {}).get("specification_digest") or ""
+    )
+    if (
+        not run_spec_digest
+        or run_spec_digest != snapshot_spec_digest
+        or run_spec_digest != frozen_spec_digest
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="The Trainer run and immutable snapshot specification do not match.",
+        )
+
+    if str(specification.get("annotation_source") or "") != SOURCE_DATASET:
+        raise HTTPException(
+            status_code=409,
+            detail="Human Loop V1 training must use the frozen feedback Source Dataset.",
+        )
+    split_policy = dict(specification.get("split_policy") or {})
+    authoritative = dict(split_policy.get("authoritative_manifest") or {})
+    if str(split_policy.get("policy") or "") != FROZEN_MANIFEST_SPLIT:
+        raise HTTPException(
+            status_code=409,
+            detail="The Trainer run did not preserve the frozen Human Loop feedback split.",
+        )
+    if str(authoritative.get("manifest_digest") or "") != str(expected.get("manifest_digest") or ""):
+        raise HTTPException(
+            status_code=409,
+            detail="The Trainer snapshot belongs to a different frozen Human Loop split.",
+        )
+
+    actual_train = [str(value) for value in specification.get("train_candidate_ids") or []]
+    actual_validation = [
+        str(value) for value in specification.get("validation_candidate_ids") or []
+    ]
+    expected_train = [str(value) for value in expected.get("train_candidate_ids") or []]
+    expected_validation = [
+        str(value) for value in expected.get("validation_candidate_ids") or []
+    ]
+    if actual_train != expected_train or actual_validation != expected_validation:
+        raise HTTPException(
+            status_code=409,
+            detail="The Trainer run train/validation membership differs from the frozen Human Loop batch.",
+        )
+
+    expected_included = set(expected_train) | set(expected_validation)
+    actual_included = {
+        str(value) for value in specification.get("included_candidate_ids") or []
+    }
+    if actual_included != expected_included:
+        raise HTTPException(
+            status_code=409,
+            detail="The Trainer snapshot contains images outside the frozen Human Loop batch.",
+        )
+
+    expected_negative_count = len(expected.get("confirmed_empty_candidate_ids") or [])
+    actual_negative_count = int(
+        dict(specification.get("representation_summary") or {}).get(
+            "confirmed_empty_count", 0
+        )
+        or 0
+    )
+    if actual_negative_count != expected_negative_count:
+        raise HTTPException(
+            status_code=409,
+            detail="The Trainer snapshot does not preserve all frozen Human Loop negative examples.",
+        )
+
+
 def _registered_trainer_runs(service: HumanLoopService) -> dict[str, str]:
     output: dict[str, str] = {}
     for entry in service.model_registry.versions():
@@ -276,6 +399,9 @@ def prepare_trainer_adaptation(body: PrepareAdaptationPayload) -> dict[str, Any]
             parent_reference = install_miirag_parent_checkpoint(
                 weights_root=get_weights_dir(), source_path=prepared.parent_checkpoint, model_size=model_size,
             )
+            trainer_feedback_contract = _feedback_training_contract(
+                Path(prepared.feedback_dataset)
+            )
         except (ValueError, FileNotFoundError, NotADirectoryError, CheckpointReferenceError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
@@ -297,6 +423,7 @@ def prepare_trainer_adaptation(body: PrepareAdaptationPayload) -> dict[str, Any]
             "train_count": prepared.train_count,
             "validation_count": prepared.validation_count,
             "feedback_outcomes": prepared.feedback_outcomes,
+            "trainer_feedback_contract": trainer_feedback_contract,
             "experiment_snapshot": str(prepared.experiment_snapshot),
             "feedback_split": str(prepared.feedback_split),
             "status": "prepared",
@@ -337,6 +464,7 @@ def adopt_candidate_from_trainer(body: AdoptCandidatePayload) -> dict[str, Any]:
     run, report, checkpoint = _verified_training_run(body.run_id)
     if run.get("checkpoint_reference_id") != handoff.get("parent_checkpoint_registry_id"):
         raise HTTPException(status_code=409, detail="This Trainer run was not initialized from the exact MIIRAG parent checkpoint frozen in the hand-off.")
+    _verify_candidate_training_contract(run, handoff)
     existing = _registered_trainer_runs(service).get(body.run_id)
     if existing:
         return service.model_registry.get(existing).to_dict()

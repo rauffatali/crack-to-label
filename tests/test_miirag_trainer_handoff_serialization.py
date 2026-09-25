@@ -69,6 +69,18 @@ def test_detach_waits_until_trainer_handoff_is_durable(tmp_path, monkeypatch) ->
     monkeypatch.setattr(bridge, "prepare_configured_adaptation", lambda **_kwargs: prepared)
     monkeypatch.setattr(bridge, "install_miirag_parent_checkpoint", blocking_install)
     monkeypatch.setattr(bridge, "get_weights_dir", lambda: tmp_path / "weights")
+    monkeypatch.setattr(
+        bridge,
+        "_feedback_training_contract",
+        lambda _path: {
+            "manifest_digest": "sha256:frozen",
+            "source_digest": "source",
+            "source_count": 5,
+            "train_candidate_ids": ["train-1", "train-2", "train-3", "train-4"],
+            "validation_candidate_ids": ["val-1"],
+            "confirmed_empty_candidate_ids": [],
+        },
+    )
     monkeypatch.setattr(bridge, "complete_review_session", lambda *_args, **_kwargs: None)
 
     monkeypatch.setattr(control, "experiment_service", lambda: service)

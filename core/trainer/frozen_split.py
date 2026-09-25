@@ -41,8 +41,8 @@ class FrozenSplitManifest:
     train: tuple[str, ...]
     validation: tuple[str, ...]
     test: tuple[str, ...]
-    confirmed_empty: tuple[str, ...]
     manifest_digest: str
+    confirmed_empty: tuple[str, ...] = ()
 
     @property
     def all_image_ids(self) -> tuple[str, ...]:

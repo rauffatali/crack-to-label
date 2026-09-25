@@ -9,6 +9,7 @@ registration so inference, rollback and dataset isolation share one trust bounda
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -27,6 +28,7 @@ from core.miirag.project_adaptation import prepare_configured_adaptation
 from core.miirag.project_config import resolve_project_config
 from core.miirag.review_session import complete_review_session
 from core.miirag.service import HumanLoopService
+from core.miirag.trainer_baseline_evidence import ensure_trainer_baseline_evidence
 from core.miirag.workspace_lock import shared_workspace_lock
 from core.models.weights import get_weights_dir
 from core.io.data_loader import load_images
@@ -371,8 +373,26 @@ def adopt_baseline_from_trainer(body: AdoptTrainerRunPayload) -> dict[str, Any]:
         },
     )
     try:
+        evidence = ensure_trainer_baseline_evidence(
+            _configured_dataset(),
+            entry,
+            config=resolve_project_config(),
+            evaluate_masks=False,
+        )
+        entry = replace(
+            entry,
+            metadata={
+                **dict(entry.metadata),
+                "baseline_report": evidence["baseline_report"],
+                "mask_metrics_report": evidence["mask_metrics"],
+                "source_split_digest": evidence["source_split_digest"],
+                "train_count": evidence["train_count"],
+                "validation_count": evidence["validation_count"],
+                "test_count": evidence["test_count"],
+            },
+        )
         service.model_registry.register(entry)
-    except ValueError as exc:
+    except (ValueError, OSError, FileNotFoundError, NotADirectoryError) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     return entry.to_dict()
 

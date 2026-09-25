@@ -13,6 +13,7 @@ from .evaluation import MetricRule, evaluate_candidate, save_evaluation_report
 from .project_config import resolve_project_config
 from .project_training import baseline_split_path
 from .service import HumanLoopService
+from .trainer_baseline_evidence import ensure_trainer_baseline_evidence
 
 
 _SAFE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -112,6 +113,18 @@ def evaluate_configured_candidate(
     baseline_mask_report = (
         service.root / "training" / candidate.parent_version / "miirag_mask_metrics.json"
     )
+    parent = service.model_registry.get(candidate.parent_version)
+    if str(parent.metadata.get("training_owner") or "") == "standalone-trainer":
+        # Trainer owns V0 training, but Human Loop owns the frozen validation
+        # comparison used for V1 promotion. Generate this evidence once for
+        # adopted baselines and reuse it on later candidate evaluations.
+        evidence = ensure_trainer_baseline_evidence(
+            dataset,
+            parent,
+            config=snapshot_config or resolved,
+            evaluate_masks=True,
+        )
+        baseline_mask_report = Path(str(evidence["mask_metrics"]))
     split_manifest = baseline_split_path(snapshot_config or resolved, dataset)
     semantics = service.root / "mask_semantics.json"
     validation_path = (

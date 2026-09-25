@@ -154,10 +154,15 @@ def load_frozen_split_manifest(
 
     train = _role(payload, "train")
     validation = _role(payload, "validation")
-    # Human Loop adaptation datasets intentionally have no protected-test role;
-    # their frozen holdout is the validation partition. Scientific baseline
-    # manifests may still declare a non-empty test partition.
-    test = _role(payload, "test", required=False)
+    human_loop_contract = payload.get("human_loop")
+    is_human_loop_feedback = (
+        isinstance(human_loop_contract, Mapping)
+        and bool(str(human_loop_contract.get("batch_id") or "").strip())
+    )
+    # Only an explicitly identified Human Loop adaptation dataset may omit a
+    # test role. Ordinary scientific frozen splits keep the protected-test
+    # invariant unchanged.
+    test = _role(payload, "test", required=not is_human_loop_feedback)
     train_set, validation_set, test_set = set(train), set(validation), set(test)
     if train_set & validation_set or train_set & test_set or validation_set & test_set:
         raise FrozenSplitError("Frozen train, validation, and test roles must not overlap.")
@@ -169,6 +174,10 @@ def load_frozen_split_manifest(
     confirmed_empty = tuple(normalize_image_id(value) for value in raw_confirmed_empty)
     if len(confirmed_empty) != len(set(confirmed_empty)):
         raise FrozenSplitError("Frozen split confirmed_empty contains duplicate image IDs.")
+    if confirmed_empty and not is_human_loop_feedback:
+        raise FrozenSplitError(
+            "Confirmed-empty source examples require an explicit Human Loop feedback contract."
+        )
     if not set(confirmed_empty).issubset(manifest_ids):
         raise FrozenSplitError(
             "Frozen confirmed-empty images must belong to train, validation, or test membership."

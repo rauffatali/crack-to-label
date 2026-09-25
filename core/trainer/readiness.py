@@ -15,7 +15,7 @@ from typing import Any, Mapping, Sequence
 from PIL import Image
 
 from core.io.data_loader import find_source_annotation_files
-from core.io.utils import resolve_dataset_export_dir
+from core.io.utils import image_annotation_dir, resolve_dataset_export_dir
 from .frozen_split import discover_frozen_split_manifest
 
 TRAINING_READINESS_SCHEMA_VERSION = 2
@@ -971,9 +971,29 @@ def _source_item(
 ) -> ReadinessItem | None:
     normalized = normalize_rel_path(rel_path)
     image_path = dataset_root / Path(normalized)
+    authoritative_empty = normalized in (confirmed_empty_paths or set())
     files = find_source_annotation_files(
         normalized, str(dataset_root), directory_cache=directory_cache
     )
+    if not files and authoritative_empty:
+        # Empty YOLO files are deliberately invisible to generic source
+        # discovery because they normally mean "no annotation". Human Loop
+        # negatives are different: the frozen manifest explicitly certifies
+        # this image as a supervised hard negative, so resolve only its exact
+        # sibling label file and keep all other empty labels ineligible.
+        label_dir = Path(image_annotation_dir(str(dataset_root), normalized, "labels"))
+        label_path = label_dir / f"{Path(normalized).stem}.txt"
+        if label_path.is_file():
+            try:
+                meaningful = [
+                    line.split("#", 1)[0].strip()
+                    for line in label_path.read_text(encoding="utf-8", errors="strict").splitlines()
+                    if line.split("#", 1)[0].strip()
+                ]
+            except (OSError, UnicodeError):
+                meaningful = ["unreadable"]
+            if not meaningful:
+                files = {"YOLO_EMPTY": (str(label_path), "labels")}
     if not files:
         return None
     try:
@@ -1031,7 +1051,6 @@ def _source_item(
         labels.update(next_labels)
         codes.extend(next_codes)
         reasons.extend(next_reasons)
-    authoritative_empty = normalized in (confirmed_empty_paths or set())
     if authoritative_empty:
         if representations or instances:
             codes.append("confirmed_empty_mismatch")

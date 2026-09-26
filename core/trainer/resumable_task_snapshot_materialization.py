@@ -60,6 +60,7 @@ from .task_snapshot_materialization import (
     SEGMENTATION_CANONICAL_ANNOTATION_SCHEMA_VERSION,
     TaskAwareSnapshotMaterializationService,
     _canonical_segmentation_annotation,
+    _membership_source,
 )
 
 
@@ -665,7 +666,7 @@ class ResumableTaskAwareSnapshotMaterializationService(TaskAwareSnapshotMaterial
                     "source_annotation_digest": expected["annotation_digest"],
                     "confirmed_empty": compatibility.provenance == CONFIRMED_EMPTY,
                     "original_recognized_split": detect_original_split(item.rel_path),
-                    "membership_source": "preserved" if spec["split_policy"]["policy"] == "respect_existing" else "generated",
+                    "membership_source": _membership_source(spec["split_policy"]),
                 }
                 source_row = {
                     "snapshot_image_id": local_id,

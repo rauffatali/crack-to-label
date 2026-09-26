@@ -18,6 +18,7 @@ from typing import Any, Callable, Mapping
 
 from PIL import Image
 
+from .frozen_split import FROZEN_MANIFEST_SPLIT
 from .planning import CONFIRMED_EMPTY, SEGMENTATION_FAMILY_ID, evaluate_candidate
 from .readiness import APP_OUTPUT, build_readiness_report, load_approval_manifest, normalize_rel_path
 from .segmentation_geometry import SegmentationGeometryError, load_segmentation_objects
@@ -54,6 +55,16 @@ from .snapshot_specification import CANONICAL_SERIALIZATION, canonical_digest, d
 
 
 SEGMENTATION_CANONICAL_ANNOTATION_SCHEMA_VERSION = 2
+
+
+def _membership_source(split_policy: Mapping[str, Any]) -> str:
+    """Describe where immutable split membership came from for provenance."""
+    policy = str(split_policy.get("policy") or "")
+    if policy == FROZEN_MANIFEST_SPLIT:
+        return "frozen_manifest"
+    if policy == "respect_existing":
+        return "preserved"
+    return "generated"
 
 
 def _canonical_segmentation_annotation(
@@ -401,11 +412,7 @@ class TaskAwareSnapshotMaterializationService(SnapshotMaterializationService):
                     "source_annotation_digest": expected["annotation_digest"],
                     "confirmed_empty": compatibility.provenance == CONFIRMED_EMPTY,
                     "original_recognized_split": detect_original_split(item.rel_path),
-                    "membership_source": (
-                        "preserved"
-                        if spec["split_policy"]["policy"] == "respect_existing"
-                        else "generated"
-                    ),
+                    "membership_source": _membership_source(spec["split_policy"]),
                 }
                 local_rows.append(row)
                 source_rows.append(

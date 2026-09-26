@@ -114,6 +114,34 @@ export async function replaceMiiragBaselineFromTrainer(
   return data
 }
 
+function normaliseTrainerDatasetPath(value: string | null | undefined): string {
+  return String(value || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+export async function ensureMiiragTrainerDatasetContext(
+  handoff: MiiragAdaptationHandoff,
+): Promise<void> {
+  const { data: state } = await http.get<{
+    active: boolean
+    context: { dataset_path?: string; handoff_id?: string } | null
+  }>('/trainer/dataset-context')
+  const context = state?.context
+  if (
+    state?.active
+    && context?.handoff_id === handoff.handoff_id
+    && normaliseTrainerDatasetPath(context?.dataset_path)
+      === normaliseTrainerDatasetPath(handoff.training_dataset_path)
+  ) {
+    return
+  }
+  await http.post('/trainer/dataset-context', {
+    path: handoff.training_dataset_path,
+    source_dataset_path: handoff.source_dataset_path,
+    handoff_id: handoff.handoff_id,
+    role: 'human-loop-feedback',
+  })
+}
+
 export async function prepareMiiragAdaptation(): Promise<MiiragAdaptationHandoff> {
   const { data } = await http.post<MiiragAdaptationHandoff>('/miirag/adaptation/prepare', {})
   // The frozen feedback batch is a Trainer-only input.  Do not call

@@ -19,7 +19,7 @@ from .feedback_guard import FeedbackSplitGuard
 from .lifecycle import ModelVersionEntry, ModelVersionRegistry, ModelVersionStatus
 from .proposals import PendingProposalStore
 from .review_session import complete_review_session
-from .splits import load_split_manifest
+from .splits import load_split_manifest, split_manifest_digest
 from .store import FeedbackPoolStatus, FeedbackStore, FrozenFeedbackBatch
 from .workspace_lock import shared_workspace_lock
 
@@ -102,14 +102,30 @@ class HumanLoopService:
 
     def _discover_feedback_guard(self) -> FeedbackSplitGuard | None:
         try:
-            registry_digests = {
-                str(entry.metadata.get("source_split_digest", "") or "").strip()
-                for entry in self.model_registry.versions()
-            }
+            versions = self.model_registry.versions()
         except (OSError, ValueError):
             return None
-        registry_digests.discard("")
-        if not registry_digests:
+
+        exact_assignments: set[tuple[str, str]] = set()
+        legacy_source_digests: set[str] = set()
+        for entry in versions:
+            source_digest = str(
+                entry.metadata.get("source_split_digest", "") or ""
+            ).strip()
+            assignment_digest = str(
+                entry.metadata.get("source_split_manifest_digest", "") or ""
+            ).strip()
+            if not source_digest:
+                continue
+            if assignment_digest:
+                exact_assignments.add((source_digest, assignment_digest))
+            else:
+                # Preserve pre-existing workspaces that only recorded the source
+                # inventory digest. New Trainer adoptions always use the exact
+                # semantic assignment digest above.
+                legacy_source_digests.add(source_digest)
+
+        if not exact_assignments and not legacy_source_digests:
             return None
 
         for path in self._split_manifest_candidates():
@@ -117,7 +133,11 @@ class HumanLoopService:
                 manifest = load_split_manifest(path)
             except (OSError, ValueError, KeyError):
                 continue
-            if manifest.source_digest in registry_digests:
+            assignment = split_manifest_digest(manifest)
+            if (
+                (manifest.source_digest, assignment) in exact_assignments
+                or manifest.source_digest in legacy_source_digests
+            ):
                 return FeedbackSplitGuard.from_manifest(manifest)
         return None
 

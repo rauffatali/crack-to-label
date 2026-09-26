@@ -293,12 +293,25 @@ def test_trainer_bridge_v0_to_v1_evaluation_and_promotion_contract(
     )
     assert adopted_v0["status"] == "active"
     assert adopted_v0["metadata"]["source_split_manifest"] == str(split_path.resolve())
+    assert adopted_v0["metadata"]["source_split_manifest_digest"].startswith("sha256:")
 
     guarded = HumanLoopService(workspace)
     assert guarded.feedback_guard is not None
     assert guarded.feedback_image_eligible(split.train[0]) is True
     assert guarded.feedback_image_eligible(split.validation[0]) is False
     assert guarded.feedback_image_eligible(split.test[0]) is False
+
+    # Same image inventory with changed role assignment must not reactivate the
+    # guard for a newly adopted baseline.
+    tampered = json.loads(split_path.read_text(encoding="utf-8"))
+    tampered["train"][0], tampered["validation"][0] = (
+        tampered["validation"][0],
+        tampered["train"][0],
+    )
+    split_path.write_text(json.dumps(tampered), encoding="utf-8")
+    assert HumanLoopService(workspace).feedback_guard is None
+    save_split_manifest(split_path, split, overwrite=True)
+    assert HumanLoopService(workspace).feedback_guard is not None
 
     contract = {
         "manifest_digest": "sha256:frozen",

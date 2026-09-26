@@ -167,6 +167,25 @@ def _normalise_image_ids(image_ids: Iterable[str]) -> list[str]:
     return sorted(normalized)
 
 
+def split_manifest_digest(manifest: DatasetSplitManifest) -> str:
+    """Hash the exact semantic train/validation/test role assignment."""
+    payload = {
+        "schema_version": 1,
+        "source_digest": manifest.source_digest,
+        "source_count": manifest.source_count,
+        "train": sorted(manifest.train),
+        "validation": sorted(manifest.validation),
+        "test": sorted(manifest.test),
+    }
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
+
+
 def build_split_manifest(
     image_ids: Iterable[str],
     config: DatasetSplitConfig | None = None,

@@ -18,7 +18,7 @@ from .baseline_training import BASELINE_REPORT_SCHEMA_VERSION
 from .lifecycle import ModelVersionEntry
 from .mask_metrics import BaselineMaskEvaluationSpec, evaluate_baseline_masks
 from .project_training import baseline_split_path
-from .splits import load_split_manifest
+from .splits import load_split_manifest, split_manifest_digest
 
 
 def _atomic_json(path: Path, payload: Mapping[str, Any]) -> Path:
@@ -104,6 +104,7 @@ def ensure_trainer_baseline_evidence(
         "trainer_snapshot_id": entry.metadata.get("trainer_snapshot_id"),
         "source_split_digest": manifest.source_digest,
         "source_split_manifest": str(split_path),
+        "source_split_manifest_digest": split_manifest_digest(manifest),
         "source_count": manifest.source_count,
         "roles": {
             "train": {"image_count": len(manifest.train)},
@@ -136,6 +137,7 @@ def ensure_trainer_baseline_evidence(
         "mask_metrics": str(metrics_path),
         "source_split_digest": manifest.source_digest,
         "source_split_manifest": str(split_path),
+        "source_split_manifest_digest": split_manifest_digest(manifest),
         "source_count": manifest.source_count,
         "train_count": len(manifest.train),
         "validation_count": len(manifest.validation),

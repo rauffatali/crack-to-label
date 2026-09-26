@@ -119,7 +119,7 @@ Feedback outcomes are:
 - `rejected`;
 - `redrawn`.
 
-Default supervised eligibility is Accepted, Corrected and Redrawn. Rejected proposals remain stored for audit/future negative-learning experiments but do not count as supervised targets by default.
+Default supervised eligibility is Accepted, Corrected, Redrawn and Rejected. Rejections preserve any pre-existing human crack geometry; when the authoritative final target is empty, Human Loop records the image as a confirmed-empty hard negative in the frozen Trainer manifest. Accepted no-crack reviews use the same certified-empty path, while unrelated empty label files remain ineligible.
 
 Once X eligible records and the configured minimum number of corrections are available, the next batch can be frozen. Frozen records cannot be reused in a later adaptation batch.
 

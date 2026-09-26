@@ -91,7 +91,7 @@ The MVP uses four explicit outcomes:
 - `rejected` - the proposal is discarded with no replacement;
 - `redrawn` - the proposal is discarded and replaced with a new manual annotation.
 
-Default supervised eligibility includes Accepted, Corrected and Redrawn. Rejected cases remain preserved for audit and possible later hard-negative/correction-aware experiments.
+Default supervised eligibility includes Accepted, Corrected, Redrawn and Rejected. A rejection preserves any pre-existing human crack geometry; when the authoritative final target is truly empty, the frozen Human Loop manifest certifies it as a hard-negative training example. An accepted no-crack review follows the same confirmed-empty path. Arbitrary empty label files remain ineligible.
 
 ## Model lifecycle
 

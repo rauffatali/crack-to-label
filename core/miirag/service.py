@@ -64,12 +64,40 @@ class HumanLoopService:
         return registry
 
     def _split_manifest_candidates(self) -> tuple[Path, ...]:
+        """Return trusted baseline split evidence in deterministic preference order.
+
+        Trainer-adopted baselines may use a configured split outside the legacy
+        workspace/repository locations. Adoption persists that resolved path in
+        model metadata so later service instances can reconstruct the train-only
+        feedback guard without re-reading mutable project configuration.
+        """
+
         candidates: list[Path] = []
-        local = self.root / "baseline_split.json"
-        if local.is_file():
-            candidates.append(local)
-        if _REPO_EDMCRACK600_SPLIT.is_file():
-            candidates.append(_REPO_EDMCRACK600_SPLIT)
+        seen: set[Path] = set()
+
+        def add(path: Path) -> None:
+            candidate = Path(path).expanduser()
+            if not candidate.is_absolute():
+                return
+            try:
+                resolved = candidate.resolve(strict=False)
+            except OSError:
+                return
+            if resolved in seen or not resolved.is_file():
+                return
+            seen.add(resolved)
+            candidates.append(resolved)
+
+        add((self.root / "baseline_split.json").resolve(strict=False))
+        try:
+            versions = self.model_registry.versions()
+        except (OSError, ValueError):
+            versions = ()
+        for entry in versions:
+            raw = str(entry.metadata.get("source_split_manifest", "") or "").strip()
+            if raw:
+                add(Path(raw))
+        add(_REPO_EDMCRACK600_SPLIT.resolve(strict=False))
         return tuple(candidates)
 
     def _discover_feedback_guard(self) -> FeedbackSplitGuard | None:

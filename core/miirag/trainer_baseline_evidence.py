@@ -103,6 +103,7 @@ def ensure_trainer_baseline_evidence(
         "trainer_run_id": entry.metadata.get("trainer_run_id"),
         "trainer_snapshot_id": entry.metadata.get("trainer_snapshot_id"),
         "source_split_digest": manifest.source_digest,
+        "source_split_manifest": str(split_path),
         "source_count": manifest.source_count,
         "roles": {
             "train": {"image_count": len(manifest.train)},
@@ -134,6 +135,7 @@ def ensure_trainer_baseline_evidence(
         "baseline_report": str(report_path),
         "mask_metrics": str(metrics_path),
         "source_split_digest": manifest.source_digest,
+        "source_split_manifest": str(split_path),
         "source_count": manifest.source_count,
         "train_count": len(manifest.train),
         "validation_count": len(manifest.validation),

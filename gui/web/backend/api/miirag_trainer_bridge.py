@@ -386,6 +386,7 @@ def adopt_baseline_from_trainer(body: AdoptTrainerRunPayload) -> dict[str, Any]:
                 "baseline_report": evidence["baseline_report"],
                 "mask_metrics_report": evidence["mask_metrics"],
                 "source_split_digest": evidence["source_split_digest"],
+                "source_split_manifest": evidence["source_split_manifest"],
                 "train_count": evidence["train_count"],
                 "validation_count": evidence["validation_count"],
                 "test_count": evidence["test_count"],

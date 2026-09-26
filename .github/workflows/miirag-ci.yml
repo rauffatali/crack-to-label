@@ -1,6 +1,7 @@
 name: MIIRAG + Trainer integration checks
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - miirag-human-loop
@@ -124,6 +125,10 @@ on:
       - "requirements.txt"
       - "uv.lock"
       - ".github/workflows/miirag-ci.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   integration:

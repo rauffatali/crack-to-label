@@ -1,6 +1,7 @@
 name: Trainer browser regression checks
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - miirag-trainer-integration
@@ -15,6 +16,10 @@ on:
       - "gui/web/backend/api/annotations.py"
       - "gui/web/backend/session.py"
       - ".github/workflows/trainer-browser-ci.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   trainer-browser-regressions:

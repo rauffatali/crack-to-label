@@ -91,13 +91,21 @@ def _recover_blank_polygon_labels(
 
     valid = {str(name).strip().casefold(): str(name).strip() for name in class_names if str(name).strip()}
     reference = AnnotationSnapshot.from_dict(dict(record.initial_proposal or {}))
+    before_raw = dict(record.metadata or {}).get("before_annotation")
+    before = AnnotationSnapshot.from_dict(dict(before_raw)) if isinstance(before_raw, Mapping) else AnnotationSnapshot()
 
     def accepted(value: str | None) -> str | None:
         cleaned = str(value or "").strip()
         return valid.get(cleaned.casefold()) if cleaned else None
 
     all_evidence: set[str] = set()
-    for value in (*snapshot.box_labels, *reference.box_labels, *reference.polygon_labels):
+    for value in (
+        *snapshot.box_labels,
+        *reference.box_labels,
+        *reference.polygon_labels,
+        *before.box_labels,
+        *before.polygon_labels,
+    ):
         resolved = accepted(value)
         if resolved:
             all_evidence.add(resolved)
@@ -114,6 +122,13 @@ def _recover_blank_polygon_labels(
                 candidates.add(resolved)
         if len(reference.polygons) == len(snapshot.polygons) and index < len(reference.polygon_labels):
             resolved = accepted(reference.polygon_labels[index])
+            if resolved:
+                candidates.add(resolved)
+        # Automatic Human Loop capture persists the pre-inference annotation.
+        # When polygon cardinality is unchanged, index-aligned class evidence
+        # from that immutable snapshot is safe to reuse for a blank saved label.
+        if len(before.polygons) == len(snapshot.polygons) and index < len(before.polygon_labels):
+            resolved = accepted(before.polygon_labels[index])
             if resolved:
                 candidates.add(resolved)
 

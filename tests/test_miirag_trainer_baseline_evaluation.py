@@ -386,8 +386,19 @@ def test_trainer_bridge_v0_to_v1_evaluation_and_promotion_contract(
 
     experiments = workspace / "experiments"
     experiments.mkdir(parents=True, exist_ok=True)
+    # Simulate the real GUI lifecycle: the V0 adoption already froze the exact
+    # Trainer scientific split on the model metadata, while the later experiment
+    # snapshot no longer carries a legacy dataset-profile split pin.
+    evaluation_config = {
+        **config,
+        "dataset_profile": {},
+    }
     (experiments / "batch-1.json").write_text(
-        json.dumps({"schema_version": 3, "batch": {"batch_id": "batch-1"}, "project_config": config}),
+        json.dumps({
+            "schema_version": 3,
+            "batch": {"batch_id": "batch-1"},
+            "project_config": evaluation_config,
+        }),
         encoding="utf-8",
     )
 
@@ -441,7 +452,10 @@ def test_trainer_bridge_v0_to_v1_evaluation_and_promotion_contract(
     monkeypatch.setattr(trainer_baseline_evidence, "evaluate_baseline_masks", fake_baseline_evaluation)
     monkeypatch.setattr(project_evaluation, "evaluate_candidate_validation", fake_candidate_validation)
 
-    evaluation = evaluate_configured_candidate(config, candidate_version="trainer-v1")
+    evaluation = evaluate_configured_candidate(
+        evaluation_config,
+        candidate_version="trainer-v1",
+    )
     assert evaluation.passed is True
     assert (workspace / "training" / "trainer-v0" / "miirag_mask_metrics.json").is_file()
     assert (workspace / "evaluations" / "trainer-v1.json").is_file()

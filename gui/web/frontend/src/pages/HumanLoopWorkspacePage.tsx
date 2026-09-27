@@ -14,6 +14,7 @@ import {
   previewMiiragCandidate,
   promoteMiiragCandidate,
   rejectMiiragCandidate,
+  resolveMiiragFeedbackLabel,
   replaceMiiragBaselineFromTrainer,
   rollbackMiiragModel,
   startMiiragEvaluateCandidate,
@@ -38,6 +39,38 @@ import type {
 } from '../types/miirag'
 
 type Tab = 'overview' | 'feedback' | 'models' | 'settings'
+
+type FeedbackLabelIssue = {
+  code: 'FEEDBACK_LABEL_REQUIRED'
+  message: string
+  feedback_session_id: string
+  image_id: string
+  polygon_index: number
+  class_names: string[]
+}
+
+function feedbackLabelIssue(error: unknown): FeedbackLabelIssue | null {
+  const detail = (error as {
+    response?: { data?: { detail?: unknown } }
+  })?.response?.data?.detail
+  if (!detail || typeof detail !== 'object') return null
+  const value = detail as Partial<FeedbackLabelIssue>
+  if (
+    value.code !== 'FEEDBACK_LABEL_REQUIRED'
+    || typeof value.feedback_session_id !== 'string'
+    || typeof value.image_id !== 'string'
+    || !Number.isInteger(value.polygon_index)
+    || !Array.isArray(value.class_names)
+  ) return null
+  return {
+    code: 'FEEDBACK_LABEL_REQUIRED',
+    message: typeof value.message === 'string' ? value.message : 'A feedback polygon needs a class.',
+    feedback_session_id: value.feedback_session_id,
+    image_id: value.image_id,
+    polygon_index: Number(value.polygon_index),
+    class_names: value.class_names.map((item) => String(item)),
+  }
+}
 
 const HANDOFF_STORAGE_KEY = 'miiragTrainerHandoff'
 const PREVIEW_STORAGE_KEY = 'miiragCandidatePreview'
@@ -143,6 +176,8 @@ export default function HumanLoopWorkspacePage() {
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [labelIssue, setLabelIssue] = useState<FeedbackLabelIssue | null>(null)
+  const [selectedFeedbackClass, setSelectedFeedbackClass] = useState('')
   const fetchInFlight = useRef<Promise<void> | null>(null)
 
   const fetchState = useCallback((resetSettings = false): Promise<void> => {
@@ -273,14 +308,57 @@ export default function HumanLoopWorkspacePage() {
   const prepareAdaptation = async () => {
     setBusy(true)
     try {
+      setLabelIssue(null)
       const next = await prepareMiiragAdaptation()
       window.sessionStorage.setItem(HANDOFF_STORAGE_KEY, JSON.stringify(next))
       setHandoff(next)
       addToast('Feedback batch frozen. Trainer is now bound to that exact feedback set.', 'success', 4000)
       navigate(`/trainer?handoff=${encodeURIComponent(next.handoff_id)}`)
     } catch (caught) {
+      const issue = feedbackLabelIssue(caught)
+      if (issue) {
+        setLabelIssue(issue)
+        setSelectedFeedbackClass(issue.class_names[0] || '')
+        setTab('overview')
+        addToast(`Choose the class for ${issue.image_id} to continue.`, 'warning', 6500)
+        return
+      }
       addToast(miiragErrorMessage(caught), 'error', 6500)
       throw caught
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const resolveFeedbackLabelAndRetry = async () => {
+    if (!labelIssue || !baseline || !selectedFeedbackClass) return
+    setBusy(true)
+    try {
+      await resolveMiiragFeedbackLabel(
+        baseline.version_id,
+        labelIssue.feedback_session_id,
+        labelIssue.polygon_index,
+        selectedFeedbackClass,
+      )
+      addToast(
+        `Saved “${selectedFeedbackClass}” for ${labelIssue.image_id}. Retrying V1 preparation…`,
+        'success',
+        3500,
+      )
+      setLabelIssue(null)
+      const next = await prepareMiiragAdaptation()
+      window.sessionStorage.setItem(HANDOFF_STORAGE_KEY, JSON.stringify(next))
+      setHandoff(next)
+      navigate(`/trainer?handoff=${encodeURIComponent(next.handoff_id)}`)
+    } catch (caught) {
+      const issue = feedbackLabelIssue(caught)
+      if (issue) {
+        setLabelIssue(issue)
+        setSelectedFeedbackClass(issue.class_names[0] || '')
+        addToast(`Another polygon needs a class: ${issue.image_id}.`, 'warning', 6500)
+      } else {
+        addToast(miiragErrorMessage(caught), 'error', 6500)
+      }
     } finally {
       setBusy(false)
     }
@@ -441,6 +519,40 @@ export default function HumanLoopWorkspacePage() {
 
         {tab === 'overview' && <>
           <WorkflowStatusCard actionHandlers={workflowActions} onWorkflowChange={setWorkflow} />
+
+          {labelIssue && <Section
+            title="Class required for frozen feedback"
+            description="This reviewed polygon has no trustworthy class in the saved feedback or source evidence. Choose its class explicitly; the raw feedback record remains unchanged and the resolution is stored separately for audit."
+          >
+            <div className="grid gap-3 lg:grid-cols-[1fr_1fr_auto] lg:items-end">
+              <div>
+                <div className="text-xs font-medium uppercase tracking-wide text-gray-500">Image</div>
+                <div className="mt-1 break-all text-sm text-gray-100">{labelIssue.image_id}</div>
+                <div className="mt-1 text-xs text-gray-500">Polygon {labelIssue.polygon_index + 1} · session {labelIssue.feedback_session_id}</div>
+              </div>
+              <label>
+                <span className="mb-1 block text-xs font-medium text-gray-400">Correct class</span>
+                <select
+                  className="input w-full"
+                  value={selectedFeedbackClass}
+                  disabled={busy}
+                  onChange={(event) => setSelectedFeedbackClass(event.target.value)}
+                >
+                  {labelIssue.class_names.map((className) => (
+                    <option key={className} value={className}>{className}</option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="button"
+                className="btn-primary min-h-11"
+                disabled={busy || !selectedFeedbackClass}
+                onClick={() => void resolveFeedbackLabelAndRetry()}
+              >
+                {busy ? 'Applying…' : 'Apply class & retry'}
+              </button>
+            </div>
+          </Section>}
 
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <Stat label="Active model" value={baseline?.version_id || 'No baseline'} good={Boolean(baseline)} detail={baseline ? `${meta(baseline, 'model_size') || 'YOLO'} · ${formatRelativeTime(baseline.created_at)}` : 'Choose or train V0'} />

@@ -125,7 +125,11 @@ def evaluate_configured_candidate(
             evaluate_masks=True,
         )
         baseline_mask_report = Path(str(evidence["mask_metrics"]))
-    split_manifest = baseline_split_path(snapshot_config or resolved, dataset)
+        # The evidence bridge resolves the exact split frozen when Trainer V0
+        # was adopted. Do not recalculate a legacy/default baseline_split.json.
+        split_manifest = Path(str(evidence["source_split_manifest"]))
+    else:
+        split_manifest = baseline_split_path(snapshot_config or resolved, dataset)
     semantics = service.root / "mask_semantics.json"
     validation_path = (
         service.root / "training" / candidate.version_id / "miirag_candidate_validation.json"

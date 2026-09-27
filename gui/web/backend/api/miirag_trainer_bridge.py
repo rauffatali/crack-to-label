@@ -472,6 +472,9 @@ def prepare_trainer_adaptation(body: PrepareAdaptationPayload) -> dict[str, Any]
             "train_count": prepared.train_count,
             "validation_count": prepared.validation_count,
             "feedback_outcomes": prepared.feedback_outcomes,
+            "feedback_signal_contract": dict(
+                getattr(prepared, "feedback_signal_contract", {}) or {}
+            ),
             "trainer_feedback_contract": trainer_feedback_contract,
             "experiment_snapshot": str(prepared.experiment_snapshot),
             "feedback_split": str(prepared.feedback_split),

@@ -142,6 +142,21 @@ export async function ensureMiiragTrainerDatasetContext(
   })
 }
 
+export async function resolveMiiragFeedbackLabel(
+  modelVersion: string,
+  feedbackSessionId: string,
+  polygonIndex: number,
+  className: string,
+): Promise<void> {
+  await http.post(
+    `/miirag/feedback/${encodeURIComponent(modelVersion)}/${encodeURIComponent(feedbackSessionId)}/resolve-label`,
+    {
+      polygon_index: polygonIndex,
+      class_name: className,
+    },
+  )
+}
+
 export async function prepareMiiragAdaptation(): Promise<MiiragAdaptationHandoff> {
   const { data } = await http.post<MiiragAdaptationHandoff>('/miirag/adaptation/prepare', {})
   // The frozen feedback batch is a Trainer-only input.  Do not call

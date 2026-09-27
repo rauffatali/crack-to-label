@@ -17,7 +17,13 @@ from .adapters import (
     WHOLE_IMAGE_HARD_NEGATIVE,
 )
 from .dataset_roles import canonical_dataset_id
-from .feedback_dataset import _link_or_copy, _records_for_batch, _yaml_quote, _yolo_lines
+from .feedback_dataset import (
+    _link_or_copy,
+    _records_for_batch,
+    _recover_blank_polygon_labels,
+    _yaml_quote,
+    _yolo_lines,
+)
 from .feedback_split import FeedbackSplitManifest
 from .proposals import AnnotationSnapshot
 from .store import FeedbackStore, FrozenFeedbackBatch
@@ -142,9 +148,26 @@ def prepare_multisource_feedback_yolo_dataset(
                 if not image_path.is_file():
                     raise FileNotFoundError(f"Feedback source image is missing: {image_path}")
                 snapshot = AnnotationSnapshot.from_dict(dict(record.training_annotation))
+                # Keep multi-source materialization behavior aligned with the
+                # single-dataset builder. Older capture records may contain a
+                # blank polygon label even though the same frozen record retains
+                # one unambiguous valid class in its proposal/companion geometry.
+                # Recover only in that evidence-backed case; multi-class records
+                # remain fail-closed when the class cannot be determined safely.
+                snapshot = _recover_blank_polygon_labels(record, snapshot, class_names)
                 with Image.open(image_path) as image:
                     width, height = ImageOps.exif_transpose(image).size
-                lines = _yolo_lines(snapshot, width=int(width), height=int(height), class_names=class_names)
+                try:
+                    lines = _yolo_lines(
+                        snapshot,
+                        width=int(width),
+                        height=int(height),
+                        class_names=class_names,
+                    )
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Feedback session '{session_id}' for image '{image_rel}' cannot be materialized: {exc}"
+                    ) from exc
                 destination_name = destination_names[session_id]
                 mode = _link_or_copy(image_path, image_dir / destination_name)
                 linkage[mode] += 1

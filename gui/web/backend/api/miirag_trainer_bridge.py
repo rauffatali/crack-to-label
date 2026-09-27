@@ -275,6 +275,14 @@ def _verify_candidate_training_contract(
             status_code=409,
             detail="The Trainer snapshot belongs to a different frozen Human Loop split.",
         )
+    if (
+        str(authoritative.get("source_digest") or "") != str(expected.get("source_digest") or "")
+        or int(authoritative.get("source_count") or 0) != int(expected.get("source_count") or 0)
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail="The Trainer snapshot source inventory differs from the frozen Human Loop batch.",
+        )
 
     actual_train = [str(value) for value in specification.get("train_candidate_ids") or []]
     actual_validation = [
@@ -300,7 +308,18 @@ def _verify_candidate_training_contract(
             detail="The Trainer snapshot contains images outside the frozen Human Loop batch.",
         )
 
-    expected_negative_count = len(expected.get("confirmed_empty_candidate_ids") or [])
+    expected_negative_ids = sorted(
+        str(value) for value in expected.get("confirmed_empty_candidate_ids") or []
+    )
+    actual_negative_ids = sorted(
+        str(value) for value in specification.get("confirmed_empty_candidate_ids") or []
+    )
+    if actual_negative_ids != expected_negative_ids:
+        raise HTTPException(
+            status_code=409,
+            detail="The Trainer snapshot confirmed-empty membership differs from the frozen Human Loop batch.",
+        )
+    expected_negative_count = len(expected_negative_ids)
     actual_negative_count = int(
         dict(specification.get("representation_summary") or {}).get(
             "confirmed_empty_count", 0

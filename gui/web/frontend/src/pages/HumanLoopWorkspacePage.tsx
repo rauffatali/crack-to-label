@@ -6,6 +6,7 @@ import {
   adoptMiiragCandidateFromTrainer,
   getMiiragDashboard,
   getMiiragFeedbackAnalytics,
+  getMiiragJob,
   getMiiragJobs,
   getMiiragTrainerRuns,
   loadActiveMiiragModel,
@@ -386,13 +387,55 @@ export default function HumanLoopWorkspacePage() {
   const evaluate = async () => {
     if (!candidate || runningJob) return
     setBusy(true)
+    setError(null)
     try {
-      await startMiiragEvaluateCandidate(candidate.version_id)
-      addToast('Candidate evaluation started.', 'success', 2500)
-      await fetchState(false)
+      let job = await startMiiragEvaluateCandidate(candidate.version_id)
+      setJobs((previous) => [
+        job,
+        ...previous.filter((item) => item.job_id !== job.job_id),
+      ])
+      addToast(
+        'Candidate evaluation started. This can take several minutes on CPU.',
+        'success',
+        4000,
+      )
+
+      const deadline = Date.now() + 60 * 60_000
+      while (job.status === 'queued' || job.status === 'running') {
+        if (Date.now() >= deadline) {
+          throw new Error(
+            'Candidate evaluation is still running after one hour. The job was not cancelled; refresh Human Loop to inspect its status.',
+          )
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 1500))
+        job = await getMiiragJob(job.job_id)
+        setJobs((previous) => [
+          job,
+          ...previous.filter((item) => item.job_id !== job.job_id),
+        ])
+      }
+
+      if (job.status === 'failed') {
+        const message = job.error || job.message || 'Candidate evaluation failed.'
+        setError(message)
+        addToast(message, 'error', 12_000)
+        await fetchState(false)
+        return
+      }
+
+      const passed = job.result?.passed === true
+      addToast(
+        passed
+          ? 'Candidate evaluation completed: PASS.'
+          : 'Candidate evaluation completed: FAIL.',
+        passed ? 'success' : 'warning',
+        7000,
+      )
+      await fetchState(true)
     } catch (caught) {
-      addToast(miiragErrorMessage(caught), 'error', 6000)
-      throw caught
+      const message = miiragErrorMessage(caught)
+      setError(message)
+      addToast(message, 'error', 10_000)
     } finally {
       setBusy(false)
     }

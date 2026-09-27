@@ -51,6 +51,7 @@ def ensure_trainer_baseline_evidence(
     config: Mapping[str, Any],
     evaluate_masks: bool,
     model_factory: Callable[[str], Any] | None = None,
+    progress_callback: Callable[[float, str, int | None, int | None], None] | None = None,
 ) -> dict[str, Any]:
     """Create/reuse Human Loop evaluation evidence for a Trainer-adopted V0.
 
@@ -60,6 +61,9 @@ def ensure_trainer_baseline_evidence(
     on the frozen validation role exactly once so V1 evaluation has a comparable
     baseline. The protected test role is never used for candidate promotion.
     """
+
+    if progress_callback is not None:
+        progress_callback(0.0, "Resolving Trainer baseline evidence", None, None)
 
     if not bool(entry.metadata.get("baseline")):
         raise ValueError("Only a registered baseline can provide baseline evidence.")
@@ -160,6 +164,8 @@ def ensure_trainer_baseline_evidence(
         "mask_metrics_ready": metrics_path.is_file(),
     }
     if not evaluate_masks:
+        if progress_callback is not None:
+            progress_callback(100.0, "Baseline lineage evidence ready", None, None)
         return result
 
     semantics_path = workspace / "mask_semantics.json"
@@ -179,6 +185,14 @@ def ensure_trainer_baseline_evidence(
             raise ValueError(
                 "Existing Trainer baseline mask metrics do not match the active V0 lineage."
             )
+        if progress_callback is not None:
+            validation_count = len(manifest.validation)
+            progress_callback(
+                100.0,
+                "Reusing existing baseline validation evidence",
+                validation_count,
+                validation_count,
+            )
     else:
         metrics = evaluate_baseline_masks(
             BaselineMaskEvaluationSpec(
@@ -193,6 +207,7 @@ def ensure_trainer_baseline_evidence(
             ),
             model_factory=model_factory,
             evaluated_at=datetime.now(timezone.utc),
+            progress_callback=progress_callback,
         )
 
     result["mask_metrics_ready"] = True

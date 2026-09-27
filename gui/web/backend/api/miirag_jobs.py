@@ -225,14 +225,24 @@ def start_create_candidate(body: CreateCandidateJobPayload) -> dict[str, Any]:
 
 @router.post("/evaluate-candidate", status_code=202)
 def start_evaluate_candidate(body: EvaluateCandidateJobPayload) -> dict[str, Any]:
+    def operation(progress) -> Any:
+        # Older Trainer-adopted V0 entries may reference a legacy split path
+        # that was never materialized. Repair it from the immutable Trainer
+        # snapshot before entering the core evaluation path.
+        progress(4.0, "Checking Trainer baseline split")
+        from .miirag_trainer_bridge import repair_trainer_baseline_split_for_evaluation
+
+        repair_trainer_baseline_split_for_evaluation(body.candidate_version)
+        return evaluate_configured_candidate(
+            candidate_version=body.candidate_version,
+            progress_callback=progress,
+        )
+
     try:
         return _start(
             "evaluate-v1-candidate",
             "Comparing V1 on frozen validation and applying frozen promotion rules",
-            lambda progress: evaluate_configured_candidate(
-                candidate_version=body.candidate_version,
-                progress_callback=progress,
-            ),
+            operation,
             progress_operation=True,
         )
     except ValueError as exc:

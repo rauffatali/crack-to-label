@@ -63,7 +63,7 @@ def _frozen_snapshot(
 ):
     train = list(train or ["train-a", "train-b"])
     validation = list(validation or ["val-a"])
-    confirmed_empty = list(confirmed_empty or ["train-b"])
+    confirmed_empty = ["train-b"] if confirmed_empty is None else list(confirmed_empty)
     specification = {
         "annotation_source": "source_dataset",
         "included_candidate_ids": [*train, *validation],

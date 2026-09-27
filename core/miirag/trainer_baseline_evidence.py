@@ -15,8 +15,10 @@ from typing import Any, Callable, Mapping
 from core.io.data_loader import load_images
 
 from .baseline_training import BASELINE_REPORT_SCHEMA_VERSION
+from .dataset_audit import audit_dataset, write_audit_report
 from .lifecycle import ModelVersionEntry
 from .mask_metrics import BaselineMaskEvaluationSpec, evaluate_baseline_masks
+from .mask_semantics import inspect_mask_semantics, write_mask_semantics_report
 from .project_training import baseline_split_path
 from .splits import load_split_manifest, split_manifest_digest
 
@@ -170,9 +172,38 @@ def ensure_trainer_baseline_evidence(
 
     semantics_path = workspace / "mask_semantics.json"
     if not semantics_path.is_file():
-        raise FileNotFoundError(
-            "Human Loop mask semantics are missing; prepare the dataset before V1 evaluation."
-        )
+        # Older Trainer-adopted baselines may predate MIIRAG dataset
+        # preparation. The raster evaluation contract can be reconstructed
+        # deterministically from the unchanged source image/mask inventory;
+        # this does not alter training membership or retrain either model.
+        if progress_callback is not None:
+            progress_callback(3.0, "Recovering Human Loop mask semantics", None, None)
+        audit = audit_dataset(dataset, inspect_dimensions=True, verify_files=False)
+        summary = dict(audit.get("summary") or {})
+        if not bool(summary.get("ready_for_split")):
+            raise ValueError(
+                "Human Loop mask semantics are missing and the source dataset "
+                "cannot be safely re-audited for raster evaluation."
+            )
+        audit_image_ids = [str(item.get("image") or "") for item in audit.get("pairs", [])]
+        # The semantics evidence must describe the same immutable source
+        # inventory as the recovered Trainer V0 split.
+        manifest.verify_source(audit_image_ids)
+        write_audit_report(audit, workspace / "dataset_audit.json")
+        semantics = inspect_mask_semantics(dataset, audit)
+        semantics_summary = dict(semantics.get("summary") or {})
+        if not bool(semantics_summary.get("ready_for_conversion")):
+            raise ValueError(
+                "Recovered mask semantics are not safe for binary raster evaluation."
+            )
+        write_mask_semantics_report(semantics, semantics_path)
+        if progress_callback is not None:
+            progress_callback(
+                8.0,
+                "Human Loop mask semantics recovered",
+                int(semantics_summary.get("profiled_count", 0) or 0),
+                int(semantics_summary.get("mask_count", 0) or 0),
+            )
 
     if metrics_path.is_file():
         metrics = _load_json(metrics_path, "Trainer baseline mask metrics")

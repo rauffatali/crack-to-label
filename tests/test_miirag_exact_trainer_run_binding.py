@@ -54,19 +54,31 @@ def test_workflow_resolves_only_explicit_bound_run(monkeypatch) -> None:
     assert miirag_workflow._matching_trainer_run(handoff) == expected
 
 
-def _frozen_snapshot(*, train=None, validation=None, manifest_digest="sha256:frozen"):
+def _frozen_snapshot(
+    *,
+    train=None,
+    validation=None,
+    manifest_digest="sha256:frozen",
+    confirmed_empty=None,
+):
     train = list(train or ["train-a", "train-b"])
     validation = list(validation or ["val-a"])
+    confirmed_empty = list(confirmed_empty or ["train-b"])
     specification = {
         "annotation_source": "source_dataset",
         "included_candidate_ids": [*train, *validation],
         "train_candidate_ids": train,
         "validation_candidate_ids": validation,
+        "confirmed_empty_candidate_ids": confirmed_empty,
         "split_policy": {
             "policy": "respect_frozen_manifest",
-            "authoritative_manifest": {"manifest_digest": manifest_digest},
+            "authoritative_manifest": {
+                "manifest_digest": manifest_digest,
+                "source_digest": "source",
+                "source_count": 3,
+            },
         },
-        "representation_summary": {"confirmed_empty_count": 1},
+        "representation_summary": {"confirmed_empty_count": len(confirmed_empty)},
         "integrity": {"specification_digest": "sha256:spec"},
     }
     return {
@@ -133,6 +145,23 @@ def test_candidate_attach_rejects_different_frozen_manifest(monkeypatch) -> None
     monkeypatch.setattr(miirag_trainer_bridge, "_run_service", lambda: service)
 
     with pytest.raises(HTTPException, match="different frozen Human Loop split"):
+        miirag_trainer_bridge._verify_candidate_training_contract(
+            {
+                "snapshot_id": "snapshot-1",
+                "snapshot_specification_digest": "sha256:spec",
+            },
+            _handoff_contract(),
+        )
+
+
+def test_candidate_attach_rejects_different_confirmed_empty_membership(monkeypatch) -> None:
+    snapshot = _frozen_snapshot(confirmed_empty=["train-a"])
+    service = SimpleNamespace(
+        snapshot_registry=SimpleNamespace(get_internal=lambda _snapshot_id: snapshot)
+    )
+    monkeypatch.setattr(miirag_trainer_bridge, "_run_service", lambda: service)
+
+    with pytest.raises(HTTPException, match="confirmed-empty membership"):
         miirag_trainer_bridge._verify_candidate_training_contract(
             {
                 "snapshot_id": "snapshot-1",

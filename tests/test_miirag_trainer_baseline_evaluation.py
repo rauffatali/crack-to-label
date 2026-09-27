@@ -308,6 +308,17 @@ def test_missing_legacy_baseline_split_is_recovered_from_trainer_snapshot(
         },
     )
 
+    stale_training_dir = workspace / "training" / "trainer-v0"
+    stale_training_dir.mkdir(parents=True, exist_ok=True)
+    (stale_training_dir / "miirag_baseline_report.json").write_text(
+        json.dumps({
+            "version_id": "trainer-v0",
+            "source_split_digest": "legacy-source",
+            "source_split_manifest_digest": "sha256:legacy",
+        }),
+        encoding="utf-8",
+    )
+
     recovered = miirag_trainer_bridge.repair_trainer_baseline_split_for_evaluation(
         "trainer-v1"
     )
@@ -325,6 +336,16 @@ def test_missing_legacy_baseline_split_is_recovered_from_trainer_snapshot(
     assert payload["source"] == "trainer-snapshot-recovery"
     assert payload["trainer_snapshot_id"] == "snapshot-v0"
     assert payload["validation_count"] == 1
+
+    repaired_parent = HumanLoopService(workspace).model_registry.get("trainer-v0")
+    assert repaired_parent.metadata["source_split_manifest"] == str(missing_split.resolve())
+    assert repaired_parent.metadata["split_recovered_from_trainer_snapshot"] is True
+    assert repaired_parent.metadata["validation_count"] == 1
+    assert not (stale_training_dir / "miirag_baseline_report.json").exists()
+    assert (
+        stale_training_dir
+        / "miirag_baseline_report.pre_snapshot_split_recovery.json"
+    ).is_file()
 
 
 def test_trainer_bridge_v0_to_v1_evaluation_and_promotion_contract(

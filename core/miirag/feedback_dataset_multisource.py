@@ -26,7 +26,7 @@ from .store import FeedbackStore, FrozenFeedbackBatch
 SCHEMA_VERSION = 3
 
 
-def _feedback_signals(record: Any, *, has_training_geometry: bool) -> tuple[str, ...]:
+def feedback_signals_for_record(record: Any, *, has_training_geometry: bool) -> tuple[str, ...]:
     """Describe semantic feedback without assuming a particular model framework."""
 
     signals: set[str] = {
@@ -155,7 +155,7 @@ def prepare_multisource_feedback_yolo_dataset(
                 role_outcomes[record.outcome.value] += 1
                 outcome_counts[record.outcome.value] += 1
                 dataset_counts[dataset_id] += 1
-                feedback_signals = _feedback_signals(
+                feedback_signals = feedback_signals_for_record(
                     record,
                     has_training_geometry=bool(lines),
                 )

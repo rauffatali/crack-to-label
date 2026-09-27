@@ -399,7 +399,15 @@ async function saveAnnotations(
     export_formats: exportFormats && exportFormats.length > 0 ? exportFormats : [],
     save_severity_annotations: Boolean(saveSeverityAnnotations),
   };
-  const { data } = await http.put<{ success: boolean }>(`/images/${id}/annotations`, payload);
+  const { data } = await http.put<{ success: boolean }>(
+    `/images/${id}/annotations`,
+    payload,
+    // Saving can synchronously stage the selected per-image export formats on
+    // Windows before MIIRAG capture finalises the Human Loop feedback record.
+    // Keep this request-specific budget above the generic 30 s API timeout so
+    // a valid durable save is not surfaced as a false client-side failure.
+    { timeout: 120_000 },
+  );
   return data;
 }
 

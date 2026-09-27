@@ -275,9 +275,17 @@ def _verify_candidate_training_contract(
             status_code=409,
             detail="The Trainer snapshot belongs to a different frozen Human Loop split.",
         )
+    try:
+        actual_source_count = int(authoritative.get("source_count") or 0)
+        expected_source_count = int(expected.get("source_count") or 0)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(
+            status_code=409,
+            detail="The Trainer snapshot source inventory metadata is invalid.",
+        ) from exc
     if (
         str(authoritative.get("source_digest") or "") != str(expected.get("source_digest") or "")
-        or int(authoritative.get("source_count") or 0) != int(expected.get("source_count") or 0)
+        or actual_source_count != expected_source_count
     ):
         raise HTTPException(
             status_code=409,

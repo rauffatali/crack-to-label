@@ -16,6 +16,7 @@ from core.miirag.splits import (
     build_split_manifest,
     load_split_manifest,
     save_split_manifest,
+    split_manifest_digest,
 )
 from gui.web.backend.api import miirag as miirag_api
 from gui.web.backend.api import miirag_trainer_bridge
@@ -220,6 +221,93 @@ def test_trainer_adopted_v0_can_evaluate_and_explicitly_promote_v1(
     assert promoted["status"] == "active"
     assert service.model_registry.active("yolo-segmentation").version_id == "trainer-v1"
 
+
+
+
+def test_missing_mask_semantics_are_recovered_for_trainer_v0(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    dataset = tmp_path / "dataset"
+    (dataset / "images").mkdir(parents=True)
+    (dataset / "masks").mkdir(parents=True)
+    image_ids = []
+    for index in range(3):
+        rel_path = f"images/{index}.png"
+        image_ids.append(rel_path)
+        Image.new("RGB", (8, 8), "black").save(dataset / rel_path)
+        mask = Image.new("RGB", (8, 8), "black")
+        mask.putpixel((index + 1, index + 1), (255, 255, 255))
+        mask.save(dataset / "masks" / f"{index}.png")
+
+    split = build_split_manifest(
+        image_ids,
+        DatasetSplitConfig(
+            train_fraction=1 / 3,
+            validation_fraction=1 / 3,
+            test_fraction=1 / 3,
+            seed=42,
+        ),
+        created_at=datetime(2026, 9, 27, 12, 0, tzinfo=timezone.utc),
+    )
+    split_path = dataset / "output" / "miirag" / "baseline_split.json"
+    split_path.parent.mkdir(parents=True, exist_ok=True)
+    save_split_manifest(split_path, split)
+
+    checkpoint = dataset / "output" / "miirag" / "models" / "trainer-v0" / "weights" / "best.pt"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"trainer-v0")
+    entry = ModelVersionEntry(
+        version_id="trainer-v0",
+        model_family="yolo-segmentation",
+        adapter_id="ultralytics-yolo-segmentation",
+        checkpoint_path=str(checkpoint),
+        parent_version=None,
+        created_at=datetime(2026, 9, 27, 12, 0, tzinfo=timezone.utc),
+        status=ModelVersionStatus.ACTIVE,
+        metadata={
+            "baseline": True,
+            "training_owner": "standalone-trainer",
+            "source_split_manifest": str(split_path),
+            "training_parameters": {"image_size": 640, "device": "cpu"},
+        },
+    )
+
+    import core.miirag.trainer_baseline_evidence as trainer_baseline_evidence
+
+    def fake_baseline_evaluation(spec, **_kwargs):
+        assert spec.mask_semantics_report.is_file()
+        semantics = json.loads(spec.mask_semantics_report.read_text(encoding="utf-8"))
+        assert semantics["summary"]["ready_for_conversion"] is True
+        assert semantics["summary"]["mask_count"] == 3
+        payload = {
+            "version_id": "trainer-v0",
+            "source_split_digest": split.source_digest,
+            "source_split_manifest_digest": split_manifest_digest(split),
+            "roles_evaluated": ["validation"],
+            "roles": {"validation": {"image_count": 1}},
+        }
+        spec.output_path.parent.mkdir(parents=True, exist_ok=True)
+        spec.output_path.write_text(json.dumps(payload), encoding="utf-8")
+        return payload
+
+    monkeypatch.setattr(
+        trainer_baseline_evidence,
+        "evaluate_baseline_masks",
+        fake_baseline_evaluation,
+    )
+
+    result = trainer_baseline_evidence.ensure_trainer_baseline_evidence(
+        dataset,
+        entry,
+        config={"dataset": {"path": str(dataset)}},
+        evaluate_masks=True,
+    )
+
+    semantics_path = dataset / "output" / "miirag" / "mask_semantics.json"
+    assert semantics_path.is_file()
+    assert (dataset / "output" / "miirag" / "dataset_audit.json").is_file()
+    assert result["mask_metrics_ready"] is True
 
 
 def test_missing_legacy_baseline_split_is_recovered_from_trainer_snapshot(

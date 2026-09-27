@@ -40,6 +40,80 @@ SCHEMA_VERSION = 2
 FEEDBACK_SIGNAL_SCHEMA_VERSION = 1
 
 
+class FeedbackLabelResolutionRequired(ValueError):
+    """Raised when a frozen multi-class polygon has no trustworthy class evidence."""
+
+    def __init__(
+        self,
+        *,
+        feedback_session_id: str,
+        image_id: str,
+        polygon_index: int,
+        class_names: Sequence[str],
+    ) -> None:
+        self.feedback_session_id = str(feedback_session_id)
+        self.image_id = str(image_id)
+        self.polygon_index = int(polygon_index)
+        self.class_names = tuple(str(value) for value in class_names)
+        super().__init__(
+            f"Feedback session '{self.feedback_session_id}' for image '{self.image_id}' "
+            f"requires an explicit class for polygon {self.polygon_index + 1}."
+        )
+
+
+def feedback_label_resolution_path(feedback_store: FeedbackStore, feedback_session_id: str) -> Path:
+    """Return the audit sidecar used to resolve labels without rewriting raw feedback."""
+
+    raw = str(feedback_session_id or "").strip()
+    if not raw:
+        raise ValueError("feedback_session_id must not be empty.")
+    safe = "".join(ch if ch.isalnum() or ch in "._-" else "-" for ch in raw).strip("-._") or "feedback"
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
+    return feedback_store.root / "label_resolutions" / f"{safe[:80]}-{digest}.json"
+
+
+def _apply_feedback_label_resolutions(
+    feedback_store: FeedbackStore,
+    record: Any,
+    snapshot: AnnotationSnapshot,
+    class_names: Sequence[str],
+) -> AnnotationSnapshot:
+    """Apply explicit audited class resolutions to a frozen feedback snapshot."""
+
+    path = feedback_label_resolution_path(feedback_store, record.feedback_session_id)
+    if not path.is_file():
+        return snapshot
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, TypeError, ValueError):
+        return snapshot
+    if str(payload.get("feedback_session_id") or "") != str(record.feedback_session_id):
+        return snapshot
+    valid = {
+        str(name).strip().casefold(): str(name).strip()
+        for name in class_names
+        if str(name).strip()
+    }
+    resolved_labels = list(snapshot.polygon_labels)
+    resolutions = dict(payload.get("polygon_labels") or {})
+    for raw_index, raw_label in resolutions.items():
+        try:
+            index = int(raw_index)
+        except (TypeError, ValueError):
+            continue
+        if index < 0 or index >= len(resolved_labels):
+            continue
+        label = valid.get(str(raw_label or "").strip().casefold())
+        if label:
+            resolved_labels[index] = label
+    return AnnotationSnapshot.from_geometry(
+        boxes=snapshot.boxes,
+        box_labels=snapshot.box_labels,
+        polygons=snapshot.polygons,
+        polygon_labels=resolved_labels,
+    )
+
+
 def feedback_signals_for_record(record: Any, *, has_training_geometry: bool) -> tuple[str, ...]:
     """Describe semantic feedback without assuming a particular model framework."""
 
@@ -309,6 +383,20 @@ def prepare_multisource_feedback_yolo_dataset(
                     height=int(height),
                     class_names=class_names,
                 )
+                snapshot = _apply_feedback_label_resolutions(
+                    feedback_store,
+                    record,
+                    snapshot,
+                    class_names,
+                )
+                for polygon_index, label in enumerate(snapshot.polygon_labels):
+                    if not str(label or "").strip():
+                        raise FeedbackLabelResolutionRequired(
+                            feedback_session_id=session_id,
+                            image_id=image_rel,
+                            polygon_index=polygon_index,
+                            class_names=class_names,
+                        )
                 try:
                     lines = _yolo_lines(
                         snapshot,

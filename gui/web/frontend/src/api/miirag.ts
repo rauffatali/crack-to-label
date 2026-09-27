@@ -60,6 +60,13 @@ export async function getMiiragJobs(): Promise<MiiragJob[]> {
   return data.jobs
 }
 
+export async function getMiiragJob(jobId: string): Promise<MiiragJob> {
+  const { data } = await http.get<MiiragJob>(
+    `/miirag/jobs/${encodeURIComponent(jobId)}`,
+  )
+  return data
+}
+
 /** Legacy project jobs kept for scripts/tests. New Human Loop UI delegates training to Trainer. */
 export async function startMiiragPrepare(): Promise<MiiragJob> {
   const { data } = await http.post<MiiragJob>('/miirag/jobs/prepare', {

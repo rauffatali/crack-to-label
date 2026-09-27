@@ -15,7 +15,10 @@ import re
 from typing import Any, Mapping
 
 from .campaigns import ReviewCampaignStore
-from .feedback_dataset_multisource import prepare_multisource_feedback_yolo_dataset
+from .feedback_dataset_multisource import (
+    feedback_signals_for_record,
+    prepare_multisource_feedback_yolo_dataset,
+)
 from .feedback_split import (
     FeedbackSplitConfig,
     build_feedback_split_manifest,
@@ -302,12 +305,26 @@ def _prepare_configured_adaptation_locked(
 
     source_dataset_ids = tuple(sorted(str(key) for key in dict(preparation_report.get("datasets") or {})))
     adapter = service.adapter_registry.adapter_for(active.model_family)
-    observed_feedback_signals = tuple(
-        sorted(str(key) for key in dict(preparation_report.get("feedback_signal_counts") or {}))
-    )
+    observed_feedback_signals = {
+        str(key)
+        for key in dict(preparation_report.get("feedback_signal_counts") or {})
+        if str(key).strip()
+    }
+    if not observed_feedback_signals:
+        # Prepared datasets from the previous schema remain valid. Reconstruct
+        # their signal inventory from the immutable frozen records rather than
+        # forcing a destructive re-preparation.
+        for record in selected_records.values():
+            annotation = dict(record.training_annotation)
+            observed_feedback_signals.update(
+                feedback_signals_for_record(
+                    record,
+                    has_training_geometry=bool(list(annotation.get("polygons") or [])),
+                )
+            )
     feedback_signal_contract = {
         "adapter_id": adapter.adapter_id,
-        **adapter.feedback_signal_capabilities().report(observed_feedback_signals),
+        **adapter.feedback_signal_capabilities().report(sorted(observed_feedback_signals)),
     }
     if campaign_id and not source_dataset_ids:
         raise ValueError("Campaign feedback preparation did not preserve source dataset provenance.")

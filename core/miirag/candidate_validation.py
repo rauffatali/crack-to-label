@@ -26,7 +26,7 @@ from .mask_metrics import (
     compute_binary_mask_metrics,
     summarise_mask_metrics,
 )
-from .splits import load_split_manifest
+from .splits import load_split_manifest, split_manifest_digest
 from .yolo_dataset import verify_binary_black_white_semantics
 
 
@@ -113,6 +113,14 @@ def evaluate_candidate_validation(
     if str(baseline_report.get("source_split_digest", "")).strip() != manifest.source_digest:
         raise ValueError(
             "Baseline mask report and frozen split manifest have different source digests."
+        )
+    assignment_digest = split_manifest_digest(manifest)
+    report_assignment_digest = str(
+        baseline_report.get("source_split_manifest_digest", "") or ""
+    ).strip()
+    if report_assignment_digest and report_assignment_digest != assignment_digest:
+        raise ValueError(
+            "Baseline mask report and frozen split manifest have different role assignments."
         )
     roles_evaluated = list(baseline_report.get("roles_evaluated") or [])
     if "validation" not in roles_evaluated:
@@ -224,6 +232,7 @@ def evaluate_candidate_validation(
         "candidate_parent_version": candidate.parent_version,
         "candidate_status": candidate.status.value,
         "source_split_digest": manifest.source_digest,
+        "source_split_manifest_digest": assignment_digest,
         "validation_image_count": len(manifest.validation),
         "baseline_mask_report": str(baseline_report_path),
         "baseline_mask_report_sha256": _sha256_file(baseline_report_path),

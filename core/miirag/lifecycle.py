@@ -196,6 +196,29 @@ class ModelVersionRegistry:
             versions.append(entry)
             self._save(versions, history)
 
+    def update_metadata(
+        self,
+        version_id: str,
+        patch: Mapping[str, Any],
+    ) -> ModelVersionEntry:
+        """Atomically merge metadata for an existing model version."""
+
+        with self._lock:
+            versions, history = self._load()
+            target = next((entry for entry in versions if entry.version_id == version_id), None)
+            if target is None:
+                raise KeyError(f"Unknown model version '{version_id}'.")
+            updated_entry = replace(
+                target,
+                metadata={**dict(target.metadata), **dict(patch)},
+            )
+            updated = [
+                updated_entry if entry.version_id == version_id else entry
+                for entry in versions
+            ]
+            self._save(updated, history)
+            return updated_entry
+
     def promote(
         self,
         version_id: str,

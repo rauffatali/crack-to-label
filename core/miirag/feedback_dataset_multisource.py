@@ -10,6 +10,13 @@ from typing import Any, Sequence
 
 from PIL import Image, ImageOps
 
+from core.io.data_loader import (
+    find_source_annotation_files,
+    load_coco_annotations,
+    load_voc_annotations,
+    load_yolo_annotations,
+)
+
 from .adapters import (
     CORRECTION_DELTA,
     REGION_HARD_NEGATIVE,
@@ -81,6 +88,99 @@ def _destination_names(records: dict[str, Any], default_root: Path) -> dict[str,
             name = f"{path.stem}-{digest}{path.suffix}"
         output[session_id] = name
     return output
+
+
+
+def _polygon_geometry_matches(
+    left: Sequence[Sequence[float]],
+    right: Sequence[Sequence[float]],
+    *,
+    tolerance: float = 1.5,
+) -> bool:
+    """Return whether two polygons are the same geometry up to start-point/orientation."""
+
+    if len(left) != len(right) or len(left) < 3:
+        return False
+    lhs = [(float(point[0]), float(point[1])) for point in left]
+    rhs = [(float(point[0]), float(point[1])) for point in right]
+    count = len(lhs)
+
+    def close(a: tuple[float, float], b: tuple[float, float]) -> bool:
+        return abs(a[0] - b[0]) <= tolerance and abs(a[1] - b[1]) <= tolerance
+
+    for candidate in (rhs, list(reversed(rhs))):
+        for shift in range(count):
+            if all(close(lhs[index], candidate[(index + shift) % count]) for index in range(count)):
+                return True
+    return False
+
+
+def _recover_blank_polygon_labels_from_source(
+    snapshot: AnnotationSnapshot,
+    *,
+    source_root: Path,
+    image_rel: str,
+    width: int,
+    height: int,
+    class_names: Sequence[str],
+) -> AnnotationSnapshot:
+    """Recover a blank class only from an exact, uniquely labelled source polygon."""
+
+    if not snapshot.polygons or all(str(label or "").strip() for label in snapshot.polygon_labels):
+        return snapshot
+
+    valid = {
+        str(name).strip().casefold(): str(name).strip()
+        for name in class_names
+        if str(name).strip()
+    }
+    discovered: list[tuple[list[tuple[float, float]], str]] = []
+    files = find_source_annotation_files(image_rel, str(source_root))
+
+    yolo = files.get("YOLO_SEG")
+    if yolo is not None:
+        _boxes, _box_labels, polygons, labels = load_yolo_annotations(
+            yolo[0],
+            int(width),
+            int(height),
+            list(class_names),
+            labels_from_dataset=True,
+        )
+        discovered.extend((list(poly), str(label or "")) for poly, label in zip(polygons, labels))
+
+    coco = files.get("COCO_SEG")
+    if coco is not None:
+        _boxes, _box_labels, polygons, labels = load_coco_annotations(coco[0], image_rel)
+        discovered.extend((list(poly), str(label or "")) for poly, label in zip(polygons, labels))
+
+    voc = files.get("VOC")
+    if voc is not None:
+        voc_seg = files.get("VOC_SEG")
+        _boxes, _box_labels, polygons, labels = load_voc_annotations(
+            voc[0],
+            None if voc_seg is None else voc_seg[0],
+        )
+        discovered.extend((list(poly), str(label or "")) for poly, label in zip(polygons, labels))
+
+    recovered = list(snapshot.polygon_labels)
+    for index, raw in enumerate(recovered):
+        if str(raw or "").strip():
+            continue
+        target = snapshot.polygons[index]
+        candidates: set[str] = set()
+        for source_polygon, source_label in discovered:
+            resolved = valid.get(str(source_label or "").strip().casefold())
+            if resolved and _polygon_geometry_matches(target, source_polygon):
+                candidates.add(resolved)
+        if len(candidates) == 1:
+            recovered[index] = next(iter(candidates))
+
+    return AnnotationSnapshot.from_geometry(
+        boxes=snapshot.boxes,
+        box_labels=snapshot.box_labels,
+        polygons=snapshot.polygons,
+        polygon_labels=recovered,
+    )
 
 
 def prepare_multisource_feedback_yolo_dataset(
@@ -157,6 +257,18 @@ def prepare_multisource_feedback_yolo_dataset(
                 snapshot = _recover_blank_polygon_labels(record, snapshot, class_names)
                 with Image.open(image_path) as image:
                     width, height = ImageOps.exif_transpose(image).size
+                # If the frozen feedback itself has no class evidence, consult
+                # the immutable source annotation for this exact image. A class
+                # is reused only when an exact polygon-geometry match yields one
+                # unique valid dataset class.
+                snapshot = _recover_blank_polygon_labels_from_source(
+                    snapshot,
+                    source_root=source_root,
+                    image_rel=image_rel,
+                    width=int(width),
+                    height=int(height),
+                    class_names=class_names,
+                )
                 try:
                     lines = _yolo_lines(
                         snapshot,

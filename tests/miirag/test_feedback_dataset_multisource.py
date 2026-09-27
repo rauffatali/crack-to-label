@@ -8,6 +8,12 @@ import unittest
 
 from PIL import Image
 
+from core.miirag.adapters import (
+    CORRECTION_DELTA,
+    REGION_HARD_NEGATIVE,
+    SUPERVISED_SEGMENTATION_TARGET,
+    WHOLE_IMAGE_HARD_NEGATIVE,
+)
 from core.miirag.dataset_roles import canonical_dataset_id
 from core.miirag.domain import FeedbackOutcome, FeedbackRecord
 from core.miirag.feedback_dataset_multisource import prepare_multisource_feedback_yolo_dataset
@@ -86,6 +92,9 @@ class MultiSourceFeedbackDatasetTests(unittest.TestCase):
             )
 
             self.assertEqual(report["class_names"], ["linear", "alligator"])
+            self.assertIn(CORRECTION_DELTA, report["feedback_signal_counts"])
+            self.assertIn(SUPERVISED_SEGMENTATION_TARGET, report["feedback_signal_counts"])
+            self.assertIn(WHOLE_IMAGE_HARD_NEGATIVE, report["feedback_signal_counts"])
             data_yaml = (output / "data.yaml").read_text(encoding="utf-8")
             self.assertIn("  0: linear", data_yaml)
             self.assertIn("  1: alligator", data_yaml)
@@ -153,6 +162,8 @@ class MultiSourceFeedbackDatasetTests(unittest.TestCase):
             self.assertEqual(len({row["materialized_image"] for row in rows}), 2)
             rejected_row = next(row for row in rows if row["outcome"] == "rejected")
             self.assertTrue(rejected_row["negative_example"])
+            self.assertIn(WHOLE_IMAGE_HARD_NEGATIVE, rejected_row["feedback_signals"])
+            self.assertIn(REGION_HARD_NEGATIVE, rejected_row["feedback_signals"])
             self.assertEqual(rejected_row["polygon_count"], 0)
             role_dir = "train" if rejected_row["role"] == "train" else "val"
             rejected_label = output / "labels" / role_dir / f"{Path(rejected_row['materialized_image']).stem}.txt"

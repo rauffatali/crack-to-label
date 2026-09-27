@@ -59,6 +59,7 @@ function feedbackLabelIssue(error: unknown): FeedbackLabelIssue | null {
     value.code !== 'FEEDBACK_LABEL_REQUIRED'
     || typeof value.feedback_session_id !== 'string'
     || typeof value.image_id !== 'string'
+    || typeof value.polygon_index !== 'number'
     || !Number.isInteger(value.polygon_index)
     || !Array.isArray(value.class_names)
   ) return null

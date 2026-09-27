@@ -7,6 +7,10 @@ import tempfile
 import unittest
 
 from core.miirag.adapters import (
+    CORRECTION_DELTA,
+    REGION_HARD_NEGATIVE,
+    SUPERVISED_SEGMENTATION_TARGET,
+    WHOLE_IMAGE_HARD_NEGATIVE,
     TrainingAdapter,
     TrainingAdapterRegistry,
     TrainingRequest,
@@ -76,6 +80,26 @@ class YOLOSegmentationAdapterTests(unittest.TestCase):
         }
         values.update(overrides)
         return TrainingRequest(**values)
+
+    def test_adapter_declares_supported_human_loop_feedback_signals(self) -> None:
+        adapter = YOLOSegmentationAdapter(model_factory=lambda _: object())
+        report = adapter.feedback_signal_capabilities().report(
+            {
+                SUPERVISED_SEGMENTATION_TARGET,
+                WHOLE_IMAGE_HARD_NEGATIVE,
+                REGION_HARD_NEGATIVE,
+                CORRECTION_DELTA,
+            }
+        )
+
+        self.assertEqual(
+            report["usable"],
+            [SUPERVISED_SEGMENTATION_TARGET, WHOLE_IMAGE_HARD_NEGATIVE],
+        )
+        self.assertEqual(
+            report["unsupported"],
+            [CORRECTION_DELTA, REGION_HARD_NEGATIVE],
+        )
 
     def test_adapter_builds_expected_ultralytics_training_call(self) -> None:
         captured: dict[str, object] = {}

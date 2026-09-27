@@ -10,6 +10,12 @@ from typing import Any, Sequence
 
 from PIL import Image, ImageOps
 
+from .adapters import (
+    CORRECTION_DELTA,
+    REGION_HARD_NEGATIVE,
+    SUPERVISED_SEGMENTATION_TARGET,
+    WHOLE_IMAGE_HARD_NEGATIVE,
+)
 from .dataset_roles import canonical_dataset_id
 from .feedback_dataset import _link_or_copy, _records_for_batch, _yaml_quote, _yolo_lines
 from .feedback_split import FeedbackSplitManifest
@@ -17,7 +23,25 @@ from .proposals import AnnotationSnapshot
 from .store import FeedbackStore, FrozenFeedbackBatch
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+
+def _feedback_signals(record: Any, *, has_training_geometry: bool) -> tuple[str, ...]:
+    """Describe semantic feedback without assuming a particular model framework."""
+
+    signals: set[str] = {
+        SUPERVISED_SEGMENTATION_TARGET
+        if has_training_geometry
+        else WHOLE_IMAGE_HARD_NEGATIVE
+    }
+    outcome = str(record.outcome.value)
+    if outcome in {"corrected", "redrawn"}:
+        signals.add(CORRECTION_DELTA)
+    if outcome == "rejected":
+        initial = dict(record.initial_proposal or {})
+        if list(initial.get("polygons") or []) or list(initial.get("boxes") or []):
+            signals.add(REGION_HARD_NEGATIVE)
+    return tuple(sorted(signals))
 
 
 def _normalise_rel(value: str) -> str:
@@ -97,6 +121,7 @@ def prepare_multisource_feedback_yolo_dataset(
     role_summaries: dict[str, Any] = {}
     outcome_counts: Counter[str] = Counter()
     dataset_counts: Counter[str] = Counter()
+    signal_counts: Counter[str] = Counter()
     mapping_rows: list[dict[str, Any]] = []
 
     try:
@@ -130,6 +155,11 @@ def prepare_multisource_feedback_yolo_dataset(
                 role_outcomes[record.outcome.value] += 1
                 outcome_counts[record.outcome.value] += 1
                 dataset_counts[dataset_id] += 1
+                feedback_signals = _feedback_signals(
+                    record,
+                    has_training_geometry=bool(lines),
+                )
+                signal_counts.update(feedback_signals)
                 mapping_rows.append(
                     {
                         "feedback_session_id": session_id,
@@ -140,6 +170,7 @@ def prepare_multisource_feedback_yolo_dataset(
                         "materialized_image": destination_name,
                         "role": role,
                         "outcome": record.outcome.value,
+                        "feedback_signals": list(feedback_signals),
                         "polygon_count": len(lines),
                         "negative_example": not lines,
                         "image_size": [int(width), int(height)],
@@ -217,6 +248,7 @@ def prepare_multisource_feedback_yolo_dataset(
             "class_names": list(class_names),
             "roles": role_summaries,
             "outcomes": dict(sorted(outcome_counts.items())),
+            "feedback_signal_counts": dict(sorted(signal_counts.items())),
             "datasets": dict(sorted(dataset_counts.items())),
             "linkage": linkage,
             "trainer_frozen_split": {

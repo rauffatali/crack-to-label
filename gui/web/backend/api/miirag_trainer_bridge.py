@@ -31,6 +31,12 @@ from core.miirag.feedback_dataset_multisource import (
     feedback_label_resolution_path,
 )
 from core.miirag.project_config import resolve_project_config
+from core.miirag.project_training import baseline_split_path
+from core.miirag.splits import (
+    DatasetSplitConfig,
+    DatasetSplitManifest,
+    save_split_manifest,
+)
 from core.miirag.review_session import complete_review_session
 from core.miirag.service import HumanLoopService
 from core.miirag.trainer_baseline_evidence import ensure_trainer_baseline_evidence
@@ -41,7 +47,7 @@ from core.trainer.frozen_split import (
     FROZEN_MANIFEST_SPLIT,
     discover_frozen_split_manifest,
 )
-from core.trainer.readiness import SOURCE_DATASET, stable_image_id
+from core.trainer.readiness import SOURCE_DATASET, normalize_rel_path, stable_image_id
 from core.trainer.checkpoints import CheckpointReferenceError
 from core.trainer.segmentation_checkpoints import (
     SEGMENTATION_FAMILY_ID,
@@ -127,6 +133,179 @@ def _verified_training_run(run_id: str) -> tuple[dict[str, Any], dict[str, Any],
     except LocalExecutionError as exc:
         raise HTTPException(status_code=409, detail=exc.safe_message) from exc
     return run, dict(verified.get("report") or {}), checkpoint.resolve()
+
+
+def _trainer_snapshot_split_manifest(
+    dataset: Path,
+    entry: ModelVersionEntry,
+    *,
+    config: dict[str, Any] | None = None,
+) -> Path:
+    """Recover the exact Trainer V0 train/validation membership when legacy MIIRAG split evidence is missing.
+
+    Older Trainer-adopted baselines could persist a source_split_manifest path
+    that was never materialized. The immutable Trainer snapshot still carries
+    the exact stable candidate IDs used for train/validation. Reconstruct a
+    dataset-relative MIIRAG manifest from those IDs rather than generating a new
+    random split after training.
+    """
+
+    resolved_config = dict(config or resolve_project_config())
+    service = _service(dataset)
+    raw = str(entry.metadata.get("source_split_manifest") or "").strip()
+    configured = baseline_split_path(resolved_config, dataset)
+
+    if raw:
+        target = Path(raw).expanduser().resolve(strict=False)
+    else:
+        target = configured
+
+    # Never repair an arbitrary external path. When the historical target is
+    # outside the dataset-scoped MIIRAG workspace, use the canonical local path.
+    workspace = service.root.resolve()
+    try:
+        target.relative_to(workspace)
+    except ValueError:
+        target = workspace / "baseline_split.json"
+
+    if target.is_file():
+        return target
+
+    snapshot_id = str(entry.metadata.get("trainer_snapshot_id") or "").strip()
+    if not snapshot_id:
+        raise FileNotFoundError(
+            f"Frozen baseline split does not exist: {target}. "
+            "The Trainer-adopted baseline also has no snapshot identity for safe recovery."
+        )
+
+    trainer = _run_service()
+    snapshot = trainer.snapshot_registry.get_internal(snapshot_id)
+    if not snapshot or str(snapshot.get("state") or "").upper() != "READY":
+        raise FileNotFoundError(
+            f"Frozen baseline split does not exist: {target}. "
+            f"Trainer snapshot '{snapshot_id}' is unavailable for safe recovery."
+        )
+
+    specification = dict(snapshot.get("finalized_specification") or {})
+    train_ids = [str(value) for value in specification.get("train_candidate_ids") or []]
+    validation_ids = [
+        str(value) for value in specification.get("validation_candidate_ids") or []
+    ]
+    if not train_ids or not validation_ids:
+        raise ValueError(
+            f"Trainer snapshot '{snapshot_id}' does not contain frozen train/validation membership."
+        )
+    if set(train_ids) & set(validation_ids):
+        raise ValueError(
+            f"Trainer snapshot '{snapshot_id}' has overlapping train/validation membership."
+        )
+
+    images = [normalize_rel_path(str(value)) for value in load_images(str(dataset))]
+    by_stable = {stable_image_id(rel): rel for rel in images}
+    missing = sorted(
+        value
+        for value in {*train_ids, *validation_ids}
+        if value not in by_stable
+    )
+    if missing:
+        raise ValueError(
+            "The current dataset no longer matches the Trainer V0 snapshot; "
+            f"{len(missing)} frozen image identities cannot be resolved."
+        )
+
+    train = tuple(by_stable[value] for value in train_ids)
+    validation = tuple(by_stable[value] for value in validation_ids)
+    used = set(train) | set(validation)
+    held_out = tuple(rel for rel in images if rel not in used)
+
+    source_digest = hashlib.sha256(
+        "\n".join(sorted(images)).encode("utf-8")
+    ).hexdigest()
+
+    total = len(images)
+    if held_out:
+        split_config = DatasetSplitConfig(
+            train_fraction=len(train) / total,
+            validation_fraction=len(validation) / total,
+            test_fraction=len(held_out) / total,
+            seed=int(dict(entry.metadata.get("training_parameters") or {}).get("seed", 42) or 42),
+        )
+    else:
+        # The Trainer run may have consumed the full dataset. In that case the
+        # recovered manifest is explicitly evaluation-only: it preserves the
+        # exact validation membership but does not invent an untouched test set.
+        split_config = DatasetSplitConfig()
+
+    manifest = DatasetSplitManifest(
+        created_at=entry.created_at,
+        source_digest=source_digest,
+        source_count=len(images),
+        config=split_config,
+        train=train,
+        validation=validation,
+        test=held_out,
+        evaluation_only=not bool(held_out),
+    )
+    manifest.verify_source(images)
+    save_split_manifest(target, manifest, overwrite=False)
+
+    provenance = {
+        "schema_version": 1,
+        "recovered_at": datetime.now(timezone.utc).isoformat(),
+        "source": "trainer-snapshot-recovery",
+        "model_version": entry.version_id,
+        "trainer_run_id": entry.metadata.get("trainer_run_id"),
+        "trainer_snapshot_id": snapshot_id,
+        "target_manifest": str(target),
+        "train_count": len(train),
+        "validation_count": len(validation),
+        "held_out_count": len(held_out),
+        "evaluation_only": not bool(held_out),
+        "note": (
+            "Recovered from immutable Trainer snapshot membership. "
+            "No new random split was generated after training."
+        ),
+    }
+    recovery_path = service.root / "training" / entry.version_id / "split_recovery.json"
+    recovery_path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = recovery_path.with_suffix(".json.tmp")
+    temporary.write_text(json.dumps(provenance, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.replace(recovery_path)
+    return target
+
+
+def repair_trainer_baseline_split_for_evaluation(candidate_version: str | None = None) -> Path | None:
+    """Repair a missing legacy Trainer-adopted baseline split before V1 evaluation."""
+
+    dataset = _configured_dataset()
+    service = _service(dataset)
+    candidate = (
+        service.model_registry.get(candidate_version)
+        if candidate_version
+        else next(
+            (
+                entry
+                for entry in service.model_registry.versions()
+                if entry.status is ModelVersionStatus.CANDIDATE
+            ),
+            None,
+        )
+    )
+    if candidate is None or not candidate.parent_version:
+        return None
+    parent = service.model_registry.get(candidate.parent_version)
+    if str(parent.metadata.get("training_owner") or "") != "standalone-trainer":
+        return None
+
+    raw = str(parent.metadata.get("source_split_manifest") or "").strip()
+    if raw and Path(raw).expanduser().resolve(strict=False).is_file():
+        return Path(raw).expanduser().resolve()
+
+    return _trainer_snapshot_split_manifest(
+        dataset,
+        parent,
+        config=dict(resolve_project_config()),
+    )
 
 
 def _sha256(path: Path) -> str:
@@ -410,10 +589,26 @@ def adopt_baseline_from_trainer(body: AdoptTrainerRunPayload) -> dict[str, Any]:
         },
     )
     try:
+        dataset = _configured_dataset()
+        adoption_config = dict(resolve_project_config())
+        configured_split = baseline_split_path(adoption_config, dataset)
+        if not configured_split.is_file():
+            recovered_split = _trainer_snapshot_split_manifest(
+                dataset,
+                entry,
+                config=adoption_config,
+            )
+            entry = replace(
+                entry,
+                metadata={
+                    **dict(entry.metadata),
+                    "source_split_manifest": str(recovered_split),
+                },
+            )
         evidence = ensure_trainer_baseline_evidence(
-            _configured_dataset(),
+            dataset,
             entry,
-            config=resolve_project_config(),
+            config=adoption_config,
             evaluate_masks=False,
         )
         entry = replace(

@@ -70,9 +70,22 @@ def ensure_trainer_baseline_evidence(
     if not dataset.is_dir():
         raise NotADirectoryError(f"Dataset root does not exist: {dataset}")
 
-    split_path = baseline_split_path(config, dataset)
-    if not split_path.is_file():
-        raise FileNotFoundError(f"Frozen baseline split does not exist: {split_path}")
+    frozen_split_raw = str(entry.metadata.get("source_split_manifest") or "").strip()
+    if frozen_split_raw:
+        # Trainer adoption freezes the scientific split identity on the model
+        # entry. Reuse that exact manifest even if the current/frozen project
+        # config no longer carries the original dataset-profile pin.
+        split_path = Path(frozen_split_raw).expanduser().resolve(strict=False)
+        if not split_path.is_file():
+            raise FileNotFoundError(
+                f"Trainer-adopted baseline split does not exist: {split_path}"
+            )
+    else:
+        # Backward compatibility for older Trainer-adopted entries that predate
+        # source_split_manifest metadata.
+        split_path = baseline_split_path(config, dataset)
+        if not split_path.is_file():
+            raise FileNotFoundError(f"Frozen baseline split does not exist: {split_path}")
     manifest = load_split_manifest(split_path)
     images = [str(value) for value in load_images(str(dataset))]
     manifest.verify_source(images)

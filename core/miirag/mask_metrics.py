@@ -22,7 +22,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 import numpy as np
 from PIL import Image
 
-from core.miirag.splits import DatasetSplitManifest, load_split_manifest
+from core.miirag.splits import DatasetSplitManifest, load_split_manifest, split_manifest_digest
 from core.miirag.yolo_dataset import verify_binary_black_white_semantics
 
 
@@ -327,6 +327,14 @@ def evaluate_baseline_masks(
         raise ValueError(
             "Baseline report and frozen split manifest have different source digests."
         )
+    assignment_digest = split_manifest_digest(manifest)
+    report_assignment_digest = str(
+        baseline_report.get("source_split_manifest_digest", "") or ""
+    ).strip()
+    if report_assignment_digest and report_assignment_digest != assignment_digest:
+        raise ValueError(
+            "Baseline report and frozen split manifest have different role assignments."
+        )
 
     roles_payload = baseline_report.get("roles")
     if not isinstance(roles_payload, Mapping):
@@ -414,6 +422,7 @@ def evaluate_baseline_masks(
         "dataset_root": str(dataset_root),
         "source_count": manifest.source_count,
         "source_split_digest": manifest.source_digest,
+        "source_split_manifest_digest": assignment_digest,
         "baseline_report": str(spec.baseline_report),
         "baseline_report_sha256": _sha256_file(Path(spec.baseline_report)),
         "checkpoint_path": str(checkpoint_path),

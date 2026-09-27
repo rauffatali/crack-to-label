@@ -281,6 +281,8 @@ This still does not encode the richer per-prediction meaning of a rejected regio
 
 Until that richer strategy is validated, the standard baseline consumes the authoritative final segmentation target while retaining the original proposal, review outcome and provenance for later feedback-aware experiments.
 
+The Trainer hand-off now also carries a model-neutral feedback-signal contract. Each Human Loop training adapter declares the semantic signals it can consume. The current YOLO segmentation adapter consumes final segmentation targets and certified whole-image hard negatives. Correction deltas and rejected-region hard-negative signals are preserved in preparation provenance and are reported explicitly as unsupported by this adapter rather than being silently treated as equivalent supervision. Future model adapters can declare a different supported set without changing the Human Loop lifecycle contract.
+
 ## 10. Scientific split ownership
 
 Trainer can generate or respect dataset splits. MIIRAG already has a frozen scientific baseline split, including the pinned EdmCrack600 420/90/90 split.

@@ -182,6 +182,93 @@ class MultiSourceFeedbackDatasetTests(unittest.TestCase):
             label_text = (output / "labels" / role_dir / "recover.txt").read_text(encoding="utf-8")
             self.assertTrue(label_text.startswith("0 "))
 
+
+    def test_recovers_blank_polygon_label_from_before_annotation_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dataset = root / "dataset"
+            (dataset / "images").mkdir(parents=True)
+            Image.new("RGB", (80, 60), "black").save(dataset / "images" / "recover-before.png")
+            Image.new("RGB", (80, 60), "black").save(dataset / "images" / "negative-before.png")
+
+            now = datetime(2026, 9, 27, 12, 30, tzinfo=timezone.utc)
+            store = FeedbackStore(root / "experiment" / "feedback")
+            geometry = [[[5, 5], [20, 5], [20, 20], [5, 20]]]
+            recover = FeedbackRecord(
+                feedback_session_id="session-recover-before",
+                proposal_id="proposal-recover-before",
+                image_id="images/recover-before.png",
+                model_version="v0",
+                campaign_id="campaign-v0",
+                dataset_id=canonical_dataset_id(dataset),
+                outcome=FeedbackOutcome.CORRECTED,
+                initial_proposal={
+                    "boxes": [],
+                    "box_labels": [],
+                    "polygons": geometry,
+                    "polygon_labels": [""],
+                },
+                final_annotation={
+                    "boxes": [],
+                    "box_labels": [],
+                    "polygons": geometry,
+                    "polygon_labels": [""],
+                },
+                started_at=now,
+                completed_at=now + timedelta(seconds=1),
+                metadata={
+                    "source_dataset_path": str(dataset),
+                    "before_annotation": {
+                        "boxes": [],
+                        "box_labels": [],
+                        "polygons": geometry,
+                        "polygon_labels": ["crack.longitudinal"],
+                    },
+                },
+            )
+            negative = FeedbackRecord(
+                feedback_session_id="session-negative-before",
+                proposal_id="proposal-negative-before",
+                image_id="images/negative-before.png",
+                model_version="v0",
+                campaign_id="campaign-v0",
+                dataset_id=canonical_dataset_id(dataset),
+                outcome=FeedbackOutcome.REJECTED,
+                initial_proposal={"boxes": [], "box_labels": [], "polygons": [], "polygon_labels": []},
+                final_annotation={"boxes": [], "box_labels": [], "polygons": [], "polygon_labels": []},
+                started_at=now + timedelta(seconds=2),
+                completed_at=now + timedelta(seconds=3),
+                metadata={"source_dataset_path": str(dataset)},
+            )
+            store.append(recover)
+            store.append(negative)
+
+            batch = FrozenFeedbackBatch(
+                batch_id="recover-before-label",
+                model_version="v0",
+                campaign_id="campaign-v0",
+                created_at=now,
+                feedback_session_ids=(recover.feedback_session_id, negative.feedback_session_id),
+                threshold=2,
+                corrected_records=1,
+            )
+            split = build_feedback_split_manifest(batch, created_at=now)
+            output = root / "prepared"
+
+            report = prepare_multisource_feedback_yolo_dataset(
+                dataset,
+                store,
+                batch,
+                split,
+                output,
+                class_names=("crack.longitudinal", "crack.transverse"),
+            )
+
+            row = next(item for item in report["records"] if item["image_id"] == "images/recover-before.png")
+            role_dir = "train" if row["role"] == "train" else "val"
+            label_text = (output / "labels" / role_dir / "recover-before.txt").read_text(encoding="utf-8")
+            self.assertTrue(label_text.startswith("0 "))
+
     def test_materializes_exact_campaign_batch_from_two_source_datasets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -231,6 +231,10 @@ export default function HumanLoopWorkspacePage() {
   }, [fetchState])
 
   const runningJob = useMemo(() => jobs.find((job) => job.status === 'queued' || job.status === 'running') ?? null, [jobs])
+  const latestEvaluationJob = useMemo(
+    () => jobs.find((job) => job.kind === 'evaluate-v1-candidate') ?? null,
+    [jobs],
+  )
   useEffect(() => {
     const pollMs = runningJob ? 2500 : 15000
     const refreshVisible = () => {
@@ -646,6 +650,20 @@ export default function HumanLoopWorkspacePage() {
           </Section>}
 
           {candidate && !evaluation && <Section title="Candidate ready for evaluation" description="Training alone never activates a model. You can evaluate it against its parent, or reject it now and keep the current model.">
+            {latestEvaluationJob && <div className={`mb-4 rounded-lg border p-3 text-sm ${
+              latestEvaluationJob.status === 'failed'
+                ? 'border-red-800 bg-red-950/25 text-red-200'
+                : latestEvaluationJob.status === 'succeeded'
+                  ? 'border-emerald-800 bg-emerald-950/20 text-emerald-200'
+                  : 'border-blue-800 bg-blue-950/20 text-blue-200'
+            }`}>
+              <div className="font-medium">
+                Evaluation job: {latestEvaluationJob.status}
+              </div>
+              <div className="mt-1 text-xs opacity-80">
+                {latestEvaluationJob.error || latestEvaluationJob.message || 'Candidate evaluation is running.'}
+              </div>
+            </div>}
             <div className="flex flex-wrap gap-2">
               <button className="btn-primary" disabled={busy || Boolean(runningJob)} onClick={() => void evaluate()}>{runningJob ? 'Evaluating…' : 'Evaluate candidate'}</button>
               <button className="btn-secondary" disabled={busy || Boolean(runningJob)} onClick={() => void reject()}>Reject candidate / keep current</button>

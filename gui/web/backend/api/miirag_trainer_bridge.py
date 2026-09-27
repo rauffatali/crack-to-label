@@ -36,6 +36,7 @@ from core.miirag.splits import (
     DatasetSplitConfig,
     DatasetSplitManifest,
     save_split_manifest,
+    split_manifest_digest,
 )
 from core.miirag.review_session import complete_review_session
 from core.miirag.service import HumanLoopService
@@ -248,6 +249,45 @@ def _trainer_snapshot_split_manifest(
     )
     manifest.verify_source(images)
     save_split_manifest(target, manifest, overwrite=False)
+    recovered_digest = split_manifest_digest(manifest)
+
+    # Any evidence created against a now-missing legacy split must not be
+    # silently reused with the recovered Trainer snapshot membership. Preserve
+    # the old files for audit and force clean regeneration on the authoritative
+    # recovered split.
+    training_dir = service.root / "training" / entry.version_id
+    for filename in ("miirag_baseline_report.json", "miirag_mask_metrics.json"):
+        evidence_path = training_dir / filename
+        if not evidence_path.is_file():
+            continue
+        try:
+            payload = json.loads(evidence_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, UnicodeError):
+            payload = {}
+        evidence_digest = str(
+            payload.get("source_split_manifest_digest") or ""
+        ).strip() if isinstance(payload, dict) else ""
+        if evidence_digest and evidence_digest == recovered_digest:
+            continue
+        archive = evidence_path.with_name(
+            f"{evidence_path.stem}.pre_snapshot_split_recovery{evidence_path.suffix}"
+        )
+        if archive.exists():
+            archive.unlink()
+        evidence_path.replace(archive)
+
+    service.model_registry.update_metadata(
+        entry.version_id,
+        {
+            "source_split_manifest": str(target),
+            "source_split_digest": manifest.source_digest,
+            "source_split_manifest_digest": recovered_digest,
+            "train_count": len(train),
+            "validation_count": len(validation),
+            "test_count": len(held_out),
+            "split_recovered_from_trainer_snapshot": True,
+        },
+    )
 
     provenance = {
         "schema_version": 1,

@@ -104,6 +104,84 @@ class MultiSourceFeedbackDatasetTests(unittest.TestCase):
             labels = (output / "labels" / role_dir / "multi.txt").read_text(encoding="utf-8").splitlines()
             self.assertEqual([line.split()[0] for line in labels], ["0", "1"])
 
+
+    def test_recovers_blank_polygon_label_from_unambiguous_frozen_evidence(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dataset = root / "dataset"
+            (dataset / "images").mkdir(parents=True)
+            Image.new("RGB", (80, 60), "black").save(dataset / "images" / "recover.png")
+            Image.new("RGB", (80, 60), "black").save(dataset / "images" / "negative.png")
+
+            now = datetime(2026, 9, 27, 12, 0, tzinfo=timezone.utc)
+            store = FeedbackStore(root / "experiment" / "feedback")
+            recover = FeedbackRecord(
+                feedback_session_id="session-recover",
+                proposal_id="proposal-recover",
+                image_id="images/recover.png",
+                model_version="v0",
+                campaign_id="campaign-v0",
+                dataset_id=canonical_dataset_id(dataset),
+                outcome=FeedbackOutcome.ACCEPTED,
+                initial_proposal={
+                    "boxes": [],
+                    "box_labels": [],
+                    "polygons": [[[5, 5], [20, 5], [20, 20], [5, 20]]],
+                    "polygon_labels": ["linear"],
+                },
+                final_annotation={
+                    "boxes": [],
+                    "box_labels": [],
+                    "polygons": [[[5, 5], [20, 5], [20, 20], [5, 20]]],
+                    "polygon_labels": [""],
+                },
+                started_at=now,
+                completed_at=now + timedelta(seconds=1),
+                metadata={"source_dataset_path": str(dataset)},
+            )
+            negative = FeedbackRecord(
+                feedback_session_id="session-negative-recover",
+                proposal_id="proposal-negative-recover",
+                image_id="images/negative.png",
+                model_version="v0",
+                campaign_id="campaign-v0",
+                dataset_id=canonical_dataset_id(dataset),
+                outcome=FeedbackOutcome.REJECTED,
+                initial_proposal={"boxes": [], "box_labels": [], "polygons": [], "polygon_labels": []},
+                final_annotation={"boxes": [], "box_labels": [], "polygons": [], "polygon_labels": []},
+                started_at=now + timedelta(seconds=2),
+                completed_at=now + timedelta(seconds=3),
+                metadata={"source_dataset_path": str(dataset)},
+            )
+            store.append(recover)
+            store.append(negative)
+
+            batch = FrozenFeedbackBatch(
+                batch_id="recover-blank-label",
+                model_version="v0",
+                campaign_id="campaign-v0",
+                created_at=now,
+                feedback_session_ids=(recover.feedback_session_id, negative.feedback_session_id),
+                threshold=2,
+                corrected_records=0,
+            )
+            split = build_feedback_split_manifest(batch, created_at=now)
+            output = root / "prepared"
+
+            report = prepare_multisource_feedback_yolo_dataset(
+                dataset,
+                store,
+                batch,
+                split,
+                output,
+                class_names=("linear", "alligator"),
+            )
+
+            row = next(item for item in report["records"] if item["image_id"] == "images/recover.png")
+            role_dir = "train" if row["role"] == "train" else "val"
+            label_text = (output / "labels" / role_dir / "recover.txt").read_text(encoding="utf-8")
+            self.assertTrue(label_text.startswith("0 "))
+
     def test_materializes_exact_campaign_batch_from_two_source_datasets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

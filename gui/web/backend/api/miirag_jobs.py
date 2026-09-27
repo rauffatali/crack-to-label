@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 import threading
 from typing import Any, Callable
 from uuid import uuid4
@@ -15,6 +16,8 @@ from core.miirag.project_evaluation import evaluate_configured_candidate
 from core.miirag.project_training import train_configured_baseline
 from core.miirag.project_workflow import prepare_configured_dataset
 
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/miirag/jobs", tags=["miirag-jobs"])
 _LOCK = threading.RLock()
@@ -100,6 +103,7 @@ def _start(kind: str, message: str, operation: Callable[[], Any]) -> dict[str, A
                 job["result"] = payload
                 job["finished_at"] = _now()
         except Exception as exc:
+            logger.exception("MIIRAG background job %s (%s) failed", kind, job_id)
             with _LOCK:
                 job["status"] = "failed"
                 job["message"] = f"{kind} failed"

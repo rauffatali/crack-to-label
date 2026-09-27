@@ -308,8 +308,11 @@ def evaluate_baseline_masks(
     *,
     model_factory: Callable[[str], Any] | None = None,
     evaluated_at: datetime | None = None,
+    progress_callback: Callable[[float, str, int | None, int | None], None] | None = None,
 ) -> dict[str, Any]:
     dataset_root = Path(spec.dataset_root)
+    if progress_callback is not None:
+        progress_callback(0.0, "Preparing baseline validation evidence", None, None)
     if not dataset_root.is_dir():
         raise NotADirectoryError(f"Dataset root does not exist: {dataset_root}")
 
@@ -362,6 +365,11 @@ def evaluate_baseline_masks(
     factory = model_factory or _default_model_factory
     model = factory(str(checkpoint_path))
 
+    total_images = sum(len(_role_ids(manifest, role)) for role in spec.roles)
+    processed_images = 0
+    if progress_callback is not None:
+        progress_callback(10.0, "Baseline model loaded", 0, total_images)
+
     role_reports: dict[str, Any] = {}
     for role in spec.roles:
         image_ids = _role_ids(manifest, role)
@@ -401,6 +409,15 @@ def evaluate_baseline_masks(
             per_image.append(
                 compute_binary_mask_metrics(normalized_id, truth, predicted)
             )
+            processed_images += 1
+            if progress_callback is not None:
+                fraction = processed_images / max(1, total_images)
+                progress_callback(
+                    10.0 + 85.0 * fraction,
+                    f"Evaluating baseline {role} images",
+                    processed_images,
+                    total_images,
+                )
         if result_count != len(image_ids):
             raise RuntimeError(
                 f"Model returned {result_count} results for {len(image_ids)} {role} images."
@@ -459,4 +476,6 @@ def evaluate_baseline_masks(
         json.dump(report, handle, indent=2, sort_keys=True)
         handle.write("\n")
     temporary.replace(destination)
+    if progress_callback is not None:
+        progress_callback(100.0, "Baseline validation evidence ready", total_images, total_images)
     return report

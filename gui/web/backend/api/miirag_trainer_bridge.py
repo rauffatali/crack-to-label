@@ -23,6 +23,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from core.miirag.campaigns import ReviewCampaignStore
 from core.miirag.lifecycle import ModelVersionEntry, ModelVersionStatus
 from core.miirag.project_adaptation import prepare_configured_adaptation
 from core.miirag.feedback_dataset_multisource import (
@@ -471,9 +472,24 @@ def resolve_frozen_feedback_label(
             detail="Class resolution is only allowed for feedback already frozen into an adaptation batch.",
         )
 
+    # Resolve classes exactly the same way adaptation preparation does.
+    # The project profile may still carry a generic/default class such as
+    # "target", while the active Human Loop campaign freezes the real dataset
+    # taxonomy used by the materializer and shown in the UI.
     config = resolve_project_config()
     profile = dict(config.get("dataset_profile") or {})
-    class_names = [str(value).strip() for value in (profile.get("class_names") or []) if str(value).strip()]
+    class_names = [
+        str(value).strip()
+        for value in (profile.get("class_names") or [])
+        if str(value).strip()
+    ]
+    campaign = ReviewCampaignStore(service.root).active()
+    if (
+        campaign is not None
+        and campaign.campaign_id == record.campaign_id
+        and campaign.model_version == model_version
+    ):
+        class_names = [str(value) for value in campaign.class_names]
     lookup = {value.casefold(): value for value in class_names}
     selected = lookup.get(str(body.class_name or "").strip().casefold())
     if selected is None:

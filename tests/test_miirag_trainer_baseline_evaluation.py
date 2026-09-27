@@ -14,10 +14,12 @@ from core.miirag.service import HumanLoopService
 from core.miirag.splits import (
     DatasetSplitConfig,
     build_split_manifest,
+    load_split_manifest,
     save_split_manifest,
 )
 from gui.web.backend.api import miirag as miirag_api
 from gui.web.backend.api import miirag_trainer_bridge
+from core.trainer.readiness import stable_image_id
 
 
 def test_trainer_adopted_v0_can_evaluate_and_explicitly_promote_v1(
@@ -217,6 +219,112 @@ def test_trainer_adopted_v0_can_evaluate_and_explicitly_promote_v1(
     )
     assert promoted["status"] == "active"
     assert service.model_registry.active("yolo-segmentation").version_id == "trainer-v1"
+
+
+
+def test_missing_legacy_baseline_split_is_recovered_from_trainer_snapshot(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    dataset = tmp_path / "dataset"
+    (dataset / "images").mkdir(parents=True)
+    image_ids = []
+    for index in range(4):
+        rel_path = f"images/{index}.png"
+        image_ids.append(rel_path)
+        Image.new("RGB", (8, 8), "black").save(dataset / rel_path)
+
+    workspace = dataset / "output" / "miirag"
+    service = HumanLoopService(workspace)
+    checkpoint = workspace / "models" / "trainer-v0" / "weights" / "best.pt"
+    checkpoint.parent.mkdir(parents=True)
+    checkpoint.write_bytes(b"trainer-v0")
+
+    missing_split = workspace / "baseline_split.json"
+    now = datetime(2026, 9, 27, 11, 30, tzinfo=timezone.utc)
+    service.model_registry.register(
+        ModelVersionEntry(
+            version_id="trainer-v0",
+            model_family="yolo-segmentation",
+            adapter_id="ultralytics-yolo-segmentation",
+            checkpoint_path=str(checkpoint),
+            parent_version=None,
+            created_at=now,
+            status=ModelVersionStatus.ACTIVE,
+            metadata={
+                "baseline": True,
+                "training_owner": "standalone-trainer",
+                "trainer_run_id": "run-v0",
+                "trainer_snapshot_id": "snapshot-v0",
+                "source_split_manifest": str(missing_split),
+                "training_parameters": {"seed": 42},
+            },
+        )
+    )
+    candidate_checkpoint = workspace / "models" / "trainer-v1" / "weights" / "best.pt"
+    candidate_checkpoint.parent.mkdir(parents=True)
+    candidate_checkpoint.write_bytes(b"trainer-v1")
+    service.model_registry.register(
+        ModelVersionEntry(
+            version_id="trainer-v1",
+            model_family="yolo-segmentation",
+            adapter_id="ultralytics-yolo-segmentation",
+            checkpoint_path=str(candidate_checkpoint),
+            parent_version="trainer-v0",
+            created_at=now,
+            status=ModelVersionStatus.CANDIDATE,
+            metadata={"feedback_batch_id": "batch-1"},
+        )
+    )
+
+    train_ids = [stable_image_id(image_ids[0]), stable_image_id(image_ids[1])]
+    validation_ids = [stable_image_id(image_ids[2])]
+    snapshot_record = {
+        "state": "READY",
+        "finalized_specification": {
+            "train_candidate_ids": train_ids,
+            "validation_candidate_ids": validation_ids,
+        },
+    }
+
+    monkeypatch.setattr(miirag_trainer_bridge, "_configured_dataset", lambda: dataset)
+    monkeypatch.setattr(
+        miirag_trainer_bridge,
+        "_run_service",
+        lambda: SimpleNamespace(
+            snapshot_registry=SimpleNamespace(
+                get_internal=lambda snapshot_id: (
+                    snapshot_record if snapshot_id == "snapshot-v0" else None
+                )
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        miirag_trainer_bridge,
+        "resolve_project_config",
+        lambda: {
+            "dataset": {"path": str(dataset)},
+            "dataset_profile": {},
+        },
+    )
+
+    recovered = miirag_trainer_bridge.repair_trainer_baseline_split_for_evaluation(
+        "trainer-v1"
+    )
+
+    assert recovered == missing_split.resolve()
+    manifest = load_split_manifest(recovered)
+    assert manifest.train == tuple(image_ids[:2])
+    assert manifest.validation == (image_ids[2],)
+    assert manifest.test == (image_ids[3],)
+    assert manifest.evaluation_only is False
+    manifest.verify_source(image_ids)
+
+    recovery_audit = workspace / "training" / "trainer-v0" / "split_recovery.json"
+    payload = json.loads(recovery_audit.read_text(encoding="utf-8"))
+    assert payload["source"] == "trainer-snapshot-recovery"
+    assert payload["trainer_snapshot_id"] == "snapshot-v0"
+    assert payload["validation_count"] == 1
 
 
 def test_trainer_bridge_v0_to_v1_evaluation_and_promotion_contract(

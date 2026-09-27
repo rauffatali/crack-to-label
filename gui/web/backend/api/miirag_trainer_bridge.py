@@ -25,6 +25,10 @@ from pydantic import BaseModel
 
 from core.miirag.lifecycle import ModelVersionEntry, ModelVersionStatus
 from core.miirag.project_adaptation import prepare_configured_adaptation
+from core.miirag.feedback_dataset_multisource import (
+    FeedbackLabelResolutionRequired,
+    feedback_label_resolution_path,
+)
 from core.miirag.project_config import resolve_project_config
 from core.miirag.review_session import complete_review_session
 from core.miirag.service import HumanLoopService
@@ -63,6 +67,11 @@ class PrepareAdaptationPayload(BaseModel):
 class AdoptCandidatePayload(BaseModel):
     run_id: str
     handoff_id: str
+
+
+class ResolveFeedbackLabelPayload(BaseModel):
+    polygon_index: int
+    class_name: str
 
 
 def _safe(value: str, fallback: str) -> str:
@@ -426,6 +435,93 @@ def adopt_baseline_from_trainer(body: AdoptTrainerRunPayload) -> dict[str, Any]:
     return entry.to_dict()
 
 
+@router.post("/feedback/{model_version}/{feedback_session_id}/resolve-label")
+def resolve_frozen_feedback_label(
+    model_version: str,
+    feedback_session_id: str,
+    body: ResolveFeedbackLabelPayload,
+) -> dict[str, Any]:
+    """Persist an explicit class choice without mutating append-only feedback history."""
+
+    dataset = _configured_dataset()
+    service = _service(dataset)
+    records = [
+        record
+        for record in service.feedback_store.records(model_version)
+        if record.feedback_session_id == feedback_session_id
+    ]
+    if len(records) != 1:
+        raise HTTPException(status_code=404, detail="The frozen feedback record was not found.")
+    record = records[0]
+    if body.polygon_index < 0:
+        raise HTTPException(status_code=422, detail="polygon_index must be non-negative.")
+
+    annotation = dict(record.training_annotation)
+    polygons = list(annotation.get("polygons") or [])
+    if body.polygon_index >= len(polygons):
+        raise HTTPException(status_code=422, detail="The requested feedback polygon does not exist.")
+
+    frozen = any(
+        feedback_session_id in batch.feedback_session_ids
+        for batch in service.feedback_store.frozen_batches(model_version)
+    )
+    if not frozen:
+        raise HTTPException(
+            status_code=409,
+            detail="Class resolution is only allowed for feedback already frozen into an adaptation batch.",
+        )
+
+    config = resolve_project_config()
+    profile = dict(config.get("dataset_profile") or {})
+    class_names = [str(value).strip() for value in (profile.get("class_names") or []) if str(value).strip()]
+    lookup = {value.casefold(): value for value in class_names}
+    selected = lookup.get(str(body.class_name or "").strip().casefold())
+    if selected is None:
+        raise HTTPException(
+            status_code=422,
+            detail={"code": "INVALID_FEEDBACK_CLASS", "class_names": class_names},
+        )
+
+    path = feedback_label_resolution_path(service.feedback_store, feedback_session_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "feedback_session_id": feedback_session_id,
+        "model_version": model_version,
+        "image_id": record.image_id,
+        "polygon_labels": {},
+    }
+    if path.is_file():
+        try:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                payload.update(existing)
+        except (OSError, json.JSONDecodeError):
+            pass
+    labels = dict(payload.get("polygon_labels") or {})
+    labels[str(body.polygon_index)] = selected
+    payload.update(
+        {
+            "feedback_session_id": feedback_session_id,
+            "model_version": model_version,
+            "image_id": record.image_id,
+            "polygon_labels": labels,
+            "resolved_at": datetime.now(timezone.utc).isoformat(),
+            "resolved_by": "local_user",
+        }
+    )
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    temporary.replace(path)
+    return {
+        "feedback_session_id": feedback_session_id,
+        "image_id": record.image_id,
+        "polygon_index": body.polygon_index,
+        "class_name": selected,
+        "resolution_path": str(path),
+    }
+
+
 @router.post("/adaptation/prepare")
 def prepare_trainer_adaptation(body: PrepareAdaptationPayload) -> dict[str, Any]:
     """Prepare and persist a Trainer handoff as one serialized workspace transition."""
@@ -451,6 +547,18 @@ def prepare_trainer_adaptation(body: PrepareAdaptationPayload) -> dict[str, Any]
             trainer_feedback_contract = _feedback_training_contract(
                 Path(prepared.feedback_dataset)
             )
+        except FeedbackLabelResolutionRequired as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "FEEDBACK_LABEL_REQUIRED",
+                    "message": str(exc),
+                    "feedback_session_id": exc.feedback_session_id,
+                    "image_id": exc.image_id,
+                    "polygon_index": exc.polygon_index,
+                    "class_names": list(exc.class_names),
+                },
+            ) from exc
         except (ValueError, FileNotFoundError, NotADirectoryError, CheckpointReferenceError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 

@@ -114,6 +114,7 @@ class PreparedAdaptationResult:
     train_count: int
     validation_count: int
     feedback_outcomes: dict[str, int]
+    feedback_signal_contract: dict[str, Any]
     campaign_id: str | None = None
     source_dataset_ids: tuple[str, ...] = ()
 
@@ -131,6 +132,7 @@ class PreparedAdaptationResult:
             "train_count": self.train_count,
             "validation_count": self.validation_count,
             "feedback_outcomes": dict(self.feedback_outcomes),
+            "feedback_signal_contract": dict(self.feedback_signal_contract),
         }
 
 
@@ -299,6 +301,14 @@ def _prepare_configured_adaptation_locked(
         )
 
     source_dataset_ids = tuple(sorted(str(key) for key in dict(preparation_report.get("datasets") or {})))
+    adapter = service.adapter_registry.adapter_for(active.model_family)
+    observed_feedback_signals = tuple(
+        sorted(str(key) for key in dict(preparation_report.get("feedback_signal_counts") or {}))
+    )
+    feedback_signal_contract = {
+        "adapter_id": adapter.adapter_id,
+        **adapter.feedback_signal_capabilities().report(observed_feedback_signals),
+    }
     if campaign_id and not source_dataset_ids:
         raise ValueError("Campaign feedback preparation did not preserve source dataset provenance.")
 
@@ -327,6 +337,7 @@ def _prepare_configured_adaptation_locked(
         train_count=len(feedback_split.train_session_ids),
         validation_count=len(feedback_split.validation_session_ids),
         feedback_outcomes=outcome_counts,
+        feedback_signal_contract=feedback_signal_contract,
     )
 
 

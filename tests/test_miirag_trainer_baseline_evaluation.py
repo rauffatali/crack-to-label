@@ -6,6 +6,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from PIL import Image
+import pytest
 
 from core.miirag.lifecycle import ModelVersionEntry, ModelVersionStatus
 from core.miirag.project_evaluation import evaluate_configured_candidate
@@ -310,6 +311,14 @@ def test_trainer_bridge_v0_to_v1_evaluation_and_promotion_contract(
     )
     split_path.write_text(json.dumps(tampered), encoding="utf-8")
     assert HumanLoopService(workspace).feedback_guard is None
+    import core.miirag.trainer_baseline_evidence as trainer_baseline_evidence
+    with pytest.raises(ValueError, match="does not match the active V0 lineage"):
+        trainer_baseline_evidence.ensure_trainer_baseline_evidence(
+            dataset,
+            HumanLoopService(workspace).model_registry.get("trainer-v0"),
+            config=config,
+            evaluate_masks=False,
+        )
     save_split_manifest(split_path, split, overwrite=True)
     assert HumanLoopService(workspace).feedback_guard is not None
 
@@ -345,9 +354,14 @@ def test_trainer_bridge_v0_to_v1_evaluation_and_promotion_contract(
             "included_candidate_ids": ["train-a", "train-b", "val-a"],
             "train_candidate_ids": ["train-a", "train-b"],
             "validation_candidate_ids": ["val-a"],
+            "confirmed_empty_candidate_ids": ["train-b"],
             "split_policy": {
                 "policy": "respect_frozen_manifest",
-                "authoritative_manifest": {"manifest_digest": "sha256:frozen"},
+                "authoritative_manifest": {
+                    "manifest_digest": "sha256:frozen",
+                    "source_digest": "source",
+                    "source_count": 3,
+                },
             },
             "representation_summary": {"confirmed_empty_count": 1},
             "integrity": {"specification_digest": "sha256:spec"},

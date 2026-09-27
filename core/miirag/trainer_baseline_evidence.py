@@ -91,6 +91,7 @@ def ensure_trainer_baseline_evidence(
     if image_size <= 0:
         image_size = 640
     device = str(parameters.get("device", "cpu") or "cpu").strip() or "cpu"
+    assignment_digest = split_manifest_digest(manifest)
 
     expected_report = {
         "schema_version": BASELINE_REPORT_SCHEMA_VERSION,
@@ -119,8 +120,6 @@ def ensure_trainer_baseline_evidence(
         "untouched_test_metrics": {},
     }
 
-    assignment_digest = split_manifest_digest(manifest)
-
     if report_path.is_file():
         existing = _load_json(report_path, "Trainer baseline report")
         if (
@@ -140,7 +139,7 @@ def ensure_trainer_baseline_evidence(
         "mask_metrics": str(metrics_path),
         "source_split_digest": manifest.source_digest,
         "source_split_manifest": str(split_path),
-        "source_split_manifest_digest": split_manifest_digest(manifest),
+        "source_split_manifest_digest": assignment_digest,
         "source_count": manifest.source_count,
         "train_count": len(manifest.train),
         "validation_count": len(manifest.validation),

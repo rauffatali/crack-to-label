@@ -1,0 +1,1 @@
+Step 3B UI requirements: no redundant controls, no placeholder navigation, reuse existing functional Trainer components, preserve responsive layouts, and keep dataset-specific behavior out of the generic Trainer.

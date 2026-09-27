@@ -28,6 +28,7 @@ import { orderSamPreviewPolygons } from '../lib/samPreviewGeometry';
 
 const MAX_HISTORY = 50;
 let navigateRequestSeq = 0;
+let datasetStatsRequestSeq = 0;
 
 function uuid(): string {
   return crypto.randomUUID();
@@ -934,6 +935,8 @@ export interface AppStore {
     sourceLabels: string[],
     stats: DatasetStats | null,
   ) => void;
+  /** Refresh current dataset stats without replacing the loaded dataset. */
+  refreshDatasetStats: () => Promise<void>;
   /** Refresh image list/stats after external dataset changes (collector). */
   rescanDataset: () => Promise<void>;
   setLabels: (labels: string[]) => void;
@@ -1182,6 +1185,27 @@ export const useStore = create<AppStore>()(
       });
       // Warm review index early so filtering is responsive when dialog opens.
       void get().loadReviewIndex();
+    },
+
+    refreshDatasetStats: async () => {
+      const datasetPath = get().datasetPath
+      const datasetVersion = get().datasetVersion
+      if (!datasetPath) return
+      const requestSeq = ++datasetStatsRequestSeq
+      try {
+        const info = await api.getDatasetInfo()
+        // Ignore stale responses: the latest refresh wins, and a dataset
+        // switch/reload invalidates every in-flight result from its predecessor.
+        if (
+          requestSeq !== datasetStatsRequestSeq
+          || get().datasetPath !== datasetPath
+          || get().datasetVersion !== datasetVersion
+        ) return
+        if (info.stats) set({ stats: info.stats })
+      } catch {
+        // Stats refresh is best-effort and must never turn a successful save
+        // or export into a user-visible failure.
+      }
     },
 
     rescanDataset: async () => {
@@ -1565,33 +1589,78 @@ export const useStore = create<AppStore>()(
     },
 
     saveCurrentAnnotations: async () => {
-      const { currentImageId, boxes, polygons, selectedExportFormats, saveSeverityAnnotations, images } = get();
+      const start = get();
+      const {
+        currentImageId,
+        boxes,
+        polygons,
+        selectedExportFormats,
+        saveSeverityAnnotations,
+        images,
+        datasetVersion,
+      } = start;
       if (currentImageId === null) return false;
+      // Do not allow overlapping annotation PUTs for the same client session.
+      // Navigation/Save & Sync can safely retry after the in-flight save finishes.
+      if (start.savingAnnotations) return false;
       if ((selectedExportFormats || []).length === 0) {
         get().addToast('Select at least one export format before saving annotations.', 'warning');
         return false;
       }
+
+      // Freeze the exact payload being persisted. The user is still allowed to
+      // edit the canvas while the request is in flight; those newer edits must
+      // remain dirty instead of being accidentally re-baselined by this save.
+      const saved = snapshot(boxes, polygons);
+      const savedFingerprint = annotationFingerprint(saved.boxes, saved.polygons);
+
       set({ savingAnnotations: true });
       try {
         await api.saveAnnotations(
           currentImageId,
-          toBackend(boxes, polygons),
+          toBackend(saved.boxes, saved.polygons),
           selectedExportFormats,
           saveSeverityAnnotations,
         );
         const relPath = images.find((img) => img.id === currentImageId)?.rel_path ?? '';
-        const summary = summarizeImageFromShapes(currentImageId, relPath, boxes, polygons);
-        const saved = snapshot(boxes, polygons);
-        set((s) => ({
-          dirtyAnnotations: false,
-          savingAnnotations: false,
-          history: [saved],
-          historyIndex: 0,
-          reviewIndexByImageId: {
-            ...s.reviewIndexByImageId,
-            [currentImageId]: summary,
-          },
-        }));
+        const summary = summarizeImageFromShapes(
+          currentImageId,
+          relPath,
+          saved.boxes,
+          saved.polygons,
+        );
+
+        set((s) => {
+          // A dataset/image transition should never let an old response rewrite
+          // the newly active annotation state. Normal navigation awaits Save,
+          // but this guard also protects programmatic/session transitions.
+          const sameTarget = (
+            s.datasetVersion === datasetVersion
+            && s.currentImageId === currentImageId
+          );
+          if (!sameTarget) {
+            return { savingAnnotations: false };
+          }
+
+          const currentFingerprint = annotationFingerprint(s.boxes, s.polygons);
+          const editedDuringSave = currentFingerprint !== savedFingerprint;
+          const current = editedDuringSave ? snapshot(s.boxes, s.polygons) : saved;
+
+          return {
+            dirtyAnnotations: editedDuringSave,
+            savingAnnotations: false,
+            // The completed PUT becomes the new undo/save baseline. If the user
+            // edited again while it was running, preserve that newer state as
+            // the current history entry so Undo returns to what was actually saved.
+            history: editedDuringSave ? [saved, current] : [saved],
+            historyIndex: editedDuringSave ? 1 : 0,
+            reviewIndexByImageId: {
+              ...s.reviewIndexByImageId,
+              [currentImageId]: summary,
+            },
+          };
+        });
+        void get().refreshDatasetStats();
         return true;
       } catch (err: unknown) {
         const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to save annotations';

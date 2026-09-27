@@ -6,9 +6,10 @@ from typing import Any, Dict, List, Optional, Callable
 import os
 import json
 
+from core.io.dataset_layout import SOURCE_MASK_DIR_NAMES
 from core.io.utils import image_mask_patterns
 
-INDEX_VERSION = 9
+INDEX_VERSION = 10
 CACHE_FILENAME = ".crack_to_label_index.json"
 
 IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tiff", ".tif", ".pgm"}
@@ -124,18 +125,16 @@ def _existing_dirs(dataset_path: str) -> List[str]:
             subdirs.sort()
 
     add(os.path.join(dataset_path, "images"))
-    add(os.path.join(dataset_path, "masks"))
-    add(os.path.join(dataset_path, "mask"))
+    for source_dir in SOURCE_MASK_DIR_NAMES:
+        add(os.path.join(dataset_path, source_dir))
     add(os.path.join(dataset_path, "labels"))
-    add(os.path.join(dataset_path, "annotations"))
     add(os.path.join(dataset_path, "Annotations"))
 
     for split in SPLITS:
         add(os.path.join(dataset_path, split, "images"))
-        add(os.path.join(dataset_path, split, "masks"))
-        add(os.path.join(dataset_path, split, "mask"))
+        for source_dir in SOURCE_MASK_DIR_NAMES:
+            add(os.path.join(dataset_path, split, source_dir))
         add(os.path.join(dataset_path, split, "labels"))
-        add(os.path.join(dataset_path, split, "annotations"))
         add(os.path.join(dataset_path, split, "Annotations"))
 
     return dirs
@@ -298,14 +297,12 @@ def _scan_annotation_stats(dataset_path: str, index: 'DatasetIndex') -> Dict:
         for fname in files:
             if fname.endswith('.txt'):
                 fpath = os.path.join(dataset_path, dir_rel, fname)
-                # Check for bboxes (5 values per line)
                 box_count = _count_yolo_boxes(fpath)
                 if box_count > 0:
                     stats["formats"]["YOLO_BBOX"]["count"] += 1
                     stats["formats"]["YOLO_BBOX"]["boxes"] += box_count
                     stats["bbox_files"] += 1
                     stats["total_boxes"] += box_count
-                # Check for polygons (>5 values per line)
                 poly_count = _count_yolo_polygons(fpath)
                 if poly_count > 0:
                     stats["formats"]["YOLO_SEG"]["count"] += 1
@@ -313,7 +310,9 @@ def _scan_annotation_stats(dataset_path: str, index: 'DatasetIndex') -> Dict:
                     stats["polygon_files"] += 1
                     stats["total_polygons"] += poly_count
     
-    # Process image masks in masks/ folder
+    # Process image masks from all supported source-mask folders. The
+    # ``annotations`` compatibility root may also contain XML/JSON; only image
+    # filenames matching known mask patterns are counted here.
     for dir_rel, files in index.mask_files.items():
         for fname in files:
             base_name = os.path.splitext(fname)[0]
@@ -353,7 +352,6 @@ def _scan_annotation_stats(dataset_path: str, index: 'DatasetIndex') -> Dict:
                 stats["polygon_files"] += int(coco_stats.get("polygon_image_count", 0))
                 stats["total_polygons"] += coco_stats["total_polygons"]
     
-    # Build annotation types summary
     annotation_types = []
     if stats["formats"]["YOLO_BBOX"]["count"] > 0:
         annotation_types.append("YOLO Box")
@@ -367,7 +365,6 @@ def _scan_annotation_stats(dataset_path: str, index: 'DatasetIndex') -> Dict:
         annotation_types.append("Image Mask")
     
     stats["annotation_types"] = annotation_types
-    
     return stats
 
 
@@ -422,9 +419,13 @@ def build_index(
             rel = _norm_rel(current, dataset_path)
             target[rel] = _list_files(current)
             subdirs.sort()
-    
-    add_files(os.path.join(dataset_path, "masks"), mask_files)
-    add_files(os.path.join(dataset_path, "mask"), mask_files)
+
+    # An ``annotations`` directory can be both a traditional VOC/COCO location
+    # and a pixel-mask source (EdmCrack600). Index it in both roles; downstream
+    # scanners filter by extension/pattern and therefore do not confuse XML/JSON
+    # with image masks.
+    for source_dir in SOURCE_MASK_DIR_NAMES:
+        add_files(os.path.join(dataset_path, source_dir), mask_files)
     add_files(os.path.join(dataset_path, "labels"), label_files)
     annotations_lower = os.path.join(dataset_path, "annotations")
     annotations_upper = os.path.join(dataset_path, "Annotations")
@@ -434,8 +435,8 @@ def build_index(
         add_files(annotations_upper, voc_files)
 
     for split in SPLITS:
-        add_files(os.path.join(dataset_path, split, "masks"), mask_files)
-        add_files(os.path.join(dataset_path, split, "mask"), mask_files)
+        for source_dir in SOURCE_MASK_DIR_NAMES:
+            add_files(os.path.join(dataset_path, split, source_dir), mask_files)
         add_files(os.path.join(dataset_path, split, "labels"), label_files)
         split_ann_lower = os.path.join(dataset_path, split, "annotations")
         split_ann_upper = os.path.join(dataset_path, split, "Annotations")
@@ -498,7 +499,6 @@ def load_or_build_index(
                         continue
                     previous_label_aliases[src] = dst
             if data.get("version") == INDEX_VERSION and data.get("dir_mtimes") == dir_mtimes:
-                # Reconstruct DatasetIndex from cached data
                 if progress_cb:
                     progress_cb(100, "Index loaded from cache.")
                 return DatasetIndex(

@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from pathlib import Path
 import threading
 import uuid
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -116,6 +117,66 @@ except ImportError as _e:
 # ---------------------------------------------------------------------------
 
 
+def _collect_export_overrides(session, dataset_path: str, image_files: List[str]) -> Dict[str, Any]:
+    """Return authoritative app-state overrides for dataset-wide Sync.
+
+    Non-empty in-memory annotations keep the established behavior. Empty
+    entries are included only when a canonical Trainer content record exists,
+    which marks an explicit saved-empty App Output. This prevents Sync from
+    falling back to Source Dataset and resurrecting annotations the user
+    deliberately saved as empty.
+    """
+    app_state = getattr(session, "app_state", None)
+    if app_state is None:
+        return {}
+
+    try:
+        if getattr(session, "controller", None) is not None:
+            overrides: Dict[str, Any] = dict(session.controller.non_empty_annotations())
+        else:
+            from core.services.annotations import non_empty
+
+            overrides = dict(non_empty(app_state.annotations))
+    except Exception as exc:
+        logger.warning("Could not read in-memory annotations: %s", exc)
+        overrides = {}
+
+    try:
+        from core.trainer.readiness import load_content_record, normalize_rel_path
+
+        dataset_root = Path(dataset_path)
+        image_set = {normalize_rel_path(str(value)) for value in image_files}
+        for raw_abs_path, annotation in dict(app_state.annotations or {}).items():
+            abs_path = str(raw_abs_path)
+            if abs_path in overrides:
+                continue
+            try:
+                rel_path = normalize_rel_path(
+                    os.path.relpath(abs_path, dataset_path).replace("\\", "/")
+                )
+            except Exception:
+                continue
+            if rel_path not in image_set:
+                continue
+            try:
+                content = load_content_record(dataset_root, rel_path)
+            except Exception:
+                logger.debug(
+                    "Could not inspect Trainer content metadata for '%s'.",
+                    rel_path,
+                    exc_info=True,
+                )
+                continue
+            if content is not None and int(content.get("annotation_count", 0) or 0) == 0:
+                overrides[abs_path] = annotation
+    except Exception:
+        # Trainer metadata is optional to the exporter. If it cannot be read,
+        # retain the established non-empty override behavior.
+        logger.debug("Could not inspect saved-empty App Output overrides", exc_info=True)
+
+    return overrides
+
+
 def _run_export(
     job_id: str,
     session,
@@ -158,18 +219,14 @@ def _run_export(
     image_files: List[str] = list(session.images)
     total_images: int = len(image_files)
 
-    # Collect in-memory (dirty) annotations from AppState so that any
-    # un-saved edits are included in the export.
-    in_memory_annotations: Dict[str, Any] = {}
-    if session.app_state is not None:
-        try:
-            if session.controller is not None:
-                in_memory_annotations = session.controller.non_empty_annotations()
-            else:
-                # Fallback: expose the raw dict directly
-                in_memory_annotations = dict(session.app_state.annotations)
-        except Exception as exc:
-            logger.warning("Could not read in-memory annotations: %s", exc)
+    # Dataset-wide Sync consumes the backend's saved/app-state view. The web
+    # UI blocks Sync while browser-side edits are dirty, so these overrides are
+    # authoritative and include explicit saved-empty App Output records.
+    in_memory_annotations = _collect_export_overrides(
+        session,
+        dataset_path,
+        image_files,
+    )
 
     # ---- Progress callbacks ------------------------------------------------
 

@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import torch
-
 
 def get_repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
@@ -20,6 +18,15 @@ def ensure_weights_dir() -> Path:
 
 
 def ensure_download(url: str, filename: str | None = None) -> Path:
+    """Download one model asset only when the legacy helper is explicitly used.
+
+    Path discovery is used by Trainer capability/preflight code and must remain
+    framework-free. Import Torch lazily here so merely asking for the repository
+    or weights directory does not initialize the ML runtime.
+    """
+
+    import torch
+
     weights_dir = ensure_weights_dir()
     name = filename or Path(url).name
     destination = weights_dir / name

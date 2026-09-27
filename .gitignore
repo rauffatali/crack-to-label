@@ -24,6 +24,9 @@ env/
 venv/
 ENV/
 
+# MIIRAG machine-local configuration
+.miirag/
+
 # IDE specific files
 .idea/
 .vscode/
@@ -52,6 +55,7 @@ gui/tk/
 **/output_coco/
 .crack_to_label_index.json
 .crack_to_label_uploads/
+.crack_to_label_training/
 
 # Development test files
 tests/

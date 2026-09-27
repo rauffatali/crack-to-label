@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
-import { useStore } from '../../store'
+import { selectHasUnsavedChanges, useStore } from '../../store'
 import { api, isStaleAIPredictionError } from '../../api/client'
 import type { PredictResponse, SAMPromptData } from '../../types'
 import { formatExportLabel } from '../../lib/exportFormatLabels'
@@ -55,13 +55,17 @@ export default function RightPanel() {
   const generateBoxesFromInstances = useStore((s) => s.generateBoxesFromInstances)
   const pushHistory = useStore((s) => s.pushHistory)
   const markDirty = useStore((s) => s.markDirty)
+  const saveCurrentAnnotations = useStore((s) => s.saveCurrentAnnotations)
   const addToast = useStore((s) => s.addToast)
+  const refreshDatasetStats = useStore((s) => s.refreshDatasetStats)
   const selectedExportFormats = useStore((s) => s.selectedExportFormats)
   const setSelectedExportFormats = useStore((s) => s.setSelectedExportFormats)
   const saveSeverityAnnotations = useStore((s) => s.saveSeverityAnnotations)
   const setSaveSeverityAnnotations = useStore((s) => s.setSaveSeverityAnnotations)
   const aiStatus = useStore((s) => s.aiStatus)
   const currentImageId = useStore((s) => s.currentImageId)
+  const hasUnsavedChanges = useStore(selectHasUnsavedChanges)
+  const savingAnnotations = useStore((s) => s.savingAnnotations)
   const runningPrediction = useStore((s) => s.runningPrediction)
   const boxes = useStore((s) => s.boxes)
   const addBox = useStore((s) => s.addBox)
@@ -651,6 +655,10 @@ export default function RightPanel() {
             clearInterval(t)
             setExporting(false)
             setJobId(null)
+            // A failed multi-format job may still have changed some on-disk
+            // outputs. Refresh the sidebar best-effort for either outcome, but
+            // never delay the completion toast on this filesystem scan.
+            void refreshDatasetStats()
             if (st.error) {
               addToast(st.message || 'Export finished with errors', 'warning', 6000)
             } else {
@@ -682,7 +690,7 @@ export default function RightPanel() {
       }, 400)
       return () => clearInterval(t)
     },
-    [addToast],
+    [addToast, refreshDatasetStats, polygons],
   )
 
   useEffect(() => {
@@ -704,13 +712,37 @@ export default function RightPanel() {
   }
 
   const runExport = async () => {
+    if (savingAnnotations || exporting) return
+
     const formatsToExport = [...annotationFormats, metadataFormatKey]
     if (formatsToExport.length === 0) {
       addToast('Select at least one export format.', 'warning')
       return
     }
+
+    if (hasUnsavedChanges) {
+      setJobMsg('Saving current annotation…')
+      const saved = await saveCurrentAnnotations()
+      if (!saved) {
+        setJobMsg('')
+        return
+      }
+      // Saving persists the exact annotation snapshot that existed when the
+      // request started. If the user edited again while that PUT was running,
+      // do not Sync an older saved snapshot while newer canvas edits remain.
+      if (selectHasUnsavedChanges(useStore.getState())) {
+        setJobMsg('Newer edits are still unsaved. Save & Sync again when ready.')
+        addToast(
+          'Annotations changed while Save was finishing. The newer edits are still unsaved, so Sync was not started.',
+          'warning',
+          5000,
+        )
+        return
+      }
+    }
+
     setExporting(true)
-    setJobMsg('Starting…')
+    setJobMsg('Starting Sync…')
     lastExportFormatsRef.current = [...formatsToExport]
     try {
       const { job_id } = await api.syncExport(formatsToExport, saveSeverityAnnotations)
@@ -1347,9 +1379,20 @@ export default function RightPanel() {
           type="button"
           className="btn-primary w-full text-xs py-2"
           onClick={() => void runExport()}
-          disabled={exporting}
+          disabled={exporting || savingAnnotations}
+          title={
+            hasUnsavedChanges
+              ? 'Save the current annotation, then Sync the selected export formats.'
+              : 'Sync the selected export formats across the dataset.'
+          }
         >
-          {exporting ? 'Exporting…' : 'Sync export'}
+          {exporting
+            ? 'Syncing…'
+            : savingAnnotations
+              ? 'Saving…'
+              : hasUnsavedChanges
+                ? 'Save & Sync'
+                : 'Sync export'}
         </button>
         {jobMsg && <p className="text-[10px] text-gray-500 font-mono leading-snug break-words">{jobMsg}</p>}
       </div>

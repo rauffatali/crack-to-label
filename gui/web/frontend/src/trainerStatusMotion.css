@@ -1,0 +1,54 @@
+/* Keep active local-training work visibly alive while the backend finalizes artifacts/results. */
+section[aria-labelledby="local-training-heading"] [role="status"][aria-live="polite"] > .flex > .text-right > div:first-child {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.45rem;
+  position: relative;
+}
+
+section[aria-labelledby="local-training-heading"] [role="status"][aria-live="polite"] > .flex > .text-right > div:first-child::before {
+  content: '';
+  width: 0.8rem;
+  height: 0.8rem;
+  flex: 0 0 auto;
+  border-radius: 9999px;
+  border: 2px solid rgba(96, 165, 250, 0.3);
+  border-top-color: rgb(96, 165, 250);
+  border-right-color: rgb(34, 211, 238);
+  box-shadow: 0 0 0.55rem rgba(59, 130, 246, 0.45);
+  animation: trainer-status-spin 0.75s linear infinite;
+}
+
+/* Once epoch/batch progress has reached 100%, make the otherwise quiet
+   artifact/checkpoint finalization phase explicit. The active status block
+   remains mounted until the final COMPLETED result is returned. */
+section[aria-labelledby="local-training-heading"] [role="status"][aria-live="polite"]:has([aria-label="Training progress 100%"])
+  > .flex > .text-right > div:first-child::after {
+  content: 'Finalizing results…';
+  margin-left: 0.2rem;
+  border: 1px solid rgba(59, 130, 246, 0.55);
+  border-radius: 9999px;
+  padding: 0.15rem 0.45rem;
+  color: rgb(191, 219, 254);
+  background: rgba(30, 58, 138, 0.22);
+  box-shadow: 0 0 0.75rem rgba(37, 99, 235, 0.2);
+  animation: trainer-status-pulse 1.35s ease-in-out infinite;
+}
+
+@keyframes trainer-status-spin {
+  to { transform: rotate(360deg); }
+}
+
+@keyframes trainer-status-pulse {
+  0%, 100% { opacity: 0.7; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  section[aria-labelledby="local-training-heading"] [role="status"][aria-live="polite"] > .flex > .text-right > div:first-child::before,
+  section[aria-labelledby="local-training-heading"] [role="status"][aria-live="polite"]:has([aria-label="Training progress 100%"])
+    > .flex > .text-right > div:first-child::after {
+    animation: none;
+  }
+}

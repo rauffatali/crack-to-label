@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-08-07T10:17:10.064530+00:00",
+  "source_mask_priority": [
+    "masks",
+    "mask",
+    "annotations"
+  ],
+  "audit_options": {
+    "inspect_dimensions": true,
+    "verify_files": true
+  },
+  "summary": {
+    "image_count": 600,
+    "mask_image_count": 600,
+    "paired_count": 600,
+    "missing_mask_count": 0,
+    "orphan_mask_count": 0,
+    "duplicate_image_stem_count": 0,
+    "dimension_mismatch_count": 0,
+    "unreadable_file_count": 0,
+    "ready_for_split": true
+  },
+  "formats": {
+    "image_extensions": {
+      ".png": 600
+    },
+    "mask_extensions": {
+      ".png": 600
+    }
+  },
+  "dimensions": {
+    "images": {
+      "1920x1080": 600
+    },
+    "masks": {
+      "1920x1080": 600
+    }
+  },
+  "inventory_digest": "10d8cade50c2c767725f3038a627854a1b2c63ad17dff664af213aa74144ab1b",
+  "inventory_digest_basis": "sha256(sorted(relative_path + NUL + file_size))"
+}

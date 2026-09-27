@@ -36,6 +36,7 @@ from core.state.annotation_provenance import (
     provenance_from_value,
     provenance_list,
 )
+from core.trainer.readiness import write_content_record
 
 logger = logging.getLogger(__name__)
 
@@ -2719,6 +2720,12 @@ def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessRespon
             raise AnnotationPersistenceError(
                 "One or more annotation formats could not be staged. Existing outputs were not changed."
             )
+        write_content_record(
+            staged_dataset,
+            rel_path,
+            ann,
+            class_labels,
+        )
         # VOC serializers embed the source image path; restore the live root
         # before promotion so staged paths never leak into committed artifacts.
         staged_prefix = str(staged_dataset)

@@ -1,0 +1,24 @@
+id: generic-binary-masks
+display_name: Generic paired binary masks
+task: binary-mask-segmentation
+class_names:
+  - target
+images:
+  directory: images
+  extensions:
+    - .png
+    - .jpg
+    - .jpeg
+masks:
+  directory: masks
+  extensions:
+    - .png
+  match: same_stem
+  mode: RGB
+  background: [0, 0, 0]
+  foreground: [255, 255, 255]
+notes: >-
+  Reusable dataset-neutral profile for single-class segmentation datasets with
+  images/ and masks/ folders, matching file stems, and black-background/
+  white-foreground binary RGB masks. Create a dedicated profile when the layout,
+  mask semantics, class name, or frozen split differs.

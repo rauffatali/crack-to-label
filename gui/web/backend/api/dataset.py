@@ -713,6 +713,28 @@ _ANNOTATION_KEYS = frozenset(
 )
 
 
+def _has_canonical_app_annotations(dataset_path: str, rel_path: str) -> bool:
+    """Return whether Trainer's canonical App Output record contains annotations.
+
+    Trainer readiness is metadata-driven, so the dataset sidebar must recognize
+    the same saved App Output even when format-file discovery is unavailable or
+    a generated artifact lives in a layout the legacy inventory does not see.
+    Actual format details continue to come from discovered files.
+    """
+    try:
+        from core.trainer.readiness import load_content_record
+
+        record = load_content_record(Path(dataset_path), rel_path)
+        return bool(record and int(record.get("annotation_count", 0) or 0) > 0)
+    except Exception:
+        logger.debug(
+            "Could not inspect canonical App Output metadata for '%s'.",
+            rel_path,
+            exc_info=True,
+        )
+        return False
+
+
 def _count_annotation_domains(dataset_path: str, images: List[str]) -> Tuple[int, int]:
     """
     Count source coverage and app-output progress as separate domains.
@@ -770,7 +792,14 @@ def _collect_annotation_domain_inventory(
 
         if _ANNOTATION_KEYS.intersection(source_files):
             source_annotated += 1
-        if _ANNOTATION_KEYS.intersection(output_files):
+
+        # Keep the sidebar/progress definition aligned with Trainer's App
+        # Output source. Canonical saved metadata is the source of truth for
+        # Trainer candidates; discovered export files remain a legacy/fallback
+        # signal and provide the per-format breakdown below.
+        has_discovered_output = bool(_ANNOTATION_KEYS.intersection(output_files))
+        has_canonical_output = _has_canonical_app_annotations(dataset_path, rel_path)
+        if has_discovered_output or has_canonical_output:
             app_annotated += 1
         for key, value in output_files.items():
             if key not in output_paths or not value:
@@ -934,6 +963,8 @@ def _minimal_stats_from_images(dataset_path: Path, images: List[str]) -> Dataset
     total = int(len(images or []))
     source_annotated = 0
     app_annotated = 0
+    output_paths: Dict[str, set[str]] = {key: set() for key in _ANNOTATION_KEYS}
+    has_output = False
     try:
         source_annotated, app_annotated, output_paths, has_output = (
             _collect_annotation_domain_inventory(
@@ -941,7 +972,7 @@ def _minimal_stats_from_images(dataset_path: Path, images: List[str]) -> Dataset
             )
         )
     except Exception:
-        pass
+        logger.debug("Could not build minimal dataset annotation inventory", exc_info=True)
     return DatasetStats(
         total_images=total,
         annotated_images=min(source_annotated, total),
@@ -1576,6 +1607,15 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
         stats_cached = _latest_cached_validation_stats(dataset_path)
         if stats_cached is None:
             stats_cached = _minimal_stats_from_images(dataset_path, list(session.images or []))
+        else:
+            # Validation-job stats are a snapshot. Recompute the live annotation
+            # domains so reloading the same dataset cannot regress App Output
+            # counts after annotations were saved or synced.
+            stats_cached = _apply_precise_annotated_count(
+                stats_cached,
+                dataset_path,
+                list(session.images or []),
+            )
         return DatasetLoadResponse(
             success=True,
             message=f"Loaded {len(session.images)} image(s) from '{dataset_path.name}'.",
@@ -1642,6 +1682,8 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
         stats = _latest_cached_validation_stats(dataset_path)
         if stats is None:
             stats = _minimal_stats_from_images(dataset_path, images)
+        else:
+            stats = _apply_precise_annotated_count(stats, dataset_path, images)
     else:
         # Prefer index-derived stats (single scan, includes masks reliably).
         stats = _build_dataset_stats_from_index(index)
@@ -1999,6 +2041,11 @@ def dataset_info() -> dict:
         logger.warning("get_dataset_info raised: %s", exc)
 
     stats = _build_dataset_stats(info)
+    images = list(session.images or [])
+    if stats is None:
+        stats = _minimal_stats_from_images(dataset_path, images)
+    else:
+        stats = _apply_precise_annotated_count(stats, dataset_path, images)
 
     return {
         "path": str(dataset_path),

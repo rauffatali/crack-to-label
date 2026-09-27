@@ -1,0 +1,25 @@
+# Copy this file to <your-dataset-id>.yaml and update the fields below.
+id: my-dataset
+display_name: My binary-mask dataset
+task: binary-mask-segmentation
+class_names:
+  - target
+images:
+  directory: images
+  extensions:
+    - .png
+    - .jpg
+    - .jpeg
+masks:
+  directory: masks
+  extensions:
+    - .png
+  match: same_stem
+  mode: RGB
+  background: [0, 0, 0]
+  foreground: [255, 255, 255]
+notes: >-
+  MIIRAG currently provides a ready-to-use profile adapter for paired binary
+  segmentation masks. Replace the placeholder class name and mask semantics for
+  your dataset. Other annotation formats should use a dedicated dataset adapter
+  rather than changing training code directly.

@@ -1,0 +1,22 @@
+id: edmcrack600
+display_name: EdmCrack600
+task: binary-mask-segmentation
+class_names:
+  - crack
+images:
+  directory: images
+  extensions:
+    - .png
+masks:
+  directory: masks
+  extensions:
+    - .png
+  match: same_stem
+  mode: RGB
+  background: [0, 0, 0]
+  foreground: [255, 255, 255]
+baseline_split_manifest: docs/miirag/datasets/edmcrack600_baseline_split_v1.json
+notes: >-
+  Verified MIIRAG baseline dataset profile. Its 420/90/90 scientific split is
+  pinned and must be reused rather than regenerated. The source archive is never
+  modified; generated reports and checkpoints live under output/miirag.

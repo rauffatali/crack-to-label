@@ -56,6 +56,9 @@ class SessionState:
 
     # Dataset
     dataset_path: Optional[Path] = None
+    # Changes on every reset so in-flight work cannot write into a detached or
+    # newly reattached dataset session.
+    dataset_generation: str = field(default_factory=lambda: uuid.uuid4().hex)
     images: List[str] = field(
         default_factory=list
     )  # relative paths like "images/img001.jpg"
@@ -76,6 +79,8 @@ class SessionState:
     ai_loading_message: str = ""
     ai_attempt_id: Optional[str] = None
     ai_error_code: Optional[str] = None
+    # Set only for the explicit GPU ownership transition used by Trainer.
+    training_inference_blocked: bool = False
 
     # Hugging Face authentication is deliberately kept separate from the
     # serializable AI configuration.  The raw token is process-memory only.
@@ -338,6 +343,67 @@ class SessionState:
                 self.ai_error_code = None
             return previous
 
+    def training_inference_summary(self) -> Dict[str, Any]:
+        """Return lock-aware inference ownership metadata for Trainer."""
+        with self._lock:
+            runner = self.ai_runner
+            config = dict(self.ai_active_config or self.ai_config or {})
+            entry = self._ai_prediction_locks.get(id(runner)) if runner is not None else None
+            active = bool(entry and entry[0]() is runner and entry[1].locked())
+            model = (
+                config.get("model_name")
+                or config.get("name")
+                or config.get("model")
+                or (type(runner).__name__ if runner is not None else None)
+            )
+            return {
+                "active_model": str(model) if runner is not None and model else None,
+                "active_requests": 1 if active else 0,
+                "inference_blocked": self.training_inference_blocked,
+                "active_config": config if runner is not None else None,
+            }
+
+    def transition_inference_for_training(
+        self, device: str, confirmed: bool
+    ) -> Dict[str, Any]:
+        """Block accelerated inference, drain its runner lock, and dispose explicitly."""
+        if device not in {"cuda:0", "mps"}:
+            return {"inference_unloaded": False, "previous_inference": None}
+        with self._lock:
+            runner = self.ai_runner
+            previous = dict(self.ai_active_config or self.ai_config or {})
+            if runner is not None and not confirmed:
+                raise RuntimeError("INFERENCE_UNLOAD_CONFIRMATION_REQUIRED")
+            self.training_inference_blocked = True
+            if runner is None:
+                return {"inference_unloaded": False, "previous_inference": None}
+            entry = self._ai_prediction_locks.get(id(runner))
+            prediction_lock = (
+                entry[1]
+                if entry is not None and entry[0]() is runner
+                else threading.Lock()
+            )
+        with prediction_lock:
+            with self._lock:
+                if self.ai_runner is not runner:
+                    raise RuntimeError("INFERENCE_OWNERSHIP_CHANGED")
+                self.ai_runner = None
+                self.ai_active_config = None
+                self.ai_attempt_id = uuid.uuid4().hex
+                self._ai_prediction_locks.pop(id(runner), None)
+            from models.base import dispose_model_runner
+
+            dispose_model_runner(runner, logger=logger)
+        return {
+            "inference_unloaded": True,
+            "previous_inference": previous,
+        }
+
+    def release_training_inference_block(self, _state: Dict[str, Any]) -> None:
+        """Release prediction blocking without automatically reloading a model."""
+        with self._lock:
+            self.training_inference_blocked = False
+
     def invalidate_class_counts(self) -> None:
         """Mark cached class counts as stale after dataset/annotation mutations.
 
@@ -420,6 +486,7 @@ class SessionState:
                 else:
                     retired_runner_lock = threading.Lock()
             self.dataset_path = None
+            self.dataset_generation = uuid.uuid4().hex
             self.images = []
             self.labels = []
             self.source_labels = []
@@ -435,6 +502,7 @@ class SessionState:
             self.ai_loading_message = ""
             self.ai_attempt_id = None
             self.ai_error_code = None
+            self.training_inference_blocked = False
             self.export_jobs = {}
             self.dataset_jobs = {}
             self.collector_jobs = {}

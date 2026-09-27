@@ -1,0 +1,60 @@
+# Shared MIIRAG experiment defaults.
+# Teammates should normally change machine-specific values from the MIIRAG UI
+# or .miirag/local.yaml instead of editing Python source files.
+project:
+  name: miirag-experiment
+  description: Human-in-the-loop image segmentation experiment
+
+dataset:
+  # Start from the reusable paired-binary-mask profile. Select a dedicated
+  # dataset profile only when custom layout, semantics, classes, or a pinned
+  # scientific split are required.
+  profile: generic-binary-masks
+  # Keep machine-specific paths out of Git. Set this in .miirag/local.yaml,
+  # through the MIIRAG setup command/UI, or via the MIIRAG_DATASET environment variable.
+  path: ""
+
+model:
+  family: yolo-segmentation
+  pretrained: yolo11n-seg.pt
+
+baseline_split:
+  train_fraction: 0.70
+  validation_fraction: 0.15
+  test_fraction: 0.15
+  seed: 42
+
+baseline_training:
+  epochs: 50
+  image_size: 640
+  batch_size: 2
+  device: cpu
+  workers: 0
+  seed: 42
+
+human_loop:
+  enabled: true
+  threshold: 50
+  minimum_corrected: 1
+  eligible_outcomes:
+    - accepted
+    - corrected
+    - rejected
+    - redrawn
+  manual_promotion: true
+
+adaptation:
+  epochs: 10
+  image_size: 640
+  batch_size: 2
+  device: cpu
+  workers: 0
+  seed: 42
+
+promotion:
+  manual: true
+  rules:
+    - metric: mean_iou
+      direction: maximize
+      minimum_improvement: 0.0
+      required: true

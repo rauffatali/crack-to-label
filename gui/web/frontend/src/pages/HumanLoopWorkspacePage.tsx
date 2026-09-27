@@ -235,6 +235,25 @@ export default function HumanLoopWorkspacePage() {
     () => jobs.find((job) => job.kind === 'evaluate-v1-candidate') ?? null,
     [jobs],
   )
+  const evaluationProgress = Math.max(
+    0,
+    Math.min(
+      100,
+      Number(latestEvaluationJob?.progress_percent ?? (
+        latestEvaluationJob?.status === 'succeeded' ? 100 : 0
+      )),
+    ),
+  )
+  const evaluationProgressLabel = latestEvaluationJob?.progress_stage
+    || latestEvaluationJob?.message
+    || 'Waiting to start'
+  const evaluationProgressCount = (
+    latestEvaluationJob?.progress_current != null
+    && latestEvaluationJob?.progress_total != null
+    && latestEvaluationJob.progress_total > 0
+  )
+    ? `${latestEvaluationJob.progress_current} / ${latestEvaluationJob.progress_total} images`
+    : null
   useEffect(() => {
     const pollMs = runningJob ? 2500 : 15000
     const refreshVisible = () => {
@@ -650,22 +669,77 @@ export default function HumanLoopWorkspacePage() {
           </Section>}
 
           {candidate && !evaluation && <Section title="Candidate ready for evaluation" description="Training alone never activates a model. You can evaluate it against its parent, or reject it now and keep the current model.">
-            {latestEvaluationJob && <div className={`mb-4 rounded-lg border p-3 text-sm ${
+            {latestEvaluationJob && <div className={`mb-4 rounded-lg border p-4 text-sm ${
               latestEvaluationJob.status === 'failed'
                 ? 'border-red-800 bg-red-950/25 text-red-200'
                 : latestEvaluationJob.status === 'succeeded'
                   ? 'border-emerald-800 bg-emerald-950/20 text-emerald-200'
-                  : 'border-blue-800 bg-blue-950/20 text-blue-200'
+                  : 'border-blue-800 bg-blue-950/20 text-blue-100'
             }`}>
-              <div className="font-medium">
-                Evaluation job: {latestEvaluationJob.status}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-medium">
+                  Evaluation job: {latestEvaluationJob.status}
+                </div>
+                <div className="font-mono text-xs">
+                  {Math.round(evaluationProgress)}%
+                </div>
               </div>
-              <div className="mt-1 text-xs opacity-80">
-                {latestEvaluationJob.error || latestEvaluationJob.message || 'Candidate evaluation is running.'}
-              </div>
+
+              {(latestEvaluationJob.status === 'queued' || latestEvaluationJob.status === 'running') && <>
+                <div
+                  className="mt-3 h-2.5 overflow-hidden rounded-full bg-gray-900/70"
+                  role="progressbar"
+                  aria-label="Candidate evaluation progress"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(evaluationProgress)}
+                >
+                  <div
+                    className="h-full rounded-full bg-blue-500 transition-[width] duration-500"
+                    style={{ width: `${evaluationProgress}%` }}
+                  />
+                </div>
+
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span>{evaluationProgressLabel}</span>
+                  {evaluationProgressCount && <span className="font-mono opacity-80">{evaluationProgressCount}</span>}
+                </div>
+
+                <div className="mt-3 grid grid-cols-4 gap-2 text-[10px] uppercase tracking-wide">
+                  {[
+                    { label: 'Checks', threshold: 2 },
+                    { label: 'V0 baseline', threshold: 15 },
+                    { label: 'V1 candidate', threshold: 52 },
+                    { label: 'Gate', threshold: 92 },
+                  ].map((step) => (
+                    <div
+                      key={step.label}
+                      className={`rounded border px-2 py-1 text-center ${
+                        evaluationProgress >= step.threshold
+                          ? 'border-blue-500/60 bg-blue-500/10 text-blue-100'
+                          : 'border-gray-700 text-gray-500'
+                      }`}
+                    >
+                      {step.label}
+                    </div>
+                  ))}
+                </div>
+              </>}
+
+              {latestEvaluationJob.status === 'failed' && <div className="mt-2 break-words text-xs">
+                {latestEvaluationJob.error || latestEvaluationJob.message || 'Candidate evaluation failed.'}
+              </div>}
+
+              {latestEvaluationJob.status === 'succeeded' && <div className="mt-2 text-xs">
+                {latestEvaluationJob.message || 'Candidate evaluation completed.'}
+              </div>}
             </div>}
             <div className="flex flex-wrap gap-2">
-              <button className="btn-primary" disabled={busy || Boolean(runningJob)} onClick={() => void evaluate()}>{runningJob ? 'Evaluating…' : 'Evaluate candidate'}</button>
+              <button className="btn-primary" disabled={busy || Boolean(runningJob)} onClick={() => void evaluate()}>
+                {runningJob?.kind === 'evaluate-v1-candidate'
+                  ? `Evaluating… ${Math.round(evaluationProgress)}%`
+                  : 'Evaluate candidate'}
+              </button>
               <button className="btn-secondary" disabled={busy || Boolean(runningJob)} onClick={() => void reject()}>Reject candidate / keep current</button>
             </div>
           </Section>}

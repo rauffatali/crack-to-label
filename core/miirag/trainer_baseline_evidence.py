@@ -104,7 +104,7 @@ def ensure_trainer_baseline_evidence(
         "trainer_snapshot_id": entry.metadata.get("trainer_snapshot_id"),
         "source_split_digest": manifest.source_digest,
         "source_split_manifest": str(split_path),
-        "source_split_manifest_digest": split_manifest_digest(manifest),
+        "source_split_manifest_digest": assignment_digest,
         "source_count": manifest.source_count,
         "roles": {
             "train": {"image_count": len(manifest.train)},
@@ -119,11 +119,14 @@ def ensure_trainer_baseline_evidence(
         "untouched_test_metrics": {},
     }
 
+    assignment_digest = split_manifest_digest(manifest)
+
     if report_path.is_file():
         existing = _load_json(report_path, "Trainer baseline report")
         if (
             str(existing.get("version_id") or "") != entry.version_id
             or str(existing.get("source_split_digest") or "") != manifest.source_digest
+            or str(existing.get("source_split_manifest_digest") or "") != assignment_digest
             or str(existing.get("checkpoint_path") or "") != str(checkpoint)
         ):
             raise ValueError(
@@ -158,6 +161,7 @@ def ensure_trainer_baseline_evidence(
         if (
             str(metrics.get("version_id") or "") != entry.version_id
             or str(metrics.get("source_split_digest") or "") != manifest.source_digest
+            or str(metrics.get("source_split_manifest_digest") or "") != assignment_digest
             or "validation" not in list(metrics.get("roles_evaluated") or [])
         ):
             raise ValueError(

@@ -8,7 +8,7 @@ its source provenance.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from pathlib import Path
 import re
@@ -117,7 +117,7 @@ class PreparedAdaptationResult:
     train_count: int
     validation_count: int
     feedback_outcomes: dict[str, int]
-    feedback_signal_contract: dict[str, Any]
+    feedback_signal_contract: dict[str, Any] = field(default_factory=dict)
     campaign_id: str | None = None
     source_dataset_ids: tuple[str, ...] = ()
 

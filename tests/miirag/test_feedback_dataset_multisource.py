@@ -364,6 +364,101 @@ class MultiSourceFeedbackDatasetTests(unittest.TestCase):
             label_text = (output / "labels" / role_dir / "recover-source.txt").read_text(encoding="utf-8")
             self.assertTrue(label_text.startswith("1 "))
 
+
+    def test_recovers_blank_label_from_unambiguous_overlapping_source_polygon(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dataset = root / "dataset"
+            (dataset / "images").mkdir(parents=True)
+            (dataset / "labels").mkdir(parents=True)
+            Image.new("RGB", (100, 100), "black").save(dataset / "images" / "edited.png")
+            Image.new("RGB", (100, 100), "black").save(dataset / "images" / "negative-edited.png")
+
+            # Source polygon class 0: square from (20,20) to (60,60).
+            (dataset / "labels" / "edited.txt").write_text(
+                "0 0.20 0.20 0.60 0.20 0.60 0.60 0.20 0.60\n",
+                encoding="utf-8",
+            )
+
+            now = datetime(2026, 9, 27, 13, 30, tzinfo=timezone.utc)
+            store = FeedbackStore(root / "experiment" / "feedback")
+            edited = FeedbackRecord(
+                feedback_session_id="session-edited",
+                proposal_id="proposal-edited",
+                image_id="images/edited.png",
+                model_version="v0",
+                campaign_id="campaign-v0",
+                dataset_id=canonical_dataset_id(dataset),
+                outcome=FeedbackOutcome.CORRECTED,
+                initial_proposal={
+                    "boxes": [],
+                    "box_labels": [],
+                    "polygons": [[[20, 20], [60, 20], [60, 60], [20, 60]]],
+                    "polygon_labels": [""],
+                },
+                final_annotation={
+                    "boxes": [],
+                    "box_labels": [],
+                    # Deliberately edited so exact vertex matching fails while
+                    # the source and final geometry still overlap strongly.
+                    "polygons": [[[22, 22], [62, 22], [62, 58], [22, 58]]],
+                    "polygon_labels": [""],
+                },
+                started_at=now,
+                completed_at=now + timedelta(seconds=1),
+                metadata={
+                    "source_dataset_path": str(dataset),
+                    "before_annotation": {
+                        "boxes": [],
+                        "box_labels": [],
+                        "polygons": [],
+                        "polygon_labels": [],
+                    },
+                },
+            )
+            negative = FeedbackRecord(
+                feedback_session_id="session-negative-edited",
+                proposal_id="proposal-negative-edited",
+                image_id="images/negative-edited.png",
+                model_version="v0",
+                campaign_id="campaign-v0",
+                dataset_id=canonical_dataset_id(dataset),
+                outcome=FeedbackOutcome.REJECTED,
+                initial_proposal={"boxes": [], "box_labels": [], "polygons": [], "polygon_labels": []},
+                final_annotation={"boxes": [], "box_labels": [], "polygons": [], "polygon_labels": []},
+                started_at=now + timedelta(seconds=2),
+                completed_at=now + timedelta(seconds=3),
+                metadata={"source_dataset_path": str(dataset)},
+            )
+            store.append(edited)
+            store.append(negative)
+
+            batch = FrozenFeedbackBatch(
+                batch_id="recover-overlap-label",
+                model_version="v0",
+                campaign_id="campaign-v0",
+                created_at=now,
+                feedback_session_ids=(edited.feedback_session_id, negative.feedback_session_id),
+                threshold=2,
+                corrected_records=1,
+            )
+            split = build_feedback_split_manifest(batch, created_at=now)
+            output = root / "prepared"
+
+            report = prepare_multisource_feedback_yolo_dataset(
+                dataset,
+                store,
+                batch,
+                split,
+                output,
+                class_names=("crack.longitudinal", "crack.transverse"),
+            )
+
+            row = next(item for item in report["records"] if item["image_id"] == "images/edited.png")
+            role_dir = "train" if row["role"] == "train" else "val"
+            label_text = (output / "labels" / role_dir / "edited.txt").read_text(encoding="utf-8")
+            self.assertTrue(label_text.startswith("0 "))
+
     def test_materializes_exact_campaign_batch_from_two_source_datasets(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

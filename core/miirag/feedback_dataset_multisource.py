@@ -23,7 +23,8 @@ from .proposals import AnnotationSnapshot
 from .store import FeedbackStore, FrozenFeedbackBatch
 
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 2
+FEEDBACK_SIGNAL_SCHEMA_VERSION = 1
 
 
 def feedback_signals_for_record(record: Any, *, has_training_geometry: bool) -> tuple[str, ...]:
@@ -243,6 +244,7 @@ def prepare_multisource_feedback_yolo_dataset(
             "batch_id": batch.batch_id,
             "campaign_id": batch.campaign_id,
             "model_version": batch.model_version,
+            "feedback_signal_schema_version": FEEDBACK_SIGNAL_SCHEMA_VERSION,
             "feedback_split_digest": split_manifest.source_digest,
             "source_count": split_manifest.source_count,
             "class_names": list(class_names),

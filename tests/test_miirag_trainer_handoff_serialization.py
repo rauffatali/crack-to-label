@@ -37,6 +37,13 @@ def test_detach_waits_until_trainer_handoff_is_durable(tmp_path, monkeypatch) ->
         train_count=4,
         validation_count=1,
         feedback_outcomes={"corrected": 5},
+        feedback_signal_contract={
+            "adapter_id": "ultralytics-yolo-segmentation",
+            "observed": ["correction_delta", "supervised_segmentation_target"],
+            "supported": ["supervised_segmentation_target", "whole_image_hard_negative"],
+            "usable": ["supervised_segmentation_target"],
+            "unsupported": ["correction_delta"],
+        },
         experiment_snapshot=workspace / "experiments" / "batch-1.json",
         feedback_split=workspace / "feedback" / "splits" / "batch-1-split.json",
     )
@@ -69,6 +76,18 @@ def test_detach_waits_until_trainer_handoff_is_durable(tmp_path, monkeypatch) ->
     monkeypatch.setattr(bridge, "prepare_configured_adaptation", lambda **_kwargs: prepared)
     monkeypatch.setattr(bridge, "install_miirag_parent_checkpoint", blocking_install)
     monkeypatch.setattr(bridge, "get_weights_dir", lambda: tmp_path / "weights")
+    monkeypatch.setattr(
+        bridge,
+        "_feedback_training_contract",
+        lambda _path: {
+            "manifest_digest": "sha256:frozen",
+            "source_digest": "source",
+            "source_count": 5,
+            "train_candidate_ids": ["train-1", "train-2", "train-3", "train-4"],
+            "validation_candidate_ids": ["val-1"],
+            "confirmed_empty_candidate_ids": [],
+        },
+    )
     monkeypatch.setattr(bridge, "complete_review_session", lambda *_args, **_kwargs: None)
 
     monkeypatch.setattr(control, "experiment_service", lambda: service)
@@ -109,7 +128,10 @@ def test_detach_waits_until_trainer_handoff_is_durable(tmp_path, monkeypatch) ->
     detach_thread.join(timeout=1)
 
     assert preparation_errors == []
-    assert len(list((workspace / "trainer_handoffs").glob("*.json"))) == 1
+    handoff_paths = list((workspace / "trainer_handoffs").glob("*.json"))
+    assert len(handoff_paths) == 1
+    handoff = __import__("json").loads(handoff_paths[0].read_text(encoding="utf-8"))
+    assert handoff["feedback_signal_contract"]["unsupported"] == ["correction_delta"]
     assert len(detach_errors) == 1
     assert isinstance(detach_errors[0], HTTPException)
     assert detach_errors[0].status_code == 409

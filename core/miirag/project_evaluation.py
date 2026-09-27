@@ -6,13 +6,14 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from .candidate_validation import CandidateValidationSpec, evaluate_candidate_validation
 from .evaluation import MetricRule, evaluate_candidate, save_evaluation_report
 from .project_config import resolve_project_config
 from .project_training import baseline_split_path
 from .service import HumanLoopService
+from .trainer_baseline_evidence import ensure_trainer_baseline_evidence
 
 
 _SAFE = re.compile(r"[^A-Za-z0-9._-]+")
@@ -78,9 +79,20 @@ def evaluate_configured_candidate(
     config: Mapping[str, Any] | None = None,
     *,
     candidate_version: str | None = None,
+    progress_callback: Callable[[float, str, int | None, int | None], None] | None = None,
 ) -> ProjectCandidateEvaluationResult:
     """Compare V1 on frozen validation and apply rules frozen with its feedback batch."""
 
+    def report(
+        percent: float,
+        stage: str,
+        current: int | None = None,
+        total: int | None = None,
+    ) -> None:
+        if progress_callback is not None:
+            progress_callback(percent, stage, current, total)
+
+    report(2.0, "Validating evaluation configuration")
     resolved = dict(config or resolve_project_config())
     dataset_cfg = dict(resolved.get("dataset") or {})
     dataset_raw = str(dataset_cfg.get("path", "") or "").strip()
@@ -92,6 +104,7 @@ def evaluate_configured_candidate(
 
     service = HumanLoopService(dataset / "output" / "miirag")
     candidate = _candidate_for_evaluation(service, candidate_version)
+    report(8.0, "Checking candidate lineage")
     if not candidate.parent_version:
         raise ValueError("Candidate has no parent baseline version.")
     batch_id = str(candidate.metadata.get("feedback_batch_id", "") or "").strip()
@@ -108,17 +121,43 @@ def evaluate_configured_candidate(
             "Frozen experiment snapshot has no promotion rules. Fix rules before candidate creation."
         )
     rules = tuple(MetricRule.from_dict(dict(item)) for item in raw_rules)
+    report(12.0, "Frozen promotion rules loaded")
 
     baseline_mask_report = (
         service.root / "training" / candidate.parent_version / "miirag_mask_metrics.json"
     )
-    split_manifest = baseline_split_path(snapshot_config or resolved, dataset)
+    parent = service.model_registry.get(candidate.parent_version)
+    if str(parent.metadata.get("training_owner") or "") == "standalone-trainer":
+        # Trainer owns V0 training, but Human Loop owns the frozen validation
+        # comparison used for V1 promotion. Generate this evidence once for
+        # adopted baselines and reuse it on later candidate evaluations.
+        report(15.0, "Preparing baseline validation evidence")
+        evidence = ensure_trainer_baseline_evidence(
+            dataset,
+            parent,
+            config=snapshot_config or resolved,
+            evaluate_masks=True,
+            progress_callback=lambda pct, stage, current, total: report(
+                15.0 + (float(pct) * 0.35),
+                stage,
+                current,
+                total,
+            ),
+        )
+        baseline_mask_report = Path(str(evidence["mask_metrics"]))
+        # The evidence bridge resolves the exact split frozen when Trainer V0
+        # was adopted. Do not recalculate a legacy/default baseline_split.json.
+        split_manifest = Path(str(evidence["source_split_manifest"]))
+    else:
+        split_manifest = baseline_split_path(snapshot_config or resolved, dataset)
+        report(50.0, "Baseline validation evidence ready")
     semantics = service.root / "mask_semantics.json"
     validation_path = (
         service.root / "training" / candidate.version_id / "miirag_candidate_validation.json"
     )
 
     if validation_path.exists():
+        report(88.0, "Reusing existing candidate validation")
         validation = _load_json(validation_path, "Candidate validation report")
         if str(validation.get("candidate_version", "")) != candidate.version_id:
             raise ValueError("Existing candidate validation report belongs to another model.")
@@ -126,6 +165,7 @@ def evaluate_configured_candidate(
             raise ValueError("Existing candidate validation report belongs to another baseline.")
     else:
         device = str((snapshot_config.get("adaptation") or {}).get("device", "cpu") or "cpu")
+        report(52.0, "Starting candidate validation")
         validation = evaluate_candidate_validation(
             CandidateValidationSpec(
                 dataset_root=dataset,
@@ -137,8 +177,15 @@ def evaluate_configured_candidate(
                 device=device,
             ),
             service.model_registry,
+            progress_callback=lambda pct, stage, current, total: report(
+                52.0 + (float(pct) * 0.38),
+                stage,
+                current,
+                total,
+            ),
         )
 
+    report(92.0, "Comparing parent and candidate metrics")
     baseline_metrics = dict(validation.get("baseline_validation") or {})
     candidate_metrics = dict(validation.get("candidate_validation") or {})
     gate = evaluate_candidate(
@@ -150,6 +197,7 @@ def evaluate_configured_candidate(
     )
     evaluation_path = service.root / "evaluations" / f"{_safe(candidate.version_id)}.json"
     save_evaluation_report(evaluation_path, gate, overwrite=True)
+    report(100.0, "Evaluation complete")
 
     return ProjectCandidateEvaluationResult(
         baseline_version=candidate.parent_version,

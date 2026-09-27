@@ -11,7 +11,33 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Iterable, Mapping
+
+
+SUPERVISED_SEGMENTATION_TARGET = "supervised_segmentation_target"
+WHOLE_IMAGE_HARD_NEGATIVE = "whole_image_hard_negative"
+REGION_HARD_NEGATIVE = "region_hard_negative"
+CORRECTION_DELTA = "correction_delta"
+
+
+@dataclass(frozen=True)
+class FeedbackSignalCapabilities:
+    """Model-neutral declaration of Human Loop feedback signals an adapter consumes."""
+
+    supported_signals: frozenset[str] = field(default_factory=frozenset)
+
+    def report(self, observed_signals: Iterable[str]) -> dict[str, list[str]]:
+        observed = frozenset(
+            str(value).strip()
+            for value in observed_signals
+            if str(value).strip()
+        )
+        return {
+            "observed": sorted(observed),
+            "supported": sorted(self.supported_signals),
+            "usable": sorted(observed & self.supported_signals),
+            "unsupported": sorted(observed - self.supported_signals),
+        }
 
 
 @dataclass(frozen=True)
@@ -61,6 +87,11 @@ class TrainingAdapter(ABC):
     """Backend-only interface implemented by trainable model families."""
 
     adapter_id: str
+
+    def feedback_signal_capabilities(self) -> FeedbackSignalCapabilities:
+        """Declare Human Loop signal types this adapter can consume directly."""
+
+        return FeedbackSignalCapabilities()
 
     @abstractmethod
     def train(self, request: TrainingRequest) -> TrainingResult:
@@ -125,6 +156,19 @@ class YOLOSegmentationAdapter(TrainingAdapter):
 
     def __init__(self, model_factory: Callable[[str], Any] | None = None) -> None:
         self._model_factory = model_factory or self._default_model_factory
+
+    def feedback_signal_capabilities(self) -> FeedbackSignalCapabilities:
+        # The current YOLO baseline consumes final segmentation targets and
+        # certified whole-image empty targets. Region-specific rejection and
+        # correction-delta signals are retained for feedback-aware adapters.
+        return FeedbackSignalCapabilities(
+            frozenset(
+                {
+                    SUPERVISED_SEGMENTATION_TARGET,
+                    WHOLE_IMAGE_HARD_NEGATIVE,
+                }
+            )
+        )
 
     @staticmethod
     def _default_model_factory(checkpoint: str) -> Any:

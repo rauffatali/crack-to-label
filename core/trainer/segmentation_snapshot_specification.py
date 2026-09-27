@@ -431,6 +431,13 @@ def plan_segmentation_snapshot_specification(
         raise SnapshotPlanningError("The future snapshot path escapes its managed root.") from exc
 
     conversion_policy = _segmentation_conversion_policy(eligible)
+    confirmed_empty_candidate_ids = tuple(
+        sorted(
+            item.stable_id
+            for item in eligible
+            if item.provenance == CONFIRMED_EMPTY
+        )
+    )
     split_policy_payload: dict[str, Any] = {
         "policy": effective_split_policy,
         "version": SPLIT_POLICY_VERSION,
@@ -461,6 +468,7 @@ def plan_segmentation_snapshot_specification(
         "split_policy": split_policy_payload,
         "train_candidate_ids": train_ids,
         "validation_candidate_ids": validation_ids,
+        "confirmed_empty_candidate_ids": confirmed_empty_candidate_ids,
         "class_map": tuple(asdict(item) for item in class_map),
         "parameters": normalized_parameters,
         "representation_summary": {
@@ -555,6 +563,7 @@ def plan_segmentation_snapshot_specification(
         "excluded_candidates": [list(item) for item in specification["excluded_candidates"]],
         "train_candidate_ids": list(train_ids),
         "validation_candidate_ids": list(validation_ids),
+        "confirmed_empty_candidate_ids": list(confirmed_empty_candidate_ids),
         "class_map": list(specification["class_map"]),
         "warnings": [list(item) for item in specification["warnings"]],
         "blocking_reasons": [list(item) for item in specification["blocking_reasons"]],

@@ -78,3 +78,19 @@ def test_handoff_keeps_single_outer_trainer_scroll_owner():
     wrapper = _read("pages/TrainerPageV2Scrollable.tsx")
     assert "trainer-scroll-frame h-full min-h-0 overflow-y-auto" in wrapper
     assert wrapper.count("trainer-scroll-frame h-full min-h-0 overflow-y-auto") == 1
+
+
+def test_handoff_assistant_never_reloads_the_global_annotator_dataset():
+    assistant = _read("components/miirag/HumanLoopTrainerHandoff.tsx")
+    api = _read("api/miirag.ts")
+    assert "ensureMiiragTrainerDatasetContext(handoff)" in assistant
+    assert "api.loadDataset" not in assistant
+    assert "api.getDatasetInfo" not in assistant
+    ensure_start = api.index("export async function ensureMiiragTrainerDatasetContext")
+    ensure_end = api.index("export async function prepareMiiragAdaptation", ensure_start)
+    ensure_section = api[ensure_start:ensure_end]
+    assert "'/trainer/dataset-context'" in ensure_section
+    assert "http.get" in ensure_section
+    assert "http.post" in ensure_section
+    assert "'/dataset/load'" not in ensure_section
+

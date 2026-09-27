@@ -26,7 +26,7 @@ from .mask_metrics import (
     compute_binary_mask_metrics,
     summarise_mask_metrics,
 )
-from .splits import load_split_manifest
+from .splits import load_split_manifest, split_manifest_digest
 from .yolo_dataset import verify_binary_black_white_semantics
 
 
@@ -92,10 +92,13 @@ def evaluate_candidate_validation(
     *,
     model_factory: Callable[[str], Any] | None = None,
     evaluated_at: datetime | None = None,
+    progress_callback: Callable[[float, str, int | None, int | None], None] | None = None,
 ) -> dict[str, Any]:
     """Evaluate a candidate on the exact frozen baseline validation membership."""
 
     dataset_root = Path(spec.dataset_root).expanduser().resolve()
+    if progress_callback is not None:
+        progress_callback(0.0, "Preparing candidate validation", None, None)
     if not dataset_root.is_dir():
         raise NotADirectoryError(f"Dataset root does not exist: {dataset_root}")
 
@@ -113,6 +116,14 @@ def evaluate_candidate_validation(
     if str(baseline_report.get("source_split_digest", "")).strip() != manifest.source_digest:
         raise ValueError(
             "Baseline mask report and frozen split manifest have different source digests."
+        )
+    assignment_digest = split_manifest_digest(manifest)
+    report_assignment_digest = str(
+        baseline_report.get("source_split_manifest_digest", "") or ""
+    ).strip()
+    if report_assignment_digest and report_assignment_digest != assignment_digest:
+        raise ValueError(
+            "Baseline mask report and frozen split manifest have different role assignments."
         )
     roles_evaluated = list(baseline_report.get("roles_evaluated") or [])
     if "validation" not in roles_evaluated:
@@ -161,6 +172,9 @@ def evaluate_candidate_validation(
 
     factory = model_factory or _default_model_factory
     model = factory(str(checkpoint))
+    total_images = len(manifest.validation)
+    if progress_callback is not None:
+        progress_callback(10.0, "Candidate model loaded", 0, total_images)
     results = model.predict(
         source=[str(path) for path in image_paths],
         stream=True,
@@ -185,6 +199,14 @@ def evaluate_candidate_validation(
         per_image.append(
             compute_binary_mask_metrics(normalized_id, truth, predicted)
         )
+        if progress_callback is not None:
+            fraction = result_count / max(1, total_images)
+            progress_callback(
+                10.0 + 85.0 * fraction,
+                "Evaluating candidate validation images",
+                result_count,
+                total_images,
+            )
     if result_count != len(manifest.validation):
         raise RuntimeError(
             f"Model returned {result_count} results for "
@@ -224,6 +246,7 @@ def evaluate_candidate_validation(
         "candidate_parent_version": candidate.parent_version,
         "candidate_status": candidate.status.value,
         "source_split_digest": manifest.source_digest,
+        "source_split_manifest_digest": assignment_digest,
         "validation_image_count": len(manifest.validation),
         "baseline_mask_report": str(baseline_report_path),
         "baseline_mask_report_sha256": _sha256_file(baseline_report_path),
@@ -257,4 +280,6 @@ def evaluate_candidate_validation(
         json.dump(report, handle, indent=2, sort_keys=True)
         handle.write("\n")
     temporary.replace(destination)
+    if progress_callback is not None:
+        progress_callback(100.0, "Candidate validation ready", total_images, total_images)
     return report

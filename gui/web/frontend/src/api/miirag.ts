@@ -60,6 +60,13 @@ export async function getMiiragJobs(): Promise<MiiragJob[]> {
   return data.jobs
 }
 
+export async function getMiiragJob(jobId: string): Promise<MiiragJob> {
+  const { data } = await http.get<MiiragJob>(
+    `/miirag/jobs/${encodeURIComponent(jobId)}`,
+  )
+  return data
+}
+
 /** Legacy project jobs kept for scripts/tests. New Human Loop UI delegates training to Trainer. */
 export async function startMiiragPrepare(): Promise<MiiragJob> {
   const { data } = await http.post<MiiragJob>('/miirag/jobs/prepare', {
@@ -112,6 +119,49 @@ export async function replaceMiiragBaselineFromTrainer(
     version_id: versionId || null,
   })
   return data
+}
+
+function normaliseTrainerDatasetPath(value: string | null | undefined): string {
+  return String(value || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+}
+
+export async function ensureMiiragTrainerDatasetContext(
+  handoff: MiiragAdaptationHandoff,
+): Promise<void> {
+  const { data: state } = await http.get<{
+    active: boolean
+    context: { dataset_path?: string; handoff_id?: string } | null
+  }>('/trainer/dataset-context')
+  const context = state?.context
+  if (
+    state?.active
+    && context?.handoff_id === handoff.handoff_id
+    && normaliseTrainerDatasetPath(context?.dataset_path)
+      === normaliseTrainerDatasetPath(handoff.training_dataset_path)
+  ) {
+    return
+  }
+  await http.post('/trainer/dataset-context', {
+    path: handoff.training_dataset_path,
+    source_dataset_path: handoff.source_dataset_path,
+    handoff_id: handoff.handoff_id,
+    role: 'human-loop-feedback',
+  })
+}
+
+export async function resolveMiiragFeedbackLabel(
+  modelVersion: string,
+  feedbackSessionId: string,
+  polygonIndex: number,
+  className: string,
+): Promise<void> {
+  await http.post(
+    `/miirag/feedback/${encodeURIComponent(modelVersion)}/${encodeURIComponent(feedbackSessionId)}/resolve-label`,
+    {
+      polygon_index: polygonIndex,
+      class_name: className,
+    },
+  )
 }
 
 export async function prepareMiiragAdaptation(): Promise<MiiragAdaptationHandoff> {

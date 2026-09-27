@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import logging
 import threading
 from typing import Any, Callable
 from uuid import uuid4
@@ -15,6 +16,8 @@ from core.miirag.project_evaluation import evaluate_configured_candidate
 from core.miirag.project_training import train_configured_baseline
 from core.miirag.project_workflow import prepare_configured_dataset
 
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/miirag/jobs", tags=["miirag-jobs"])
 _LOCK = threading.RLock()
@@ -57,10 +60,20 @@ def _snapshot(job: dict[str, Any]) -> dict[str, Any]:
         "finished_at": job.get("finished_at"),
         "result": job.get("result"),
         "error": job.get("error"),
+        "progress_percent": job.get("progress_percent"),
+        "progress_stage": job.get("progress_stage"),
+        "progress_current": job.get("progress_current"),
+        "progress_total": job.get("progress_total"),
     }
 
 
-def _start(kind: str, message: str, operation: Callable[[], Any]) -> dict[str, Any]:
+def _start(
+    kind: str,
+    message: str,
+    operation: Callable[..., Any],
+    *,
+    progress_operation: bool = False,
+) -> dict[str, Any]:
     global _ACTIVE_JOB_ID
     with _LOCK:
         if _ACTIVE_JOB_ID is not None:
@@ -82,24 +95,47 @@ def _start(kind: str, message: str, operation: Callable[[], Any]) -> dict[str, A
             "finished_at": None,
             "result": None,
             "error": None,
+            "progress_percent": 0.0,
+            "progress_stage": "Queued",
+            "progress_current": None,
+            "progress_total": None,
         }
         _JOBS[job_id] = job
         _ACTIVE_JOB_ID = job_id
 
     def runner() -> None:
         global _ACTIVE_JOB_ID
+
+        def update_progress(
+            percent: float,
+            stage: str,
+            current: int | None = None,
+            total: int | None = None,
+        ) -> None:
+            bounded = max(0.0, min(100.0, float(percent)))
+            with _LOCK:
+                job["progress_percent"] = bounded
+                job["progress_stage"] = str(stage or "").strip() or job.get("progress_stage")
+                job["progress_current"] = None if current is None else int(current)
+                job["progress_total"] = None if total is None else int(total)
+
         with _LOCK:
             job["status"] = "running"
             job["started_at"] = _now()
+            job["progress_percent"] = max(1.0, float(job.get("progress_percent") or 0.0))
+            job["progress_stage"] = "Starting"
         try:
-            result = operation()
+            result = operation(update_progress) if progress_operation else operation()
             payload = result.to_dict() if hasattr(result, "to_dict") else result
             with _LOCK:
                 job["status"] = "succeeded"
                 job["message"] = f"{kind} completed"
                 job["result"] = payload
+                job["progress_percent"] = 100.0
+                job["progress_stage"] = "Completed"
                 job["finished_at"] = _now()
         except Exception as exc:
+            logger.exception("MIIRAG background job %s (%s) failed", kind, job_id)
             with _LOCK:
                 job["status"] = "failed"
                 job["message"] = f"{kind} failed"
@@ -189,11 +225,25 @@ def start_create_candidate(body: CreateCandidateJobPayload) -> dict[str, Any]:
 
 @router.post("/evaluate-candidate", status_code=202)
 def start_evaluate_candidate(body: EvaluateCandidateJobPayload) -> dict[str, Any]:
+    def operation(progress) -> Any:
+        # Older Trainer-adopted V0 entries may reference a legacy split path
+        # that was never materialized. Repair it from the immutable Trainer
+        # snapshot before entering the core evaluation path.
+        progress(4.0, "Checking Trainer baseline split")
+        from .miirag_trainer_bridge import repair_trainer_baseline_split_for_evaluation
+
+        repair_trainer_baseline_split_for_evaluation(body.candidate_version)
+        return evaluate_configured_candidate(
+            candidate_version=body.candidate_version,
+            progress_callback=progress,
+        )
+
     try:
         return _start(
             "evaluate-v1-candidate",
             "Comparing V1 on frozen validation and applying frozen promotion rules",
-            lambda: evaluate_configured_candidate(candidate_version=body.candidate_version),
+            operation,
+            progress_operation=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

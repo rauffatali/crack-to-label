@@ -6,6 +6,7 @@ import {
   adoptMiiragCandidateFromTrainer,
   getMiiragDashboard,
   getMiiragFeedbackAnalytics,
+  getMiiragJob,
   getMiiragJobs,
   getMiiragTrainerRuns,
   loadActiveMiiragModel,
@@ -14,6 +15,7 @@ import {
   previewMiiragCandidate,
   promoteMiiragCandidate,
   rejectMiiragCandidate,
+  resolveMiiragFeedbackLabel,
   replaceMiiragBaselineFromTrainer,
   rollbackMiiragModel,
   startMiiragEvaluateCandidate,
@@ -38,6 +40,39 @@ import type {
 } from '../types/miirag'
 
 type Tab = 'overview' | 'feedback' | 'models' | 'settings'
+
+type FeedbackLabelIssue = {
+  code: 'FEEDBACK_LABEL_REQUIRED'
+  message: string
+  feedback_session_id: string
+  image_id: string
+  polygon_index: number
+  class_names: string[]
+}
+
+function feedbackLabelIssue(error: unknown): FeedbackLabelIssue | null {
+  const detail = (error as {
+    response?: { data?: { detail?: unknown } }
+  })?.response?.data?.detail
+  if (!detail || typeof detail !== 'object') return null
+  const value = detail as Partial<FeedbackLabelIssue>
+  if (
+    value.code !== 'FEEDBACK_LABEL_REQUIRED'
+    || typeof value.feedback_session_id !== 'string'
+    || typeof value.image_id !== 'string'
+    || typeof value.polygon_index !== 'number'
+    || !Number.isInteger(value.polygon_index)
+    || !Array.isArray(value.class_names)
+  ) return null
+  return {
+    code: 'FEEDBACK_LABEL_REQUIRED',
+    message: typeof value.message === 'string' ? value.message : 'A feedback polygon needs a class.',
+    feedback_session_id: value.feedback_session_id,
+    image_id: value.image_id,
+    polygon_index: Number(value.polygon_index),
+    class_names: value.class_names.map((item) => String(item)),
+  }
+}
 
 const HANDOFF_STORAGE_KEY = 'miiragTrainerHandoff'
 const PREVIEW_STORAGE_KEY = 'miiragCandidatePreview'
@@ -143,6 +178,8 @@ export default function HumanLoopWorkspacePage() {
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [labelIssue, setLabelIssue] = useState<FeedbackLabelIssue | null>(null)
+  const [selectedFeedbackClass, setSelectedFeedbackClass] = useState('')
   const fetchInFlight = useRef<Promise<void> | null>(null)
 
   const fetchState = useCallback((resetSettings = false): Promise<void> => {
@@ -194,6 +231,29 @@ export default function HumanLoopWorkspacePage() {
   }, [fetchState])
 
   const runningJob = useMemo(() => jobs.find((job) => job.status === 'queued' || job.status === 'running') ?? null, [jobs])
+  const latestEvaluationJob = useMemo(
+    () => jobs.find((job) => job.kind === 'evaluate-v1-candidate') ?? null,
+    [jobs],
+  )
+  const evaluationProgress = Math.max(
+    0,
+    Math.min(
+      100,
+      Number(latestEvaluationJob?.progress_percent ?? (
+        latestEvaluationJob?.status === 'succeeded' ? 100 : 0
+      )),
+    ),
+  )
+  const evaluationProgressLabel = latestEvaluationJob?.progress_stage
+    || latestEvaluationJob?.message
+    || 'Waiting to start'
+  const evaluationProgressCount = (
+    latestEvaluationJob?.progress_current != null
+    && latestEvaluationJob?.progress_total != null
+    && latestEvaluationJob.progress_total > 0
+  )
+    ? `${latestEvaluationJob.progress_current} / ${latestEvaluationJob.progress_total} images`
+    : null
   useEffect(() => {
     const pollMs = runningJob ? 2500 : 15000
     const refreshVisible = () => {
@@ -273,14 +333,57 @@ export default function HumanLoopWorkspacePage() {
   const prepareAdaptation = async () => {
     setBusy(true)
     try {
+      setLabelIssue(null)
       const next = await prepareMiiragAdaptation()
       window.sessionStorage.setItem(HANDOFF_STORAGE_KEY, JSON.stringify(next))
       setHandoff(next)
       addToast('Feedback batch frozen. Trainer is now bound to that exact feedback set.', 'success', 4000)
       navigate(`/trainer?handoff=${encodeURIComponent(next.handoff_id)}`)
     } catch (caught) {
+      const issue = feedbackLabelIssue(caught)
+      if (issue) {
+        setLabelIssue(issue)
+        setSelectedFeedbackClass(issue.class_names[0] || '')
+        setTab('overview')
+        addToast(`Choose the class for ${issue.image_id} to continue.`, 'warning', 6500)
+        return
+      }
       addToast(miiragErrorMessage(caught), 'error', 6500)
       throw caught
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const resolveFeedbackLabelAndRetry = async () => {
+    if (!labelIssue || !baseline || !selectedFeedbackClass) return
+    setBusy(true)
+    try {
+      await resolveMiiragFeedbackLabel(
+        baseline.version_id,
+        labelIssue.feedback_session_id,
+        labelIssue.polygon_index,
+        selectedFeedbackClass,
+      )
+      addToast(
+        `Saved “${selectedFeedbackClass}” for ${labelIssue.image_id}. Retrying V1 preparation…`,
+        'success',
+        3500,
+      )
+      setLabelIssue(null)
+      const next = await prepareMiiragAdaptation()
+      window.sessionStorage.setItem(HANDOFF_STORAGE_KEY, JSON.stringify(next))
+      setHandoff(next)
+      navigate(`/trainer?handoff=${encodeURIComponent(next.handoff_id)}`)
+    } catch (caught) {
+      const issue = feedbackLabelIssue(caught)
+      if (issue) {
+        setLabelIssue(issue)
+        setSelectedFeedbackClass(issue.class_names[0] || '')
+        addToast(`Another polygon needs a class: ${issue.image_id}.`, 'warning', 6500)
+      } else {
+        addToast(miiragErrorMessage(caught), 'error', 6500)
+      }
     } finally {
       setBusy(false)
     }
@@ -307,13 +410,55 @@ export default function HumanLoopWorkspacePage() {
   const evaluate = async () => {
     if (!candidate || runningJob) return
     setBusy(true)
+    setError(null)
     try {
-      await startMiiragEvaluateCandidate(candidate.version_id)
-      addToast('Candidate evaluation started.', 'success', 2500)
-      await fetchState(false)
+      let job = await startMiiragEvaluateCandidate(candidate.version_id)
+      setJobs((previous) => [
+        job,
+        ...previous.filter((item) => item.job_id !== job.job_id),
+      ])
+      addToast(
+        'Candidate evaluation started. This can take several minutes on CPU.',
+        'success',
+        4000,
+      )
+
+      const deadline = Date.now() + 60 * 60_000
+      while (job.status === 'queued' || job.status === 'running') {
+        if (Date.now() >= deadline) {
+          throw new Error(
+            'Candidate evaluation is still running after one hour. The job was not cancelled; refresh Human Loop to inspect its status.',
+          )
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, 1500))
+        job = await getMiiragJob(job.job_id)
+        setJobs((previous) => [
+          job,
+          ...previous.filter((item) => item.job_id !== job.job_id),
+        ])
+      }
+
+      if (job.status === 'failed') {
+        const message = job.error || job.message || 'Candidate evaluation failed.'
+        setError(message)
+        addToast(message, 'error', 12_000)
+        await fetchState(false)
+        return
+      }
+
+      const passed = job.result?.passed === true
+      addToast(
+        passed
+          ? 'Candidate evaluation completed: PASS.'
+          : 'Candidate evaluation completed: FAIL.',
+        passed ? 'success' : 'warning',
+        7000,
+      )
+      await fetchState(true)
     } catch (caught) {
-      addToast(miiragErrorMessage(caught), 'error', 6000)
-      throw caught
+      const message = miiragErrorMessage(caught)
+      setError(message)
+      addToast(message, 'error', 10_000)
     } finally {
       setBusy(false)
     }
@@ -442,6 +587,40 @@ export default function HumanLoopWorkspacePage() {
         {tab === 'overview' && <>
           <WorkflowStatusCard actionHandlers={workflowActions} onWorkflowChange={setWorkflow} />
 
+          {labelIssue && <Section
+            title="Class required for frozen feedback"
+            description="This reviewed polygon has no trustworthy class in the saved feedback or source evidence. Choose its class explicitly; the raw feedback record remains unchanged and the resolution is stored separately for audit."
+          >
+            <div className="grid gap-3 lg:grid-cols-[1fr_1fr_auto] lg:items-end">
+              <div>
+                <div className="text-xs font-medium uppercase tracking-wide text-gray-500">Image</div>
+                <div className="mt-1 break-all text-sm text-gray-100">{labelIssue.image_id}</div>
+                <div className="mt-1 text-xs text-gray-500">Polygon {labelIssue.polygon_index + 1} · session {labelIssue.feedback_session_id}</div>
+              </div>
+              <label>
+                <span className="mb-1 block text-xs font-medium text-gray-400">Correct class</span>
+                <select
+                  className="input w-full"
+                  value={selectedFeedbackClass}
+                  disabled={busy}
+                  onChange={(event) => setSelectedFeedbackClass(event.target.value)}
+                >
+                  {labelIssue.class_names.map((className) => (
+                    <option key={className} value={className}>{className}</option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="button"
+                className="btn-primary min-h-11"
+                disabled={busy || !selectedFeedbackClass}
+                onClick={() => void resolveFeedbackLabelAndRetry()}
+              >
+                {busy ? 'Applying…' : 'Apply class & retry'}
+              </button>
+            </div>
+          </Section>}
+
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <Stat label="Active model" value={baseline?.version_id || 'No baseline'} good={Boolean(baseline)} detail={baseline ? `${meta(baseline, 'model_size') || 'YOLO'} · ${formatRelativeTime(baseline.created_at)}` : 'Choose or train V0'} />
             <Stat label="Feedback" value={feedback ? `${feedback.eligible_records} / ${feedback.threshold}` : 'Not collecting'} good={feedback?.ready} detail={feedbackRemaining != null ? `${feedbackRemaining} remaining in current review cycle` : undefined} />
@@ -490,8 +669,77 @@ export default function HumanLoopWorkspacePage() {
           </Section>}
 
           {candidate && !evaluation && <Section title="Candidate ready for evaluation" description="Training alone never activates a model. You can evaluate it against its parent, or reject it now and keep the current model.">
+            {latestEvaluationJob && <div className={`mb-4 rounded-lg border p-4 text-sm ${
+              latestEvaluationJob.status === 'failed'
+                ? 'border-red-800 bg-red-950/25 text-red-200'
+                : latestEvaluationJob.status === 'succeeded'
+                  ? 'border-emerald-800 bg-emerald-950/20 text-emerald-200'
+                  : 'border-blue-800 bg-blue-950/20 text-blue-100'
+            }`}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="font-medium">
+                  Evaluation job: {latestEvaluationJob.status}
+                </div>
+                <div className="font-mono text-xs">
+                  {Math.round(evaluationProgress)}%
+                </div>
+              </div>
+
+              {(latestEvaluationJob.status === 'queued' || latestEvaluationJob.status === 'running') && <>
+                <div
+                  className="mt-3 h-2.5 overflow-hidden rounded-full bg-gray-900/70"
+                  role="progressbar"
+                  aria-label="Candidate evaluation progress"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(evaluationProgress)}
+                >
+                  <div
+                    className="h-full rounded-full bg-blue-500 transition-[width] duration-500"
+                    style={{ width: `${evaluationProgress}%` }}
+                  />
+                </div>
+
+                <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <span>{evaluationProgressLabel}</span>
+                  {evaluationProgressCount && <span className="font-mono opacity-80">{evaluationProgressCount}</span>}
+                </div>
+
+                <div className="mt-3 grid grid-cols-4 gap-2 text-[10px] uppercase tracking-wide">
+                  {[
+                    { label: 'Checks', threshold: 2 },
+                    { label: 'V0 baseline', threshold: 15 },
+                    { label: 'V1 candidate', threshold: 52 },
+                    { label: 'Gate', threshold: 92 },
+                  ].map((step) => (
+                    <div
+                      key={step.label}
+                      className={`rounded border px-2 py-1 text-center ${
+                        evaluationProgress >= step.threshold
+                          ? 'border-blue-500/60 bg-blue-500/10 text-blue-100'
+                          : 'border-gray-700 text-gray-500'
+                      }`}
+                    >
+                      {step.label}
+                    </div>
+                  ))}
+                </div>
+              </>}
+
+              {latestEvaluationJob.status === 'failed' && <div className="mt-2 break-words text-xs">
+                {latestEvaluationJob.error || latestEvaluationJob.message || 'Candidate evaluation failed.'}
+              </div>}
+
+              {latestEvaluationJob.status === 'succeeded' && <div className="mt-2 text-xs">
+                {latestEvaluationJob.message || 'Candidate evaluation completed.'}
+              </div>}
+            </div>}
             <div className="flex flex-wrap gap-2">
-              <button className="btn-primary" disabled={busy || Boolean(runningJob)} onClick={() => void evaluate()}>{runningJob ? 'Evaluating…' : 'Evaluate candidate'}</button>
+              <button className="btn-primary" disabled={busy || Boolean(runningJob)} onClick={() => void evaluate()}>
+                {runningJob?.kind === 'evaluate-v1-candidate'
+                  ? `Evaluating… ${Math.round(evaluationProgress)}%`
+                  : 'Evaluate candidate'}
+              </button>
               <button className="btn-secondary" disabled={busy || Boolean(runningJob)} onClick={() => void reject()}>Reject candidate / keep current</button>
             </div>
           </Section>}
@@ -546,7 +794,7 @@ export default function HumanLoopWorkspacePage() {
               return <article key={model.version_id} className="rounded-lg border border-gray-700 bg-gray-900/40 p-4"><div className="flex flex-wrap items-start justify-between gap-3"><div><div className="font-semibold">{model.version_id}</div><div className="mt-1 text-xs text-gray-500">{model.parent_version ? `Parent: ${model.parent_version}` : 'Baseline'} · {model.model_family}</div><div className="mt-1 text-xs text-gray-500">Registered {formatTimestamp(model.created_at)}</div></div><span className="rounded-full border border-gray-600 px-2 py-0.5 text-xs">{model.status}</span></div><div className="mt-3 flex flex-wrap gap-2">{trainerRunId && <button className="btn-secondary text-xs" onClick={() => navigate(`/trainer?run=${encodeURIComponent(trainerRunId)}`)}>View Trainer run</button>}{model.status === 'superseded' && <button className="btn-secondary text-xs" disabled={busy || lineageMutationLocked} title={lineageMutationLocked ? 'Finish the current Human Loop cycle before changing model lineage.' : undefined} onClick={() => void rollback(model.version_id)}>Rollback</button>}</div></article>
             })}</div>
           </Section>
-          {jobs.length > 0 && <Section title="Lifecycle job history"><div className="space-y-2">{[...jobs].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)).slice(0, 10).map((job) => <div key={job.job_id} className="rounded-lg border border-gray-700 bg-gray-900/40 p-3"><div className="flex items-start justify-between gap-3"><div><div className="font-medium">{job.kind}</div><div className="mt-1 text-xs text-gray-500">{job.started_at ? `${formatTimestamp(job.started_at)} · ${formatElapsed(job.started_at, job.finished_at)}` : formatTimestamp(job.created_at)}</div></div><span className="rounded-full border border-gray-600 px-2 py-0.5 text-xs">{job.status}</span></div></div>)}</div></Section>}
+          {jobs.length > 0 && <Section title="Lifecycle job history"><div className="space-y-2">{[...jobs].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at)).slice(0, 10).map((job) => <div key={job.job_id} className="rounded-lg border border-gray-700 bg-gray-900/40 p-3"><div className="flex items-start justify-between gap-3"><div className="min-w-0"><div className="font-medium">{job.kind}</div><div className="mt-1 text-xs text-gray-500">{job.started_at ? `${formatTimestamp(job.started_at)} · ${formatElapsed(job.started_at, job.finished_at)}` : formatTimestamp(job.created_at)}</div>{(job.error || job.message) && <div className={`mt-2 break-words text-xs ${job.status === 'failed' ? 'text-red-300' : 'text-gray-400'}`}>{job.error || job.message}</div>}</div><span className="rounded-full border border-gray-600 px-2 py-0.5 text-xs">{job.status}</span></div></div>)}</div></Section>}
         </>}
 
         {tab === 'settings' && <Section title="Human Loop policy" description="Only feedback and promotion policy lives here. Model, checkpoint, split, epochs, batch, image size and device stay in Trainer.">

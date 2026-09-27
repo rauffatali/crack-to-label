@@ -270,16 +270,18 @@ The revised project requirement is that `Rejected` is valuable Human Loop feedba
 
 We should preserve the rejected proposal, confidence, geometry, model version, image identity, and final human decision.
 
-Rejected feedback must not simply be converted into an ordinary empty whole-image segmentation target, because a rejected predicted region can coexist with genuine cracks elsewhere in the image.
+The current standard segmentation baseline uses the authoritative final human annotation, not the rejected proposal geometry itself. If genuine pre-existing cracks remain, their geometry is preserved. If the authoritative final target is truly empty, Human Loop certifies the image in the frozen Trainer manifest and Trainer keeps it as a hard-negative empty-label example. Accepted no-crack reviews use the same confirmed-empty mechanism; arbitrary empty labels are never trusted.
 
-A later research phase must choose and document the negative-supervision strategy, for example:
+This still does not encode the richer per-prediction meaning of a rejected region. A later research phase should choose and document a feedback-aware strategy, for example:
 
 - region-aware negative supervision;
 - loss weighting against rejected proposal regions;
 - a feedback-aware auxiliary objective;
 - another experimentally justified method.
 
-Until that strategy is validated, Rejected should remain fully retained in the frozen feedback dataset/metadata and included in experiment analytics, even if the first standard segmentation fine-tuning baseline does not yet consume it as an ordinary positive target.
+Until that richer strategy is validated, the standard baseline consumes the authoritative final segmentation target while retaining the original proposal, review outcome and provenance for later feedback-aware experiments.
+
+The Trainer hand-off now also carries a model-neutral feedback-signal contract. Each Human Loop training adapter declares the semantic signals it can consume. The current YOLO segmentation adapter consumes final segmentation targets and certified whole-image hard negatives. Correction deltas and rejected-region hard-negative signals are preserved in preparation provenance and are reported explicitly as unsupported by this adapter rather than being silently treated as equivalent supervision. Future model adapters can declare a different supported set without changing the Human Loop lifecycle contract.
 
 ## 10. Scientific split ownership
 

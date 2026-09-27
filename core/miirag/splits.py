@@ -100,6 +100,7 @@ class DatasetSplitManifest:
     train: tuple[str, ...]
     validation: tuple[str, ...]
     test: tuple[str, ...]
+    evaluation_only: bool = False
 
     def __post_init__(self) -> None:
         train_set = set(self.train)
@@ -113,7 +114,7 @@ class DatasetSplitManifest:
             raise ValueError("A split contains duplicate image IDs.")
         if train_set & validation_set or train_set & test_set or validation_set & test_set:
             raise ValueError("Train, validation, and test splits must not overlap.")
-        if not self.train or not self.validation or not self.test:
+        if not self.train or not self.validation or (not self.test and not self.evaluation_only):
             raise ValueError("Train, validation, and untouched test splits must all be non-empty.")
 
     @property
@@ -141,6 +142,7 @@ class DatasetSplitManifest:
             "train": list(self.train),
             "validation": list(self.validation),
             "test": list(self.test),
+            "evaluation_only": self.evaluation_only,
         }
 
     @classmethod
@@ -153,6 +155,7 @@ class DatasetSplitManifest:
             train=tuple(str(item) for item in value["train"]),
             validation=tuple(str(item) for item in value["validation"]),
             test=tuple(str(item) for item in value["test"]),
+            evaluation_only=bool(value.get("evaluation_only", False)),
         )
 
 
@@ -165,6 +168,25 @@ def _normalise_image_ids(image_ids: Iterable[str]) -> list[str]:
     if len(normalized) != len(set(normalized)):
         raise ValueError("Dataset image IDs must be unique before splitting.")
     return sorted(normalized)
+
+
+def split_manifest_digest(manifest: DatasetSplitManifest) -> str:
+    """Hash the exact semantic train/validation/test role assignment."""
+    payload = {
+        "schema_version": 1,
+        "source_digest": manifest.source_digest,
+        "source_count": manifest.source_count,
+        "train": sorted(manifest.train),
+        "validation": sorted(manifest.validation),
+        "test": sorted(manifest.test),
+    }
+    encoded = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(encoded).hexdigest()
 
 
 def build_split_manifest(

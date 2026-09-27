@@ -203,6 +203,10 @@ export interface MiiragJob {
   finished_at: string | null
   result: Record<string, unknown> | null
   error: string | null
+  progress_percent?: number | null
+  progress_stage?: string | null
+  progress_current?: number | null
+  progress_total?: number | null
 }
 
 export interface MiiragTrainerRunSummary {

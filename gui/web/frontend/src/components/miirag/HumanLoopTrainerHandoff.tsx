@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useLocation, useNavigate } from 'react-router-dom'
 
-import { api } from '../../api/client'
+import { ensureMiiragTrainerDatasetContext, miiragErrorMessage } from '../../api/miirag'
 import type { MiiragAdaptationHandoff } from '../../types/miirag'
 
 const STORAGE_KEY = 'miiragTrainerHandoff'
@@ -15,11 +15,6 @@ function readHandoff(): MiiragAdaptationHandoff | null {
   } catch {
     return null
   }
-}
-
-function samePath(left: string | null | undefined, right: string | null | undefined): boolean {
-  const normalise = (value: string | null | undefined) => String(value || '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
-  return Boolean(normalise(left) && normalise(left) === normalise(right))
 }
 
 /**
@@ -47,19 +42,16 @@ export default function HumanLoopTrainerHandoff() {
     let active = true
     void (async () => {
       setLoadingDataset(true)
+      setReady(false)
       setError(null)
       try {
-        const info = await api.getDatasetInfo().catch(() => null)
-        const currentPath = info && 'path' in info ? String((info as { path?: unknown }).path || '') : ''
-        if (!samePath(currentPath, handoff.training_dataset_path)) {
-          await api.loadDataset(handoff.training_dataset_path, { skipValidation: true })
-        }
+        await ensureMiiragTrainerDatasetContext(handoff)
         if (active) setReady(true)
       } catch (caught: unknown) {
         if (!active) return
         setError(
-          (caught as { friendlyMessage?: string })?.friendlyMessage
-          ?? 'The prepared Human Loop feedback dataset could not be loaded into Trainer.',
+          miiragErrorMessage(caught)
+          || 'The frozen Human Loop feedback dataset could not be bound to Trainer.',
         )
       } finally {
         if (active) setLoadingDataset(false)
@@ -81,9 +73,9 @@ export default function HumanLoopTrainerHandoff() {
       </div>
       {!collapsed && (
         <div className="space-y-3 px-4 py-3 text-sm">
-          {loadingDataset && <div className="rounded border border-blue-800 bg-blue-950/30 p-2 text-blue-200">Loading the frozen feedback dataset into Trainer…</div>}
+          {loadingDataset && <div className="rounded border border-blue-800 bg-blue-950/30 p-2 text-blue-200">Checking the frozen feedback dataset in Trainer…</div>}
           {error && <div className="rounded border border-red-800 bg-red-950/30 p-2 text-red-200">{error}</div>}
-          {ready && !error && <div className="rounded border border-emerald-800 bg-emerald-950/25 p-2 text-emerald-200">✓ Feedback dataset loaded. {handoff.train_count} train / {handoff.validation_count} validation records are frozen.</div>}
+          {ready && !error && <div className="rounded border border-emerald-800 bg-emerald-950/25 p-2 text-emerald-200">✓ Frozen feedback dataset bound only to Trainer. {handoff.train_count} train / {handoff.validation_count} validation records are fixed.</div>}
           <ol className="list-decimal space-y-1.5 pl-5 text-gray-300">
             <li>Select <strong>YOLO11 Segmentation</strong>.</li>
             <li>Use <strong>Source dataset</strong> and select all prepared feedback images.</li>

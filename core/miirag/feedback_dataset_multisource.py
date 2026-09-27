@@ -115,6 +115,31 @@ def _polygon_geometry_matches(
     return False
 
 
+def _polygon_bbox_iou(
+    left: Sequence[Sequence[float]],
+    right: Sequence[Sequence[float]],
+) -> float:
+    """Cheap conservative overlap used only for class recovery of edited polygons."""
+
+    if len(left) < 3 or len(right) < 3:
+        return 0.0
+
+    def bounds(points: Sequence[Sequence[float]]) -> tuple[float, float, float, float]:
+        xs = [float(point[0]) for point in points]
+        ys = [float(point[1]) for point in points]
+        return min(xs), min(ys), max(xs), max(ys)
+
+    lx1, ly1, lx2, ly2 = bounds(left)
+    rx1, ry1, rx2, ry2 = bounds(right)
+    ix1, iy1 = max(lx1, rx1), max(ly1, ry1)
+    ix2, iy2 = min(lx2, rx2), min(ly2, ry2)
+    intersection = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    left_area = max(0.0, lx2 - lx1) * max(0.0, ly2 - ly1)
+    right_area = max(0.0, rx2 - rx1) * max(0.0, ry2 - ry1)
+    union = left_area + right_area - intersection
+    return 0.0 if union <= 0.0 else intersection / union
+
+
 def _recover_blank_polygon_labels_from_source(
     snapshot: AnnotationSnapshot,
     *,
@@ -167,13 +192,28 @@ def _recover_blank_polygon_labels_from_source(
         if str(raw or "").strip():
             continue
         target = snapshot.polygons[index]
-        candidates: set[str] = set()
+        exact_candidates: set[str] = set()
+        overlap_candidates: set[str] = set()
+        best_overlap = 0.0
         for source_polygon, source_label in discovered:
             resolved = valid.get(str(source_label or "").strip().casefold())
-            if resolved and _polygon_geometry_matches(target, source_polygon):
-                candidates.add(resolved)
-        if len(candidates) == 1:
-            recovered[index] = next(iter(candidates))
+            if not resolved:
+                continue
+            if _polygon_geometry_matches(target, source_polygon):
+                exact_candidates.add(resolved)
+                continue
+            overlap = _polygon_bbox_iou(target, source_polygon)
+            if overlap >= 0.60:
+                # A corrected/redrawn polygon need not preserve every source
+                # vertex. Accept overlap evidence only when all sufficiently
+                # overlapping source annotations agree on one class.
+                overlap_candidates.add(resolved)
+                best_overlap = max(best_overlap, overlap)
+
+        if len(exact_candidates) == 1:
+            recovered[index] = next(iter(exact_candidates))
+        elif not exact_candidates and len(overlap_candidates) == 1 and best_overlap >= 0.60:
+            recovered[index] = next(iter(overlap_candidates))
 
     return AnnotationSnapshot.from_geometry(
         boxes=snapshot.boxes,

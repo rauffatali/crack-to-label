@@ -1700,6 +1700,7 @@ def _restore_instance_ids_from_metadata(
     polygons: List,
     polygon_labels: List[str],
     raster_kinds: Collection[str] = (),
+    records: Optional[Tuple[List[dict], List[dict]]] = None,
 ) -> Optional[Tuple[List[int], List[int]]]:
     """Recover saved instance ids for shapes loaded from disk formats.
 
@@ -1707,8 +1708,9 @@ def _restore_instance_ids_from_metadata(
     box/polygon links are lost on load. Shapes matched to sidecar records by
     geometry take the recorded id; unmatched shapes get fresh ids above every
     recorded id. Returns None when the sidecar has no usable ids.
+    ``records`` reuses sidecar records already loaded for this image.
     """
-    box_records, polygon_records = _load_review_metadata_records(dataset_path, rel_path)
+    box_records, polygon_records = records if records is not None else _load_review_metadata_records(dataset_path, rel_path)
     if not box_records and not polygon_records:
         return None
 
@@ -1771,6 +1773,7 @@ def _apply_review_metadata_overlay(
     rel_path: str,
     match_instance_ids: bool = True,
     raster_kinds: Collection[str] = (),
+    records: Optional[Tuple[List[dict], List[dict]]] = None,
 ) -> None:
     """
     Overlay review fields from split-aware METADATA sidecars onto an annotation entry.
@@ -1786,9 +1789,10 @@ def _apply_review_metadata_overlay(
     files (VOC segmentation or image masks); shapes of those kinds that the
     geometry matcher cannot pair get a conservative bounds-based fallback.
     Matched shapes without a label take the record's canonical label.
+    ``records`` reuses sidecar records already loaded for this image.
     """
     image_key = rel_path.replace("\\", "/")
-    box_records, polygon_records = _load_review_metadata_records(dataset_path, rel_path)
+    box_records, polygon_records = records if records is not None else _load_review_metadata_records(dataset_path, rel_path)
     if not box_records and not polygon_records:
         return
 
@@ -2704,6 +2708,14 @@ def get_annotations(image_id: int) -> AnnotationData:
     simplify_factor = max(0.0, polygon_detail / 1000.0)
 
     # ---- Load from output-disk (resume priority) --------------------------
+    # METADATA can be large; parse it once for id restoration and overlay.
+    metadata_cache: Dict[str, Tuple[List[dict], List[dict]]] = {}
+
+    def _metadata_records() -> Tuple[List[dict], List[dict]]:
+        if "records" not in metadata_cache:
+            metadata_cache["records"] = _load_review_metadata_records(dataset_path, rel_path)
+        return metadata_cache["records"]
+
     ann = _load_from_disk(
         dataset_path=dataset_path,
         rel_path=rel_path,
@@ -2721,7 +2733,14 @@ def get_annotations(image_id: int) -> AnnotationData:
         # Instance ids come back from the sidecar so multi-part instances
         # and box/polygon links survive reopening.
         instance_id_resolver=lambda b, bl, p, pl, ann_files: _restore_instance_ids_from_metadata(
-            dataset_path, rel_path, b, bl, p, pl, raster_kinds=_raster_geometry_kinds(ann_files)
+            dataset_path,
+            rel_path,
+            b,
+            bl,
+            p,
+            pl,
+            raster_kinds=_raster_geometry_kinds(ann_files),
+            records=_metadata_records(),
         ),
         # Match attributes by geometry: ids of unmatched shapes are fresh.
         before_refine=lambda loaded, ann_files: _apply_review_metadata_overlay(
@@ -2730,6 +2749,7 @@ def get_annotations(image_id: int) -> AnnotationData:
             rel_path=rel_path,
             match_instance_ids=False,
             raster_kinds=_raster_geometry_kinds(ann_files),
+            records=_metadata_records(),
         ),
     )
 

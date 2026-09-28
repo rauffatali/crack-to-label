@@ -1966,8 +1966,9 @@ def _reconcile_file_and_polygon_boxes(
     Polygons sharing a positive instance id (restored from the sidecar) form
     one object whose bounds span all parts. A file box with the same id, or
     one that geometrically matches the object (compatible label, see
-    ``_boxes_match``), takes those bounds; objects without a box get a derived
-    one, and unmatched file boxes are kept as standalone boxes.
+    ``_boxes_match``), is that object's box and keeps its saved geometry;
+    objects without a box get one derived from their bounds, and unmatched
+    file boxes are kept as standalone boxes.
 
     Returns boxes, labels, per-box source formats and box/polygon instance
     ids (all 0 when no ids were supplied, as before).
@@ -2027,10 +2028,10 @@ def _reconcile_file_and_polygon_boxes(
             formats.append(polygon_format)
             box_ids.append(instance_id)
             continue
+        # The file box is the box that was saved (e.g. a prompt box drawn
+        # around the crack); keep its geometry rather than the polygon bounds.
         used.add(match)
-        boxes[match] = object_box
         labels[match] = labels[match] or label
-        formats[match] = polygon_format
         box_ids[match] = instance_id
     if have_ids:
         for j in range(len(box_ids)):

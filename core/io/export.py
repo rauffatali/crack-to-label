@@ -37,6 +37,7 @@ from core.io.utils import (
     resolve_dataset_export_read_dirs,
 )
 from core.io.annotation_metadata import default_source_dataset_id, metadata_annotation_id
+from core.io.json_writer import dump_indented
 from core.io.metadata_matcher import match_review_metadata
 
 logger = logging.getLogger(__name__)
@@ -1048,7 +1049,7 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                 print(f"Could not merge existing COCO file {coco_path}: {exc}")
 
         with open(coco_path, 'w') as f:
-            json.dump(coco_data, f, indent=4)
+            dump_indented(coco_data, f, indent=4)
         
         return True
     except Exception as e:
@@ -1325,6 +1326,7 @@ def export_annotations_to_metadata_json(
     protocol_version: str = DEFAULT_PROTOCOL_VERSION,
     annotation_release_version: str = DEFAULT_ANNOTATION_RELEASE_VERSION,
     merge_existing: bool = False,
+    existing_metadata_path: Optional[str] = None,
 ) -> bool:
     """
     Export per-annotation metadata as a single JSON file.
@@ -1530,10 +1532,24 @@ def export_annotations_to_metadata_json(
                         }
                     )
 
-        if merge_existing and os.path.exists(output_path):
-            try:
-                with open(output_path, "r", encoding="utf-8") as f:
+        if merge_existing:
+            merge_source = existing_metadata_path or output_path
+            if os.path.exists(merge_source):
+                with open(merge_source, "r", encoding="utf-8") as f:
                     existing_payload = json.load(f)
+                if (
+                    not isinstance(existing_payload, dict)
+                    or not isinstance(existing_payload.get("images"), list)
+                    or not isinstance(existing_payload.get("annotations"), list)
+                    or any(not isinstance(image, dict) for image in existing_payload["images"])
+                    or any(
+                        not isinstance(annotation, dict)
+                        for annotation in existing_payload["annotations"]
+                    )
+                ):
+                    raise ValueError(
+                        f"Existing metadata file has an invalid structure: {merge_source}"
+                    )
 
                 replacement_image_ids = {
                     str(image.get("image_id") or "").replace("\\", "/")
@@ -1542,20 +1558,18 @@ def export_annotations_to_metadata_json(
                 }
                 kept_images = [
                     image
-                    for image in existing_payload.get("images", [])
+                    for image in existing_payload["images"]
                     if str(image.get("image_id") or "").replace("\\", "/")
                     not in replacement_image_ids
                 ]
                 kept_annotations = [
                     annotation
-                    for annotation in existing_payload.get("annotations", [])
+                    for annotation in existing_payload["annotations"]
                     if str(annotation.get("image_id") or "").replace("\\", "/")
                     not in replacement_image_ids
                 ]
                 images_payload = kept_images + images_payload
                 annotations_payload = kept_annotations + annotations_payload
-            except Exception as exc:
-                print(f"Could not merge existing metadata file {output_path}: {exc}")
 
         metadata_payload = {
             "version": "1.0.0",
@@ -1581,7 +1595,7 @@ def export_annotations_to_metadata_json(
 
         os.makedirs(os.path.dirname(output_path), exist_ok=True)
         with open(output_path, "w", encoding="utf-8") as f:
-            json.dump(metadata_payload, f, indent=2)
+            dump_indented(metadata_payload, f, indent=2)
         return True
     except Exception as e:
         print(f"Error exporting metadata JSON: {e}")
@@ -1781,6 +1795,7 @@ def sync_dataset_exports(
     incremental_shared_exports: bool = False,
     on_image_progress: Optional[Callable[[int, int], None]] = None,
     on_split_stage: Optional[Callable[[str, str], None]] = None,
+    metadata_merge_source_path: Optional[str] = None,
 ) -> List[Tuple[str, bool, Optional[Exception]]]:
     """Sync selected exports for all dataset images.
 
@@ -1945,6 +1960,19 @@ def sync_dataset_exports(
 
     target_images = list(image_files)
     total_images = len(target_images)
+    target_image_by_key = {
+        _normalize_rel_path(fname): fname for fname in target_images
+    }
+    target_image_keys = set(target_image_by_key)
+    in_memory_image_keys: set[str] = set()
+    for image_path in in_memory_annotations:
+        try:
+            rel_path = os.path.relpath(str(image_path), dataset_path).replace("\\", "/")
+        except Exception:
+            continue
+        normalized_rel_path = _normalize_rel_path(rel_path)
+        if normalized_rel_path in target_image_keys:
+            in_memory_image_keys.add(normalized_rel_path)
 
     collected_by_split: Dict[str, Dict[str, Dict[str, object]]] = {}
     images_by_split: Dict[str, List[str]] = {}
@@ -1954,7 +1982,13 @@ def sync_dataset_exports(
         collected_by_split.setdefault(split, {})
 
     for idx, fname in enumerate(target_images, 1):
-        ann_files = find_editable_annotation_files(fname, dataset_path)
+        image_key = _normalize_rel_path(fname)
+        has_in_memory_entry = image_key in in_memory_image_keys
+        ann_files = (
+            {}
+            if has_in_memory_entry
+            else find_editable_annotation_files(fname, dataset_path)
+        )
         boxes: List[List[int]] = []
         labels: List[str] = []
         box_instance_ids: List[int] = []
@@ -1990,7 +2024,7 @@ def sync_dataset_exports(
         iw = ih = None
         orientation = 1
         raw_size = None
-        if os.path.exists(img_path):
+        if not has_in_memory_entry and os.path.exists(img_path):
             try:
                 iw, ih, orientation, raw_size, _ = _exif_corrected_image_geometry(img_path)
             except Exception:
@@ -2147,35 +2181,38 @@ def sync_dataset_exports(
         polygon_provenance = [provenance_from_value(None, default_origin="imported") for _ in polygons]
 
         if boxes or polygons:
-            _overlay_existing_metadata(
-                {
-                    "boxes": boxes,
-                    "labels": labels,
-                    "box_instance_ids": box_instance_ids,
-                    "box_severity": box_severity,
-                    "box_visibility": box_visibility,
-                    "box_confidence": box_confidence,
-                    "box_repair_condition": box_repair_condition,
-                    "box_crack_type": box_crack_type,
-                    "box_needs_review": box_needs_review,
-                    "box_candidate_classes": box_candidate_classes,
-                    "box_review_status": box_review_status,
-                    "box_provenance": box_provenance,
-                    "polygons": polygons,
-                    "polygon_labels": polygon_labels,
-                    "polygon_instance_ids": polygon_instance_ids,
-                    "polygon_severity": polygon_severity,
-                    "polygon_visibility": polygon_visibility,
-                    "polygon_confidence": polygon_confidence,
-                    "polygon_repair_condition": polygon_repair_condition,
-                    "polygon_crack_type": polygon_crack_type,
-                    "polygon_needs_review": polygon_needs_review,
-                    "polygon_candidate_classes": polygon_candidate_classes,
-                    "polygon_review_status": polygon_review_status,
-                    "polygon_provenance": polygon_provenance,
-                },
-                fname,
-            )
+            # A matching in-memory entry replaces this disk-derived entry
+            # below, so reading a potentially large sidecar here is redundant.
+            if _normalize_rel_path(fname) not in in_memory_image_keys:
+                _overlay_existing_metadata(
+                    {
+                        "boxes": boxes,
+                        "labels": labels,
+                        "box_instance_ids": box_instance_ids,
+                        "box_severity": box_severity,
+                        "box_visibility": box_visibility,
+                        "box_confidence": box_confidence,
+                        "box_repair_condition": box_repair_condition,
+                        "box_crack_type": box_crack_type,
+                        "box_needs_review": box_needs_review,
+                        "box_candidate_classes": box_candidate_classes,
+                        "box_review_status": box_review_status,
+                        "box_provenance": box_provenance,
+                        "polygons": polygons,
+                        "polygon_labels": polygon_labels,
+                        "polygon_instance_ids": polygon_instance_ids,
+                        "polygon_severity": polygon_severity,
+                        "polygon_visibility": polygon_visibility,
+                        "polygon_confidence": polygon_confidence,
+                        "polygon_repair_condition": polygon_repair_condition,
+                        "polygon_crack_type": polygon_crack_type,
+                        "polygon_needs_review": polygon_needs_review,
+                        "polygon_candidate_classes": polygon_candidate_classes,
+                        "polygon_review_status": polygon_review_status,
+                        "polygon_provenance": polygon_provenance,
+                    },
+                    fname,
+                )
             split = _split_key(fname)
             collected_by_split.setdefault(split, {})[os.path.normpath(img_path)] = {
                 "boxes": boxes,
@@ -2211,16 +2248,16 @@ def sync_dataset_exports(
         if on_image_progress is not None:
             on_image_progress(idx, total_images)
 
-    image_set = set(target_images)
     for image_path, entry in in_memory_annotations.items():
         try:
             rel = os.path.relpath(str(image_path), dataset_path).replace("\\", "/")
         except Exception:
             rel = ""
-        if rel not in image_set:
+        target_rel = target_image_by_key.get(_normalize_rel_path(rel))
+        if target_rel is None:
             continue
 
-        split = _split_key(rel)
+        split = _split_key(target_rel)
         entry_boxes, entry_labels, entry_polygons, entry_polygon_labels = extract_annotation_data(entry)
         entry_box_instance_ids, entry_polygon_instance_ids = extract_annotation_instance_ids(entry)
         (
@@ -2349,7 +2386,8 @@ def sync_dataset_exports(
         entry_polygon_original_formats = ["in_memory" for _ in entry_polygons]
         entry_polygon_provenance = list(getattr(entry, "polygon_provenance", []) or [])
 
-        collected_by_split.setdefault(split, {})[os.path.normpath(str(image_path))] = {
+        target_image_path = os.path.normpath(os.path.join(dataset_path, target_rel))
+        collected_by_split.setdefault(split, {})[target_image_path] = {
             "boxes": entry_boxes,
             "labels": entry_labels,
             "box_instance_ids": entry_box_instance_ids,
@@ -2789,6 +2827,7 @@ def sync_dataset_exports(
                 protocol_version=resolved_protocol_version,
                 annotation_release_version=resolved_annotation_release_version,
                 merge_existing=incremental_shared_exports,
+                existing_metadata_path=metadata_merge_source_path,
             )
             metadata_all_ok = metadata_all_ok and metadata_ok
             results.append(

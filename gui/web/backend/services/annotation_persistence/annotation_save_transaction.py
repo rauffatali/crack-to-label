@@ -10,7 +10,7 @@ import shutil
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
-from typing import Callable, Dict, Iterable, List, Set, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from core.io.utils import resolve_dataset_export_dir
 
@@ -97,6 +97,27 @@ _PER_IMAGE_DIRS = {
     "severity/mask/multiclass_mask",
 }
 
+_DIRECT_PER_IMAGE_ANNOTATIONS = {
+    "bbox/yolo": ".txt",
+    "mask/yolo": ".txt",
+    "bbox/voc": ".xml",
+    "severity/yolo/bbox": ".txt",
+    "severity/yolo/seg": ".txt",
+    "severity/voc/bbox/voc": ".xml",
+}
+
+_PER_IMAGE_MASK_DIRS = {
+    "mask/binary_mask",
+    "mask/multiclass_mask",
+    "mask/instance_mask",
+    "mask/instance_rgb_mask",
+    "mask/voc/SegmentationClass",
+    "mask/voc/SegmentationObject",
+    "severity/mask/multiclass_mask",
+    "severity/voc/mask/voc/SegmentationClass",
+    "severity/voc/mask/voc/SegmentationObject",
+}
+
 _SHARED_FILES = {
     "METADATA.json",
     "bbox/coco/_annotations.coco.json",
@@ -116,6 +137,24 @@ def _is_managed_file(relative: Path, stem: str) -> bool:
     return parent in _PER_IMAGE_DIRS and relative.stem == stem
 
 
+def _is_per_image_annotation_file(relative: Path, stem: str) -> bool:
+    """Whether save preparation removes this managed file for the target image."""
+    if relative.as_posix() in _SHARED_FILES or relative.name == "classes.txt":
+        return False
+    parent = relative.parent.as_posix()
+    direct_suffix = _DIRECT_PER_IMAGE_ANNOTATIONS.get(parent)
+    if direct_suffix is not None:
+        return relative.name == f"{stem}{direct_suffix}"
+    return parent in _PER_IMAGE_MASK_DIRS and relative.name.startswith(f"{stem}.")
+
+
+# Every directory that can directly contain a file accepted by _is_managed_file.
+_MANAGED_DIRS = sorted(
+    {Path(name).parent.as_posix() for name in _SHARED_FILES} | _PER_IMAGE_DIRS
+)
+_MANAGED_NAMES = {Path(name).name for name in _SHARED_FILES} | {"classes.txt"}
+
+
 def managed_output_files(dataset_root: Path, rel_path: str) -> Dict[str, Path]:
     """Return application-generated targets relevant to one image save."""
     output = _output_base(dataset_root, rel_path)
@@ -123,20 +162,35 @@ def managed_output_files(dataset_root: Path, rel_path: str) -> Dict[str, Path]:
     result: Dict[str, Path] = {}
     if not output.is_dir():
         return result
-    for path in output.rglob("*"):
-        if path.is_file():
-            relative = path.relative_to(output)
-            if _is_managed_file(relative, stem):
-                result[relative.as_posix()] = path
+    # Managed files only live directly inside _MANAGED_DIRS, so listing those
+    # avoids stat-ing every per-image artifact across the whole output tree.
+    for directory in _MANAGED_DIRS:
+        try:
+            entries = list(os.scandir(output / directory))
+        except OSError:
+            continue
+        for entry in entries:
+            # Cheap prefilter: per-image files must start with the stem.
+            if not entry.name.startswith(stem) and entry.name not in _MANAGED_NAMES:
+                continue
+            relative = Path(directory, entry.name)
+            if _is_managed_file(relative, stem) and entry.is_file():
+                result[relative.as_posix()] = Path(entry.path)
     return result
 
 
-def _validate_staged(paths: Iterable[Path]) -> None:
+def _validate_staged(
+    paths: Iterable[Tuple[str, Path]],
+    *,
+    skip_json_validation_names: Set[str],
+) -> None:
     from PIL import Image
 
-    for path in paths:
+    for relative, path in paths:
         suffix = path.suffix.lower()
         if suffix == ".json":
+            if relative in skip_json_validation_names:
+                continue
             with path.open("r", encoding="utf-8") as handle:
                 payload = json.load(handle)
             if not isinstance(payload, dict):
@@ -151,7 +205,18 @@ def _validate_staged(paths: Iterable[Path]) -> None:
 
 
 def _same_file(left: Path, right: Path) -> bool:
-    return left.exists() and right.exists() and filecmp.cmp(left, right, shallow=False)
+    try:
+        left_stat = left.stat()
+        right_stat = right.stat()
+    except OSError:
+        return False
+    if left_stat.st_size != right_stat.st_size:
+        return False
+    if getattr(left_stat, "st_mtime_ns", None) != getattr(
+        right_stat, "st_mtime_ns", None
+    ):
+        return False
+    return filecmp.cmp(left, right, shallow=False)
 
 
 def _flush_file(path: Path) -> None:
@@ -165,6 +230,9 @@ def run_annotation_save_transaction(
     rel_path: str,
     stage_export: Callable[[Path], object],
     prepare_stage: Callable[[Path], None],
+    skip_copy_files: Optional[Set[str]] = None,
+    skip_json_validation_names: Optional[Set[str]] = None,
+    skip_copy_per_image_annotations: bool = False,
 ) -> object:
     """Stage, validate, atomically promote, and roll back managed artifacts."""
     dataset_root = dataset_root.resolve()
@@ -175,9 +243,17 @@ def run_annotation_save_transaction(
     staged_output = _output_base(staged_root, rel_path)
     backups: Dict[str, Path] = {}
     promoted: Set[str] = set()
+    skip_copy_names = set(skip_copy_files or ())
+    skip_validation_names = set(skip_json_validation_names or ())
+    target_stem = Path(rel_path).stem
     try:
         live_before = managed_output_files(dataset_root, rel_path)
         for relative, source in live_before.items():
+            if relative in skip_copy_names or (
+                skip_copy_per_image_annotations
+                and _is_per_image_annotation_file(Path(relative), target_stem)
+            ):
+                continue
             destination = staged_output / Path(relative)
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(source, destination)
@@ -190,7 +266,16 @@ def run_annotation_save_transaction(
         prepare_stage(staged_root)
         result = stage_export(staged_root)
         staged_after = managed_output_files(staged_root, rel_path)
-        _validate_staged(staged_after.values())
+        missing_regenerated_files = skip_copy_names.difference(staged_after)
+        if missing_regenerated_files:
+            missing_names = ", ".join(sorted(missing_regenerated_files))
+            raise AnnotationPersistenceError(
+                f"A skipped staged artifact was not regenerated: {missing_names}"
+            )
+        _validate_staged(
+            staged_after.items(),
+            skip_json_validation_names=skip_validation_names,
+        )
         for staged in staged_after.values():
             _flush_file(staged)
 

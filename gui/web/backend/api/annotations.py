@@ -30,6 +30,7 @@ from ..services.annotation_persistence.annotation_save_transaction import (
 )
 from ..services.annotation_persistence.save_coordination import dataset_export_lock
 from core.io.annotation_metadata import default_source_dataset_id
+from core.io.json_writer import dump_indented
 from core.io.metadata_matcher import match_review_metadata
 from core.state.annotation_provenance import (
     AnnotationProvenance,
@@ -290,7 +291,7 @@ def _remove_output_annotations_for_image(dataset_path: str, rel_path: str) -> in
                 data["annotations"] = kept_annotations
 
                 with coco_path.open("w", encoding="utf-8") as f:
-                    json.dump(data, f, ensure_ascii=False, indent=2)
+                    dump_indented(data, f, indent=2, ensure_ascii=False)
                 removed += 1
             except Exception as exc:
                 logger.warning("Could not prune COCO output '%s': %s", coco_path, exc)
@@ -2713,6 +2714,11 @@ def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessRespon
             min_area=min_area,
             simplify_factor=simplify_factor,
             incremental_shared_exports=True,
+            metadata_merge_source_path=(
+                str(_output_root(dataset_path, rel_path) / "METADATA.json")
+                if flags["export_metadata_json"]
+                else None
+            ),
             source_dataset_id=source_dataset_id,
         )
         if not results or any(not ok for _, ok, _ in results):
@@ -2736,6 +2742,13 @@ def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessRespon
                 rel_path=rel_path,
                 prepare_stage=_prepare_stage,
                 stage_export=_export_stage,
+                skip_copy_files=(
+                    {"METADATA.json"} if flags["export_metadata_json"] else set()
+                ),
+                skip_json_validation_names=(
+                    {"METADATA.json"} if flags["export_metadata_json"] else set()
+                ),
+                skip_copy_per_image_annotations=True,
             )
             session.app_state.annotations[abs_path] = ann
             session.invalidate_class_counts()

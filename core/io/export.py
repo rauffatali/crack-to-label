@@ -850,12 +850,25 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
 
                 if not include_segmentation:
                     detection_boxes: List[Dict[str, Any]] = []
+                    # Parts of one instance (same positive instance id and
+                    # class) are one object, like in the instance export.
+                    part_groups: Dict[Tuple[object, int], List[List[float]]] = {}
                     for poly_item in valid_polygons:
+                        instance_id = poly_item.get("instance_id")
+                        group_key = (
+                            ("instance", int(instance_id)) if instance_id is not None else ("polygon", poly_item["poly_idx"]),
+                            int(poly_item["category_id"]),
+                        )
+                        part_groups.setdefault(group_key, []).append(list(poly_item["bbox"]))
+                    for (_, category_id), part_boxes in part_groups.items():
+                        group_bbox = part_boxes[0] if len(part_boxes) == 1 else _merge_bboxes_xywh(part_boxes)
+                        if group_bbox is None:
+                            continue
                         _append_unique_box(
                             detection_boxes,
                             {
-                                "category_id": int(poly_item["category_id"]),
-                                "bbox": list(poly_item["bbox"]),
+                                "category_id": category_id,
+                                "bbox": list(group_bbox),
                             },
                         )
                     for box_item in valid_boxes:
@@ -1156,16 +1169,39 @@ def export_annotations_to_voc(
 
             has_segmentation = len(valid_seg_items) > 0
             has_boxes = boxes and len(boxes) > 0
+            box_instance_ids, polygon_instance_ids = extract_annotation_instance_ids(data)
+
+            # Parts of one instance (same positive instance id and label) form
+            # one VOC object and one SegmentationObject id.
+            seg_objects: List[Tuple[str, List[List[Tuple[int, int]]]]] = []
+            seg_object_index: Dict[object, int] = {}
+            for polygon_index, (polygon, label) in zip(valid_seg_indices, valid_seg_items):
+                try:
+                    part_instance_id = int(polygon_instance_ids[polygon_index] or 0) if polygon_index < len(polygon_instance_ids) else 0
+                except (TypeError, ValueError):
+                    part_instance_id = 0
+                object_key = ("instance", part_instance_id, label) if part_instance_id > 0 else ("polygon", polygon_index)
+                if object_key not in seg_object_index:
+                    seg_object_index[object_key] = len(seg_objects)
+                    seg_objects.append((label, []))
+                seg_objects[seg_object_index[object_key]][1].append(polygon)
             
             ET.SubElement(root, 'segmented').text = '1' if has_segmentation else '0'
             
             if has_segmentation:
                 # Keep XML object order aligned with SegmentationObject ids.
-                xml_boxes = [polygon_to_bbox(polygon) for polygon, _ in valid_seg_items]
-                xml_labels = [label for _, label in valid_seg_items]
+                xml_boxes = []
+                for _, parts in seg_objects:
+                    part_boxes = [polygon_to_bbox(part) for part in parts]
+                    xml_boxes.append([
+                        min(b[0] for b in part_boxes),
+                        min(b[1] for b in part_boxes),
+                        max(b[2] for b in part_boxes),
+                        max(b[3] for b in part_boxes),
+                    ])
+                xml_labels = [label for label, _ in seg_objects]
                 # Boxes not tied to an exported polygon follow the segmented
                 # objects, so object i still maps to SegmentationObject id i.
-                box_instance_ids, polygon_instance_ids = extract_annotation_instance_ids(data)
                 linked_instance_ids = {
                     int(polygon_instance_ids[i])
                     for i in valid_seg_indices
@@ -1226,7 +1262,7 @@ def export_annotations_to_voc(
                 class_id_map: Dict[str, int] = {}
                 next_class_id = 1
 
-                for instance_id, (polygon, label) in enumerate(valid_seg_items, start=1):
+                for instance_id, (label, parts) in enumerate(seg_objects, start=1):
                     if label not in class_id_map:
                         if next_class_id <= 254:
                             class_id_map[label] = next_class_id
@@ -1236,10 +1272,10 @@ def export_annotations_to_voc(
 
                     class_idx = class_id_map[label]
                     object_idx = instance_id if instance_id <= 254 else 254
-                    pts = np.array(polygon, dtype=np.int32).reshape((-1, 1, 2))
-
                     filled = np.zeros((img_height, img_width), dtype=np.uint8)
-                    cv2.fillPoly(filled, [pts], 1)
+                    for polygon in parts:
+                        pts = np.array(polygon, dtype=np.int32).reshape((-1, 1, 2))
+                        cv2.fillPoly(filled, [pts], 1)
                     region = filled > 0
 
                     class_overlap = region & (class_mask > 0) & (class_mask != class_idx) & (class_mask != 255)
@@ -1294,7 +1330,8 @@ def export_mask_from_polygons(
     image_width: int,
     image_height: int,
     output_path: str,
-    mask_type: str = "multiclass"
+    mask_type: str = "multiclass",
+    instance_ids: Optional[List[int]] = None,
 ) -> bool:
     """
     Export a mask image from polygons.
@@ -1323,10 +1360,10 @@ def export_mask_from_polygons(
             )
             mode = "I;16" if mask_array.dtype == np.uint16 else "L"
         elif mask_type == "instance":
-            mask_array = polygons_to_instance_mask(polygons, image_width, image_height)
+            mask_array = polygons_to_instance_mask(polygons, image_width, image_height, instance_ids)
             mode = "I;16"
         elif mask_type == "instance_rgb":
-            mask_array = polygons_to_instance_rgb(polygons, image_width, image_height)
+            mask_array = polygons_to_instance_rgb(polygons, image_width, image_height, instance_ids)
             mode = "RGB"
         else:
             raise ValueError(f"Unknown mask_type: {mask_type}")
@@ -1873,43 +1910,86 @@ def _reconcile_file_and_polygon_boxes(
     polygons: List[List[Tuple[int, int]]],
     polygon_labels: List[str],
     polygon_format: str,
-) -> Tuple[List[List[float]], List[str], List[str]]:
+    file_box_ids: Optional[List[int]] = None,
+    polygon_ids: Optional[List[int]] = None,
+) -> Tuple[List[List[float]], List[str], List[str], List[int], List[int]]:
     """Combine loaded boxes with polygon-derived boxes like reopening does.
 
-    A file box that geometrically matches a polygon (compatible label, edges
-    within 2px or IoU/mutual coverage >= 0.85) takes that polygon's bounds;
-    polygons without a box get a derived one, and unmatched file boxes are
-    kept as standalone boxes.
+    Polygons sharing a positive instance id (restored from the sidecar) form
+    one object whose bounds span all parts. A file box with the same id, or
+    one that geometrically matches the object (compatible label, see
+    ``_boxes_match``), takes those bounds; objects without a box get a derived
+    one, and unmatched file boxes are kept as standalone boxes.
+
+    Returns boxes, labels, per-box source formats and box/polygon instance
+    ids (all 0 when no ids were supplied, as before).
     """
+    box_ids_in = [int(v or 0) for v in (file_box_ids or [])]
+    polygon_ids_in = [int(v or 0) for v in (polygon_ids or [])]
+    have_ids = any(box_ids_in) or any(polygon_ids_in)
+    next_id = max(box_ids_in + polygon_ids_in + [0]) + 1
+
     boxes = [list(box) for box in file_boxes]
     labels = [str(v or "").strip() for v in file_labels]
     formats = [file_format for _ in boxes]
+    box_ids = [box_ids_in[j] if j < len(box_ids_in) else 0 for j in range(len(boxes))]
+    out_polygon_ids = [0 for _ in polygons]
     file_bounds = [_int_box(box) for box in file_boxes]
     used: set = set()
-    for polygon, polygon_label in zip(polygons, polygon_labels):
-        polygon_box = polygon_to_bbox(polygon)
-        polygon_bounds = _int_box(polygon_box)
-        label = str(polygon_label or "").strip()
-        match = next(
-            (
-                j
-                for j, bounds in enumerate(file_bounds)
-                if j not in used
-                and (not label or not labels[j] or label == labels[j])
-                and _boxes_match(polygon_bounds, bounds)
-            ),
-            None,
-        )
+
+    objects: Dict[object, List[int]] = {}
+    for index in range(len(polygons)):
+        instance_id = polygon_ids_in[index] if index < len(polygon_ids_in) else 0
+        objects.setdefault(("instance", instance_id) if instance_id > 0 else ("polygon", index), []).append(index)
+
+    for key, members in objects.items():
+        part_boxes = [polygon_to_bbox(polygons[i]) for i in members]
+        object_box = [
+            min(b[0] for b in part_boxes),
+            min(b[1] for b in part_boxes),
+            max(b[2] for b in part_boxes),
+            max(b[3] for b in part_boxes),
+        ] if len(part_boxes) > 1 else part_boxes[0]
+        object_bounds = _int_box(object_box)
+        label = next((str(polygon_labels[i] or "").strip() for i in members if str(polygon_labels[i] or "").strip()), "")
+        instance_id = key[1] if key[0] == "instance" else 0
+        match = None
+        if instance_id > 0:
+            match = next((j for j in range(len(boxes)) if j not in used and j < len(file_bounds) and box_ids[j] == instance_id), None)
         if match is None:
-            boxes.append(polygon_box)
+            match = next(
+                (
+                    j
+                    for j, bounds in enumerate(file_bounds)
+                    if j not in used
+                    and (not label or not labels[j] or label == labels[j])
+                    and _boxes_match(object_bounds, bounds)
+                ),
+                None,
+            )
+        if have_ids and instance_id <= 0:
+            instance_id = box_ids[match] if match is not None and box_ids[match] > 0 else next_id
+            if instance_id == next_id:
+                next_id += 1
+        for i in members:
+            out_polygon_ids[i] = instance_id
+        if match is None:
+            boxes.append(object_box)
             labels.append(label)
             formats.append(polygon_format)
+            box_ids.append(instance_id)
             continue
         used.add(match)
-        boxes[match] = polygon_box
+        boxes[match] = object_box
         labels[match] = labels[match] or label
         formats[match] = polygon_format
-    return boxes, labels, formats
+        box_ids[match] = instance_id
+    if have_ids:
+        for j in range(len(box_ids)):
+            if box_ids[j] <= 0:
+                box_ids[j] = next_id
+                next_id += 1
+    return boxes, labels, formats, box_ids, out_polygon_ids
 
 
 def sync_dataset_exports(
@@ -2027,6 +2107,60 @@ def sync_dataset_exports(
             if matching:
                 return matching
         return []
+
+    def _restore_instance_ids(
+        relative_image_path: str,
+        file_boxes: List[List[float]],
+        file_box_labels: List[str],
+        polygons: List[List[Tuple[int, int]]],
+        polygon_labels: List[str],
+        raster_geometry: bool = False,
+    ) -> Tuple[List[int], List[int]]:
+        """Recorded instance ids for disk shapes (disk formats drop them)."""
+        records = _existing_metadata_records(relative_image_path)
+
+        def _record_id(record: dict) -> int:
+            try:
+                value = int(record.get("instance_id") or 0)
+            except (TypeError, ValueError):
+                return 0
+            return value if value > 0 else 0
+
+        if not any(_record_id(r) for r in records):
+            return [], []
+        image_key = _normalize_rel_path(relative_image_path)
+
+        def _ids(kind: str, geometries: List, geometry_labels: List[str]) -> List[int]:
+            kind_records = [
+                r for r in records
+                if (str(r.get("annotation_format", "")).strip().lower() == "bbox") == (kind == "bbox")
+                and str(r.get("annotation_format", "")).strip().lower() in {"bbox", "instance_mask", "polygon"}
+            ]
+            if not geometries or not kind_records:
+                return [0 for _ in geometries]
+            result = match_review_metadata(
+                kind=kind,
+                geometries=list(geometries),
+                labels=list(geometry_labels),
+                instance_ids=[],
+                records=kind_records,
+                source_dataset_id=resolved_source_dataset_id,
+                image_id=image_key,
+            )
+            matches = dict(result.matches)
+            if raster_geometry and kind == "polygon":
+                matches.update(
+                    match_raster_metadata(
+                        kind=kind,
+                        geometries=list(geometries),
+                        labels=list(geometry_labels),
+                        records=kind_records,
+                        result=result,
+                    )
+                )
+            return [_record_id(kind_records[matches[i]]) if i in matches else 0 for i in range(len(geometries))]
+
+        return _ids("bbox", file_boxes, file_box_labels), _ids("polygon", polygons, polygon_labels)
 
     def _overlay_existing_metadata(
         data: Dict[str, object],
@@ -2299,14 +2433,34 @@ def sync_dataset_exports(
             if ann_files
             else ([], [], "unknown")
         )
+        restored_box_ids, restored_polygon_ids = (
+            _restore_instance_ids(
+                fname,
+                file_boxes,
+                file_box_labels,
+                polygons,
+                polygon_labels,
+                raster_geometry=polygon_source_format in {"voc_seg", "image_mask"},
+            )
+            if (polygons or file_boxes) and not has_in_memory_entry
+            else ([], [])
+        )
         if polygons or file_boxes:
-            boxes, labels, box_original_formats = _reconcile_file_and_polygon_boxes(
+            (
+                boxes,
+                labels,
+                box_original_formats,
+                box_instance_ids,
+                polygon_instance_ids,
+            ) = _reconcile_file_and_polygon_boxes(
                 file_boxes,
                 file_box_labels,
                 file_box_format,
                 polygons,
                 polygon_labels,
                 polygon_source_format,
+                file_box_ids=restored_box_ids,
+                polygon_ids=restored_polygon_ids,
             )
             box_source_format = file_box_format if file_boxes else polygon_source_format
 
@@ -2944,6 +3098,7 @@ def sync_dataset_exports(
                         image_height,
                         out_path,
                         mask_type="instance",
+                        instance_ids=list(data.get("polygon_instance_ids", []) or []),
                     )
                 if export_mask_instance_rgb:
                     out_path = os.path.join(output_root, "mask", "instance_rgb_mask", f"{base_name}.png")
@@ -2955,6 +3110,7 @@ def sync_dataset_exports(
                         image_height,
                         out_path,
                         mask_type="instance_rgb",
+                        instance_ids=list(data.get("polygon_instance_ids", []) or []),
                     )
                 if export_severity_annotations and export_mask_multiclass:
                     severity_polygons: List[List[Tuple[int, int]]] = []

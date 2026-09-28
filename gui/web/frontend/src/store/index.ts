@@ -192,6 +192,28 @@ function maxInstanceId(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): n
   return maxId;
 }
 
+/**
+ * Predicate for shapes an object-level attribute edit applies to: the
+ * selection plus every shape sharing an instance id with it, so all parts of
+ * a multi-polygon crack (and its box) get the same severity etc.
+ */
+function instanceScope(
+  boxes: BoxAnnotation[],
+  polygons: PolygonAnnotation[],
+): (shape: { selected?: boolean; instance_id?: number }) => boolean {
+  const ids = new Set<number>();
+  for (const shape of [...boxes, ...polygons]) {
+    if (!shape.selected) continue;
+    const id = normalizeInstanceId(shape.instance_id);
+    if (id) ids.add(id);
+  }
+  return (shape) => {
+    if (shape.selected) return true;
+    const id = normalizeInstanceId(shape.instance_id);
+    return id !== undefined && ids.has(id);
+  };
+}
+
 function selectedInstanceId(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): number | undefined {
   const ids = new Set<number>();
   boxes.forEach((b) => {
@@ -232,6 +254,8 @@ function mostFrequentValue(values: string[], fallback: string): string {
     const value = normalizeAttrValue(raw, fallback);
     counts.set(value, (counts.get(value) ?? 0) + 1);
   }
+  // An unset part should not outvote a part the annotator set explicitly.
+  if (counts.size > 1) counts.delete(fallback);
   let best = fallback;
   let bestCount = -1;
   for (const [value, count] of counts.entries()) {
@@ -370,40 +394,41 @@ function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnota
   for (const p of normPolys) {
     const iid = normalizeInstanceId(p.instance_id);
     if (!iid || p.points.length < 3) continue;
-    for (const [x, y] of p.points) {
-      const g = groups.get(iid);
-      if (!g) {
-        groups.set(iid, {
-          minX: x,
-          minY: y,
-          maxX: x,
-          maxY: y,
-          labels: [p.label ?? ''],
-          severity: [normalizeAttrValue(p.severity, DEFAULT_SEVERITY)],
-          visibility: [normalizeAttrValue(p.visibility, DEFAULT_VISIBILITY)],
-          confidence: [normalizeAttrValue(p.confidence, DEFAULT_CONFIDENCE)],
-          repairCondition: [normalizeAttrValue(p.repair_condition, DEFAULT_REPAIR_CONDITION)],
-          crackType: [normalizeAttrValue(p.crack_type, DEFAULT_CRACK_TYPE)],
-          needsReview: [Boolean(p.needs_review)],
-          candidateClasses: [normalizeCandidateClasses(p.candidate_classes)],
-          reviewStatus: [normalizeReviewStatus(p.review_status)],
-        });
-      } else {
-        if (x < g.minX) g.minX = x;
-        if (y < g.minY) g.minY = y;
-        if (x > g.maxX) g.maxX = x;
-        if (y > g.maxY) g.maxY = y;
-        g.labels.push(p.label ?? '');
-        g.severity.push(normalizeAttrValue(p.severity, DEFAULT_SEVERITY));
-        g.visibility.push(normalizeAttrValue(p.visibility, DEFAULT_VISIBILITY));
-        g.confidence.push(normalizeAttrValue(p.confidence, DEFAULT_CONFIDENCE));
-        g.repairCondition.push(normalizeAttrValue(p.repair_condition, DEFAULT_REPAIR_CONDITION));
-        g.crackType.push(normalizeAttrValue(p.crack_type, DEFAULT_CRACK_TYPE));
-        g.needsReview.push(Boolean(p.needs_review));
-        g.candidateClasses.push(normalizeCandidateClasses(p.candidate_classes));
-        g.reviewStatus.push(normalizeReviewStatus(p.review_status));
-      }
+    let g = groups.get(iid);
+    if (!g) {
+      const [x0, y0] = p.points[0];
+      g = {
+        minX: x0,
+        minY: y0,
+        maxX: x0,
+        maxY: y0,
+        labels: [],
+        severity: [],
+        visibility: [],
+        confidence: [],
+        repairCondition: [],
+        crackType: [],
+        needsReview: [],
+        candidateClasses: [],
+        reviewStatus: [],
+      };
+      groups.set(iid, g);
     }
+    for (const [x, y] of p.points) {
+      if (x < g.minX) g.minX = x;
+      if (y < g.minY) g.minY = y;
+      if (x > g.maxX) g.maxX = x;
+      if (y > g.maxY) g.maxY = y;
+    }
+    g.labels.push(p.label ?? '');
+    g.severity.push(normalizeAttrValue(p.severity, DEFAULT_SEVERITY));
+    g.visibility.push(normalizeAttrValue(p.visibility, DEFAULT_VISIBILITY));
+    g.confidence.push(normalizeAttrValue(p.confidence, DEFAULT_CONFIDENCE));
+    g.repairCondition.push(normalizeAttrValue(p.repair_condition, DEFAULT_REPAIR_CONDITION));
+    g.crackType.push(normalizeAttrValue(p.crack_type, DEFAULT_CRACK_TYPE));
+    g.needsReview.push(Boolean(p.needs_review));
+    g.candidateClasses.push(normalizeCandidateClasses(p.candidate_classes));
+    g.reviewStatus.push(normalizeReviewStatus(p.review_status));
   }
 
   const out = [...normBoxes];
@@ -1927,14 +1952,15 @@ export const useStore = create<AppStore>()(
     assignSeverityToSelected: (value: string) => {
       const next = normalizeAttrValue(value, DEFAULT_SEVERITY);
       const { boxes, polygons } = get();
+      const inScope = instanceScope(boxes, polygons);
       const touched =
-        boxes.some((b) => b.selected && normalizeAttrValue(b.severity, DEFAULT_SEVERITY) !== next) ||
-        polygons.some((p) => p.selected && normalizeAttrValue(p.severity, DEFAULT_SEVERITY) !== next);
+        boxes.some((b) => inScope(b) && normalizeAttrValue(b.severity, DEFAULT_SEVERITY) !== next) ||
+        polygons.some((p) => inScope(p) && normalizeAttrValue(p.severity, DEFAULT_SEVERITY) !== next);
       if (!touched) return;
       get().pushHistory();
       set((s) => ({
-        boxes: s.boxes.map((b) => (b.selected ? { ...b, severity: next } : b)),
-        polygons: s.polygons.map((p) => (p.selected ? { ...p, severity: next } : p)),
+        boxes: s.boxes.map((b) => (inScope(b) ? { ...b, severity: next } : b)),
+        polygons: s.polygons.map((p) => (inScope(p) ? { ...p, severity: next } : p)),
         dirtyAnnotations: true,
       }));
     },
@@ -1942,14 +1968,15 @@ export const useStore = create<AppStore>()(
     assignVisibilityToSelected: (value: string) => {
       const next = normalizeAttrValue(value, DEFAULT_VISIBILITY);
       const { boxes, polygons } = get();
+      const inScope = instanceScope(boxes, polygons);
       const touched =
-        boxes.some((b) => b.selected && normalizeAttrValue(b.visibility, DEFAULT_VISIBILITY) !== next) ||
-        polygons.some((p) => p.selected && normalizeAttrValue(p.visibility, DEFAULT_VISIBILITY) !== next);
+        boxes.some((b) => inScope(b) && normalizeAttrValue(b.visibility, DEFAULT_VISIBILITY) !== next) ||
+        polygons.some((p) => inScope(p) && normalizeAttrValue(p.visibility, DEFAULT_VISIBILITY) !== next);
       if (!touched) return;
       get().pushHistory();
       set((s) => ({
-        boxes: s.boxes.map((b) => (b.selected ? { ...b, visibility: next } : b)),
-        polygons: s.polygons.map((p) => (p.selected ? { ...p, visibility: next } : p)),
+        boxes: s.boxes.map((b) => (inScope(b) ? { ...b, visibility: next } : b)),
+        polygons: s.polygons.map((p) => (inScope(p) ? { ...p, visibility: next } : p)),
         dirtyAnnotations: true,
       }));
     },
@@ -1957,14 +1984,15 @@ export const useStore = create<AppStore>()(
     assignConfidenceToSelected: (value: string) => {
       const next = normalizeAttrValue(value, DEFAULT_CONFIDENCE);
       const { boxes, polygons } = get();
+      const inScope = instanceScope(boxes, polygons);
       const touched =
-        boxes.some((b) => b.selected && normalizeAttrValue(b.confidence, DEFAULT_CONFIDENCE) !== next) ||
-        polygons.some((p) => p.selected && normalizeAttrValue(p.confidence, DEFAULT_CONFIDENCE) !== next);
+        boxes.some((b) => inScope(b) && normalizeAttrValue(b.confidence, DEFAULT_CONFIDENCE) !== next) ||
+        polygons.some((p) => inScope(p) && normalizeAttrValue(p.confidence, DEFAULT_CONFIDENCE) !== next);
       if (!touched) return;
       get().pushHistory();
       set((s) => ({
-        boxes: s.boxes.map((b) => (b.selected ? { ...b, confidence: next } : b)),
-        polygons: s.polygons.map((p) => (p.selected ? { ...p, confidence: next } : p)),
+        boxes: s.boxes.map((b) => (inScope(b) ? { ...b, confidence: next } : b)),
+        polygons: s.polygons.map((p) => (inScope(p) ? { ...p, confidence: next } : p)),
         dirtyAnnotations: true,
       }));
     },
@@ -1972,18 +2000,19 @@ export const useStore = create<AppStore>()(
     assignRepairConditionToSelected: (value: string) => {
       const next = normalizeAttrValue(value, DEFAULT_REPAIR_CONDITION);
       const { boxes, polygons } = get();
+      const inScope = instanceScope(boxes, polygons);
       const touched =
         boxes.some((b) =>
-          b.selected && isRepairClass(b.label) && normalizeAttrValue(b.repair_condition, DEFAULT_REPAIR_CONDITION) !== next,
+          inScope(b) && isRepairClass(b.label) && normalizeAttrValue(b.repair_condition, DEFAULT_REPAIR_CONDITION) !== next,
         ) ||
         polygons.some((p) =>
-          p.selected && isRepairClass(p.label) && normalizeAttrValue(p.repair_condition, DEFAULT_REPAIR_CONDITION) !== next,
+          inScope(p) && isRepairClass(p.label) && normalizeAttrValue(p.repair_condition, DEFAULT_REPAIR_CONDITION) !== next,
         );
       if (!touched) return;
       get().pushHistory();
       set((s) => ({
-        boxes: s.boxes.map((b) => (b.selected && isRepairClass(b.label) ? { ...b, repair_condition: next } : b)),
-        polygons: s.polygons.map((p) => (p.selected && isRepairClass(p.label) ? { ...p, repair_condition: next } : p)),
+        boxes: s.boxes.map((b) => (inScope(b) && isRepairClass(b.label) ? { ...b, repair_condition: next } : b)),
+        polygons: s.polygons.map((p) => (inScope(p) && isRepairClass(p.label) ? { ...p, repair_condition: next } : p)),
         dirtyAnnotations: true,
       }));
     },
@@ -1991,18 +2020,19 @@ export const useStore = create<AppStore>()(
     assignCrackTypeToSelected: (value: string) => {
       const next = normalizeAttrValue(value, DEFAULT_CRACK_TYPE);
       const { boxes, polygons } = get();
+      const inScope = instanceScope(boxes, polygons);
       const touched =
         boxes.some((b) =>
-          b.selected && isSealRepairClass(b.label) && normalizeAttrValue(b.crack_type, DEFAULT_CRACK_TYPE) !== next,
+          inScope(b) && isSealRepairClass(b.label) && normalizeAttrValue(b.crack_type, DEFAULT_CRACK_TYPE) !== next,
         ) ||
         polygons.some((p) =>
-          p.selected && isSealRepairClass(p.label) && normalizeAttrValue(p.crack_type, DEFAULT_CRACK_TYPE) !== next,
+          inScope(p) && isSealRepairClass(p.label) && normalizeAttrValue(p.crack_type, DEFAULT_CRACK_TYPE) !== next,
         );
       if (!touched) return;
       get().pushHistory();
       set((s) => ({
-        boxes: s.boxes.map((b) => (b.selected && isSealRepairClass(b.label) ? { ...b, crack_type: next } : b)),
-        polygons: s.polygons.map((p) => (p.selected && isSealRepairClass(p.label) ? { ...p, crack_type: next } : p)),
+        boxes: s.boxes.map((b) => (inScope(b) && isSealRepairClass(b.label) ? { ...b, crack_type: next } : b)),
+        polygons: s.polygons.map((p) => (inScope(p) && isSealRepairClass(p.label) ? { ...p, crack_type: next } : p)),
         dirtyAnnotations: true,
       }));
     },

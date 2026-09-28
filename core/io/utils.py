@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import List, Tuple, Optional
+from typing import Dict, List, Optional, Tuple
 
 import os
 import numpy as np
@@ -339,10 +339,32 @@ def polygons_to_multiclass_mask(
     return mask
 
 
+def _instance_values(
+    polygons: List[List[Tuple[int, int]]],
+    instance_ids: Optional[List[int]],
+) -> List[int]:
+    """Mask value per polygon: parts sharing a positive instance id share one
+    value; values are numbered 1..N in order of first appearance."""
+    values: List[int] = []
+    assigned: Dict[object, int] = {}
+    ids = list(instance_ids or [])
+    for index in range(len(polygons)):
+        try:
+            instance_id = int(ids[index]) if index < len(ids) else 0
+        except (TypeError, ValueError):
+            instance_id = 0
+        key = ("instance", instance_id) if instance_id > 0 else ("polygon", index)
+        if key not in assigned:
+            assigned[key] = len(assigned) + 1
+        values.append(assigned[key])
+    return values
+
+
 def polygons_to_instance_mask(
     polygons: List[List[Tuple[int, int]]],
     image_width: int,
-    image_height: int
+    image_height: int,
+    instance_ids: Optional[List[int]] = None,
 ) -> np.ndarray:
     """
     Create an instance segmentation mask where each object gets a unique ID.
@@ -352,6 +374,8 @@ def polygons_to_instance_mask(
         polygons: List of polygons (each polygon = one instance)
         image_width: Width of output mask
         image_height: Height of output mask
+        instance_ids: Optional per-polygon instance ids; parts of one
+            instance share a mask value
         
     Returns:
         np.ndarray: Instance mask with shape (H, W), dtype uint16
@@ -361,7 +385,7 @@ def polygons_to_instance_mask(
     # Use uint16 to support many instances
     mask = np.zeros((image_height, image_width), dtype=np.uint16)
     
-    for instance_id, polygon in enumerate(polygons, start=1):
+    for instance_id, polygon in zip(_instance_values(polygons, instance_ids), polygons):
         if len(polygon) < 3:
             continue
         pts = np.array(polygon, dtype=np.int32).reshape((-1, 1, 2))
@@ -373,7 +397,8 @@ def polygons_to_instance_mask(
 def polygons_to_instance_rgb(
     polygons: List[List[Tuple[int, int]]],
     image_width: int,
-    image_height: int
+    image_height: int,
+    instance_ids: Optional[List[int]] = None,
 ) -> np.ndarray:
     """
     Create a color instance segmentation mask (RGB) where each object gets a unique color.
@@ -391,7 +416,7 @@ def polygons_to_instance_rgb(
     
     mask = np.zeros((image_height, image_width, 3), dtype=np.uint8)
     
-    for instance_id, polygon in enumerate(polygons, start=1):
+    for instance_id, polygon in zip(_instance_values(polygons, instance_ids), polygons):
         if len(polygon) < 3:
             continue
         

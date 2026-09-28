@@ -1429,6 +1429,9 @@ def _load_from_disk(
     refine_mask_polygons: bool = False,
     ann_finder: Callable[[str, str], dict] = find_source_annotation_files,
     before_refine: Optional[Callable[["ImageAnnotation", dict], None]] = None,
+    instance_id_resolver: Optional[
+        Callable[[List, List[str], List, List[str], dict], Optional[Tuple[List[int], List[int]]]]
+    ] = None,
 ) -> "ImageAnnotation":
     """
     Discover and load annotations for a single image using the same priority
@@ -1469,7 +1472,19 @@ def _load_from_disk(
         simplify_factor=simplify_factor,
     )
 
-    ann = _build_annotation_entry(boxes, box_labels, polygons_raw, polygon_labels)
+    restored_ids = (
+        instance_id_resolver(boxes, box_labels, polygons_raw, polygon_labels, ann_files)
+        if instance_id_resolver is not None
+        else None
+    )
+    ann = _build_annotation_entry(
+        boxes,
+        box_labels,
+        polygons_raw,
+        polygon_labels,
+        box_instance_ids=restored_ids[0] if restored_ids else None,
+        polygon_instance_ids=restored_ids[1] if restored_ids else None,
+    )
     if before_refine is not None:
         # Runs on the saved vector geometry: mask refinement replaces it with
         # traced polygons that sidecar metadata can no longer be matched to,
@@ -1576,6 +1591,111 @@ def _all_metadata_paths(dataset_path: str) -> List[str]:
     return out
 
 
+def _load_review_metadata_records(dataset_path: str, rel_path: str) -> Tuple[List[dict], List[dict]]:
+    """Return (box_records, polygon_records) for one image from its METADATA sidecar."""
+    annotations: List[dict] = []
+    image_key = rel_path.replace("\\", "/")
+    for metadata_path in _candidate_metadata_paths_for_image(dataset_path, rel_path):
+        if not os.path.exists(metadata_path):
+            continue
+        try:
+            with open(metadata_path, "r", encoding="utf-8") as f:
+                payload = json.load(f)
+        except Exception as exc:
+            logger.warning("Failed to read metadata overlay '%s': %s", metadata_path, exc)
+            continue
+        matching = [
+            record
+            for record in list(payload.get("annotations", []) or [])
+            if str(record.get("image_id", "")).replace("\\", "/") == image_key
+        ]
+        if matching:
+            annotations.extend(matching)
+            break
+    box_records: List[dict] = []
+    polygon_records: List[dict] = []
+    for record in annotations:
+        fmt = str(record.get("annotation_format", "")).strip().lower()
+        if fmt == "bbox":
+            box_records.append(record)
+        elif fmt in {"instance_mask", "polygon"}:
+            polygon_records.append(record)
+    return box_records, polygon_records
+
+
+def _restore_instance_ids_from_metadata(
+    dataset_path: str,
+    rel_path: str,
+    boxes: List,
+    box_labels: List[str],
+    polygons: List,
+    polygon_labels: List[str],
+    raster_kinds: Collection[str] = (),
+) -> Optional[Tuple[List[int], List[int]]]:
+    """Recover saved instance ids for shapes loaded from disk formats.
+
+    Disk formats do not store instance ids, so multi-part instances and
+    box/polygon links are lost on load. Shapes matched to sidecar records by
+    geometry take the recorded id; unmatched shapes get fresh ids above every
+    recorded id. Returns None when the sidecar has no usable ids.
+    """
+    box_records, polygon_records = _load_review_metadata_records(dataset_path, rel_path)
+    if not box_records and not polygon_records:
+        return None
+
+    def _record_id(record: dict) -> int:
+        try:
+            value = int(record.get("instance_id") or 0)
+        except (TypeError, ValueError):
+            return 0
+        return value if value > 0 else 0
+
+    recorded_ids = [_record_id(r) for r in box_records + polygon_records]
+    if not any(recorded_ids):
+        return None
+    image_key = rel_path.replace("\\", "/")
+    source_dataset_id = default_source_dataset_id(dataset_path)
+
+    def _matched_ids(kind: str, geometries: List, labels: List[str], records: List[dict]) -> Dict[int, int]:
+        if not geometries or not records:
+            return {}
+        result = match_review_metadata(
+            kind=kind,
+            geometries=list(geometries),
+            labels=list(labels),
+            instance_ids=[],
+            records=records,
+            source_dataset_id=source_dataset_id,
+            image_id=image_key,
+        )
+        matches = dict(result.matches)
+        if kind in raster_kinds:
+            matches.update(
+                match_raster_metadata(
+                    kind=kind, geometries=list(geometries), labels=list(labels), records=records, result=result
+                )
+            )
+        return {target: _record_id(records[record]) for target, record in matches.items()}
+
+    next_id = max(recorded_ids) + 1
+
+    def _assign(count: int, matched: Dict[int, int]) -> List[int]:
+        nonlocal next_id
+        out: List[int] = []
+        for index in range(count):
+            restored = matched.get(index, 0)
+            if restored > 0:
+                out.append(restored)
+            else:
+                out.append(next_id)
+                next_id += 1
+        return out
+
+    box_ids = _assign(len(boxes), _matched_ids("bbox", boxes, box_labels, box_records))
+    polygon_ids = _assign(len(polygons), _matched_ids("polygon", polygons, polygon_labels, polygon_records))
+    return box_ids, polygon_ids
+
+
 def _apply_review_metadata_overlay(
     ann: "ImageAnnotation",
     dataset_path: str,
@@ -1597,37 +1717,10 @@ def _apply_review_metadata_overlay(
     files (VOC segmentation or image masks); shapes of those kinds that the
     geometry matcher cannot pair get a conservative bounds-based fallback.
     """
-    annotations: List[dict] = []
     image_key = rel_path.replace("\\", "/")
-    for metadata_path in _candidate_metadata_paths_for_image(dataset_path, rel_path):
-        if not os.path.exists(metadata_path):
-            continue
-        try:
-            with open(metadata_path, "r", encoding="utf-8") as f:
-                payload = json.load(f)
-        except Exception as exc:
-            logger.warning("Failed to read metadata overlay '%s': %s", metadata_path, exc)
-            continue
-        matching = [
-            record
-            for record in list(payload.get("annotations", []) or [])
-            if str(record.get("image_id", "")).replace("\\", "/") == image_key
-        ]
-        if matching:
-            annotations.extend(matching)
-            break
-    if not annotations:
+    box_records, polygon_records = _load_review_metadata_records(dataset_path, rel_path)
+    if not box_records and not polygon_records:
         return
-    box_records: List[dict] = []
-    polygon_records: List[dict] = []
-    for record in annotations:
-        if str(record.get("image_id", "")).replace("\\", "/") != image_key:
-            continue
-        fmt = str(record.get("annotation_format", "")).strip().lower()
-        if fmt == "bbox":
-            box_records.append(record)
-        elif fmt in {"instance_mask", "polygon"}:
-            polygon_records.append(record)
 
     def _needs_review(record: dict) -> bool:
         return bool(record.get("needs_review", False))
@@ -2545,8 +2638,12 @@ def get_annotations(image_id: int) -> AnnotationData:
         simplify_factor=simplify_factor,
         refine_mask_polygons=True,
         ann_finder=find_output_annotation_files,
-        # Disk formats carry no instance ids, so the loader's ids are
-        # positional; match sidecar records by geometry instead.
+        # Instance ids come back from the sidecar so multi-part instances
+        # and box/polygon links survive reopening.
+        instance_id_resolver=lambda b, bl, p, pl, ann_files: _restore_instance_ids_from_metadata(
+            dataset_path, rel_path, b, bl, p, pl, raster_kinds=_raster_geometry_kinds(ann_files)
+        ),
+        # Match attributes by geometry: ids of unmatched shapes are fresh.
         before_refine=lambda loaded, ann_files: _apply_review_metadata_overlay(
             ann=loaded,
             dataset_path=dataset_path,

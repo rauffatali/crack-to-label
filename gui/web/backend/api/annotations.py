@@ -31,7 +31,12 @@ from ..services.annotation_persistence.annotation_save_transaction import (
 from ..services.annotation_persistence.save_coordination import dataset_export_lock
 from core.io.annotation_metadata import default_source_dataset_id
 from core.io.json_writer import dump_indented
-from core.io.metadata_matcher import match_review_metadata
+from core.io.metadata_matcher import (
+    bounds_match_score,
+    match_raster_metadata,
+    match_review_metadata,
+    polygon_bounds,
+)
 from core.state.annotation_provenance import (
     AnnotationProvenance,
     provenance_from_value,
@@ -1255,50 +1260,8 @@ def _load_polygons_from_annotation_files(
     return polygons_raw, polygon_labels
 
 
-def _polygon_bounds(poly: List) -> Optional[Tuple[float, float, float, float]]:
-    pts = [
-        (float(pt[0]), float(pt[1]))
-        for pt in list(poly or [])
-        if isinstance(pt, (list, tuple)) and len(pt) >= 2
-    ]
-    if len(pts) < 3:
-        return None
-    xs = [pt[0] for pt in pts]
-    ys = [pt[1] for pt in pts]
-    return min(xs), min(ys), max(xs), max(ys)
-
-
-def _bounds_match_score(
-    a: Optional[Tuple[float, float, float, float]],
-    b: Optional[Tuple[float, float, float, float]],
-) -> float:
-    if a is None or b is None:
-        return 0.0
-    ax1, ay1, ax2, ay2 = a
-    bx1, by1, bx2, by2 = b
-    ix1 = max(ax1, bx1)
-    iy1 = max(ay1, by1)
-    ix2 = min(ax2, bx2)
-    iy2 = min(ay2, by2)
-    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
-    if inter <= 0:
-        return 0.0
-    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
-    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
-    if area_a <= 0 or area_b <= 0:
-        return 0.0
-
-    iou = inter / max(1.0, area_a + area_b - inter)
-    area_similarity = min(area_a, area_b) / max(area_a, area_b)
-    span = max(1.0, ax2 - ax1, ay2 - ay1, bx2 - bx1, by2 - by1)
-    edge_distance = (
-        abs(ax1 - bx1)
-        + abs(ay1 - by1)
-        + abs(ax2 - bx2)
-        + abs(ay2 - by2)
-    ) / (4.0 * span)
-    edge_similarity = max(0.0, 1.0 - edge_distance)
-    return 0.6 * iou + 0.25 * area_similarity + 0.15 * edge_similarity
+_polygon_bounds = polygon_bounds
+_bounds_match_score = bounds_match_score
 
 
 def _refine_annotation_polygons_from_mask(
@@ -1414,9 +1377,11 @@ def _refine_annotation_polygons_from_mask(
     polygon_needs_review: List[bool] = []
     polygon_candidate_classes: List[List[str]] = []
     polygon_review_status: List[str] = []
+    polygon_provenance: List[object] = []
 
     for i, poly in enumerate(mask_polys):
         old_idx = matched_old_by_new[i]
+        polygon_provenance.append(_get(list(getattr(ann, "polygon_provenance", []) or []), old_idx, None))
         polygon_labels.append(str(_get(ann.polygon_labels, old_idx, "") or ""))
         polygon_instance_ids.append(int(_get(ann.polygon_instance_ids, old_idx, 0) or 0))
         polygon_severity.append(str(_get(ann.polygon_severity, old_idx, "unknown") or "unknown"))
@@ -1444,6 +1409,7 @@ def _refine_annotation_polygons_from_mask(
     ann.polygon_needs_review = polygon_needs_review
     ann.polygon_candidate_classes = polygon_candidate_classes
     ann.polygon_review_status = polygon_review_status
+    ann.polygon_provenance = polygon_provenance
     return _dedupe_annotation_entry(ann)
 
 
@@ -1462,6 +1428,7 @@ def _load_from_disk(
     simplify_factor: float = 0.0007,
     refine_mask_polygons: bool = False,
     ann_finder: Callable[[str, str], dict] = find_source_annotation_files,
+    before_refine: Optional[Callable[["ImageAnnotation", dict], None]] = None,
 ) -> "ImageAnnotation":
     """
     Discover and load annotations for a single image using the same priority
@@ -1503,6 +1470,11 @@ def _load_from_disk(
     )
 
     ann = _build_annotation_entry(boxes, box_labels, polygons_raw, polygon_labels)
+    if before_refine is not None:
+        # Runs on the saved vector geometry: mask refinement replaces it with
+        # traced polygons that sidecar metadata can no longer be matched to,
+        # while carrying already-applied attributes over to them.
+        before_refine(ann, ann_files)
     if refine_mask_polygons:
         ann = _refine_annotation_polygons_from_mask(
             ann,
@@ -1521,6 +1493,15 @@ def _load_from_disk(
         )
     return ann
 
+
+
+def _raster_geometry_kinds(ann_files: dict) -> set:
+    """Geometry kinds that _load_from_disk traced from raster files."""
+    found = set(ann_files or {})
+    if found & {"COCO_SEG", "YOLO_SEG"} or not found & {"VOC_SEG", "IMAGE_MASK"}:
+        return set()
+    # Without box files, boxes are derived from the traced polygons too.
+    return {"polygon"} if found & {"YOLO_BBOX", "VOC", "COCO"} else {"polygon", "bbox"}
 
 
 def _normalize_review_status_value(raw: str) -> str:
@@ -1599,12 +1580,22 @@ def _apply_review_metadata_overlay(
     ann: "ImageAnnotation",
     dataset_path: str,
     rel_path: str,
+    match_instance_ids: bool = True,
+    raster_kinds: Collection[str] = (),
 ) -> None:
     """
     Overlay review fields from split-aware METADATA sidecars onto an annotation entry.
 
     This allows review metadata to survive restarts even when base formats
     (YOLO/COCO/VOC/masks) do not carry review attributes.
+
+    Pass ``match_instance_ids=False`` when the entry's instance ids were
+    assigned positionally by the loader: they can coincide with unrelated
+    persisted ids and pair records with the wrong shapes.
+
+    ``raster_kinds`` ("bbox"/"polygon") marks geometry traced from raster
+    files (VOC segmentation or image masks); shapes of those kinds that the
+    geometry matcher cannot pair get a conservative bounds-based fallback.
     """
     annotations: List[dict] = []
     image_key = rel_path.replace("\\", "/")
@@ -1647,7 +1638,7 @@ def _apply_review_metadata_overlay(
         kind="bbox",
         geometries=list(ann.boxes or []),
         labels=list(ann.labels or []),
-        instance_ids=list(ann.box_instance_ids or []),
+        instance_ids=list(ann.box_instance_ids or []) if match_instance_ids else [],
         records=box_records,
         source_dataset_id=source_dataset_id,
         image_id=image_key,
@@ -1656,13 +1647,36 @@ def _apply_review_metadata_overlay(
         kind="polygon",
         geometries=list(ann.polygons or []),
         labels=list(ann.polygon_labels or []),
-        instance_ids=list(ann.polygon_instance_ids or []),
+        instance_ids=list(ann.polygon_instance_ids or []) if match_instance_ids else [],
         records=polygon_records,
         source_dataset_id=source_dataset_id,
         image_id=image_key,
     )
 
-    for i, record_index in box_result.matches.items():
+    box_matches = dict(box_result.matches)
+    if "bbox" in raster_kinds:
+        box_matches.update(
+            match_raster_metadata(
+                kind="bbox",
+                geometries=list(ann.boxes or []),
+                labels=list(ann.labels or []),
+                records=box_records,
+                result=box_result,
+            )
+        )
+    polygon_matches = dict(polygon_result.matches)
+    if "polygon" in raster_kinds:
+        polygon_matches.update(
+            match_raster_metadata(
+                kind="polygon",
+                geometries=list(ann.polygons or []),
+                labels=list(ann.polygon_labels or []),
+                records=polygon_records,
+                result=polygon_result,
+            )
+        )
+
+    for i, record_index in box_matches.items():
         record = box_records[record_index]
         ann.box_severity[i] = _normalize_quality_attr_value(record.get("severity", ann.box_severity[i]))
         ann.box_visibility[i] = _normalize_quality_attr_value(record.get("visibility", ann.box_visibility[i]))
@@ -1680,7 +1694,7 @@ def _apply_review_metadata_overlay(
         if isinstance(record.get("provenance"), dict):
             ann.box_provenance[i] = provenance_from_value(record.get("provenance"))
 
-    for i, record_index in polygon_result.matches.items():
+    for i, record_index in polygon_matches.items():
         record = polygon_records[record_index]
         ann.polygon_severity[i] = _normalize_quality_attr_value(record.get("severity", ann.polygon_severity[i]))
         ann.polygon_visibility[i] = _normalize_quality_attr_value(record.get("visibility", ann.polygon_visibility[i]))
@@ -1698,16 +1712,22 @@ def _apply_review_metadata_overlay(
         if isinstance(record.get("provenance"), dict):
             ann.polygon_provenance[i] = provenance_from_value(record.get("provenance"))
 
-    for kind, result in (("bbox", box_result), ("polygon", polygon_result)):
-        if result.unmatched_targets or result.unmatched_records or result.ambiguous_targets:
+    for kind, result, matches, records in (
+        ("bbox", box_result, box_matches, box_records),
+        ("polygon", polygon_result, polygon_matches, polygon_records),
+    ):
+        unmatched_targets = len(ann.boxes if kind == "bbox" else ann.polygons) - len(matches)
+        unmatched_records = len(records) - len(matches)
+        ambiguous = len(set(result.ambiguous_targets) - set(matches))
+        if unmatched_targets or unmatched_records or ambiguous:
             logger.warning(
                 "Review metadata overlay incomplete for '%s' (%s): "
                 "%d current unmatched, %d sidecar unmatched, %d ambiguous current",
                 image_key,
                 kind,
-                len(result.unmatched_targets),
-                len(result.unmatched_records),
-                len(result.ambiguous_targets),
+                unmatched_targets,
+                unmatched_records,
+                ambiguous,
             )
 
     ann.ensure_label_lengths()
@@ -2525,11 +2545,15 @@ def get_annotations(image_id: int) -> AnnotationData:
         simplify_factor=simplify_factor,
         refine_mask_polygons=True,
         ann_finder=find_output_annotation_files,
-    )
-    _apply_review_metadata_overlay(
-        ann=ann,
-        dataset_path=dataset_path,
-        rel_path=rel_path,
+        # Disk formats carry no instance ids, so the loader's ids are
+        # positional; match sidecar records by geometry instead.
+        before_refine=lambda loaded, ann_files: _apply_review_metadata_overlay(
+            ann=loaded,
+            dataset_path=dataset_path,
+            rel_path=rel_path,
+            match_instance_ids=False,
+            raster_kinds=_raster_geometry_kinds(ann_files),
+        ),
     )
 
     # ---- Merge into AppState cache ---------------------------------------

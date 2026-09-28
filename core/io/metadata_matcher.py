@@ -271,3 +271,117 @@ def match_review_metadata(
         unmatched_records=tuple(sorted(unmatched_r)),
         ambiguous_targets=tuple(sorted(ambiguous & unmatched_t)),
     )
+
+
+# Raster sources (VOC SegmentationObject PNGs, image masks) only yield traced
+# outlines, which never reproduce the saved vertices. These thresholds match
+# the mask-refinement pairing in the annotation API.
+RASTER_MIN_SCORE = 0.55
+RASTER_TIE_MARGIN = 0.08
+
+
+def polygon_bounds(poly: object) -> Optional[Tuple[float, float, float, float]]:
+    pts = [
+        (float(pt[0]), float(pt[1]))
+        for pt in list(poly or [])
+        if isinstance(pt, (list, tuple)) and len(pt) >= 2
+    ]
+    if len(pts) < 3:
+        return None
+    xs = [pt[0] for pt in pts]
+    ys = [pt[1] for pt in pts]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def bounds_match_score(
+    a: Optional[Tuple[float, float, float, float]],
+    b: Optional[Tuple[float, float, float, float]],
+) -> float:
+    if a is None or b is None:
+        return 0.0
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1 = max(ax1, bx1)
+    iy1 = max(ay1, by1)
+    ix2 = min(ax2, bx2)
+    iy2 = min(ay2, by2)
+    inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+    if inter <= 0:
+        return 0.0
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    if area_a <= 0 or area_b <= 0:
+        return 0.0
+
+    iou = inter / max(1.0, area_a + area_b - inter)
+    area_similarity = min(area_a, area_b) / max(area_a, area_b)
+    span = max(1.0, ax2 - ax1, ay2 - ay1, bx2 - bx1, by2 - by1)
+    edge_distance = (
+        abs(ax1 - bx1)
+        + abs(ay1 - by1)
+        + abs(ax2 - bx2)
+        + abs(ay2 - by2)
+    ) / (4.0 * span)
+    edge_similarity = max(0.0, 1.0 - edge_distance)
+    return 0.6 * iou + 0.25 * area_similarity + 0.15 * edge_similarity
+
+
+def match_raster_metadata(
+    *,
+    kind: str,
+    geometries: Sequence[object],
+    labels: Sequence[object],
+    records: Sequence[dict],
+    result: MetadataMatchResult,
+) -> Dict[int, int]:
+    """Pair shapes left unmatched by ``match_review_metadata`` for raster geometry.
+
+    Only mutual, clearly-best bounds matches are accepted; an empty target
+    label (binary/instance masks carry none) is compatible with any record.
+    """
+    kind = "bbox" if kind == "bbox" else "polygon"
+    targets = list(result.unmatched_targets)
+    candidates = list(result.unmatched_records)
+    if not targets or not candidates:
+        return {}
+
+    def target_bounds(t: int):
+        return _box(geometries[t]) if kind == "bbox" else polygon_bounds(geometries[t])
+
+    def record_bounds(r: int):
+        geometry = records[r].get("geometry")
+        if not isinstance(geometry, dict):
+            return None
+        if kind == "polygon":
+            bounds = polygon_bounds(geometry.get("polygon"))
+            if bounds is not None:
+                return bounds
+        return _box(geometry.get("bbox_xyxy"))
+
+    t_bounds = {t: target_bounds(t) for t in targets}
+    r_bounds = {r: record_bounds(r) for r in candidates}
+    scores: Dict[Tuple[int, int], float] = {}
+    for t in targets:
+        t_label = _label(labels[t] if t < len(labels) else "")
+        for r in candidates:
+            if t_label and t_label != _label(records[r].get("canonical_label")):
+                continue
+            score = bounds_match_score(t_bounds[t], r_bounds[r])
+            if score >= RASTER_MIN_SCORE:
+                scores[(t, r)] = score
+
+    def clear_best(options: List[Tuple[float, int]]) -> Optional[int]:
+        options.sort(reverse=True)
+        if not options:
+            return None
+        if len(options) > 1 and options[0][0] - options[1][0] < RASTER_TIE_MARGIN:
+            return None
+        return options[0][1]
+
+    best_record = {t: clear_best([(s, r) for (tt, r), s in scores.items() if tt == t]) for t in targets}
+    best_target = {r: clear_best([(s, t) for (t, rr), s in scores.items() if rr == r]) for r in candidates}
+    return {
+        t: r
+        for t, r in best_record.items()
+        if r is not None and best_target.get(r) == t
+    }

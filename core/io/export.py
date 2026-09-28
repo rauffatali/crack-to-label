@@ -38,7 +38,7 @@ from core.io.utils import (
 )
 from core.io.annotation_metadata import default_source_dataset_id, metadata_annotation_id
 from core.io.json_writer import dump_indented
-from core.io.metadata_matcher import match_review_metadata
+from core.io.metadata_matcher import match_raster_metadata, match_review_metadata
 
 logger = logging.getLogger(__name__)
 
@@ -1880,7 +1880,11 @@ def sync_dataset_exports(
                 return matching
         return []
 
-    def _overlay_existing_metadata(data: Dict[str, object], relative_image_path: str) -> None:
+    def _overlay_existing_metadata(
+        data: Dict[str, object],
+        relative_image_path: str,
+        raster_geometry: bool = False,
+    ) -> None:
         records = _existing_metadata_records(relative_image_path)
         if not records:
             return
@@ -1914,7 +1918,20 @@ def sync_dataset_exports(
         )
 
         def _overlay_matches(prefix: str, result, kind_records: List[dict]) -> None:
-            for target_index, record_index in result.matches.items():
+            matches = dict(result.matches)
+            if raster_geometry:
+                # Traced outlines never reproduce saved vertices; pair the
+                # leftovers conservatively by bounds instead.
+                matches.update(
+                    match_raster_metadata(
+                        kind="bbox" if prefix == "box" else "polygon",
+                        geometries=list(data.get("boxes" if prefix == "box" else "polygons", []) or []),
+                        labels=list(data.get("labels" if prefix == "box" else "polygon_labels", []) or []),
+                        records=kind_records,
+                        result=result,
+                    )
+                )
+            for target_index, record_index in matches.items():
                 record = kind_records[record_index]
                 for field in (
                     "severity",
@@ -2212,6 +2229,8 @@ def sync_dataset_exports(
                         "polygon_provenance": polygon_provenance,
                     },
                     fname,
+                    # Boxes here are always derived from the loaded polygons.
+                    raster_geometry=polygon_source_format in {"voc_seg", "image_mask"},
                 )
             split = _split_key(fname)
             collected_by_split.setdefault(split, {})[os.path.normpath(img_path)] = {

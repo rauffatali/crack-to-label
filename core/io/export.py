@@ -1144,13 +1144,15 @@ def export_annotations_to_voc(
             boxes, labels, polygons, polygon_labels = extract_annotation_data(data)
 
             valid_seg_items: List[Tuple[List[Tuple[int, int]], str]] = []
+            valid_seg_indices: List[int] = []
             if include_segmentation and polygons:
-                for polygon, label in zip(polygons, polygon_labels):
+                for polygon_index, (polygon, label) in enumerate(zip(polygons, polygon_labels)):
                     if not label or label not in class_labels:
                         continue
                     if not polygon or len(polygon) < 3:
                         continue
                     valid_seg_items.append((polygon, label))
+                    valid_seg_indices.append(polygon_index)
 
             has_segmentation = len(valid_seg_items) > 0
             has_boxes = boxes and len(boxes) > 0
@@ -1161,6 +1163,29 @@ def export_annotations_to_voc(
                 # Keep XML object order aligned with SegmentationObject ids.
                 xml_boxes = [polygon_to_bbox(polygon) for polygon, _ in valid_seg_items]
                 xml_labels = [label for _, label in valid_seg_items]
+                # Boxes not tied to an exported polygon follow the segmented
+                # objects, so object i still maps to SegmentationObject id i.
+                box_instance_ids, polygon_instance_ids = extract_annotation_instance_ids(data)
+                linked_instance_ids = {
+                    int(polygon_instance_ids[i])
+                    for i in valid_seg_indices
+                    if i < len(polygon_instance_ids) and int(polygon_instance_ids[i] or 0) > 0
+                }
+                segment_bounds = [(_int_box(box), label) for box, label in zip(xml_boxes, xml_labels)]
+                for box_index, (box, label) in enumerate(zip(boxes or [], labels or [])):
+                    instance_id = int(box_instance_ids[box_index] or 0) if box_index < len(box_instance_ids) else 0
+                    if instance_id > 0 and instance_id in linked_instance_ids:
+                        continue
+                    if not isinstance(box, (list, tuple)) or len(box) < 4:
+                        continue
+                    bounds = _int_box(box)
+                    if any(
+                        (not label or label == segment_label) and _boxes_match(bounds, segment_box)
+                        for segment_box, segment_label in segment_bounds
+                    ):
+                        continue
+                    xml_boxes.append(box)
+                    xml_labels.append(label)
             elif has_boxes:
                 xml_boxes = boxes
                 xml_labels = labels
@@ -1764,6 +1789,129 @@ def export_split_manifests(
         return False
 
 
+def _int_box(box) -> Tuple[int, int, int, int]:
+    x1, y1, x2, y2 = (int(float(v)) for v in box[:4])
+    return min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2)
+
+
+def _boxes_match(a: Tuple[int, int, int, int], b: Tuple[int, int, int, int]) -> bool:
+    """Whether two integer boxes describe the same object.
+
+    Uses the reopen reconciliation rule (edges within 2px, IoU or mutual
+    coverage >= 0.85) plus the COCO bbox exporter's de-duplication rule: one
+    box containing the other (1px tolerance) with an area ratio >= 0.6, as for
+    a prompt box drawn slightly around its segmented crack.
+    """
+    if all(abs(p - q) <= 2 for p, q in zip(a, b)):
+        return True
+    inter_w = min(a[2], b[2]) - max(a[0], b[0])
+    inter_h = min(a[3], b[3]) - max(a[1], b[1])
+    if inter_w <= 0 or inter_h <= 0:
+        return False
+    inter = float(inter_w * inter_h)
+    area_a = float((a[2] - a[0]) * (a[3] - a[1]))
+    area_b = float((b[2] - b[0]) * (b[3] - b[1]))
+    if area_a <= 0 or area_b <= 0:
+        return False
+    iou = inter / max(1.0, area_a + area_b - inter)
+    if iou >= 0.85 or (inter / max(1.0, area_a) >= 0.85 and inter / max(1.0, area_b) >= 0.85):
+        return True
+
+    def _contains(outer, inner) -> bool:
+        return (
+            inner[0] >= outer[0] - 1
+            and inner[1] >= outer[1] - 1
+            and inner[2] <= outer[2] + 1
+            and inner[3] <= outer[3] + 1
+        )
+
+    return min(area_a, area_b) / max(area_a, area_b) >= 0.6 and (_contains(a, b) or _contains(b, a))
+
+
+def _load_file_boxes(
+    ann_files: Dict[str, Tuple[str, str]],
+    fname: str,
+    image_width: Optional[int],
+    image_height: Optional[int],
+    class_labels: List[str],
+    labels_from_dataset: Any,
+) -> Tuple[List[List[float]], List[str], str]:
+    """Load box annotations with the same priority as reopening an image."""
+    loaders: List[Tuple[str, Callable[[], Tuple[List, List[str]]]]] = []
+    if "COCO_SEG" in ann_files and "COCO" in ann_files:
+        # COCO instance boxes stay paired with their segmentation geometry.
+        loaders.append(("coco", lambda: load_coco_annotations(
+            ann_files["COCO"][0], fname, include_segmentation_bboxes=True
+        )[:2]))
+    if "YOLO_BBOX" in ann_files and image_width and image_height:
+        loaders.append(("yolo_bbox", lambda: load_yolo_annotations(
+            ann_files["YOLO_BBOX"][0], image_width, image_height, class_labels, labels_from_dataset
+        )[:2]))
+    if "VOC" in ann_files:
+        loaders.append(("voc", lambda: load_voc_annotations(ann_files["VOC"][0])[:2]))
+    if "COCO" in ann_files:
+        loaders.append(("coco", lambda: load_coco_annotations(
+            ann_files["COCO"][0], fname, include_segmentation_bboxes=True
+        )[:2]))
+    for source_format, load in loaders:
+        try:
+            boxes, labels = load()
+        except Exception as exc:
+            logger.warning("Could not load %s boxes for '%s': %s", source_format, fname, exc)
+            continue
+        if boxes:
+            labels = list(labels or [])
+            labels.extend("" for _ in range(len(boxes) - len(labels)))
+            return [list(box) for box in boxes], [str(v or "") for v in labels[: len(boxes)]], source_format
+    return [], [], "unknown"
+
+
+def _reconcile_file_and_polygon_boxes(
+    file_boxes: List[List[float]],
+    file_labels: List[str],
+    file_format: str,
+    polygons: List[List[Tuple[int, int]]],
+    polygon_labels: List[str],
+    polygon_format: str,
+) -> Tuple[List[List[float]], List[str], List[str]]:
+    """Combine loaded boxes with polygon-derived boxes like reopening does.
+
+    A file box that geometrically matches a polygon (compatible label, edges
+    within 2px or IoU/mutual coverage >= 0.85) takes that polygon's bounds;
+    polygons without a box get a derived one, and unmatched file boxes are
+    kept as standalone boxes.
+    """
+    boxes = [list(box) for box in file_boxes]
+    labels = [str(v or "").strip() for v in file_labels]
+    formats = [file_format for _ in boxes]
+    file_bounds = [_int_box(box) for box in file_boxes]
+    used: set = set()
+    for polygon, polygon_label in zip(polygons, polygon_labels):
+        polygon_box = polygon_to_bbox(polygon)
+        polygon_bounds = _int_box(polygon_box)
+        label = str(polygon_label or "").strip()
+        match = next(
+            (
+                j
+                for j, bounds in enumerate(file_bounds)
+                if j not in used
+                and (not label or not labels[j] or label == labels[j])
+                and _boxes_match(polygon_bounds, bounds)
+            ),
+            None,
+        )
+        if match is None:
+            boxes.append(polygon_box)
+            labels.append(label)
+            formats.append(polygon_format)
+            continue
+        used.add(match)
+        boxes[match] = polygon_box
+        labels[match] = labels[match] or label
+        formats[match] = polygon_format
+    return boxes, labels, formats
+
+
 def sync_dataset_exports(
     dataset_path: str,
     image_files: List[str],
@@ -2146,11 +2294,21 @@ def sync_dataset_exports(
             polygon_candidate_classes = _normalize_candidate_classes(polygon_candidate_classes, len(polygons))
             polygon_review_status = _normalize_review_status(polygon_review_status, len(polygons))
 
-            if not boxes:
-                boxes = [polygon_to_bbox(polygon) for polygon in polygons]
-                box_source_format = polygon_source_format
-            if not labels:
-                labels = list(polygon_labels)
+        file_boxes, file_box_labels, file_box_format = (
+            _load_file_boxes(ann_files, fname, iw, ih, class_labels, labels_from_dataset)
+            if ann_files
+            else ([], [], "unknown")
+        )
+        if polygons or file_boxes:
+            boxes, labels, box_original_formats = _reconcile_file_and_polygon_boxes(
+                file_boxes,
+                file_box_labels,
+                file_box_format,
+                polygons,
+                polygon_labels,
+                polygon_source_format,
+            )
+            box_source_format = file_box_format if file_boxes else polygon_source_format
 
         if len(labels) < len(boxes):
             labels.extend(["" for _ in range(len(boxes) - len(labels))])
@@ -2677,8 +2835,10 @@ def sync_dataset_exports(
                 voc_data = {
                     "boxes": list(data.get("boxes", [])) if voc_bbox_enabled else [],
                     "labels": list(data.get("labels", [])) if voc_bbox_enabled else [],
+                    "box_instance_ids": list(data.get("box_instance_ids", [])) if voc_bbox_enabled else [],
                     "polygons": list(data.get("polygons", [])) if voc_seg_enabled else [],
                     "polygon_labels": list(data.get("polygon_labels", [])) if voc_seg_enabled else [],
+                    "polygon_instance_ids": list(data.get("polygon_instance_ids", [])) if voc_seg_enabled else [],
                 }
                 if voc_data["boxes"] or voc_data["polygons"]:
                     voc_annotations[image_path] = voc_data

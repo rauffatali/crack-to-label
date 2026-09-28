@@ -29,8 +29,8 @@ from ..services.annotation_persistence.annotation_save_transaction import (
     validate_annotation_geometry,
 )
 from ..services.annotation_persistence.save_coordination import dataset_export_lock
-from ..services.annotation_persistence.metadata_matcher import match_review_metadata
 from core.io.annotation_metadata import default_source_dataset_id
+from core.io.metadata_matcher import match_review_metadata
 from core.state.annotation_provenance import (
     AnnotationProvenance,
     provenance_from_value,

@@ -9,6 +9,7 @@ import os
 import json
 import numpy as np
 import hashlib
+import logging
 from datetime import datetime
 
 from PIL import Image
@@ -33,8 +34,12 @@ from core.io.utils import (
     polygon_to_bbox,
     image_output_group,
     resolve_dataset_export_dir,
+    resolve_dataset_export_read_dirs,
 )
 from core.io.annotation_metadata import default_source_dataset_id, metadata_annotation_id
+from core.io.metadata_matcher import match_review_metadata
+
+logger = logging.getLogger(__name__)
 
 SEVERITY_EXPORT_LEVELS = ["low", "medium", "high"]
 SEVERITY_EXPORT_SET = set(SEVERITY_EXPORT_LEVELS)
@@ -1818,6 +1823,115 @@ def sync_dataset_exports(
             out = out[:count]
         return out
 
+    metadata_payload_cache: Dict[str, Optional[Dict[str, List[dict]]]] = {}
+
+    def _existing_metadata_records(relative_image_path: str) -> List[dict]:
+        image_key = _normalize_rel_path(relative_image_path)
+        read_dirs = resolve_dataset_export_read_dirs(
+            dataset_path, relative_image_path, "output", use_split_dirs=True
+        )
+        read_dirs.append(os.path.join(dataset_path, "output"))
+        seen_paths = set()
+        for output_dir in read_dirs:
+            metadata_path = os.path.normpath(os.path.join(output_dir, "METADATA.json"))
+            if metadata_path in seen_paths:
+                continue
+            seen_paths.add(metadata_path)
+            if metadata_path not in metadata_payload_cache:
+                if not os.path.exists(metadata_path):
+                    metadata_payload_cache[metadata_path] = None
+                else:
+                    try:
+                        with open(metadata_path, "r", encoding="utf-8") as metadata_file:
+                            payload = json.load(metadata_file)
+                        records_by_image: Dict[str, List[dict]] = {}
+                        records = payload.get("annotations", []) if isinstance(payload, dict) else []
+                        if isinstance(records, list):
+                            for record in records:
+                                if not isinstance(record, dict):
+                                    continue
+                                record_image = _normalize_rel_path(record.get("image_id", ""))
+                                if record_image:
+                                    records_by_image.setdefault(record_image, []).append(record)
+                        metadata_payload_cache[metadata_path] = records_by_image
+                    except Exception as exc:
+                        logger.warning("Failed to read metadata overlay '%s': %s", metadata_path, exc)
+                        metadata_payload_cache[metadata_path] = None
+            records_by_image = metadata_payload_cache[metadata_path]
+            if not isinstance(records_by_image, dict):
+                continue
+            matching = records_by_image.get(image_key, [])
+            if matching:
+                return matching
+        return []
+
+    def _overlay_existing_metadata(data: Dict[str, object], relative_image_path: str) -> None:
+        records = _existing_metadata_records(relative_image_path)
+        if not records:
+            return
+        box_records: List[dict] = []
+        polygon_records: List[dict] = []
+        for record in records:
+            annotation_format = str(record.get("annotation_format", "")).strip().lower()
+            if annotation_format == "bbox":
+                box_records.append(record)
+            elif annotation_format in {"instance_mask", "polygon"}:
+                polygon_records.append(record)
+
+        image_key = _normalize_rel_path(relative_image_path)
+        box_result = match_review_metadata(
+            kind="bbox",
+            geometries=list(data.get("boxes", []) or []),
+            labels=list(data.get("labels", []) or []),
+            instance_ids=list(data.get("box_instance_ids", []) or []),
+            records=box_records,
+            source_dataset_id=resolved_source_dataset_id,
+            image_id=image_key,
+        )
+        polygon_result = match_review_metadata(
+            kind="polygon",
+            geometries=list(data.get("polygons", []) or []),
+            labels=list(data.get("polygon_labels", []) or []),
+            instance_ids=list(data.get("polygon_instance_ids", []) or []),
+            records=polygon_records,
+            source_dataset_id=resolved_source_dataset_id,
+            image_id=image_key,
+        )
+
+        def _overlay_matches(prefix: str, result, kind_records: List[dict]) -> None:
+            for target_index, record_index in result.matches.items():
+                record = kind_records[record_index]
+                for field in (
+                    "severity",
+                    "visibility",
+                    "confidence",
+                    "repair_condition",
+                    "crack_type",
+                ):
+                    values = data.get(f"{prefix}_{field}")
+                    if isinstance(values, list) and target_index < len(values):
+                        value = str(record.get(field, values[target_index]) or "").strip().lower()
+                        values[target_index] = value or "unknown"
+                needs_review = data.get(f"{prefix}_needs_review")
+                if isinstance(needs_review, list) and target_index < len(needs_review) and "needs_review" in record:
+                    needs_review[target_index] = bool(record.get("needs_review"))
+                review_status = data.get(f"{prefix}_review_status")
+                if isinstance(review_status, list) and target_index < len(review_status) and "review_status" in record:
+                    status = str(record.get("review_status") or "").strip().lower()
+                    review_status[target_index] = "reviewed" if status == "reviewed" else "not_reviewed"
+                candidate_classes = data.get(f"{prefix}_candidate_classes")
+                if isinstance(candidate_classes, list) and target_index < len(candidate_classes) and "candidate_classes" in record:
+                    candidate_classes[target_index] = _normalize_candidate_classes(
+                        [record.get("candidate_classes")], 1
+                    )[0]
+                provenance_values = data.get(f"{prefix}_provenance")
+                provenance = record.get("provenance")
+                if isinstance(provenance_values, list) and target_index < len(provenance_values) and isinstance(provenance, dict):
+                    provenance_values[target_index] = provenance_from_value(provenance)
+
+        _overlay_matches("box", box_result, box_records)
+        _overlay_matches("polygon", polygon_result, polygon_records)
+
     resolved_source_dataset_id = str(
         source_dataset_id or _default_source_dataset_id(dataset_path)
     )
@@ -2033,6 +2147,35 @@ def sync_dataset_exports(
         polygon_provenance = [provenance_from_value(None, default_origin="imported") for _ in polygons]
 
         if boxes or polygons:
+            _overlay_existing_metadata(
+                {
+                    "boxes": boxes,
+                    "labels": labels,
+                    "box_instance_ids": box_instance_ids,
+                    "box_severity": box_severity,
+                    "box_visibility": box_visibility,
+                    "box_confidence": box_confidence,
+                    "box_repair_condition": box_repair_condition,
+                    "box_crack_type": box_crack_type,
+                    "box_needs_review": box_needs_review,
+                    "box_candidate_classes": box_candidate_classes,
+                    "box_review_status": box_review_status,
+                    "box_provenance": box_provenance,
+                    "polygons": polygons,
+                    "polygon_labels": polygon_labels,
+                    "polygon_instance_ids": polygon_instance_ids,
+                    "polygon_severity": polygon_severity,
+                    "polygon_visibility": polygon_visibility,
+                    "polygon_confidence": polygon_confidence,
+                    "polygon_repair_condition": polygon_repair_condition,
+                    "polygon_crack_type": polygon_crack_type,
+                    "polygon_needs_review": polygon_needs_review,
+                    "polygon_candidate_classes": polygon_candidate_classes,
+                    "polygon_review_status": polygon_review_status,
+                    "polygon_provenance": polygon_provenance,
+                },
+                fname,
+            )
             split = _split_key(fname)
             collected_by_split.setdefault(split, {})[os.path.normpath(img_path)] = {
                 "boxes": boxes,

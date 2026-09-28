@@ -334,13 +334,16 @@ def stitch_closed_polygons(poly_a: Polygon, poly_b: Polygon, anchor_a: int, anch
 
 
 def normalize_polygon(polygon: Polygon, img_width: int, img_height: int) -> List[float]:
-    """Convert polygon points to flattened normalized coords (YOLO seg format)."""
+    """Convert polygon points to flattened normalized coords (YOLO seg format).
+
+    Coordinates are clamped to [0, 1]: YOLO rejects labels outside the image.
+    """
     if not polygon or img_width <= 0 or img_height <= 0:
         return []
     normalized = []
     for x, y in polygon:
-        normalized.append(x / img_width)
-        normalized.append(y / img_height)
+        normalized.append(min(1.0, max(0.0, x / img_width)))
+        normalized.append(min(1.0, max(0.0, y / img_height)))
     return normalized
 
 

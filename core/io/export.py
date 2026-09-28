@@ -292,6 +292,30 @@ def extract_annotation_class_attributes(entry) -> Tuple[List[str], List[str], Li
     return [], [], [], []
 
 
+def _yolo_box(box, image_width: int, image_height: int) -> Optional[Tuple[float, float, float, float]]:
+    """Normalized (x_center, y_center, width, height) of a box clipped to the
+    image, or None when nothing of it lies inside (YOLO rejects values
+    outside [0, 1])."""
+    x1, y1, x2, y2 = (float(v) for v in box[:4])
+    x1, x2 = sorted((min(max(x1, 0.0), image_width), min(max(x2, 0.0), image_width)))
+    y1, y2 = sorted((min(max(y1, 0.0), image_height), min(max(y2, 0.0), image_height)))
+    if x2 <= x1 or y2 <= y1:
+        return None
+    return (
+        (x1 + x2) / 2.0 / image_width,
+        (y1 + y2) / 2.0 / image_height,
+        (x2 - x1) / image_width,
+        (y2 - y1) / image_height,
+    )
+
+
+def _yolo_polygon_is_empty(normalized_coords: List[float]) -> bool:
+    """Whether a clamped YOLO polygon has collapsed onto the image border."""
+    xs = normalized_coords[0::2]
+    ys = normalized_coords[1::2]
+    return len(xs) < 3 or max(xs) <= min(xs) or max(ys) <= min(ys)
+
+
 def _inherit_polygon_labels(
     polygon_labels: List[str],
     polygon_instance_ids: List[int],
@@ -395,22 +419,14 @@ def export_annotations_to_yolo(annotations: Dict, output_dir: str, image_width: 
                         continue
                     
                     class_id = class_labels.index(label)
-                    
-                    # Convert from [x1, y1, x2, y2] to YOLO bbox format
-                    x1, y1, x2, y2 = box
-                    
-                    # Calculate center and dimensions
-                    x_center = (x1 + x2) / 2.0
-                    y_center = (y1 + y2) / 2.0
-                    width = x2 - x1
-                    height = y2 - y1
-                    
-                    # Normalize to 0-1 range
-                    x_center_norm = x_center / image_width
-                    y_center_norm = y_center / image_height
-                    width_norm = width / image_width
-                    height_norm = height / image_height
-                    
+
+                    # Convert [x1, y1, x2, y2] to normalized YOLO values,
+                    # clipped to the image.
+                    yolo_box = _yolo_box(box, image_width, image_height)
+                    if yolo_box is None:
+                        continue
+                    x_center_norm, y_center_norm, width_norm, height_norm = yolo_box
+
                     # Write YOLO bbox format line
                     lines_to_write.append(f"{class_id} {x_center_norm:.6f} {y_center_norm:.6f} {width_norm:.6f} {height_norm:.6f}\n")
 
@@ -431,9 +447,11 @@ def export_annotations_to_yolo(annotations: Dict, output_dir: str, image_width: 
                         continue
                     
                     class_id = class_labels.index(label)
-                    
+
                     # YOLO segmentation format: class_id x1 y1 x2 y2 x3 y3 ...
                     normalized_coords = normalize_polygon(polygon, image_width, image_height)
+                    if _yolo_polygon_is_empty(normalized_coords):
+                        continue
                     coords_str = " ".join([f"{coord:.6f}" for coord in normalized_coords])
                     lines_to_write.append(f"{class_id} {coords_str}\n")
                 
@@ -510,15 +528,14 @@ def export_annotations_to_yolo_severity(
                 for box, sev_label in zip(boxes, box_labels):
                     if sev_label not in severity_to_idx:
                         continue
-                    x1, y1, x2, y2 = [float(v) for v in box[:4]]
-                    x_center = (x1 + x2) / 2.0
-                    y_center = (y1 + y2) / 2.0
-                    width = x2 - x1
-                    height = y2 - y1
+                    yolo_box = _yolo_box(box, image_width, image_height)
+                    if yolo_box is None:
+                        continue
+                    x_center_norm, y_center_norm, width_norm, height_norm = yolo_box
                     class_id = severity_to_idx[sev_label]
                     lines_to_write.append(
-                        f"{class_id} {x_center / image_width:.6f} {y_center / image_height:.6f} "
-                        f"{width / image_width:.6f} {height / image_height:.6f}\n"
+                        f"{class_id} {x_center_norm:.6f} {y_center_norm:.6f} "
+                        f"{width_norm:.6f} {height_norm:.6f}\n"
                     )
                 if lines_to_write:
                     os.makedirs(bbox_dir, exist_ok=True)
@@ -535,6 +552,8 @@ def export_annotations_to_yolo_severity(
                         continue
                     class_id = severity_to_idx[sev_label]
                     normalized_coords = normalize_polygon(polygon, image_width, image_height)
+                    if _yolo_polygon_is_empty(normalized_coords):
+                        continue
                     coords_str = " ".join([f"{coord:.6f}" for coord in normalized_coords])
                     lines_to_write.append(f"{class_id} {coords_str}\n")
                 if lines_to_write:

@@ -18,9 +18,15 @@ from core.state.app import ImageAnnotation
 from core.state.annotation_provenance import provenance_from_value
 from core.services.polygon import normalize_polygon
 from core.services.polygon import normalize_polygons
-from core.services.mask import load_and_binarize_mask, polygons_from_mask
+from core.services.mask import (
+    class_labels_for_polygons,
+    load_and_binarize_mask,
+    load_mask_class_values,
+    polygons_from_mask,
+)
 from core.io.data_loader import (
     find_editable_annotation_files,
+    find_output_class_mask,
     load_voc_annotations,
     load_yolo_annotations,
     load_coco_annotations,
@@ -2213,6 +2219,16 @@ def sync_dataset_exports(
                         result=result,
                     )
                 )
+            # Shapes traced from binary/instance masks carry no class; the
+            # matched record supplies it. Existing labels are kept.
+            shape_labels = data.get("labels" if prefix == "box" else "polygon_labels")
+            for target_index, record_index in matches.items():
+                if (
+                    isinstance(shape_labels, list)
+                    and target_index < len(shape_labels)
+                    and not str(shape_labels[target_index] or "").strip()
+                ):
+                    shape_labels[target_index] = str(kind_records[record_index].get("canonical_label") or "").strip()
             for target_index, record_index in matches.items():
                 record = kind_records[record_index]
                 for field in (
@@ -2389,6 +2405,28 @@ def sync_dataset_exports(
                         polygons = normalize_polygons(polygons)
                         polygon_labels = ["" for _ in polygons]
                         polygon_source_format = "image_mask"
+                        # Binary/instance masks carry no class; the app's
+                        # multiclass mask stores class index + 1 per pixel.
+                        mask_source = str(ann_files["IMAGE_MASK"][1] or "").replace("\\", "/")
+                        class_mask_path = (
+                            find_output_class_mask(fname, dataset_path)
+                            if mask_source.startswith("output/")
+                            else None
+                        )
+                        class_values = (
+                            load_mask_class_values(
+                                class_mask_path,
+                                orientation,
+                                target_size=(iw, ih) if iw and ih else None,
+                                raw_size=raw_size,
+                                image_path=img_path,
+                                dataset_root=dataset_path,
+                            )
+                            if class_mask_path
+                            else None
+                        )
+                        if class_values is not None:
+                            polygon_labels = class_labels_for_polygons(polygons, class_values, class_labels)
             except Exception:
                 polygons, polygon_labels = [], []
 

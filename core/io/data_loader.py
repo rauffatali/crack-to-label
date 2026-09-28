@@ -95,6 +95,18 @@ def find_mask_file(
     return None
 
 
+def find_output_class_mask(image_filename: str, dataset_path: str) -> Optional[str]:
+    """Return the app's multiclass mask (pixel = class index + 1) for an image."""
+    for output_root in resolve_dataset_export_read_dirs(
+        dataset_path, image_filename, "output", use_split_dirs=True
+    ):
+        mask_dir = os.path.join(output_root, "mask", "multiclass_mask")
+        mask_file = find_mask_file(os.path.basename(image_filename), mask_dir)
+        if mask_file:
+            return os.path.join(mask_dir, mask_file)
+    return None
+
+
 def find_image_mask_path(image_filename: str, dataset_path: str) -> Optional[str]:
     """Resolve the source mask paired with an image without flattening its path."""
     for source_dir in ("masks", "mask"):

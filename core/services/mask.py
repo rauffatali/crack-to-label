@@ -223,6 +223,82 @@ def load_and_binarize_mask(
         return None
 
 
+def load_mask_class_values(
+        path: str, orientation: int = 1, target_size: Optional[Tuple[int, int]] = None,
+        raw_size: Optional[Tuple[int, int]] = None, *,
+        corrected_image: Optional[Image.Image] = None,
+        image_path: Optional[str] = None,
+        dataset_root: Optional[str] = None) -> np.ndarray | None:
+    """
+    Load a single-channel class-id mask keeping its raw pixel values.
+
+    Unlike ``load_and_binarize_mask`` the values are not renumbered, so a
+    multiclass export's ``class index + 1`` survives. Orientation is resolved
+    the same way; the result is resized to ``target_size`` (nearest).
+    """
+    try:
+        from core.io.image import apply_exif_orientation
+        from core.services.mask_orientation import resolve_mask_orientation
+        with Image.open(path) as source_mask:
+            raw = np.array(source_mask)
+        if raw.ndim != 2:
+            return None
+        if raw.dtype != np.uint8:
+            raw = raw.astype(np.uint16)
+        m = Image.fromarray(raw, mode="I;16" if raw.dtype == np.uint16 else "L")
+        resolution = resolve_mask_orientation(
+            m,
+            orientation=orientation,
+            target_size=target_size,
+            raw_size=raw_size,
+            corrected_image=corrected_image,
+            image_path=image_path,
+            mask_path=path,
+            dataset_root=dataset_root,
+        )
+        if resolution.apply_orientation:
+            m = apply_exif_orientation(m, orientation)
+        if target_size and tuple(m.size) != tuple(target_size):
+            m = m.resize(tuple(target_size), Image.Resampling.NEAREST)
+        return np.array(m)
+    except Exception:
+        return None
+
+
+def class_labels_for_polygons(
+    polygons: Sequence[Sequence[Sequence[float]]],
+    class_values: np.ndarray,
+    class_labels: Sequence[str],
+) -> List[str]:
+    """Label each polygon with the majority class id under it (``id - 1``
+    indexes ``class_labels``); "" when the region holds no known class."""
+    labels: List[str] = []
+    height, width = class_values.shape[:2]
+    for polygon in polygons:
+        points = np.array([[float(p[0]), float(p[1])] for p in polygon], dtype=np.float64)
+        if len(points) < 3:
+            labels.append("")
+            continue
+        x0 = max(0, int(np.floor(points[:, 0].min())))
+        y0 = max(0, int(np.floor(points[:, 1].min())))
+        x1 = min(width, int(np.ceil(points[:, 0].max())) + 1)
+        y1 = min(height, int(np.ceil(points[:, 1].max())) + 1)
+        if x1 <= x0 or y1 <= y0:
+            labels.append("")
+            continue
+        region = np.zeros((y1 - y0, x1 - x0), dtype=np.uint8)
+        shifted = np.round(points - [x0, y0]).astype(np.int32).reshape((-1, 1, 2))
+        cv2.fillPoly(region, [shifted], 1)
+        values = class_values[y0:y1, x0:x1][region > 0]
+        values = values[values > 0].astype(np.int64)
+        if values.size == 0:
+            labels.append("")
+            continue
+        class_id = int(np.argmax(np.bincount(values)))
+        labels.append(str(class_labels[class_id - 1]) if 1 <= class_id <= len(class_labels) else "")
+    return labels
+
+
 def mask_to_overlay_rgba(
     mask: Image.Image,
     size: Tuple[int, int],

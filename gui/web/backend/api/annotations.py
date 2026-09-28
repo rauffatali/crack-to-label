@@ -59,12 +59,14 @@ try:
     from core.io.data_loader import (
         find_source_annotation_files,
         find_output_annotation_files,
+        find_output_class_mask,
         load_coco_annotations,
         load_and_binarize_mask,
         load_image_payload,
         load_voc_annotations,
         load_yolo_annotations,
     )
+    from core.services.mask import class_labels_for_polygons, load_mask_class_values
     from core.io.utils import (
         polygon_to_bbox,
         resolve_dataset_export_dir,
@@ -1154,6 +1156,52 @@ def _load_boxes_from_annotation_files(
     return boxes, box_labels
 
 
+def _labels_from_output_class_mask(
+    polygons: List,
+    mask_source: str,
+    rel_path: str,
+    class_labels: List[str],
+    *,
+    dataset_path: str,
+    source_labels: Optional[List[str]],
+    assignment_labels: Optional[List[str]],
+    image_width: int,
+    image_height: int,
+    image_orientation: int,
+    image_raw_size: Optional[Tuple[int, int]],
+    corrected_image=None,
+) -> Optional[List[str]]:
+    """Class labels for mask-traced polygons from the app's multiclass mask.
+
+    Binary and instance masks carry no class; the multiclass export stores
+    ``class index + 1`` per pixel, so each polygon takes its majority class.
+    Only app output masks are used, since their class order is known.
+    """
+    if not str(mask_source or "").replace("\\", "/").startswith("output/"):
+        return None
+    class_mask_path = find_output_class_mask(rel_path, dataset_path)
+    if not class_mask_path:
+        return None
+    values = load_mask_class_values(
+        class_mask_path,
+        orientation=image_orientation,
+        target_size=(image_width, image_height),
+        raw_size=image_raw_size,
+        corrected_image=corrected_image,
+        image_path=str(Path(dataset_path) / rel_path),
+        dataset_root=dataset_path,
+    )
+    if values is None:
+        return None
+    labels = _labels_for_annotation_source(
+        "output/mask/multiclass_mask",
+        source_labels=list(source_labels or []),
+        assignment_labels=list(assignment_labels or []),
+        fallback_labels=list(class_labels or []),
+    )
+    return class_labels_for_polygons(polygons, values, labels)
+
+
 def _load_polygons_from_annotation_files(
     ann_files: dict,
     rel_path: str,
@@ -1247,6 +1295,21 @@ def _load_polygons_from_annotation_files(
                 if polys:
                     polygons_raw = normalize_polygons(polys)
                     polygon_labels = ["" for _ in polygons_raw]
+                    if not mask_only:
+                        polygon_labels = _labels_from_output_class_mask(
+                            polygons_raw,
+                            ann_files["IMAGE_MASK"][1],
+                            rel_path,
+                            class_labels,
+                            dataset_path=dataset_path,
+                            source_labels=source_labels,
+                            assignment_labels=assignment_labels,
+                            image_width=image_width,
+                            image_height=image_height,
+                            image_orientation=image_orientation,
+                            image_raw_size=image_raw_size,
+                            corrected_image=corrected_image,
+                        ) or polygon_labels
         except Exception as exc:
             if strict_mask_errors:
                 raise
@@ -1716,6 +1779,7 @@ def _apply_review_metadata_overlay(
     ``raster_kinds`` ("bbox"/"polygon") marks geometry traced from raster
     files (VOC segmentation or image masks); shapes of those kinds that the
     geometry matcher cannot pair get a conservative bounds-based fallback.
+    Matched shapes without a label take the record's canonical label.
     """
     image_key = rel_path.replace("\\", "/")
     box_records, polygon_records = _load_review_metadata_records(dataset_path, rel_path)
@@ -1768,6 +1832,16 @@ def _apply_review_metadata_overlay(
                 result=polygon_result,
             )
         )
+
+    # Shapes traced from binary/instance masks carry no class; a matched
+    # record supplies it. Existing labels are never changed.
+    for labels, matches, records in (
+        (ann.labels, box_matches, box_records),
+        (ann.polygon_labels, polygon_matches, polygon_records),
+    ):
+        for i, record_index in matches.items():
+            if i < len(labels) and not str(labels[i] or "").strip():
+                labels[i] = str(records[record_index].get("canonical_label") or "").strip()
 
     for i, record_index in box_matches.items():
         record = box_records[record_index]

@@ -292,6 +292,40 @@ def extract_annotation_class_attributes(entry) -> Tuple[List[str], List[str], Li
     return [], [], [], []
 
 
+def _inherit_polygon_labels(
+    polygon_labels: List[str],
+    polygon_instance_ids: List[int],
+    box_labels: List[str],
+    box_instance_ids: List[int],
+) -> List[str]:
+    """Give unlabeled polygons the label of the box sharing their instance id.
+
+    Only a positive id whose boxes agree on one label is used; any other
+    unlabeled polygon stays unlabeled (and is skipped by every exporter).
+    """
+    labels_by_instance: Dict[int, set] = {}
+    for label, instance_id in zip(box_labels, box_instance_ids):
+        text = str(label or "").strip()
+        try:
+            key = int(instance_id or 0)
+        except (TypeError, ValueError):
+            key = 0
+        if key > 0 and text:
+            labels_by_instance.setdefault(key, set()).add(text)
+    out: List[str] = []
+    for index, label in enumerate(polygon_labels):
+        if str(label or "").strip():
+            out.append(label)
+            continue
+        try:
+            key = int(polygon_instance_ids[index] or 0) if index < len(polygon_instance_ids) else 0
+        except (TypeError, ValueError):
+            key = 0
+        candidates = labels_by_instance.get(key, set())
+        out.append(next(iter(candidates)) if len(candidates) == 1 else "")
+    return out
+
+
 def has_boxes(entry) -> bool:
     """Check if entry has any box annotations."""
     boxes, _, _, _ = extract_annotation_data(entry)
@@ -776,20 +810,18 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                 elif len(box_instance_ids) > len(boxes):
                     box_instance_ids = box_instance_ids[: len(boxes)]
 
-                valid_box_labels = [
-                    str(lbl).strip()
-                    for lbl in (labels or [])
-                    if str(lbl).strip() in label_to_category_id
-                ]
-                fallback_polygon_label = valid_box_labels[0] if valid_box_labels else ""
                 if len(polygon_labels) < len(polygons):
-                    polygon_labels.extend([fallback_polygon_label for _ in range(len(polygons) - len(polygon_labels))])
+                    polygon_labels.extend(["" for _ in range(len(polygons) - len(polygon_labels))])
                 elif len(polygon_labels) > len(polygons):
                     polygon_labels = polygon_labels[: len(polygons)]
                 if len(polygon_instance_ids) < len(polygons):
                     polygon_instance_ids.extend([0 for _ in range(len(polygons) - len(polygon_instance_ids))])
                 elif len(polygon_instance_ids) > len(polygons):
                     polygon_instance_ids = polygon_instance_ids[: len(polygons)]
+                # Unlabeled polygons only take the label of their own box.
+                polygon_labels = _inherit_polygon_labels(
+                    polygon_labels, polygon_instance_ids, labels, box_instance_ids
+                )
 
                 valid_boxes: List[Dict[str, Any]] = []
                 for box, label, instance_id in zip(boxes, labels, box_instance_ids):
@@ -816,8 +848,6 @@ def export_annotations_to_coco(annotations: Dict, output_dir: str, class_labels:
                 for poly_idx, polygon in enumerate(polygons):
                     label = polygon_labels[poly_idx] if poly_idx < len(polygon_labels) else ""
                     label_key = str(label).strip() if label is not None else ""
-                    if not label_key:
-                        label_key = fallback_polygon_label
                     category_id = label_to_category_id.get(label_key)
                     if not category_id:
                         continue
@@ -2786,6 +2816,17 @@ def sync_dataset_exports(
             "polygon_original_formats": entry_polygon_original_formats,
             "polygon_provenance": entry_polygon_provenance,
         }
+
+    # One labeling rule for every format: an unlabeled polygon takes its own
+    # instance box's label, otherwise it stays unlabeled and is not exported.
+    for split_annotations in collected_by_split.values():
+        for data in split_annotations.values():
+            data["polygon_labels"] = _inherit_polygon_labels(
+                list(data.get("polygon_labels", []) or []),
+                list(data.get("polygon_instance_ids", []) or []),
+                list(data.get("labels", []) or []),
+                list(data.get("box_instance_ids", []) or []),
+            )
 
     results: List[Tuple[str, bool, Optional[Exception]]] = []
     yolo_bbox_enabled = export_yolo if export_yolo_bbox is None else bool(export_yolo_bbox)

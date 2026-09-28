@@ -1314,18 +1314,11 @@ def export_annotations_to_voc(
                 class_mask = np.zeros((img_height, img_width), dtype=np.uint8)
                 object_mask = np.zeros((img_height, img_width), dtype=np.uint8)
 
-                class_id_map: Dict[str, int] = {}
-                next_class_id = 1
-
                 for instance_id, (label, parts) in enumerate(seg_objects, start=1):
-                    if label not in class_id_map:
-                        if next_class_id <= 254:
-                            class_id_map[label] = next_class_id
-                            next_class_id += 1
-                        else:
-                            class_id_map[label] = 254
-
-                    class_idx = class_id_map[label]
+                    # Standard VOC: class value = index in the dataset class
+                    # list + 1, matching the palette below and the multiclass
+                    # mask (255 stays reserved for void/overlap).
+                    class_idx = min(class_labels.index(label) + 1, 254)
                     object_idx = instance_id if instance_id <= 254 else 254
                     filled = np.zeros((img_height, img_width), dtype=np.uint8)
                     for polygon in parts:
@@ -2415,7 +2408,7 @@ def sync_dataset_exports(
             try:
                 xml_path = ann_files.get("VOC", ("", ""))[0]
                 mask_path = ann_files["VOC_SEG"][0]
-                _, _, polygons, polygon_labels = load_voc_annotations(xml_path, mask_path)
+                _, _, polygons, polygon_labels = load_voc_annotations(xml_path, mask_path, class_labels)
                 if polygons:
                     polygon_source_format = "voc_seg"
             except Exception:

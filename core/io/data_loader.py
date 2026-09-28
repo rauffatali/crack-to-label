@@ -1211,7 +1211,11 @@ def load_coco_annotations(
     return boxes, box_labels, polygons, polygon_labels
 
 
-def load_voc_annotations(xml_path: str, mask_path: str = None) -> Tuple[List[List[int]], List[str], List[List[Tuple[int, int]]], List[str]]:
+def load_voc_annotations(
+    xml_path: str,
+    mask_path: str = None,
+    class_labels: Optional[List[str]] = None,
+) -> Tuple[List[List[int]], List[str], List[List[Tuple[int, int]]], List[str]]:
     """
     Load annotations from a Pascal VOC format .xml file.
     
@@ -1222,7 +1226,10 @@ def load_voc_annotations(xml_path: str, mask_path: str = None) -> Tuple[List[Lis
     Args:
         xml_path (str): Path to the VOC XML file
         mask_path (str, optional): Path to segmentation mask image (SegmentationClass/*.png)
-    
+        class_labels (list, optional): Dataset class list. SegmentationClass
+            values are then read as ``class index + 1`` (standard VOC), falling
+            back to per-image XML order for masks written that way.
+
     Returns:
         Tuple[List[List[int]], List[str], List[List[Tuple[int, int]]], List[str]]:
             - List of boxes in [x1, y1, x2, y2] format
@@ -1287,6 +1294,16 @@ def load_voc_annotations(xml_path: str, mask_path: str = None) -> Tuple[List[Lis
                 if obj_name not in ordered_unique_labels:
                     ordered_unique_labels.append(obj_name)
             class_id_to_label = {idx + 1: label for idx, label in enumerate(ordered_unique_labels)}
+            if class_labels and not uses_object_ids:
+                # Standard VOC: value = class index + 1 in the dataset list.
+                # Older app masks used per-image XML order instead; keep that
+                # reading when the global one names classes absent from XML.
+                global_map = {
+                    idx + 1: str(label) for idx, label in enumerate(class_labels)
+                }
+                decoded = {global_map.get(int(v)) for v in unique_classes.tolist()}
+                if None not in decoded and decoded <= set(object_names):
+                    class_id_to_label = global_map
 
             for class_idx in unique_classes.tolist():
                 class_mask = (mask_array == class_idx).astype(np.uint8) * 255

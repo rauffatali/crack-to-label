@@ -1256,7 +1256,13 @@ def _load_polygons_from_annotation_files(
         try:
             xml_path = ann_files.get("VOC", (None, None))[0]
             mask_path = ann_files["VOC_SEG"][0]
-            _, _, p, pl = load_voc_annotations(xml_path, mask_path)
+            voc_class_labels = _labels_for_annotation_source(
+                ann_files["VOC_SEG"][1],
+                source_labels=list(source_labels or []),
+                assignment_labels=list(assignment_labels or []),
+                fallback_labels=list(class_labels or []),
+            )
+            _, _, p, pl = load_voc_annotations(xml_path, mask_path, voc_class_labels)
             polygons_raw, polygon_labels = p, pl
         except Exception as exc:
             logger.warning("load_voc_annotations (seg) failed: %s", exc)

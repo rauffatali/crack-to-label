@@ -1110,7 +1110,13 @@ def _load_annotation_for_analytics(
     if not polygons and "VOC_SEG" in ann_files and "VOC" in ann_files:
         voc_xml = ann_files["VOC"][0]
         mask_path = ann_files["VOC_SEG"][0]
-        _, _, p, pl = load_voc_annotations(voc_xml, mask_path)
+        voc_class_labels = _labels_for_annotation_source(
+            ann_files["VOC_SEG"][1],
+            source_labels=list(source_labels or []),
+            assignment_labels=list(assignment_labels or []),
+            fallback_labels=list(class_labels or []),
+        )
+        _, _, p, pl = load_voc_annotations(voc_xml, mask_path, voc_class_labels)
         polygons = _to_polygon_lists(p or [])
         polygon_labels = [str(v or "") for v in (pl or [])]
 

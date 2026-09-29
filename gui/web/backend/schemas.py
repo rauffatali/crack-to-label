@@ -319,6 +319,8 @@ class JobStatus(BaseModel):
     message: str
     done: bool
     error: Optional[str] = None
+    # True while the job can still be stopped without having written anything.
+    cancellable: bool = False
 
 
 class DatasetValidateJobStatus(JobStatus):

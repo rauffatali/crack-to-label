@@ -116,6 +116,10 @@ except ImportError as _e:
 # ---------------------------------------------------------------------------
 
 
+class _ExportCancelled(Exception):
+    """Raised from the progress callback to stop an export before it writes."""
+
+
 def _run_export(
     job_id: str,
     session,
@@ -177,6 +181,11 @@ def _run_export(
     _last_pct: List[float] = [0.05]
 
     def _on_image_progress(current: int, total: int) -> None:
+        # Per-image progress only runs while annotations are being read, so
+        # stopping here leaves every output file untouched.
+        job = session.get_export_job(job_id)
+        if job is not None and job.get("cancel_requested"):
+            raise _ExportCancelled()
         if total <= 0:
             return
         with _progress_lock:
@@ -189,8 +198,10 @@ def _run_export(
         )
 
     def _on_split_stage(format_name: str, split_name: str) -> None:
+        # Writing has started; a cancel request can no longer be honoured.
         _update(
             message=f"Exporting {format_name} ({split_name})…",
+            cancellable=False,
         )
 
     # ---- Run sync ----------------------------------------------------------
@@ -229,6 +240,15 @@ def _run_export(
             on_image_progress=_on_image_progress,
             on_split_stage=_on_split_stage,
         )
+    except _ExportCancelled:
+        logger.info("Export job %s cancelled before writing.", job_id)
+        _update(
+            progress=1.0,
+            message="Export cancelled. Existing output files were not changed.",
+            done=True,
+            error="cancelled",
+        )
+        return
     except Exception as exc:
         logger.exception("sync_dataset_exports raised an exception for job %s", job_id)
         _update(
@@ -328,6 +348,8 @@ def start_export(body: ExportRequest) -> JobResponse:
         message=f"Queued… formats={body.formats} flags={enabled_parts}",
         done=False,
         error=None,
+        cancellable=True,
+        cancel_requested=False,
     )
 
     # Spawn background thread
@@ -379,12 +401,39 @@ def export_status(job_id: str) -> JobStatus:
             detail=f"Export job '{job_id}' not found.",
         )
 
+    done = bool(job.get("done", False))
     return JobStatus(
         progress=float(job.get("progress", 0.0)),
         message=str(job.get("message", "")),
-        done=bool(job.get("done", False)),
+        done=done,
         error=job.get("error"),
+        cancellable=bool(
+            not done and job.get("cancellable", False) and not job.get("cancel_requested", False)
+        ),
     )
+
+
+# ---------------------------------------------------------------------------
+# POST /api/export/cancel/{job_id}
+# ---------------------------------------------------------------------------
+
+
+@router.post("/cancel/{job_id}", response_model=SuccessResponse)
+def cancel_export(job_id: str) -> SuccessResponse:
+    """Stop an export that is still reading annotations (nothing written yet)."""
+    session = get_session()
+    job = session.get_export_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Export job '{job_id}' not found.")
+    if job.get("done", False):
+        raise HTTPException(status_code=409, detail="The export has already finished.")
+    if not job.get("cancellable", False):
+        raise HTTPException(
+            status_code=409,
+            detail="The export is already writing files and can no longer be cancelled.",
+        )
+    session.update_export_job(job_id, cancel_requested=True, message="Cancelling export…")
+    return SuccessResponse(success=True, message="Cancelling export…")
 
 
 # ---------------------------------------------------------------------------

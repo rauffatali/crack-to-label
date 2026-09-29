@@ -15,14 +15,16 @@ This module provides:
 """
 from __future__ import annotations
 
-from typing import Tuple, Optional, List, Dict, Callable, Set
+from typing import Tuple, Optional, List, Dict, Callable, Iterator, Set
 
 import os
+import threading
 import cv2
 import numpy as np
 import json
 from PIL import Image
 import xml.etree.ElementTree as ET
+from contextlib import contextmanager
 from functools import lru_cache
 
 from core.io.image import exif_transpose
@@ -1097,6 +1099,60 @@ def load_yolo_annotations(
     return boxes, box_labels, polygons, polygon_labels
 
 
+_COCO_SCOPE = threading.local()
+
+
+@contextmanager
+def coco_annotation_cache() -> Iterator[None]:
+    """Parse and index each COCO file once for the duration of the block.
+
+    Operations that call ``load_coco_annotations`` per image (a full export,
+    opening one image) would otherwise re-read the whole file every time.
+    The cache is thread-local, keyed by path, mtime and size, and released
+    when the outermost block exits.
+    """
+    outer = getattr(_COCO_SCOPE, "cache", None)
+    if outer is None:
+        _COCO_SCOPE.cache = {}
+    try:
+        yield
+    finally:
+        if outer is None:
+            _COCO_SCOPE.cache = None
+
+
+def _build_coco_index(coco_json_path: str) -> Tuple[dict, dict, dict, dict, dict]:
+    with open(coco_json_path, 'r') as f:
+        coco_data = json.load(f)
+    image_id_to_filename = {}
+    for image in coco_data.get("images", []):
+        image_id_to_filename[image["id"]] = image["file_name"]
+    category_id_to_name = {}
+    for category in coco_data.get("categories", []):
+        category_id_to_name[category["id"]] = category["name"]
+    # First image id per exact name and per basename, in file order.
+    id_by_name: dict = {}
+    id_by_base: dict = {}
+    for img_id, filename in image_id_to_filename.items():
+        id_by_name.setdefault(str(filename).replace("\\", "/"), img_id)
+        id_by_base.setdefault(os.path.basename(filename), img_id)
+    annotations_by_image: dict = {}
+    for annotation in coco_data.get("annotations", []):
+        annotations_by_image.setdefault(annotation["image_id"], []).append(annotation)
+    return image_id_to_filename, category_id_to_name, id_by_name, id_by_base, annotations_by_image
+
+
+def _coco_index(coco_json_path: str) -> Tuple[dict, dict, dict, dict, dict]:
+    cache = getattr(_COCO_SCOPE, "cache", None)
+    if cache is None:
+        return _build_coco_index(coco_json_path)
+    stat = os.stat(coco_json_path)
+    key = (os.path.normcase(os.path.abspath(coco_json_path)), stat.st_mtime_ns, stat.st_size)
+    if key not in cache:
+        cache[key] = _build_coco_index(coco_json_path)
+    return cache[key]
+
+
 def load_coco_annotations(
     coco_json_path: str,
     image_filename: str,
@@ -1122,40 +1178,24 @@ def load_coco_annotations(
     polygon_labels = []
     
     try:
-        with open(coco_json_path, 'r') as f:
-            coco_data = json.load(f)
-        
-        image_id_to_filename = {}
-        for image in coco_data.get("images", []):
-            image_id_to_filename[image["id"]] = image["file_name"]
-        
-        category_id_to_name = {}
-        for category in coco_data.get("categories", []):
-            category_id_to_name[category["id"]] = category["name"]
-        
-        target_image_id = None
+        (
+            _image_id_to_filename,
+            category_id_to_name,
+            id_by_name,
+            id_by_base,
+            annotations_by_image,
+        ) = _coco_index(coco_json_path)
+
         target_norm = str(image_filename).replace("\\", "/")
         target_base = os.path.basename(target_norm)
-
-        for img_id, filename in image_id_to_filename.items():
-            filename_norm = str(filename).replace("\\", "/")
-            if filename_norm == target_norm:
-                target_image_id = img_id
-                break
-
+        target_image_id = id_by_name.get(target_norm)
         if target_image_id is None:
-            for img_id, filename in image_id_to_filename.items():
-                if os.path.basename(filename) == target_base:
-                    target_image_id = img_id
-                    break
-        
+            target_image_id = id_by_base.get(target_base)
+
         if target_image_id is None:
             return boxes, box_labels, polygons, polygon_labels
-        
-        for annotation in coco_data.get("annotations", []):
-            if annotation["image_id"] != target_image_id:
-                continue
-                
+
+        for annotation in annotations_by_image.get(target_image_id, []):
             category_name = category_id_to_name.get(annotation["category_id"], "unknown")
             
             seg = annotation.get("segmentation")

@@ -25,6 +25,7 @@ from core.services.mask import (
     polygons_from_mask,
 )
 from core.io.data_loader import (
+    coco_annotation_cache,
     find_editable_annotation_files,
     find_output_class_mask,
     load_voc_annotations,
@@ -2041,7 +2042,17 @@ def _reconcile_file_and_polygon_boxes(
     return boxes, labels, formats, box_ids, out_polygon_ids
 
 
-def sync_dataset_exports(
+def sync_dataset_exports(*args: Any, **kwargs: Any) -> List[Tuple[str, bool, Optional[Exception]]]:
+    """Sync selected exports for all dataset images (see ``_sync_dataset_exports``).
+
+    Each COCO file read while collecting annotations is parsed once for the
+    whole run instead of once per image.
+    """
+    with coco_annotation_cache():
+        return _sync_dataset_exports(*args, **kwargs)
+
+
+def _sync_dataset_exports(
     dataset_path: str,
     image_files: List[str],
     class_labels: List[str],
@@ -2390,7 +2401,24 @@ def sync_dataset_exports(
                 orientation = 1
                 raw_size = None
 
-        if "YOLO_SEG" in ann_files and iw and ih:
+        def _load_coco_polygons() -> Tuple[List, List[str], str]:
+            try:
+                coco_polygons, coco_labels = load_coco_annotations(ann_files["COCO_SEG"][0], fname)[2:]
+                return coco_polygons, coco_labels, "coco_seg" if coco_polygons else polygon_source_format
+            except Exception:
+                return [], [], polygon_source_format
+
+        # App COCO output keeps exact coordinates (YOLO rounds them), so it is
+        # read first, as when reopening; a source COCO never overrides app
+        # YOLO output.
+        def _is_output(key: str) -> bool:
+            return str(ann_files.get(key, ("", ""))[1] or "").replace("\\", "/").startswith("output/")
+
+        coco_first = "COCO_SEG" in ann_files and (_is_output("COCO_SEG") or not _is_output("YOLO_SEG"))
+        if coco_first:
+            polygons, polygon_labels, polygon_source_format = _load_coco_polygons()
+
+        if not polygons and "YOLO_SEG" in ann_files and iw and ih:
             try:
                 file_path = ann_files["YOLO_SEG"][0]
                 _, _, polygons, polygon_labels = load_yolo_annotations(
@@ -2415,14 +2443,8 @@ def sync_dataset_exports(
             except Exception:
                 polygons, polygon_labels = [], []
 
-        if not polygons and "COCO_SEG" in ann_files:
-            try:
-                file_path = ann_files["COCO_SEG"][0]
-                _, _, polygons, polygon_labels = load_coco_annotations(file_path, fname)
-                if polygons:
-                    polygon_source_format = "coco_seg"
-            except Exception:
-                polygons, polygon_labels = [], []
+        if not polygons and "COCO_SEG" in ann_files and not coco_first:
+            polygons, polygon_labels, polygon_source_format = _load_coco_polygons()
 
         if not polygons and "IMAGE_MASK" in ann_files:
             try:

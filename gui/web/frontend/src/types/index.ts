@@ -487,6 +487,8 @@ export interface ExportStatus {
   message: string;
   done: boolean;
   error?: string;
+  /** True while the export is still reading and can be stopped safely. */
+  cancellable?: boolean;
 }
 
 // ─── Health ──────────────────────────────────────────────────────────────────

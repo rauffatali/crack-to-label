@@ -75,12 +75,23 @@ def _record_geometry(record: dict, kind: str):
     return _box(geometry.get("bbox_xyxy")) if kind == "bbox" else _points(geometry.get("polygon"))
 
 
+def _least_rotation(seq: Tuple) -> Tuple:
+    # The lexicographically smallest rotation starts at the smallest element,
+    # so only rotations starting there need comparing (O(n) for normal
+    # polygons instead of materializing all n rotations).
+    smallest = min(seq)
+    best = None
+    for offset, value in enumerate(seq):
+        if value == smallest:
+            rotation = seq[offset:] + seq[:offset]
+            if best is None or rotation < best:
+                best = rotation
+    return best
+
+
 def _canonical_polygon(points: Tuple[Tuple[float, float], ...], quantum: float):
     quantized = tuple((round(x / quantum), round(y / quantum)) for x, y in points)
-    variants = []
-    for seq in (quantized, tuple(reversed(quantized))):
-        variants.extend(seq[offset:] + seq[:offset] for offset in range(len(seq)))
-    return min(variants)
+    return min(_least_rotation(quantized), _least_rotation(tuple(reversed(quantized))))
 
 
 def _exact_geometry(value, kind: str):
@@ -91,20 +102,41 @@ def _exact_geometry(value, kind: str):
     return _canonical_polygon(value, POLYGON_EXACT_QUANTUM)
 
 
+def _bounds(points) -> Tuple[float, float, float, float]:
+    xs = [p[0] for p in points]
+    ys = [p[1] for p in points]
+    return min(xs), min(ys), max(xs), max(ys)
+
+
 def _polygon_distance(left, right) -> Optional[float]:
+    """RMS distance of the best point alignment whose every point is within
+    tolerance (any start offset, either direction), or None.
+
+    Alignments that cannot qualify are skipped early: if every point is
+    within tolerance, the bounds differ by at most the tolerance, and the
+    first point must already be within tolerance. Results are unchanged.
+    """
     if left is None or right is None or len(left) != len(right):
+        return None
+    if any(abs(a - b) > POLYGON_TOLERANCE_PX for a, b in zip(_bounds(left), _bounds(right))):
         return None
     best = math.inf
     n = len(left)
+    x0, y0 = left[0]
     for candidate in (right, tuple(reversed(right))):
         for offset in range(n):
-            distances = [
-                math.hypot(left[i][0] - candidate[(i + offset) % n][0], left[i][1] - candidate[(i + offset) % n][1])
-                for i in range(n)
-            ]
-            maximum = max(distances)
-            if maximum <= POLYGON_TOLERANCE_PX:
-                best = min(best, math.sqrt(sum(v * v for v in distances) / n))
+            cx, cy = candidate[offset]
+            if math.hypot(x0 - cx, y0 - cy) > POLYGON_TOLERANCE_PX:
+                continue
+            squares = []
+            for i in range(n):
+                px, py = candidate[(i + offset) % n]
+                d = math.hypot(left[i][0] - px, left[i][1] - py)
+                if d > POLYGON_TOLERANCE_PX:
+                    break
+                squares.append(d * d)
+            else:
+                best = min(best, math.sqrt(sum(squares) / n))
     return best if math.isfinite(best) else None
 
 
@@ -176,21 +208,31 @@ def match_review_metadata(
     # source id needed for custom-dataset exports; duplicate ids are ambiguous.
     exact_t: Dict[str, List[int]] = defaultdict(list)
     exact_r: Dict[str, List[int]] = defaultdict(list)
+    # Expected ids depend on the record only through its source id, so hash
+    # each target once per source instead of once per record.
+    expected_by_source: Dict[str, Dict[str, List[int]]] = {}
+
+    def _targets_with_id(record_source: str, annotation_id: str) -> List[int]:
+        if record_source not in expected_by_source:
+            by_id: Dict[str, List[int]] = defaultdict(list)
+            for t, payload in enumerate(target_payloads):
+                if payload is None:
+                    continue
+                expected = metadata_annotation_id(
+                    record_source, image_id, kind, t,
+                    str(labels[t] if t < len(labels) else "").strip(), target_ids[t], payload,
+                )
+                by_id[expected].append(t)
+            expected_by_source[record_source] = by_id
+        return expected_by_source[record_source].get(annotation_id, [])
+
     for r, record in enumerate(records):
         annotation_id = str(record.get("annotation_id") or "").strip()
         if not annotation_id:
             continue
         exact_r[annotation_id].append(r)
         record_source = str(record.get("source_dataset_id") or record.get("dataset_id") or source_dataset_id)
-        for t, payload in enumerate(target_payloads):
-            if payload is None:
-                continue
-            expected = metadata_annotation_id(
-                record_source, image_id, kind, t,
-                str(labels[t] if t < len(labels) else "").strip(), target_ids[t], payload,
-            )
-            if expected == annotation_id:
-                exact_t[annotation_id].append(t)
+        exact_t[annotation_id].extend(_targets_with_id(record_source, annotation_id))
     for annotation_id in exact_t.keys() & exact_r.keys():
         ts, rs = exact_t[annotation_id], exact_r[annotation_id]
         if len(ts) == len(rs) == 1:

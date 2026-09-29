@@ -605,6 +605,7 @@ export default function RightPanel() {
   const [exporting, setExporting] = useState(false)
   const [jobId, setJobId] = useState<string | null>(null)
   const [jobMsg, setJobMsg] = useState('')
+  const [jobCancellable, setJobCancellable] = useState(false)
   const lastExportFormatsRef = useRef<string[]>([])
   const metadataFormatKey = 'metadata_json'
   const selectedFormats = useMemo(() => new Set(selectedExportFormats), [selectedExportFormats])
@@ -647,11 +648,14 @@ export default function RightPanel() {
         try {
           const st = await api.getExportStatus(id)
           setJobMsg(st.message)
+          setJobCancellable(Boolean(st.cancellable) && !st.done)
           if (st.done) {
             clearInterval(t)
             setExporting(false)
             setJobId(null)
-            if (st.error) {
+            if (st.error === 'cancelled') {
+              addToast(st.message || 'Export cancelled.', 'info', 4000)
+            } else if (st.error) {
               addToast(st.message || 'Export finished with errors', 'warning', 6000)
             } else {
               const f = lastExportFormatsRef.current || []
@@ -678,6 +682,7 @@ export default function RightPanel() {
           clearInterval(t)
           setExporting(false)
           setJobId(null)
+          setJobCancellable(false)
         }
       }, 400)
       return () => clearInterval(t)
@@ -1351,6 +1356,22 @@ export default function RightPanel() {
         >
           {exporting ? 'Exporting…' : 'Sync export'}
         </button>
+        {exporting && jobId && jobCancellable && (
+          <button
+            type="button"
+            className="btn-secondary w-full text-xs py-1.5"
+            onClick={() => {
+              setJobCancellable(false)
+              void api.cancelExport(jobId).catch((err: unknown) => {
+                const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Could not cancel the export.'
+                addToast(msg, 'warning', 4000)
+              })
+            }}
+            title="Stop the export while it is still reading annotations; no files are changed."
+          >
+            Cancel export
+          </button>
+        )}
         {jobMsg && <p className="text-[10px] text-gray-500 font-mono leading-snug break-words">{jobMsg}</p>}
       </div>
       {showAIInfo && aiInfoPos && (

@@ -57,6 +57,7 @@ class _MaskPolygonInputError(ValueError):
 
 try:
     from core.io.data_loader import (
+        coco_annotation_cache,
         find_source_annotation_files,
         find_output_annotation_files,
         find_output_class_mask,
@@ -2710,29 +2711,15 @@ def get_annotations(image_id: int) -> AnnotationData:
     # ---- Load from output-disk (resume priority) --------------------------
     # METADATA can be large; parse it once for id restoration and overlay.
     metadata_cache: Dict[str, Tuple[List[dict], List[dict]]] = {}
+    ids_restored = [False]
 
     def _metadata_records() -> Tuple[List[dict], List[dict]]:
         if "records" not in metadata_cache:
             metadata_cache["records"] = _load_review_metadata_records(dataset_path, rel_path)
         return metadata_cache["records"]
 
-    ann = _load_from_disk(
-        dataset_path=dataset_path,
-        rel_path=rel_path,
-        class_labels=assignment_map or source_map,
-        source_labels=source_map,
-        assignment_labels=assignment_map,
-        image_width=iw,
-        image_height=ih,
-        image_orientation=orientation,
-        image_raw_size=raw_size,
-        min_area=min_area,
-        simplify_factor=simplify_factor,
-        refine_mask_polygons=True,
-        ann_finder=find_output_annotation_files,
-        # Instance ids come back from the sidecar so multi-part instances
-        # and box/polygon links survive reopening.
-        instance_id_resolver=lambda b, bl, p, pl, ann_files: _restore_instance_ids_from_metadata(
+    def _restore_ids(b, bl, p, pl, ann_files):
+        restored = _restore_instance_ids_from_metadata(
             dataset_path,
             rel_path,
             b,
@@ -2741,17 +2728,41 @@ def get_annotations(image_id: int) -> AnnotationData:
             pl,
             raster_kinds=_raster_geometry_kinds(ann_files),
             records=_metadata_records(),
-        ),
-        # Match attributes by geometry: ids of unmatched shapes are fresh.
-        before_refine=lambda loaded, ann_files: _apply_review_metadata_overlay(
-            ann=loaded,
+        )
+        ids_restored[0] = restored is not None
+        return restored
+
+    # One open reads each COCO file once (boxes, polygons, refinement).
+    with coco_annotation_cache():
+        ann = _load_from_disk(
             dataset_path=dataset_path,
             rel_path=rel_path,
-            match_instance_ids=False,
-            raster_kinds=_raster_geometry_kinds(ann_files),
-            records=_metadata_records(),
-        ),
-    )
+            class_labels=assignment_map or source_map,
+            source_labels=source_map,
+            assignment_labels=assignment_map,
+            image_width=iw,
+            image_height=ih,
+            image_orientation=orientation,
+            image_raw_size=raw_size,
+            min_area=min_area,
+            simplify_factor=simplify_factor,
+            refine_mask_polygons=True,
+            ann_finder=find_output_annotation_files,
+            # Instance ids come back from the sidecar so multi-part instances
+            # and box/polygon links survive reopening.
+            instance_id_resolver=_restore_ids,
+            # Restored ids come from the sidecar itself (unmatched shapes get
+            # fresh ones), so the overlay can match on them instead of repeating
+            # the geometry search; positional loader ids are never trusted.
+            before_refine=lambda loaded, ann_files: _apply_review_metadata_overlay(
+                ann=loaded,
+                dataset_path=dataset_path,
+                rel_path=rel_path,
+                match_instance_ids=ids_restored[0],
+                raster_kinds=_raster_geometry_kinds(ann_files),
+                records=_metadata_records(),
+            ),
+        )
 
     # ---- Merge into AppState cache ---------------------------------------
     app_state.annotations[abs_path] = ann

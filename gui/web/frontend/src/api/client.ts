@@ -449,6 +449,10 @@ async function getExportStatus(jobId: string): Promise<ExportStatus> {
   return data;
 }
 
+async function cancelExport(jobId: string): Promise<void> {
+  await http.post(`/export/cancel/${jobId}`, {});
+}
+
 // ─── Health ──────────────────────────────────────────────────────────────────
 
 async function health(): Promise<HealthResponse> {
@@ -595,6 +599,7 @@ export const api = {
   // Export
   syncExport,
   getExportStatus,
+  cancelExport,
   listExportFormats,
 
   // Health

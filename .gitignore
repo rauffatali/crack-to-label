@@ -54,7 +54,10 @@ gui/tk/
 .crack_to_label_uploads/
 
 # Development test files
-tests/
+tests/*
+!tests/ci/
+!tests/ci/**
+tests/ci/**/__pycache__/
 weights/
 
 # OS files

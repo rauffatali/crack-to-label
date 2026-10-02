@@ -1,0 +1,133 @@
+name: PR Quality Gate CI
+
+on:
+  pull_request:
+    branches:
+      - main
+  merge_group:
+    types:
+      - checks_requested
+  workflow_dispatch:
+
+concurrency:
+  group: pr-quality-gate-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  hygiene:
+    name: Repository Hygiene
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Compile tracked Python source
+        run: python -m compileall -q core gui/web/backend collector tests/ci main.py
+      - name: Check CI dependency alignment
+        run: python .github/ci/check_requirements.py
+
+  python-core:
+    name: Python Core
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v10
+        with:
+          version: "0.11.7"
+          enable-cache: true
+          cache-dependency-glob: |
+            .github/ci/requirements.in
+            .github/ci/requirements.lock
+      - name: Install locked CI dependencies
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip sync --python .venv/bin/python .github/ci/requirements.lock
+      - name: Run tracked CI regressions
+        run: .venv/bin/python -m unittest discover -s tests/ci -v
+
+  frontend:
+    name: Frontend Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: gui/web/frontend/package-lock.json
+      - name: Install locked frontend dependencies
+        working-directory: gui/web/frontend
+        env:
+          ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
+        run: npm ci --no-audit
+      - name: Type-check and build frontend
+        working-directory: gui/web/frontend
+        run: npm run build
+
+  windows-compat:
+    name: Windows Compatibility
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v10
+        with:
+          version: "0.11.7"
+          enable-cache: true
+          cache-dependency-glob: |
+            .github/ci/requirements.in
+            .github/ci/requirements.lock
+      - name: Install locked CI dependencies
+        run: |
+          uv venv --python 3.12 .venv
+          uv pip sync --python .venv/Scripts/python.exe .github/ci/requirements.lock
+      - name: Run tracked CI regressions
+        run: .venv/Scripts/python.exe -m unittest discover -s tests/ci -v
+
+  quality-gate:
+    name: PR Quality Gate
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    needs:
+      - hygiene
+      - python-core
+      - frontend
+      - windows-compat
+    steps:
+      - name: Require every mandatory job to succeed
+        env:
+          HYGIENE_RESULT: ${{ needs.hygiene.result }}
+          PYTHON_RESULT: ${{ needs.python-core.result }}
+          FRONTEND_RESULT: ${{ needs.frontend.result }}
+          WINDOWS_RESULT: ${{ needs.windows-compat.result }}
+        run: |
+          if [[ "$HYGIENE_RESULT" != "success" || \
+                "$PYTHON_RESULT" != "success" || \
+                "$FRONTEND_RESULT" != "success" || \
+                "$WINDOWS_RESULT" != "success" ]]; then
+            printf 'Required job results: hygiene=%s python-core=%s frontend=%s windows-compat=%s\n' \
+              "$HYGIENE_RESULT" "$PYTHON_RESULT" "$FRONTEND_RESULT" "$WINDOWS_RESULT" >&2
+            exit 1
+          fi

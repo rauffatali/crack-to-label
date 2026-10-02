@@ -29,7 +29,7 @@ All image and dataset fixtures are created under temporary directories and remov
 
 ## Python dependencies and tests
 
-The repository's root `tests/` directory contains local analysis scripts, generated images, model lifecycle tests, and environment-specific tests. The existing Playwright specs are tracked under `gui/web/frontend/e2e/`, but there is no tracked Python unit-test suite. `.gitignore` keeps historical `tests/` contents ignored while allowing the focused `tests/ci/` suite to be tracked.
+The Python suites are organized under `tests/ci/`, `tests/core/`, `tests/backend/`, `tests/integration/`, and `tests/models/`. Manual GUI and notebook checks live under `tests/manual/`. The required pull request gate runs the focused `tests/ci/` suite; broader automated suites remain optional until their runtime and environment requirements are assigned to a gate. Generated artifacts are ignored by their artifact/cache paths instead of a blanket `tests/*` rule. The Playwright specs remain frontend-local under `gui/web/frontend/e2e/`.
 
 The profile in `.github/ci/requirements.in` is intentionally small and covers the dependencies used by the dataset API and core smoke tests. `.github/ci/check_requirements.py` checks that each declared package remains compatible with its project/backend constraints, and the lock file carries a digest of the profile so edits cannot silently leave the lock stale. Regenerate the universal hashed lock when the profile changes. The uv cache key includes both files. This avoids syncing the full application dependency graph, which includes model and CUDA packages unrelated to these checks. Do not add model packages, model weights, authentication, or training requirements to the CI profile.
 

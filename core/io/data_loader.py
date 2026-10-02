@@ -121,7 +121,9 @@ def find_image_mask_path(image_filename: str, dataset_path: str) -> Optional[str
 
 def load_images(
     dataset_path: str,
-    progress_cb: Optional[Callable[[int, str], None]] = None
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    *,
+    write_cache: bool = True,
 ) -> List[str]:
     """
     Load all image files from the dataset directory (recursively if splits exist).
@@ -133,7 +135,7 @@ def load_images(
     Returns:
         list: List of image filenames (relative to dataset_path)
     """
-    index = load_or_build_index(dataset_path, progress_cb=progress_cb)
+    index = load_or_build_index(dataset_path, progress_cb=progress_cb, write_cache=write_cache)
     return index.images
 
 
@@ -255,7 +257,9 @@ def load_image_payload(
 
 def validate_dataset_structure(
     dataset_path: str,
-    progress_cb: Optional[Callable[[int, str], None]] = None
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    *,
+    write_cache: bool = True,
 ) -> Tuple[bool, str, Optional[DatasetIndex]]:
     """
     Validate that the dataset has the correct structure.
@@ -267,7 +271,7 @@ def validate_dataset_structure(
         return False, f"Dataset path is not a directory: {dataset_path}", None
     
     # Build/reuse index once and validate images
-    index = load_or_build_index(dataset_path, progress_cb=progress_cb)
+    index = load_or_build_index(dataset_path, progress_cb=progress_cb, write_cache=write_cache)
     if not index.images:
         return False, "No image files found in images/ directory or train/test/valid splits.", index
     
@@ -276,7 +280,9 @@ def validate_dataset_structure(
 
 def get_dataset_info(
     dataset_path: str,
-    progress_cb: Optional[Callable[[int, str], None]] = None
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    *,
+    write_cache: bool = True,
 ) -> dict:
     """Get comprehensive dataset information from cached index."""
     info = {
@@ -300,7 +306,9 @@ def get_dataset_info(
     }
     
     try:
-        is_valid, message, index = validate_dataset_structure(dataset_path, progress_cb=progress_cb)
+        is_valid, message, index = validate_dataset_structure(
+            dataset_path, progress_cb=progress_cb, write_cache=write_cache
+        )
         info["valid"] = is_valid
         
         if not is_valid:

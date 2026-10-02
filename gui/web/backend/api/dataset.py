@@ -77,6 +77,7 @@ try:
         load_yolo_annotations,
         validate_dataset_structure,
     )
+    from core.io.dataset_idx import load_or_build_index, write_index_cache
 
     _DATA_LOADER_OK = True
 except ImportError as _e:
@@ -1510,6 +1511,13 @@ def _median_int(values: List[int]) -> int:
 # ---------------------------------------------------------------------------
 
 
+def _check_dataset_load_attempt(session, attempt_id: int) -> None:
+    if not session.is_current_dataset_load_attempt(attempt_id):
+        raise HTTPException(
+            status_code=409, detail="Dataset load superseded by a newer request."
+        )
+
+
 @router.post("/load", response_model=DatasetLoadResponse)
 def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
     """
@@ -1520,83 +1528,101 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
     3. Initialises AppState + AnnotationController in the session.
     """
     _require_core()
+    session = get_session()
+    attempt_id = session.begin_dataset_load_attempt()
+    try:
+        response = _load_dataset(body, session, attempt_id)
+    except Exception:
+        _check_dataset_load_attempt(session, attempt_id)
+        raise
+    return response
 
+
+def _load_dataset(body: DatasetLoadRequest, session, attempt_id: int) -> DatasetLoadResponse:
     raw_path = body.path.strip()
     if not raw_path:
         raise HTTPException(status_code=400, detail="path must not be empty.")
 
     dataset_path = Path(raw_path)
-    session = get_session()
     persisted_aliases = _load_persisted_label_aliases(dataset_path)
 
     labels_provided = body.labels is not None
     requested_labels = _normalize_labels(list(body.labels or []))
 
-    # Fast path: if this dataset is already loaded in the current backend
-    # session, return the existing state without rescanning disk.
-    if session.is_loaded() and session.dataset_path == dataset_path:
-        if bool(getattr(body, "reset_annotations", False)) and session.app_state is not None:
-            try:
-                session.app_state.annotations.clear()
-            except Exception:
-                session.app_state.annotations = {}
-            session.invalidate_class_counts()
+    # Keep filesystem reads outside the session lock.
+    with session._lock:
+        same_dataset = session.is_loaded() and session.dataset_path == dataset_path
+        if same_dataset:
+            current_state = session.app_state
+            current_images = list(session.images)
+            current_labels = list(session.labels)
+            current_source_labels = list(session.source_labels)
+            current_aliases = dict(session.label_aliases)
 
-        next_labels = list(session.labels or [])
-        source_labels_fast = list(getattr(session, "source_labels", []) or [])
-
+    if same_dataset:
+        next_labels = current_labels
+        source_labels_fast = current_source_labels
+        active_aliases = current_aliases or persisted_aliases
         if labels_provided:
             if requested_labels:
                 next_labels = list(requested_labels)
             else:
-                # Explicit empty labels from Setup means: use dataset labels
-                # (fresh start), with defaults only when dataset has no labels.
+                # An explicit empty list selects labels from the dataset.
                 try:
                     source_labels_fast = list(extract_dataset_labels(str(dataset_path)) or [])
                 except Exception:
-                    source_labels_fast = list(getattr(session, "source_labels", []) or [])
+                    _check_dataset_load_attempt(session, attempt_id)
+                    source_labels_fast = current_source_labels
                 normalized_source = _normalize_labels(source_labels_fast)
                 next_labels = normalized_source if normalized_source else list(DEFAULT_LABELS)
 
-            active_aliases = getattr(session, "label_aliases", {}) or persisted_aliases
-            next_labels = _apply_aliases_to_label_list(
-                next_labels,
-                active_aliases,
-            )
-            active_aliases = _sanitize_aliases_for_active_labels(
-                active_aliases,
-                next_labels,
-            )
+            next_labels = _apply_aliases_to_label_list(next_labels, active_aliases)
+            active_aliases = _sanitize_aliases_for_active_labels(active_aliases, next_labels)
             source_labels_fast = _apply_aliases_to_label_list(
-                _normalize_labels(list(source_labels_fast or [])),
-                active_aliases,
+                _normalize_labels(source_labels_fast), active_aliases
             )
-            with dataset_export_lock(str(dataset_path)):
-                session.labels = list(next_labels)
-                session.source_labels = list(source_labels_fast or [])
-                session.label_aliases = dict(active_aliases)
-                if session.app_state is not None:
-                    session.app_state.class_labels = list(next_labels)
-                advance_dataset_export_generation(str(dataset_path))
-                session.invalidate_class_counts()
         stats_cached = _latest_cached_validation_stats(dataset_path)
         if stats_cached is None:
-            stats_cached = _minimal_stats_from_images(dataset_path, list(session.images or []))
-        return DatasetLoadResponse(
+            stats_cached = _minimal_stats_from_images(dataset_path, current_images)
+        response = DatasetLoadResponse(
             success=True,
-            message=f"Loaded {len(session.images)} image(s) from '{dataset_path.name}'.",
-            images=_build_image_list(session.images),
-            labels=list(session.labels or next_labels or DEFAULT_LABELS),
-            source_labels=list(getattr(session, "source_labels", []) or source_labels_fast),
+            message=f"Loaded {len(current_images)} image(s) from '{dataset_path.name}'.",
+            images=_build_image_list(current_images),
+            labels=next_labels or list(DEFAULT_LABELS),
+            source_labels=source_labels_fast,
             stats=stats_cached,
         )
+        # Acquire the export lock before the session lock.
+        with dataset_export_lock(str(dataset_path)):
+            with session._lock:
+                if (
+                    not session.is_current_dataset_load_attempt(attempt_id)
+                    or session.app_state is not current_state
+                ):
+                    raise HTTPException(
+                        status_code=409, detail="Dataset load superseded by a newer request."
+                )
+                if body.reset_annotations:
+                    current_state.annotations.clear()
+                    session.invalidate_class_counts()
+                if labels_provided:
+                    session.labels = list(next_labels)
+                    session.source_labels = list(source_labels_fast)
+                    session.label_aliases = dict(active_aliases)
+                    current_state.class_labels = list(next_labels)
+                    advance_dataset_export_generation(str(dataset_path))
+                    session.invalidate_class_counts()
+        return response
 
     index = None
     if not body.skip_validation:
         # ---- validate -------------------------------------------------------
         try:
-            is_valid, message, index = validate_dataset_structure(str(dataset_path))
+            is_valid, message, index = validate_dataset_structure(
+                str(dataset_path), write_cache=False
+            )
         except Exception as exc:
+            _check_dataset_load_attempt(session, attempt_id)
             logger.exception("validate_dataset_structure raised")
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -1616,9 +1642,12 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
 
     # ---- gather images ------------------------------------------------------
     try:
-        images: List[str] = load_images(str(dataset_path))
+        if index is None:
+            index = load_or_build_index(str(dataset_path), write_cache=False)
+        images: List[str] = list(index.images)
     except Exception as exc:
-        logger.exception("load_images raised")
+        _check_dataset_load_attempt(session, attempt_id)
+        logger.exception("Dataset index loading raised")
         raise HTTPException(
             status_code=500, detail=f"Failed to load images: {exc}"
         ) from exc
@@ -1627,6 +1656,7 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
     try:
         source_labels: List[str] = extract_dataset_labels(str(dataset_path))
     except Exception as exc:
+        _check_dataset_load_attempt(session, attempt_id)
         logger.warning("extract_dataset_labels raised: %s – using defaults", exc)
         source_labels = []
 
@@ -1653,14 +1683,12 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
         stats = _build_dataset_stats_from_index(index)
         if stats is None:
             try:
-                info = get_dataset_info(str(dataset_path))
+                info = get_dataset_info(str(dataset_path), write_cache=False)
                 stats = _build_dataset_stats(info)
             except Exception as exc:
+                _check_dataset_load_attempt(session, attempt_id)
                 logger.warning("get_dataset_info raised: %s", exc)
         stats = _apply_precise_annotated_count(stats, dataset_path, images)
-
-    # ---- initialise session state -------------------------------------------
-    session.reset()  # clear any previous dataset
 
     try:
         app_state = AppState()
@@ -1670,21 +1698,14 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
             class_labels=labels,
         )
         controller = AnnotationController(app_state)
-
-        session.dataset_path = dataset_path
-        session.images = images
-        session.labels = list(labels)
-        session.source_labels = list(source_labels or [])
-        session.label_aliases = dict(persisted_aliases)
-        session.app_state = app_state
-        session.controller = controller
     except Exception as exc:
+        _check_dataset_load_attempt(session, attempt_id)
         logger.exception("Failed to initialise AppState / AnnotationController")
         raise HTTPException(
             status_code=500, detail=f"Session init failed: {exc}"
         ) from exc
 
-    return DatasetLoadResponse(
+    response = DatasetLoadResponse(
         success=True,
         message=f"Loaded {len(images)} image(s) from '{dataset_path.name}'.",
         images=_build_image_list(images),
@@ -1692,6 +1713,23 @@ def load_dataset(body: DatasetLoadRequest) -> DatasetLoadResponse:
         source_labels=list(source_labels or []),
         stats=stats,
     )
+
+    if not session.replace_dataset(
+        attempt_id,
+        app_state=app_state,
+        controller=controller,
+        source_labels=source_labels,
+        label_aliases=persisted_aliases,
+    ):
+        raise HTTPException(
+            status_code=409, detail="Dataset load superseded by a newer request."
+        )
+    if session.is_current_dataset_load_attempt(attempt_id):
+        try:
+            write_index_cache(index)
+        except Exception:
+            logger.warning("Could not persist the dataset index cache", exc_info=True)
+    return response
 
 
 # ---------------------------------------------------------------------------

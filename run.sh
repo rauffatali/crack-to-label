@@ -14,6 +14,8 @@ Usage:
 	./run.sh --update
 	./run.sh --update --ctk
 	./run.sh --update --web
+	./run.sh --upgrade vMAJOR.MINOR.PATCH [--ctk|--web]
+	./run.sh --downgrade vMAJOR.MINOR.PATCH [--ctk|--web]
 	./run.sh --ctk
 	./run.sh --web
 EOF
@@ -238,13 +240,29 @@ run_web() {
 
 main() {
 	local do_update="no"
+	local version_action=""
+	local target_version=""
 	local mode=""
 
 	while [[ $# -gt 0 ]]; do
 		case "$1" in
 			--update)
+				if [[ -n "$version_action" ]]; then
+					die "Use only one of --update, --upgrade, or --downgrade."
+				fi
 				do_update="yes"
 				shift
+				;;
+			--upgrade|--downgrade)
+				if [[ -n "$version_action" || "$do_update" == "yes" ]]; then
+					die "Use only one of --update, --upgrade, or --downgrade."
+				fi
+				if [[ $# -lt 2 ]]; then
+					die "$1 requires a release tag such as v0.2.2."
+				fi
+				version_action="${1#--}"
+				target_version="$2"
+				shift 2
 				;;
 			--ctk)
 				mode="ctk"
@@ -267,6 +285,14 @@ main() {
 				;;
 		esac
 	done
+
+	if [[ -n "$version_action" ]]; then
+		local python_cmd
+		python_cmd="$(find_system_python)"
+		"$python_cmd" "$REPO_ROOT/scripts/versioned_update.py" \
+			--direction "$version_action" --target "$target_version" --mode "$mode"
+		return $?
+	fi
 
 	if [[ "$do_update" == "yes" ]]; then
 		update_repo

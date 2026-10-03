@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import logging
 import numpy as np
 from PIL import Image, ImageOps
 import threading
@@ -19,6 +20,9 @@ from core.io.export import (
 from core.io.utils import image_output_group, resolve_dataset_export_dir
 from core.services.canvas_bounds import scale_boxes_to_display, scale_boxes_to_image
 from core.services.mask import build_label_color_map
+from core.trainer.readiness import dataset_lifecycle_lock as _dataset_lifecycle_lock
+
+logger = logging.getLogger(__name__)
 
 
 class AnnotationSession:
@@ -163,6 +167,36 @@ class AnnotationSession:
     def non_empty_annotations(self) -> Dict[str, object]:
         return self.controller.non_empty_annotations()
 
+    def _sync_trainer_output(self, rel_paths: List[str], class_labels: List[str]) -> None:
+        from core.trainer.readiness import synchronize_produced_app_output
+
+        for rel_path in dict.fromkeys(rel_paths):
+            try:
+                synchronize_produced_app_output(
+                    self.state.dataset_path,
+                    rel_path,
+                    class_labels,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Trainer lifecycle sync was skipped for '%s': %s",
+                    rel_path,
+                    getattr(exc, "code", type(exc).__name__),
+                )
+
+    def _annotation_rel_paths(self, annotations: Dict[str, object]) -> List[str]:
+        root = os.path.normcase(os.path.realpath(str(self.state.dataset_path)))
+        paths: List[str] = []
+        for image_path in annotations:
+            candidate = os.path.normcase(os.path.realpath(str(image_path)))
+            try:
+                if os.path.commonpath((root, candidate)) != root:
+                    continue
+            except ValueError:
+                continue
+            paths.append(os.path.relpath(candidate, root).replace("\\", "/"))
+        return paths
+
     def auto_save_yolo(self):
         data = self.non_empty_annotations()
         if not data or not self.state.images:
@@ -178,14 +212,19 @@ class AnnotationSession:
         img_path = os.path.join(self.state.dataset_path, fname)
         s = Image.open(img_path)
         s = ImageOps.exif_transpose(s)
-        return export_annotations_to_yolo(
-            data,
-            output_dir,
-            s.width,
-            s.height,
-            self.state.class_labels,
-            dataset_root=self.state.dataset_path,
-        )
+        class_labels = list(self.state.class_labels)
+        with _dataset_lifecycle_lock(self.state.dataset_path):
+            saved = export_annotations_to_yolo(
+                data,
+                output_dir,
+                s.width,
+                s.height,
+                class_labels,
+                dataset_root=self.state.dataset_path,
+            )
+            if saved:
+                self._sync_trainer_output(self._annotation_rel_paths(data), class_labels)
+        return saved
 
     def auto_save_coco(self):
         data = self.non_empty_annotations()
@@ -223,14 +262,19 @@ class AnnotationSession:
             use_split_dirs=True,
         )
         output_dir = os.path.join(output_root, "bbox", "coco")
-        return export_annotations_to_coco(
-            filtered_data,
-            output_dir,
-            self.state.class_labels,
-            image_files,
-            self.state.dataset_path,
-            include_segmentation=False,
-        )
+        class_labels = list(self.state.class_labels)
+        with _dataset_lifecycle_lock(self.state.dataset_path):
+            saved = export_annotations_to_coco(
+                filtered_data,
+                output_dir,
+                class_labels,
+                image_files,
+                self.state.dataset_path,
+                include_segmentation=False,
+            )
+            if saved:
+                self._sync_trainer_output(list(image_files), class_labels)
+        return saved
     
     def auto_save_voc(self):
         data = self.non_empty_annotations()
@@ -245,12 +289,17 @@ class AnnotationSession:
             use_split_dirs=True,
         )
         output_dir = os.path.join(output_root, "bbox", "voc")
-        return export_annotations_to_voc(
-            data,
-            output_dir,
-            self.state.class_labels,
-            self.state.dataset_path,
-        )
+        class_labels = list(self.state.class_labels)
+        with _dataset_lifecycle_lock(self.state.dataset_path):
+            saved = export_annotations_to_voc(
+                data,
+                output_dir,
+                class_labels,
+                self.state.dataset_path,
+            )
+            if saved:
+                self._sync_trainer_output(self._annotation_rel_paths(data), class_labels)
+        return saved
     
     def export_mask_as_binary(self) -> bool:
         """
@@ -326,12 +375,17 @@ class AnnotationSession:
         base_name = os.path.splitext(os.path.basename(fname))[0]
         mask_path = os.path.join(mask_dir, f"{base_name}.png")
 
-        return export_mask_from_polygons(
-            polygons=polygons,
-            polygon_labels=polygon_labels,
-            class_labels=self.state.class_labels,
-            image_width=img_width,
-            image_height=img_height,
-            output_path=mask_path,
-            mask_type=mask_type,
-        )
+        class_labels = list(self.state.class_labels)
+        with _dataset_lifecycle_lock(self.state.dataset_path):
+            saved = export_mask_from_polygons(
+                polygons=polygons,
+                polygon_labels=polygon_labels,
+                class_labels=class_labels,
+                image_width=img_width,
+                image_height=img_height,
+                output_path=mask_path,
+                mask_type=mask_type,
+            )
+            if saved:
+                self._sync_trainer_output([fname], class_labels)
+        return saved

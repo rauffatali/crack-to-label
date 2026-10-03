@@ -162,6 +162,34 @@ class SaveAnnotationRequest(AnnotationData):
     save_severity_annotations: bool = False
 
 
+class TrainerAdoptionRequest(BaseModel):
+    expected_raw_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class TrainerApprovalRequest(BaseModel):
+    expected_raw_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    state: Literal["approved_for_training", "confirmed_empty"]
+    reviewer: Optional[str] = Field(default=None, max_length=120)
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class TrainerApprovalRevocationRequest(BaseModel):
+    expected_raw_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class TrainerLifecycleResponse(BaseModel):
+    stable_image_id: str
+    current_raw_identity: Optional[str] = None
+    adopted_identity: Optional[str] = None
+    approved_identity: Optional[str] = None
+    state: str
+    reason_code: Optional[str] = None
+    eligible: bool
+    annotation_count: Optional[int] = None
+    class_map_digest: Optional[str] = None
+    approval_state: Optional[str] = None
+
+
 # ---------------------------------------------------------------------------
 # AI
 # ---------------------------------------------------------------------------

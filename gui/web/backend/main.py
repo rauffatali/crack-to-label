@@ -35,6 +35,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     export,
     images,
     settings,
+    trainer_lifecycle,
 )
 
 # ---------------------------------------------------------------------------
@@ -99,6 +100,7 @@ app.include_router(ai.router)
 app.include_router(settings.router)
 app.include_router(export.router)
 app.include_router(collector.router)
+app.include_router(trainer_lifecycle.router)
 
 app.include_router(ai.ws_router)
 app.include_router(export.ws_router)

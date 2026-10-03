@@ -29,6 +29,7 @@ from ..services.annotation_persistence.annotation_save_transaction import (
     validate_annotation_geometry,
 )
 from ..services.annotation_persistence.save_coordination import dataset_export_lock
+from core.trainer.readiness import dataset_lifecycle_lock
 from core.io.annotation_metadata import default_source_dataset_id
 from core.io.json_writer import dump_indented
 from core.io.metadata_matcher import (
@@ -2968,22 +2969,23 @@ def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessRespon
 
     try:
         with dataset_export_lock(dataset_path):
-            class_labels = list(session.labels or [])
-            run_annotation_save_transaction(
-                dataset_root=Path(dataset_path),
-                rel_path=rel_path,
-                prepare_stage=_prepare_stage,
-                stage_export=_export_stage,
-                skip_copy_files=(
-                    {"METADATA.json"} if flags["export_metadata_json"] else set()
-                ),
-                skip_json_validation_names=(
-                    {"METADATA.json"} if flags["export_metadata_json"] else set()
-                ),
-                skip_copy_per_image_annotations=True,
-            )
-            session.app_state.annotations[abs_path] = ann
-            session.invalidate_class_counts()
+            with dataset_lifecycle_lock(dataset_path):
+                class_labels = list(session.labels or [])
+                run_annotation_save_transaction(
+                    dataset_root=Path(dataset_path),
+                    rel_path=rel_path,
+                    prepare_stage=_prepare_stage,
+                    stage_export=_export_stage,
+                    skip_copy_files=(
+                        {"METADATA.json"} if flags["export_metadata_json"] else set()
+                    ),
+                    skip_json_validation_names=(
+                        {"METADATA.json"} if flags["export_metadata_json"] else set()
+                    ),
+                    skip_copy_per_image_annotations=True,
+                )
+                session.app_state.annotations[abs_path] = ann
+                session.invalidate_class_counts()
     except AnnotationPersistenceError as exc:
         logger.warning("Annotation save transaction failed for image id %d", image_id)
         raise HTTPException(

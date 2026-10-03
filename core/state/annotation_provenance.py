@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import math
+import ntpath
 import os
 from typing import Any, Mapping, Optional
 
@@ -31,7 +32,9 @@ class AnnotationProvenance:
         def safe(value: Any) -> Optional[str]:
             if value is None:
                 return None
-            value = os.path.basename(str(value).strip()) if ("/" in str(value) or "\\" in str(value)) else str(value).strip()
+            value = str(value).strip()
+            if "/" in value or "\\" in value:
+                value = ntpath.basename(value)
             return value[:MAX_IDENTIFIER_LENGTH] or None
         score = self.initial_score
         try:

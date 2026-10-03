@@ -89,6 +89,8 @@ This installs the desktop app, shared AI backends, and the web backend Python de
 
 If you prefer the bundled launcher, `run.bat --ctk` or `run.bat --web` can prompt to install missing Python packages and create a local `.venv` when needed.
 To update to the latest stable version, run `run.bat --update` (or `./run.sh --update`).
+To switch to a specific release, use `--upgrade vMAJOR.MINOR.PATCH` or `--downgrade vMAJOR.MINOR.PATCH`.
+Checkouts at `v0.2.2` should first run the legacy `--update` command once to get a launcher that supports directional version switching.
 
 ### Fallback: manual pip installs
 
@@ -123,6 +125,8 @@ Preferred launchers:
 ./run.sh --update
 ./run.sh --update --ctk
 ./run.sh --update --web
+./run.sh --upgrade vMAJOR.MINOR.PATCH --ctk
+./run.sh --downgrade v0.2.2 --ctk
 ./run.sh --ctk
 ./run.sh --web
 ```
@@ -132,6 +136,8 @@ Windows:
 run.bat --update
 run.bat --update --ctk
 run.bat --update --web
+run.bat --upgrade vMAJOR.MINOR.PATCH --ctk
+run.bat --downgrade v0.2.2 --ctk
 run.bat --ctk
 run.bat --web
 ```
@@ -139,7 +145,12 @@ run.bat --web
 Notes:
 - prefer web ui to use the latest features
 - `--update` requires `git` and a git checkout of this repo.
-- The updater refuses to run if you have local tracked changes (commit/stash first). Untracked files are OK.
+- `--update` follows the configured upstream or stable branch. Use `--upgrade` or `--downgrade` with an exact release tag to choose a version.
+- `--update` refuses local tracked changes; commit or stash them first.
+- `--upgrade` only accepts a version higher than the current project version; `--downgrade` only accepts a lower one. The target must be a `vMAJOR.MINOR.PATCH` tag on `origin`.
+- If the current commit has multiple stable release tags, version switching stops with an ambiguity error.
+- In the upgrade examples, replace `vMAJOR.MINOR.PATCH` with an existing higher release tag on `origin`.
+- Version switches leave the checkout detached at the selected tag. They refuse local tracked changes; untracked files are preserved unless they conflict with files in the target release.
 
 ### Desktop app
 

@@ -10,20 +10,60 @@ set "WEB_BACKEND_REQUIREMENTS=%REPO_ROOT%\gui\web\backend\requirements.txt"
 set "FRONTEND_DIR=%REPO_ROOT%\gui\web\frontend"
 
 set "MODE="
+set "APP_MODE="
 set "DO_UPDATE=0"
+set "VERSION_ACTION="
+set "CTK_UPDATE_TARGET="
 
 :parse_args
 if "%~1"=="" goto :args_done
-if /I "%~1"=="--update" set "DO_UPDATE=1" & shift & goto :parse_args
-if /I "%~1"=="--ctk" set "MODE=--ctk" & shift & goto :parse_args
-if /I "%~1"=="--web" set "MODE=--web" & shift & goto :parse_args
+if /I "%~1"=="--update" goto :parse_update
+if /I "%~1"=="--upgrade" goto :parse_upgrade
+if /I "%~1"=="--downgrade" goto :parse_downgrade
+if /I "%~1"=="--ctk" set "MODE=--ctk" & set "APP_MODE=ctk" & shift & goto :parse_args
+if /I "%~1"=="--web" set "MODE=--web" & set "APP_MODE=web" & shift & goto :parse_args
 if /I "%~1"=="-h" goto :usage
 if /I "%~1"=="--help" goto :usage
 if /I "%~1"=="help" goto :usage
 echo Error: Unknown option "%~1"
 goto :usage
 
+:parse_update
+if defined VERSION_ACTION goto :conflicting_update_modes
+set "DO_UPDATE=1"
+shift
+goto :parse_args
+
+:parse_upgrade
+if defined VERSION_ACTION goto :conflicting_update_modes
+if "%DO_UPDATE%"=="1" goto :conflicting_update_modes
+set "VERSION_ACTION=upgrade"
+goto :parse_version_target
+
+:parse_downgrade
+if defined VERSION_ACTION goto :conflicting_update_modes
+if "%DO_UPDATE%"=="1" goto :conflicting_update_modes
+set "VERSION_ACTION=downgrade"
+
+:parse_version_target
+shift
+rem Keep raw tag data out of the helper command line and preserve literal exclamation marks.
+setlocal DisableDelayedExpansion
+set "CTK_UPDATE_TARGET=%~1"
+if not defined CTK_UPDATE_TARGET goto :missing_version_target
+shift
+goto :parse_args
+
+:conflicting_update_modes
+echo Error: Use only one of --update, --upgrade, or --downgrade.
+goto :usage
+
+:missing_version_target
+echo Error: --upgrade and --downgrade require a release tag such as v0.2.2.
+goto :usage
+
 :args_done
+if defined VERSION_ACTION goto :run_versioned_update
 if "%DO_UPDATE%"=="1" call :update_repo || exit /b 1
 if /I "%MODE%"=="--ctk" goto :run_ctk
 if /I "%MODE%"=="--web" goto :run_web
@@ -35,10 +75,19 @@ if "%DO_UPDATE%"=="1" (
 goto :usage
 
 :usage
-echo Usage: run.bat [--update] --ctk ^| --web
+echo Usage: run.bat [--update] [--ctk ^| --web]
 echo        run.bat --update
+echo        run.bat --upgrade vMAJOR.MINOR.PATCH [--ctk ^| --web]
+echo        run.bat --downgrade vMAJOR.MINOR.PATCH [--ctk ^| --web]
 popd
 exit /b 1
+
+:run_versioned_update
+call :find_python || exit /b 1
+"%PYTHON_CMD%" %PYTHON_ARGS% "%REPO_ROOT%\scripts\versioned_update.py" --direction "%VERSION_ACTION%" --mode "%APP_MODE%"
+set "VERSIONED_UPDATE_EXIT=%ERRORLEVEL%"
+popd
+exit /b %VERSIONED_UPDATE_EXIT%
 
 :update_repo
 where git >nul 2>nul

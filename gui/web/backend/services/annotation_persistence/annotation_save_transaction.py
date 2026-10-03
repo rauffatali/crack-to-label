@@ -176,6 +176,27 @@ def managed_output_files(dataset_root: Path, rel_path: str) -> Dict[str, Path]:
             relative = Path(directory, entry.name)
             if _is_managed_file(relative, stem) and entry.is_file():
                 result[relative.as_posix()] = Path(entry.path)
+
+    from core.trainer.app_output_identity import _assert_safe_path, normalize_rel_path
+    from core.trainer.readiness import content_record_key
+
+    normalized = normalize_rel_path(rel_path)
+    trainer_paths = (
+        Path("trainer/approvals.json"),
+        Path("trainer/content") / f"{content_record_key(normalized)}.json",
+    )
+    for relative in trainer_paths:
+        path = output / relative
+        _assert_safe_path(dataset_root, path)
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise AnnotationPersistenceError("Trainer lifecycle metadata cannot be inspected.") from exc
+        if not path.is_file():
+            raise AnnotationPersistenceError("Trainer lifecycle metadata is not a regular file.")
+        result[relative.as_posix()] = path
     return result
 
 

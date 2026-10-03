@@ -16,6 +16,7 @@ from gui.web.backend import api as _api_package  # noqa: F401
 from gui.web.backend.api import annotations
 from gui.web.backend.schemas import SaveAnnotationRequest
 from core.io.export import sync_dataset_exports
+from core.trainer.readiness import AppOutputLifecycle, content_record_path
 from tests.helpers.export_fixtures import LABELS, _Session, _polygon
 
 PART_A = _polygon(300, 560, 30)
@@ -85,6 +86,14 @@ class MultipartInstanceTests(unittest.TestCase):
     def test_in_app_save_exports_one_object_per_instance(self):
         self._save()
         self._assert_two_objects_everywhere()
+
+    def test_multipart_sidecar_syncs_before_raster_refinement(self):
+        self._save()
+
+        self.assertTrue(content_record_path(self.root, "images/a.jpg").is_file())
+        status = AppOutputLifecycle(self.root, LABELS).status("images/a.jpg")
+        self.assertEqual(status.state, "awaiting_approval")
+        self.assertFalse(status.eligible)
 
     def test_reopen_and_resave_keep_multipart_grouping(self):
         self._save()

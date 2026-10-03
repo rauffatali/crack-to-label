@@ -2048,8 +2048,29 @@ def sync_dataset_exports(*args: Any, **kwargs: Any) -> List[Tuple[str, bool, Opt
     Each COCO file read while collecting annotations is parsed once for the
     whole run instead of once per image.
     """
-    with coco_annotation_cache():
-        return _sync_dataset_exports(*args, **kwargs)
+    dataset_path = kwargs.get("dataset_path") if kwargs else (args[0] if args else None)
+    image_files = kwargs.get("image_files") if kwargs else (args[1] if len(args) > 1 else None)
+    class_labels = kwargs.get("class_labels") if kwargs else (args[2] if len(args) > 2 else None)
+    if not dataset_path or image_files is None or class_labels is None:
+        with coco_annotation_cache():
+            return _sync_dataset_exports(*args, **kwargs)
+
+    from core.trainer.readiness import dataset_lifecycle_lock, synchronize_produced_app_output
+
+    with dataset_lifecycle_lock(dataset_path):
+        with coco_annotation_cache():
+            results = _sync_dataset_exports(*args, **kwargs)
+        if results and all(ok for _name, ok, _error in results):
+            for rel_path in image_files:
+                try:
+                    synchronize_produced_app_output(dataset_path, rel_path, class_labels)
+                except Exception as exc:
+                    logger.warning(
+                        "Trainer lifecycle sync was skipped for '%s': %s",
+                        rel_path,
+                        getattr(exc, "code", "metadata_error"),
+                    )
+        return results
 
 
 def _sync_dataset_exports(

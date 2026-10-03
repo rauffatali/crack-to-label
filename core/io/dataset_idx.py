@@ -476,8 +476,11 @@ def build_index(
 def load_or_build_index(
     dataset_path: str,
     cache_filename: str = CACHE_FILENAME,
-    progress_cb: Optional[Callable[[int, str], None]] = None
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    *,
+    write_cache: bool = True,
 ) -> DatasetIndex:
+    """Load a valid cached index or build a replacement."""
     cache_path = os.path.join(dataset_path, cache_filename)
     dir_mtimes = _dir_mtimes(dataset_path)
     previous_label_aliases: Dict[str, str] = {}
@@ -517,7 +520,57 @@ def load_or_build_index(
             pass
 
     index = build_index(dataset_path, progress_cb=progress_cb)
+    if not write_cache:
+        if progress_cb:
+            progress_cb(100, "Index ready.")
+        return index
+    write_index_cache(index, cache_filename=cache_filename, progress_cb=progress_cb)
+    if progress_cb:
+        progress_cb(100, "Index ready.")
+    return index
+
+
+def write_index_cache(
+    index: DatasetIndex,
+    cache_filename: str = CACHE_FILENAME,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+) -> None:
+    """Persist a rebuilt index when its directory snapshot is still current."""
     try:
+        dataset_path = index.dataset_path
+        if not os.path.isdir(dataset_path) or _dir_mtimes(dataset_path) != index.dir_mtimes:
+            return
+
+        cache_path = os.path.join(dataset_path, cache_filename)
+        previous_label_aliases: Dict[str, str] = {}
+        if os.path.exists(cache_path):
+            try:
+                with open(cache_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    raw_aliases = data.get("label_aliases")
+                    if isinstance(raw_aliases, dict):
+                        for raw_k, raw_v in raw_aliases.items():
+                            src = str(raw_k or "").strip()
+                            dst = str(raw_v or "").strip()
+                            if src and dst and src != dst:
+                                previous_label_aliases[src] = dst
+                    required = {
+                        "dataset_path", "images", "image_extensions", "mask_files",
+                        "label_files", "voc_files", "coco_files", "dir_mtimes",
+                        "annotation_stats", "version",
+                    }
+                    if (
+                        data.get("version") == index.version
+                        and data.get("dir_mtimes") == index.dir_mtimes
+                        and required.issubset(data)
+                    ):
+                        return
+            except Exception:
+                pass
+
+        if _dir_mtimes(dataset_path) != index.dir_mtimes:
+            return
         if progress_cb:
             progress_cb(95, "Writing index cache...")
         payload: Dict[str, Any] = asdict(index)
@@ -527,7 +580,3 @@ def load_or_build_index(
             json.dump(payload, f, ensure_ascii=True, indent=2)
     except Exception:
         pass
-    
-    if progress_cb:
-        progress_cb(100, "Index ready.")
-    return index

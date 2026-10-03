@@ -63,6 +63,9 @@ class SessionState:
     source_labels: List[str] = field(default_factory=list)
     label_aliases: Dict[str, str] = field(default_factory=dict)
 
+    # Monotonic identity for ordering concurrent dataset-load attempts.
+    _dataset_load_attempt_id: int = field(default=0, repr=False, compare=False)
+
     # Core state objects
     app_state: Optional[Any] = None  # AppState instance
     controller: Optional[Any] = None  # AnnotationController instance
@@ -138,7 +141,8 @@ class SessionState:
 
     def is_loaded(self) -> bool:
         """Return True when a dataset has been successfully loaded."""
-        return self.app_state is not None and bool(self.images)
+        with self._lock:
+            return self.app_state is not None and bool(self.images)
 
     def get_mask_settings(self) -> Dict:
         return self.settings.get("mask", {})
@@ -406,19 +410,50 @@ class SessionState:
             self.review_index_cache = payload
             self.review_index_cache_dirty = False
 
-    def reset(self) -> None:
-        """Clear all session state (called when a new dataset is loaded)."""
-        retired_runner = None
-        retired_runner_lock = None
+    def begin_dataset_load_attempt(self) -> int:
+        """Register a load attempt, even when it does not commit."""
         with self._lock:
-            previous_dataset = self.dataset_path
-            retired_runner = self.ai_runner
-            if retired_runner is not None:
-                entry = self._ai_prediction_locks.get(id(retired_runner))
-                if entry is not None and entry[0]() is retired_runner:
-                    retired_runner_lock = entry[1]
-                else:
-                    retired_runner_lock = threading.Lock()
+            self._dataset_load_attempt_id += 1
+            return self._dataset_load_attempt_id
+
+    def is_current_dataset_load_attempt(self, attempt_id: int) -> bool:
+        with self._lock:
+            return attempt_id == self._dataset_load_attempt_id
+
+    def replace_dataset(
+        self,
+        attempt_id: int,
+        *,
+        app_state: Any,
+        controller: Any,
+        source_labels: List[str],
+        label_aliases: Dict[str, str],
+    ) -> bool:
+        """Install current state and drain the retired runner outside the lock."""
+        dataset_path = app_state.dataset_path
+        images = list(app_state.images)
+        labels = list(app_state.class_labels)
+        source_labels = list(source_labels)
+        label_aliases = dict(label_aliases)
+        with self._lock:
+            if attempt_id != self._dataset_load_attempt_id:
+                return False
+            retired_runner, retired_runner_lock = self._reset_dataset_resources_locked()
+            self.dataset_path = dataset_path
+            self.images = images
+            self.labels = labels
+            self.source_labels = source_labels
+            self.label_aliases = label_aliases
+            self.app_state = app_state
+            self.controller = controller
+        self._dispose_retired_runner(retired_runner, retired_runner_lock)
+        return True
+
+    def reset(self) -> None:
+        """Clear session state and invalidate any pending dataset load."""
+        with self._lock:
+            self._dataset_load_attempt_id += 1
+            retired_runner, retired_runner_lock = self._reset_dataset_resources_locked()
             self.dataset_path = None
             self.images = []
             self.labels = []
@@ -426,33 +461,38 @@ class SessionState:
             self.label_aliases = {}
             self.app_state = None
             self.controller = None
-            self.ai_runner = None
-            self._ai_prediction_locks = {}
-            self.ai_config = None
-            self.ai_active_config = None
-            self.ai_loading = False
-            self.ai_loading_progress = 0.0
-            self.ai_loading_message = ""
-            self.ai_attempt_id = None
-            self.ai_error_code = None
-            self.export_jobs = {}
-            self.dataset_jobs = {}
-            self.collector_jobs = {}
-            self.class_counts_cache = None
-            self.class_counts_cache_dirty = True
-            self.review_index_cache = None
-            self.review_index_cache_dirty = True
-            self.analytics_cache = {}
-            self.annotation_mutation_ts = 0
-            # settings intentionally preserved across dataset loads
-        if retired_runner is not None and retired_runner_lock is not None:
-            # Inference holds the same runner-scoped lock.  Invalidating the
-            # attempt above prevents new work from starting; waiting here lets
-            # already-running work finish before model references are cleared.
-            with retired_runner_lock:
-                from models.base import dispose_model_runner
+        self._dispose_retired_runner(retired_runner, retired_runner_lock)
 
-                dispose_model_runner(retired_runner, logger=logger)
+    def _reset_dataset_resources_locked(self) -> Tuple[Any, Any]:
+        """Clear dataset-scoped resources while holding the session lock."""
+        retired_runner_lock = None
+        previous_dataset = self.dataset_path
+        retired_runner = self.ai_runner
+        if retired_runner is not None:
+            entry = self._ai_prediction_locks.get(id(retired_runner))
+            if entry is not None and entry[0]() is retired_runner:
+                retired_runner_lock = entry[1]
+            else:
+                retired_runner_lock = threading.Lock()
+        self.ai_runner = None
+        self._ai_prediction_locks = {}
+        self.ai_config = None
+        self.ai_active_config = None
+        self.ai_loading = False
+        self.ai_loading_progress = 0.0
+        self.ai_loading_message = ""
+        self.ai_attempt_id = None
+        self.ai_error_code = None
+        self.export_jobs = {}
+        self.dataset_jobs = {}
+        self.collector_jobs = {}
+        self.class_counts_cache = None
+        self.class_counts_cache_dirty = True
+        self.review_index_cache = None
+        self.review_index_cache_dirty = True
+        self.analytics_cache = {}
+        self.annotation_mutation_ts = 0
+        # settings intentionally preserved across dataset loads
         if previous_dataset is not None:
             try:
                 from .services.annotation_persistence.save_coordination import (
@@ -461,9 +501,22 @@ class SessionState:
 
                 clear_dataset_export_generation(str(previous_dataset))
             except Exception:
-                # Generation cleanup is process-local bookkeeping; a failed
-                # cleanup must not prevent a dataset switch.
+                # Process-local bookkeeping must not prevent a dataset switch.
                 pass
+        return retired_runner, retired_runner_lock
+
+    @staticmethod
+    def _dispose_retired_runner(retired_runner: Any, retired_runner_lock: Any) -> None:
+        if retired_runner is not None and retired_runner_lock is not None:
+            # Inference may need the session lock to observe invalidation.
+            try:
+                with retired_runner_lock:
+                    from models.base import dispose_model_runner
+
+                    dispose_model_runner(retired_runner, logger=logger)
+            except Exception:
+                # Cleanup failure cannot undo the committed replacement.
+                logger.exception("Failed to dispose the retired inference runner")
 
 
 # ---------------------------------------------------------------------------

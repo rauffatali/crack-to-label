@@ -9,7 +9,7 @@ import json
 import os
 from pathlib import Path
 import stat
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence, TypeVar
 
 from core.io.utils import (
     DatasetImageLayout,
@@ -40,6 +40,7 @@ ORDERING_VERSION = "normalized_path_casefold_v1"
 LIFECYCLE_STATES = frozenset(
     {"invalid", "requires_adoption", "awaiting_approval", "stale", "approved"}
 )
+_T = TypeVar("_T")
 
 
 class InventoryError(ValueError):
@@ -479,6 +480,7 @@ class _SessionSnapshot:
 class InventoryBuild:
     dataset_binding: str
     inventory_token: str
+    class_labels: tuple[str, ...]
     items: tuple[dict[str, Any], ...]
     summary: dict[str, int]
     operation_counts: Mapping[str, int]
@@ -605,7 +607,7 @@ def _has_output_evidence(
     return False
 
 
-def _ordered(items: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+def ordered_inventory_rows(items: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     return sorted(
         items,
         key=lambda row: (
@@ -651,7 +653,10 @@ def _token(binding: str, rows: Sequence[Mapping[str, Any]]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def build_inventory(session) -> InventoryBuild:
+def _build_inventory(
+    session,
+    finalize: Callable[[InventoryBuild], _T] | None = None,
+) -> InventoryBuild | _T:
     snapshot = _capture_session(session)
     if snapshot is None:
         raise InventoryError("no_dataset", "No dataset loaded.")
@@ -673,6 +678,38 @@ def build_inventory(session) -> InventoryBuild:
                     continue
                 status = service.status(rel_path, read_context=context)
                 rows.append(_item(image_id, rel_path, status))
+
+        rows = ordered_inventory_rows(rows)
+        counts = {state: 0 for state in LIFECYCLE_STATES}
+        for row in rows:
+            state = row["state"]
+            if state not in counts:
+                raise InventoryError("invalid_inventory_state", "Slice 2A returned an unknown lifecycle state.")
+            counts[state] += 1
+        eligible = sum(1 for row in rows if row["eligible"] is True)
+        summary = {
+            "total_images": len(snapshot.images),
+            "candidate_images": len(rows),
+            **counts,
+            "eligible": eligible,
+            "ineligible": len(rows) - eligible,
+            "confirmed_empty": sum(
+                1 for row in rows if row["eligible"] is True and row["approval_state"] == "confirmed_empty"
+            ),
+            "nonempty_approved": sum(
+                1 for row in rows if row["eligible"] is True and row["approval_state"] == "approved_for_training"
+            ),
+            "matched_count": len(rows),
+        }
+        inventory = InventoryBuild(
+            dataset_binding=snapshot.binding,
+            inventory_token=_token(snapshot.binding, rows),
+            class_labels=snapshot.labels,
+            items=tuple(rows),
+            summary=summary,
+            operation_counts=context.operation_counts,
+        )
+        result = finalize(inventory) if finalize is not None else inventory
         _assert_session_unchanged(session, snapshot)
         context.verify_cached_inputs()
         _assert_session_unchanged(session, snapshot)
@@ -681,35 +718,27 @@ def build_inventory(session) -> InventoryBuild:
     except (RawOutputValidationError, LifecycleError) as exc:
         raise InventoryError(getattr(exc, "code", "invalid_inventory"), str(exc)) from exc
 
-    rows = _ordered(rows)
-    counts = {state: 0 for state in LIFECYCLE_STATES}
-    for row in rows:
-        state = row["state"]
-        if state not in counts:
-            raise InventoryError("invalid_inventory_state", "Slice 2A returned an unknown lifecycle state.")
-        counts[state] += 1
-    eligible = sum(1 for row in rows if row["eligible"] is True)
-    summary = {
-        "total_images": len(snapshot.images),
-        "candidate_images": len(rows),
-        **counts,
-        "eligible": eligible,
-        "ineligible": len(rows) - eligible,
-        "confirmed_empty": sum(
-            1 for row in rows if row["eligible"] is True and row["approval_state"] == "confirmed_empty"
-        ),
-        "nonempty_approved": sum(
-            1 for row in rows if row["eligible"] is True and row["approval_state"] == "approved_for_training"
-        ),
-        "matched_count": len(rows),
-    }
+    if finalize is not None:
+        return result
     return InventoryBuild(
-        dataset_binding=snapshot.binding,
-        inventory_token=_token(snapshot.binding, rows),
-        items=tuple(rows),
-        summary=summary,
+        dataset_binding=inventory.dataset_binding,
+        inventory_token=inventory.inventory_token,
+        class_labels=inventory.class_labels,
+        items=inventory.items,
+        summary=inventory.summary,
         operation_counts=dict(context.operation_counts),
     )
+
+
+def build_inventory(session) -> InventoryBuild:
+    result = _build_inventory(session)
+    assert isinstance(result, InventoryBuild)
+    return result
+
+
+def build_inventory_with(session, finalize: Callable[[InventoryBuild], _T]) -> _T:
+    """Build a result from verified rows before the request's final input check."""
+    return _build_inventory(session, finalize=finalize)
 
 
 def filter_and_page(

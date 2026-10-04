@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from pydantic import field_validator
 import math
 
@@ -268,6 +268,50 @@ class TrainerSelectionResponse(BaseModel):
     selected_count: int
     rejected_count: int
     shortfall: Optional[int] = None
+
+
+class TrainerSnapshotSpecRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    inventory_token: str = Field(pattern=r"^[0-9a-f]{64}$")
+    stable_image_ids: List[StableImageId] = Field(min_length=1)
+
+
+class TrainerSnapshotClass(BaseModel):
+    class_id: int = Field(ge=0)
+    label: str
+
+
+class TrainerSnapshotMember(BaseModel):
+    stable_image_id: StableImageId
+    normalized_rel_path: str
+    current_raw_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    adopted_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    approved_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    lifecycle_state: Literal["approved"]
+    approval_state: Literal["approved_for_training", "confirmed_empty"]
+    annotation_count: int = Field(ge=0)
+    class_map_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class TrainerSnapshotSummary(BaseModel):
+    member_count: int = Field(ge=1)
+    annotation_count_total: int = Field(ge=0)
+    confirmed_empty_count: int = Field(ge=0)
+    class_count: int = Field(ge=0)
+
+
+class TrainerSnapshotSpecResponse(BaseModel):
+    schema_version: int
+    raw_identity_schema_version: int
+    spec_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    spec_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    class_map_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    class_map: List[TrainerSnapshotClass]
+    members: List[TrainerSnapshotMember]
+    summary: TrainerSnapshotSummary
+    created_at: str
+    app_version: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------

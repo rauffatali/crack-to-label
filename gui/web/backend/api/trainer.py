@@ -18,6 +18,7 @@ from core.trainer.output_inventory import (
     filter_and_page,
     select_from_inventory,
 )
+from core.trainer.snapshot_spec import SnapshotSpecError, create_snapshot_spec
 from ..schemas import (
     TrainerAdoptionRequest,
     TrainerApprovalRequest,
@@ -26,6 +27,8 @@ from ..schemas import (
     TrainerInventoryResponse,
     TrainerSelectionRequest,
     TrainerSelectionResponse,
+    TrainerSnapshotSpecRequest,
+    TrainerSnapshotSpecResponse,
 )
 from ..session import get_session
 
@@ -87,6 +90,13 @@ def _raise_inventory_error(exc: InventoryError) -> None:
     ) from exc
 
 
+def _raise_snapshot_spec_error(exc: SnapshotSpecError) -> None:
+    raise HTTPException(
+        status_code=422,
+        detail={"code": exc.code, "message": str(exc)},
+    ) from exc
+
+
 @router.get("/inventory", response_model=TrainerInventoryResponse)
 def get_trainer_inventory(
     page: int = Query(default=1, ge=1),
@@ -133,6 +143,26 @@ def select_trainer_images(body: TrainerSelectionRequest) -> TrainerSelectionResp
         )
     except InventoryError as exc:
         _raise_inventory_error(exc)
+
+
+@router.post(
+    "/snapshot-specifications",
+    response_model=TrainerSnapshotSpecResponse,
+)
+def create_trainer_snapshot_specification(
+    body: TrainerSnapshotSpecRequest,
+) -> TrainerSnapshotSpecResponse:
+    try:
+        spec = create_snapshot_spec(
+            get_session(),
+            inventory_token=body.inventory_token,
+            stable_image_ids=body.stable_image_ids,
+        )
+        return TrainerSnapshotSpecResponse(**spec.to_dict())
+    except InventoryError as exc:
+        _raise_inventory_error(exc)
+    except SnapshotSpecError as exc:
+        _raise_snapshot_spec_error(exc)
 
 
 @router.get("/images/{image_id}", response_model=TrainerLifecycleResponse)

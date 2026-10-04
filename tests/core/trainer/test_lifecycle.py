@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from core.trainer.app_output_identity import (
+from core.trainer.output_identity import (
     RawOutputValidationError,
     compute_raw_app_output_identity,
 )

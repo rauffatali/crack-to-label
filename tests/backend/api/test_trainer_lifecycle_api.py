@@ -9,8 +9,8 @@ from unittest.mock import patch
 from fastapi import HTTPException
 from PIL import Image
 
-from core.trainer.app_output_identity import compute_raw_app_output_identity
-from gui.web.backend.api import trainer_lifecycle
+from core.trainer.output_identity import compute_raw_app_output_identity
+from gui.web.backend.api import trainer
 from gui.web.backend.schemas import TrainerAdoptionRequest, TrainerApprovalRequest
 
 
@@ -35,16 +35,16 @@ class TrainerLifecycleApiTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_get_and_mutations_use_identity_bound_contract(self) -> None:
-        with patch.object(trainer_lifecycle, "get_session", return_value=self.session):
-            current = trainer_lifecycle.get_image_lifecycle(0)
+        with patch.object(trainer, "get_session", return_value=self.session):
+            current = trainer.get_image_lifecycle(0)
             self.assertEqual(current.state, "requires_adoption")
             self.assertFalse(hasattr(current, "normalized_rel_path"))
-            adopted = trainer_lifecycle.adopt_image_output(
+            adopted = trainer.adopt_image_output(
                 0,
                 TrainerAdoptionRequest(expected_raw_identity=current.current_raw_identity),
             )
             self.assertEqual(adopted.state, "awaiting_approval")
-            approved = trainer_lifecycle.approve_image_output(
+            approved = trainer.approve_image_output(
                 0,
                 TrainerApprovalRequest(
                     expected_raw_identity=current.current_raw_identity,
@@ -59,9 +59,9 @@ class TrainerLifecycleApiTests(unittest.TestCase):
         ).raw_identity_digest
         target = self.root / "output/bbox/yolo/sample.txt"
         target.write_text("0 0.5 0.5 0.35 0.25\n", encoding="utf-8")
-        with patch.object(trainer_lifecycle, "get_session", return_value=self.session):
+        with patch.object(trainer, "get_session", return_value=self.session):
             with self.assertRaises(HTTPException) as raised:
-                trainer_lifecycle.adopt_image_output(
+                trainer.adopt_image_output(
                     0,
                     TrainerAdoptionRequest(expected_raw_identity=identity),
                 )

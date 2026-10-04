@@ -43,12 +43,20 @@ def _directory_file_names(
     cache: Optional[Dict[str, frozenset[str]]] = None,
 ) -> frozenset[str]:
     """Return directory entries, optionally reusing one request-local inventory."""
-    normalized = os.path.normpath(directory)
+    context = getattr(_ANNOTATION_READ_SCOPE, "context", None)
+    normalized = os.path.normcase(os.path.normpath(directory)) if context is not None else os.path.normpath(directory)
     if cache is not None and normalized in cache:
         return cache[normalized]
+    if context is not None:
+        context.operation_counts["directory_scans"] += 1
+        context.assert_safe_directory(normalized)
     try:
         with os.scandir(normalized) as entries:
-            names = frozenset(entry.name for entry in entries if entry.is_file())
+            names = frozenset(
+                (os.path.normcase(entry.name) if context is not None else entry.name)
+                for entry in entries
+                if entry.is_file()
+            )
     except (FileNotFoundError, NotADirectoryError, PermissionError):
         names = frozenset()
     if cache is not None:
@@ -62,7 +70,11 @@ def _file_exists(
 ) -> bool:
     if directory_cache is None:
         return os.path.isfile(path)
-    return os.path.basename(path) in _directory_file_names(
+    context = getattr(_ANNOTATION_READ_SCOPE, "context", None)
+    basename = os.path.basename(path)
+    if context is not None:
+        basename = os.path.normcase(basename)
+    return basename in _directory_file_names(
         os.path.dirname(path), directory_cache
     )
 
@@ -90,8 +102,10 @@ def find_mask_file(
     mask_patterns = image_mask_patterns(base_name)
     
     names = _directory_file_names(annotations_dir, directory_cache)
+    context = getattr(_ANNOTATION_READ_SCOPE, "context", None)
     for pattern in mask_patterns:
-        if pattern in names:
+        lookup = os.path.normcase(pattern) if context is not None else pattern
+        if lookup in names:
             return pattern
     
     return None
@@ -379,6 +393,63 @@ def _parse_yolo_line(line: str) -> tuple[str, Optional[int], List[float]]:
     return "", None, []
 
 
+_ANNOTATION_READ_SCOPE = threading.local()
+
+
+@contextmanager
+def annotation_read_context(read_context) -> Iterator[None]:
+    """Share validated annotation parses during one read-only inventory."""
+    previous = getattr(_ANNOTATION_READ_SCOPE, "context", None)
+    _ANNOTATION_READ_SCOPE.context = read_context
+    try:
+        yield
+    finally:
+        _ANNOTATION_READ_SCOPE.context = previous
+
+
+def _load_mask_array(mask_path: str, read_context=None) -> np.ndarray:
+    def decode(source, *, readonly: bool) -> np.ndarray:
+        with Image.open(source) as mask_image:
+            mask_image.load()
+            mask_array = np.array(mask_image)
+        if readonly:
+            mask_array.setflags(write=False)
+        return mask_array
+
+    if read_context is None:
+        return decode(mask_path, readonly=False)
+
+    from io import BytesIO
+
+    return read_context.cached_annotation_parse(
+        mask_path,
+        "mask",
+        lambda: decode(
+            BytesIO(read_context.read_bytes(mask_path, read_context.dataset_root)),
+            readonly=True,
+        ),
+    )
+
+
+def _parsed_yolo_rows(txt_path: str):
+    context = getattr(_ANNOTATION_READ_SCOPE, "context", None)
+
+    def parse():
+        if context is None:
+            with open(txt_path, "r", encoding="utf-8", errors="ignore") as handle:
+                text = handle.read()
+        else:
+            text = context.read_bytes(txt_path, context.dataset_root).decode("utf-8")
+        return tuple(
+            (*_parse_yolo_line(line), bool(line.split("#", 1)[0].strip()))
+            for line in text.splitlines()
+        )
+
+    if context is None:
+        return parse()
+    return context.cached_annotation_parse(txt_path, "yolo", parse)
+
+
 def extract_dataset_labels(dataset_path: str) -> List[str]:
     """
     Extract unique class labels from the dataset.
@@ -579,6 +650,17 @@ def _cached_yolo_annotation_counts(
 
 def count_yolo_annotations(txt_path: str) -> tuple[int, int]:
     """Return ``(boxes, polygons)`` with mtime-based cache invalidation."""
+    context = getattr(_ANNOTATION_READ_SCOPE, "context", None)
+    if context is not None:
+        boxes = polygons = 0
+        for kind, _class_id, values, _has_payload in _parsed_yolo_rows(txt_path):
+            if kind == "bbox":
+                boxes += 1
+            elif kind == "bbox_packed":
+                boxes += max(1, len(values) // 4)
+            elif kind == "seg":
+                polygons += 1
+        return boxes, polygons
     try:
         mtime_ns = os.stat(txt_path).st_mtime_ns
     except OSError:
@@ -597,8 +679,7 @@ def _detect_yolo_format(txt_path: str) -> tuple[bool, bool]:
     return boxes > 0, polygons > 0
 
 
-@lru_cache(maxsize=32)
-def _coco_image_annotation_presence(coco_json_path: str, mtime_ns: int) -> tuple[frozenset[str], frozenset[str]]:
+def _build_coco_image_annotation_presence(coco_json_path: str) -> tuple[frozenset[str], frozenset[str]]:
     """
     Build cached lookup sets for images that have COCO bbox and segmentation entries.
 
@@ -609,12 +690,32 @@ def _coco_image_annotation_presence(coco_json_path: str, mtime_ns: int) -> tuple
     Returns:
         (bbox_keys, seg_keys): frozensets of image basenames/stems with annotations
     """
-    del mtime_ns  # used only as part of cache key
-
     bbox_keys: set[str] = set()
     seg_keys: set[str] = set()
 
     try:
+        context = getattr(_ANNOTATION_READ_SCOPE, "context", None)
+        if context is not None:
+            image_id_to_filename, _categories, _by_name, _by_base, annotations_by_image = _coco_index(coco_json_path)
+            image_keys_by_id = {}
+            for image_id, filename in image_id_to_filename.items():
+                file_norm = str(filename).strip().replace("\\", "/")
+                base = os.path.basename(file_norm)
+                image_keys_by_id[image_id] = (file_norm, base, os.path.splitext(base)[0])
+            for image_id, annotations in annotations_by_image.items():
+                if image_id not in image_keys_by_id:
+                    continue
+                file_norm, base, stem = image_keys_by_id[image_id]
+                for ann in annotations:
+                    bbox = ann.get("bbox")
+                    seg = ann.get("segmentation")
+                    has_seg = (isinstance(seg, list) and len(seg) > 0) or (isinstance(seg, dict) and bool(seg))
+                    if isinstance(bbox, list) and len(bbox) >= 4:
+                        bbox_keys.update((file_norm, base, stem))
+                    if has_seg:
+                        seg_keys.update((file_norm, base, stem))
+            return frozenset(bbox_keys), frozenset(seg_keys)
+
         with open(coco_json_path, "r", encoding="utf-8") as f:
             coco_data = json.load(f)
 
@@ -658,6 +759,27 @@ def _coco_image_annotation_presence(coco_json_path: str, mtime_ns: int) -> tuple
         pass
 
     return frozenset(bbox_keys), frozenset(seg_keys)
+
+
+@lru_cache(maxsize=32)
+def _cached_coco_image_annotation_presence(
+    coco_json_path: str, mtime_ns: int
+) -> tuple[frozenset[str], frozenset[str]]:
+    del mtime_ns
+    return _build_coco_image_annotation_presence(coco_json_path)
+
+
+def _coco_image_annotation_presence(
+    coco_json_path: str, mtime_ns: int
+) -> tuple[frozenset[str], frozenset[str]]:
+    context = getattr(_ANNOTATION_READ_SCOPE, "context", None)
+    if context is not None:
+        return context.cached_annotation_parse(
+            coco_json_path,
+            "coco-presence",
+            lambda: _build_coco_image_annotation_presence(coco_json_path),
+        )
+    return _cached_coco_image_annotation_presence(coco_json_path, mtime_ns)
 
 
 def find_source_annotation_files(
@@ -1030,9 +1152,16 @@ def load_yolo_annotations(
         return boxes, box_labels, polygons, polygon_labels
 
     try:
-        with open(txt_path, "r", encoding="utf-8", errors="ignore") as f:
-            for line in f:
-                kind, class_id, values = _parse_yolo_line(line)
+        if getattr(_ANNOTATION_READ_SCOPE, "context", None) is not None:
+            rows = _parsed_yolo_rows(txt_path)
+        else:
+            def _stream_rows():
+                with open(txt_path, "r", encoding="utf-8", errors="ignore") as handle:
+                    for line in handle:
+                        yield (*_parse_yolo_line(line), bool(line.split("#", 1)[0].strip()))
+
+            rows = _stream_rows()
+        for kind, class_id, values, _has_payload in rows:
                 if not kind or class_id is None:
                     continue
 
@@ -1111,7 +1240,7 @@ _COCO_SCOPE = threading.local()
 
 
 @contextmanager
-def coco_annotation_cache() -> Iterator[None]:
+def coco_annotation_cache(cache: Optional[dict] = None) -> Iterator[None]:
     """Parse and index each COCO file once for the duration of the block.
 
     Operations that call ``load_coco_annotations`` per image (a full export,
@@ -1120,18 +1249,28 @@ def coco_annotation_cache() -> Iterator[None]:
     when the outermost block exits.
     """
     outer = getattr(_COCO_SCOPE, "cache", None)
-    if outer is None:
+    if cache is not None:
+        _COCO_SCOPE.cache = cache
+    elif outer is None:
         _COCO_SCOPE.cache = {}
     try:
         yield
     finally:
-        if outer is None:
-            _COCO_SCOPE.cache = None
+        if cache is not None or outer is None:
+            _COCO_SCOPE.cache = outer
 
 
 def _build_coco_index(coco_json_path: str) -> Tuple[dict, dict, dict, dict, dict]:
-    with open(coco_json_path, 'r') as f:
-        coco_data = json.load(f)
+    context = getattr(_ANNOTATION_READ_SCOPE, "context", None)
+    if context is None:
+        with open(coco_json_path, 'r') as f:
+            coco_data = json.load(f)
+    else:
+        coco_data = context.cached_annotation_parse(
+            coco_json_path,
+            "coco-document",
+            lambda: json.loads(context.read_bytes(coco_json_path, context.dataset_root).decode("utf-8")),
+        )
     image_id_to_filename = {}
     for image in coco_data.get("images", []):
         image_id_to_filename[image["id"]] = image["file_name"]
@@ -1151,6 +1290,13 @@ def _build_coco_index(coco_json_path: str) -> Tuple[dict, dict, dict, dict, dict
 
 
 def _coco_index(coco_json_path: str) -> Tuple[dict, dict, dict, dict, dict]:
+    context = getattr(_ANNOTATION_READ_SCOPE, "context", None)
+    if context is not None:
+        return context.cached_annotation_parse(
+            coco_json_path,
+            "coco-index",
+            lambda: _build_coco_index(coco_json_path),
+        )
     cache = getattr(_COCO_SCOPE, "cache", None)
     if cache is None:
         return _build_coco_index(coco_json_path)
@@ -1294,8 +1440,15 @@ def load_voc_annotations(
         return boxes, box_labels, polygons, polygon_labels
 
     try:
-        tree = ET.parse(xml_path)
-        root = tree.getroot()
+        context = getattr(_ANNOTATION_READ_SCOPE, "context", None)
+        if context is None:
+            root = ET.parse(xml_path).getroot()
+        else:
+            root = context.cached_annotation_parse(
+                xml_path,
+                "voc",
+                lambda: ET.fromstring(context.read_bytes(xml_path, context.dataset_root)),
+            )
         
         object_names = []
         
@@ -1322,11 +1475,8 @@ def load_voc_annotations(
         
         if has_segmentation and mask_path and os.path.exists(mask_path):
             from core.services.mask import polygons_from_mask
-            from PIL import Image
-            
-            # Load mask image
-            mask_img = Image.open(mask_path)
-            mask_array = np.array(mask_img)
+
+            mask_array = _load_mask_array(mask_path, context)
             
             unique_classes = np.unique(mask_array)
             # 0 = background, 255 = VOC void/ignore region

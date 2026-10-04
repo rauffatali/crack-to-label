@@ -16,6 +16,8 @@ import xml.etree.ElementTree as ET
 from PIL import Image, ImageOps
 
 from core.io.data_loader import (
+    _load_mask_array,
+    _cached_coco_image_annotation_presence,
     _cached_yolo_annotation_counts,
     _coco_image_annotation_presence,
     _coco_index,
@@ -309,7 +311,13 @@ def _is_reparse(path: Path) -> bool:
     return stat.S_ISLNK(info.st_mode) or bool(attributes & reparse_flag)
 
 
-def _assert_safe_path(dataset_root: Path, path: Path) -> None:
+def _is_reparse_info(info: os.stat_result) -> bool:
+    attributes = getattr(info, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return stat.S_ISLNK(info.st_mode) or bool(attributes & reparse_flag)
+
+
+def _assert_safe_path(dataset_root: Path, path: Path) -> os.stat_result | None:
     root = Path(os.path.abspath(dataset_root))
     target = Path(os.path.abspath(path))
     try:
@@ -317,37 +325,60 @@ def _assert_safe_path(dataset_root: Path, path: Path) -> None:
             raise RawOutputValidationError("unsafe_path", "An app-output path leaves the dataset root.")
     except ValueError as exc:
         raise RawOutputValidationError("unsafe_path", "An app-output path leaves the dataset root.") from exc
-    if not root.is_dir() or _is_reparse(root):
+    try:
+        root_info = root.lstat()
+    except OSError as exc:
+        raise RawOutputValidationError("unsafe_path", "The dataset root is not a safe directory.") from exc
+    if not stat.S_ISDIR(root_info.st_mode) or _is_reparse_info(root_info):
         raise RawOutputValidationError("unsafe_path", "The dataset root is not a safe directory.")
     cursor = root
-    if _is_reparse(cursor):
-        raise RawOutputValidationError("unsafe_path", "A linked dataset root is unsupported.")
+    final_info = root_info if cursor == target else None
     for part in target.relative_to(root).parts:
         cursor = cursor / part
-        if _is_reparse(cursor):
+        try:
+            info = cursor.lstat()
+        except FileNotFoundError:
+            info = None
+        except OSError as exc:
+            raise RawOutputValidationError("unsafe_path", "An app-output path cannot be inspected.") from exc
+        if info is not None and _is_reparse_info(info):
             raise RawOutputValidationError("unsafe_path", "Linked app-output paths are unsupported.")
+        if cursor == target:
+            final_info = info
+    return final_info
 
 
 def _existing_file(dataset_root: Path, path: Path) -> bool:
-    _assert_safe_path(dataset_root, path)
-    try:
-        mode = path.lstat().st_mode
-    except FileNotFoundError:
+    info = _assert_safe_path(dataset_root, path)
+    if info is None:
         return False
-    except OSError as exc:
-        raise RawOutputValidationError("unreadable_output", "An app-output file cannot be inspected.") from exc
-    if not stat.S_ISREG(mode):
+    if not stat.S_ISREG(info.st_mode):
         raise RawOutputValidationError("unsafe_path", "App output must be a regular file.")
     return True
 
 
-def _safe_image(dataset_root: Path, rel_path: str) -> tuple[Path, str, tuple[int, int], int, tuple[int, int]]:
+def _context_existing_file(dataset_root: Path, path: Path, read_context: Any) -> bool:
+    return (
+        read_context.existing_file(path)
+        if read_context is not None
+        else _existing_file(dataset_root, path)
+    )
+
+
+def _safe_image(
+    dataset_root: Path, rel_path: str, read_context: Any = None
+) -> tuple[Path, str, tuple[int, int], int, tuple[int, int]]:
     image_path = dataset_root / Path(*rel_path.split("/"))
-    _assert_safe_path(dataset_root, image_path)
-    if not _existing_file(dataset_root, image_path):
-        raise RawOutputValidationError("missing_image", "The requested image is missing.")
     try:
-        image_bytes = image_path.read_bytes()
+        if read_context is None:
+            _assert_safe_path(dataset_root, image_path)
+            if not _existing_file(dataset_root, image_path):
+                raise RawOutputValidationError("missing_image", "The requested image is missing.")
+            image_bytes = image_path.read_bytes()
+        else:
+            image_bytes = read_context.read_bytes(image_path, dataset_root)
+        if read_context is not None:
+            read_context.operation_counts["image_hashes"] += 1
         from io import BytesIO
 
         with Image.open(BytesIO(image_bytes)) as image:
@@ -360,6 +391,10 @@ def _safe_image(dataset_root: Path, rel_path: str) -> tuple[Path, str, tuple[int
                 pass
             raw_size = tuple(image.size)
             corrected_size = tuple(ImageOps.exif_transpose(image).size)
+    except RawOutputValidationError:
+        raise
+    except FileNotFoundError as exc:
+        raise RawOutputValidationError("missing_image", "The requested image is missing.") from exc
     except Exception as exc:
         raise RawOutputValidationError("unreadable_image", "The requested image cannot be decoded.") from exc
     if len(corrected_size) != 2 or min(corrected_size) <= 0:
@@ -371,7 +406,12 @@ def _normal_image_key(value: str) -> str:
     return str(value or "").replace("\\", "/").strip("/")
 
 
-def _metadata_records(dataset_root: Path, rel_path: str, roots: Sequence[Path]):
+def _metadata_records(
+    dataset_root: Path,
+    rel_path: str,
+    roots: Sequence[Path],
+    read_context: Any = None,
+):
     candidate_paths: list[Path] = []
     for root in roots:
         candidate_paths.append(root / "METADATA.json")
@@ -386,29 +426,55 @@ def _metadata_records(dataset_root: Path, rel_path: str, roots: Sequence[Path]):
 
     matching_payloads: list[tuple[Path, list[dict]]] = []
     for path in unique:
-        if not _existing_file(dataset_root, path):
+        if read_context is None and not _context_existing_file(dataset_root, path, read_context):
             continue
         try:
-            payload = json.loads(path.read_text(encoding="utf-8"))
+            if read_context is None:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+                if not isinstance(payload, dict) or not isinstance(payload.get("annotations", []), list):
+                    raise RawOutputValidationError("invalid_review_metadata", "Review metadata has an invalid structure.")
+                records = payload.get("annotations", [])
+                if any(not isinstance(record, dict) for record in records):
+                    raise RawOutputValidationError("invalid_review_metadata", "Review metadata contains an invalid record.")
+                image_records = []
+                for record in records:
+                    image_key = _normal_image_key(record.get("image_id", ""))
+                    if not image_key:
+                        continue
+                    try:
+                        normalized_key = normalize_rel_path(image_key)
+                    except RawOutputValidationError as exc:
+                        raise RawOutputValidationError("invalid_review_metadata", "Review metadata contains an unsafe image identity.") from exc
+                    if normalized_key == rel_path:
+                        _validate_review_record(record)
+                        image_records.append(record)
+            else:
+                def build_index():
+                    payload = read_context.json_document(path, dataset_root)
+                    if payload is None:
+                        return {}
+                    if not isinstance(payload, dict) or not isinstance(payload.get("annotations", []), list):
+                        raise RawOutputValidationError("invalid_review_metadata", "Review metadata has an invalid structure.")
+                    records = payload.get("annotations", [])
+                    if any(not isinstance(record, dict) for record in records):
+                        raise RawOutputValidationError("invalid_review_metadata", "Review metadata contains an invalid record.")
+                    index: dict[str, list[dict]] = {}
+                    for record in records:
+                        image_key = _normal_image_key(record.get("image_id", ""))
+                        if not image_key:
+                            continue
+                        try:
+                            normalized_key = normalize_rel_path(image_key)
+                        except RawOutputValidationError as exc:
+                            raise RawOutputValidationError("invalid_review_metadata", "Review metadata contains an unsafe image identity.") from exc
+                        index.setdefault(normalized_key, []).append(record)
+                    return index
+
+                image_records = read_context.cached_annotation_parse(path, "metadata-index", build_index).get(rel_path, [])
+                for record in image_records:
+                    _validate_review_record(record)
         except (OSError, UnicodeError, json.JSONDecodeError) as exc:
             raise RawOutputValidationError("invalid_review_metadata", "Review metadata is malformed.") from exc
-        if not isinstance(payload, dict) or not isinstance(payload.get("annotations", []), list):
-            raise RawOutputValidationError("invalid_review_metadata", "Review metadata has an invalid structure.")
-        records = payload.get("annotations", [])
-        if any(not isinstance(record, dict) for record in records):
-            raise RawOutputValidationError("invalid_review_metadata", "Review metadata contains an invalid record.")
-        image_records = []
-        for record in records:
-            image_key = _normal_image_key(record.get("image_id", ""))
-            if not image_key:
-                continue
-            try:
-                normalized_key = normalize_rel_path(image_key)
-            except RawOutputValidationError:
-                raise RawOutputValidationError("invalid_review_metadata", "Review metadata contains an unsafe image identity.")
-            if normalized_key == rel_path:
-                _validate_review_record(record)
-                image_records.append(record)
         if image_records:
             matching_payloads.append((path, image_records))
 
@@ -468,7 +534,21 @@ def _sidecar_ids_cover_all_shapes(
     return True
 
 
-def _candidate_outputs(dataset_root: Path, root: Path, rel_path: str) -> tuple[dict[str, tuple[str, str]], set[Path], bool]:
+def _candidate_outputs(
+    dataset_root: Path,
+    root: Path,
+    rel_path: str,
+    read_context: Any = None,
+) -> tuple[dict[str, tuple[str, str]], set[Path], bool]:
+    cache_key = None
+    if read_context is not None:
+        cache_key = (
+            read_context._key(root),
+            normalize_rel_path(rel_path),
+        )
+        cached = read_context.output_candidates.get(cache_key)
+        if cached is not None:
+            return cached
     stem = Path(rel_path).stem
     base = Path(rel_path).name
     paths: set[Path] = set()
@@ -479,20 +559,35 @@ def _candidate_outputs(dataset_root: Path, root: Path, rel_path: str) -> tuple[d
         f"bbox/voc/{stem}.xml",
     ):
         path = root / Path(relative)
-        if _existing_file(dataset_root, path):
+        if _context_existing_file(dataset_root, path, read_context):
             paths.add(path)
-            if path.suffix.lower() == ".txt" and not path.read_text(encoding="utf-8").strip():
+            try:
+                text = (
+                    read_context.read_bytes(path, dataset_root).decode("utf-8")
+                    if read_context is not None
+                    else path.read_text(encoding="utf-8")
+                ) if path.suffix.lower() == ".txt" else None
+            except UnicodeError as exc:
+                raise RawOutputValidationError(
+                    "malformed_annotations", "A YOLO annotation file cannot be decoded."
+                ) from exc
+            if text is not None and not text.strip():
                 explicit_empty = True
 
     for relative in _MASK_DIRS:
         directory = root / Path(relative)
-        _assert_safe_path(dataset_root, directory)
+        if read_context is None:
+            _assert_safe_path(dataset_root, directory)
         if not directory.is_dir():
             continue
-        name = find_mask_file(base, str(directory))
+        name = find_mask_file(
+            base,
+            str(directory),
+            directory_cache=(read_context.directory_cache if read_context is not None else None),
+        )
         if name:
             path = directory / name
-            if _existing_file(dataset_root, path):
+            if _context_existing_file(dataset_root, path, read_context):
                 paths.add(path)
 
     # Shared COCO documents are considered per-image output only when they
@@ -500,33 +595,57 @@ def _candidate_outputs(dataset_root: Path, root: Path, rel_path: str) -> tuple[d
     for relative in _COCO_DIRS:
         for filename in _COCO_FILENAMES:
             path = root / Path(relative) / filename
-            if not _existing_file(dataset_root, path):
+            if not _context_existing_file(dataset_root, path, read_context):
                 continue
-            parsed = _validate_coco_file(path, rel_path)
+            parsed = _validate_coco_file(path, rel_path, read_context)
             if parsed[1]:
                 paths.add(path)
                 explicit_empty = explicit_empty or not parsed[2]
 
-    discovered = _find_output_annotation_files_in_root(rel_path, str(root))
+    discovered = _find_output_annotation_files_in_root(
+        rel_path,
+        str(root),
+        directory_cache=(read_context.directory_cache if read_context is not None else None),
+    )
     for path_string, _source in discovered.values():
         path = Path(path_string)
-        if _existing_file(dataset_root, path):
+        if _context_existing_file(dataset_root, path, read_context):
             paths.add(path)
-    return discovered, paths, explicit_empty
+    result = (discovered, paths, explicit_empty)
+    if cache_key is not None:
+        read_context.output_candidates[cache_key] = result
+    return result
 
 
-def _validate_yolo_file(path: Path, class_labels: Sequence[str]) -> bool:
+def _validate_yolo_file(
+    path: Path, class_labels: Sequence[str], read_context: Any = None
+) -> bool:
     from core.io.data_loader import _parse_yolo_line
 
     has_rows = False
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
+        if read_context is None:
+            lines = path.read_text(encoding="utf-8").splitlines()
+            rows = tuple(
+                (*_parse_yolo_line(line), bool(line.split("#", 1)[0].strip()))
+                for line in lines
+            )
+        else:
+            rows = read_context.cached_annotation_parse(
+                path,
+                "yolo",
+                lambda: tuple(
+                    (*_parse_yolo_line(line), bool(line.split("#", 1)[0].strip()))
+                    for line in read_context.read_bytes(path, read_context.dataset_root)
+                    .decode("utf-8")
+                    .splitlines()
+                ),
+            )
     except (OSError, UnicodeError) as exc:
         raise RawOutputValidationError("malformed_annotations", "A YOLO annotation file cannot be read.") from exc
-    for line in lines:
-        if not line.split("#", 1)[0].strip():
+    for kind, class_id, values, has_payload in rows:
+        if not has_payload:
             continue
-        kind, class_id, values = _parse_yolo_line(line)
         if not kind or class_id is None or not 0 <= class_id < len(class_labels):
             raise RawOutputValidationError("malformed_annotations", "A YOLO annotation row is invalid.")
         if not all(math.isfinite(value) for value in values):
@@ -544,9 +663,19 @@ def _validate_yolo_file(path: Path, class_labels: Sequence[str]) -> bool:
     return has_rows
 
 
-def _validate_voc_file(path: Path, class_labels: Sequence[str]) -> None:
+def _validate_voc_file(
+    path: Path, class_labels: Sequence[str], read_context: Any = None
+) -> None:
     try:
-        root = ET.parse(path).getroot()
+        root = (
+            ET.parse(path).getroot()
+            if read_context is None
+            else read_context.cached_annotation_parse(
+                path,
+                "voc",
+                lambda: ET.fromstring(read_context.read_bytes(path, read_context.dataset_root)),
+            )
+        )
         objects = root.findall("object")
         for obj in objects:
             name = obj.findtext("name")
@@ -560,13 +689,29 @@ def _validate_voc_file(path: Path, class_labels: Sequence[str]) -> None:
         raise RawOutputValidationError("malformed_annotations", "A VOC annotation file is invalid.") from exc
 
 
-def _validate_coco_file(path: Path, rel_path: str) -> tuple[dict, bool, bool]:
+def _validate_coco_file(
+    path: Path, rel_path: str, read_context: Any = None
+) -> tuple[dict, bool, bool]:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        if read_context is None:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        else:
+            payload = read_context.cached_annotation_parse(
+                path,
+                "coco-document",
+                lambda: json.loads(read_context.read_bytes(path, read_context.dataset_root).decode("utf-8")),
+            )
     except (OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise RawOutputValidationError("malformed_annotations", "A COCO annotation file is invalid.") from exc
     if not isinstance(payload, dict) or any(not isinstance(payload.get(key, []), list) for key in ("images", "annotations", "categories")):
         raise RawOutputValidationError("malformed_annotations", "A COCO annotation file has an invalid structure.")
+    if read_context is not None:
+        index = read_context.cached_annotation_parse(
+            path,
+            "coco-validation-index",
+            lambda: _build_coco_validation_index(payload),
+        )
+        return _validate_coco_target(index, rel_path)
     target_norm = _normal_image_key(rel_path)
     target_base = Path(rel_path).name
     target_stem = Path(rel_path).stem
@@ -626,17 +771,115 @@ def _validate_coco_file(path: Path, rel_path: str) -> tuple[dict, bool, bool]:
     return payload, False, False
 
 
-def _validate_output_files(paths: set[Path], class_labels: Sequence[str]) -> None:
+def _build_coco_validation_index(payload: Mapping[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict) or any(
+        not isinstance(payload.get(key, []), list)
+        for key in ("images", "annotations", "categories")
+    ):
+        raise RawOutputValidationError(
+            "malformed_annotations", "A COCO annotation file has an invalid structure."
+        )
+    image_id_to_filename: dict[Any, str] = {}
+    exact: dict[str, set[Any]] = {}
+    by_base: dict[str, set[Any]] = {}
+    by_stem: dict[str, set[Any]] = {}
+    for image in payload.get("images", []):
+        if not isinstance(image, dict) or "id" not in image or not isinstance(image.get("file_name"), str):
+            raise RawOutputValidationError("malformed_annotations", "A COCO image record is invalid.")
+        image_id = image["id"]
+        if not isinstance(image_id, (str, int)) or isinstance(image_id, bool) or image_id in image_id_to_filename:
+            raise RawOutputValidationError("malformed_annotations", "A COCO image identity is ambiguous.")
+        filename = image["file_name"]
+        image_id_to_filename[image_id] = filename
+        normalized = _normal_image_key(filename)
+        base = Path(normalized).name
+        stem = Path(normalized).stem
+        exact.setdefault(normalized, set()).add(image_id)
+        by_base.setdefault(base, set()).add(image_id)
+        by_stem.setdefault(stem, set()).add(image_id)
+
+    categories: dict[Any, str] = {}
+    for category in payload.get("categories", []):
+        if not isinstance(category, dict) or "id" not in category or not isinstance(category.get("name"), str):
+            raise RawOutputValidationError("malformed_annotations", "A COCO category record is invalid.")
+        category_id = category["id"]
+        if category_id in categories:
+            raise RawOutputValidationError("malformed_annotations", "COCO category identities are duplicated.")
+        categories[category_id] = category["name"].strip()
+
+    annotations_by_image: dict[Any, list[dict[str, Any]]] = {}
+    for annotation in payload.get("annotations", []):
+        if not isinstance(annotation, dict) or "image_id" not in annotation:
+            raise RawOutputValidationError("malformed_annotations", "A COCO annotation record is invalid.")
+        image_id = annotation["image_id"]
+        try:
+            known_image = image_id in image_id_to_filename
+        except TypeError as exc:
+            raise RawOutputValidationError("malformed_annotations", "A COCO annotation identity is invalid.") from exc
+        if not known_image:
+            raise RawOutputValidationError("malformed_annotations", "A COCO annotation references an unknown image.")
+        annotations_by_image.setdefault(image_id, []).append(annotation)
+    return {
+        "payload": payload,
+        "image_id_to_filename": image_id_to_filename,
+        "exact": exact,
+        "by_base": by_base,
+        "by_stem": by_stem,
+        "categories": categories,
+        "annotations_by_image": annotations_by_image,
+    }
+
+
+def _validate_coco_target(index: Mapping[str, Any], rel_path: str) -> tuple[dict, bool, bool]:
+    target_norm = _normal_image_key(rel_path)
+    target_base = Path(rel_path).name
+    target_stem = Path(rel_path).stem
+    matched_ids = set(index["exact"].get(target_norm, ()))
+    matched_ids.update(index["by_base"].get(target_base, ()))
+    matched_ids.update(index["by_stem"].get(target_stem, ()))
+    if len(matched_ids) > 1:
+        raise RawOutputValidationError("malformed_annotations", "COCO output contains duplicate image identities.")
+    target_id = next(iter(matched_ids), None)
+    target_annotation = False
+    for annotation in index["annotations_by_image"].get(target_id, ()):
+        target_annotation = True
+        if annotation.get("category_id") not in index["categories"]:
+            raise RawOutputValidationError("invalid_labels", "A COCO annotation references an unknown class.")
+        if "bbox" in annotation:
+            bbox = annotation["bbox"]
+            if not isinstance(bbox, list) or len(bbox) < 4:
+                raise RawOutputValidationError("malformed_annotations", "A COCO box is invalid.")
+            values = [_float(value) for value in bbox[:4]]
+            if values[2] <= 0 or values[3] <= 0:
+                raise RawOutputValidationError("malformed_annotations", "A COCO box has invalid dimensions.")
+        segmentation = annotation.get("segmentation")
+        if segmentation is not None and not isinstance(segmentation, (list, dict)):
+            raise RawOutputValidationError("malformed_annotations", "A COCO segmentation is invalid.")
+        if isinstance(segmentation, list):
+            for ring in segmentation:
+                if not isinstance(ring, list) or len(ring) < 6 or len(ring) % 2:
+                    raise RawOutputValidationError("malformed_annotations", "A COCO polygon is invalid.")
+                if not all(math.isfinite(float(value)) for value in ring):
+                    raise RawOutputValidationError("malformed_annotations", "A COCO polygon has non-finite geometry.")
+    return index["payload"], bool(matched_ids), target_annotation
+
+
+def _validate_output_files(
+    paths: set[Path], class_labels: Sequence[str], read_context: Any = None
+) -> None:
     for path in paths:
         suffix = path.suffix.lower()
         if suffix == ".txt":
-            _validate_yolo_file(path, class_labels)
+            _validate_yolo_file(path, class_labels, read_context)
         elif suffix == ".xml":
-            _validate_voc_file(path, class_labels)
+            _validate_voc_file(path, class_labels, read_context)
         elif suffix == ".png":
             try:
-                with Image.open(path) as image:
-                    image.verify()
+                if read_context is not None:
+                    _load_mask_array(str(path), read_context)
+                else:
+                    with Image.open(path) as image:
+                        image.verify()
             except Exception as exc:
                 raise RawOutputValidationError("malformed_annotations", "An app-output mask cannot be decoded.") from exc
 
@@ -720,6 +963,7 @@ def _compute_raw_app_output_identity(
     dataset_root: str | os.PathLike[str],
     rel_path: str,
     class_labels: Sequence[str],
+    read_context: Any = None,
 ) -> RawAppOutputIdentity:
     """Re-read and validate app output, then digest its effective semantics."""
     normalized = normalize_rel_path(rel_path)
@@ -727,19 +971,38 @@ def _compute_raw_app_output_identity(
     if not root.is_dir():
         raise RawOutputValidationError("missing_dataset", "The dataset root is unavailable.")
     labels = [str(value or "").strip() for value in class_labels]
-    classes_digest = class_map_digest(labels)
-    image_path, image_digest, image_size, orientation, raw_size = _safe_image(root, normalized)
+    classes_digest = (
+        read_context.class_map_digest(labels)
+        if read_context is not None
+        else class_map_digest(labels)
+    )
+    image_path, image_digest, image_size, orientation, raw_size = _safe_image(
+        root, normalized, read_context
+    )
 
     # These caches key on timestamps; lifecycle identity must observe same-size,
     # same-mtime replacements as well as ordinary writes.
-    _cached_yolo_annotation_counts.cache_clear()
-    _coco_image_annotation_presence.cache_clear()
+    if read_context is None:
+        _cached_yolo_annotation_counts.cache_clear()
+        _cached_coco_image_annotation_presence.cache_clear()
 
-    roots = [Path(path) for path in resolve_dataset_export_read_dirs(str(root), normalized, "output", use_split_dirs=True)]
+    roots = [
+        Path(path)
+        for path in (
+            read_context.output_roots(normalized)
+            if read_context is not None
+            else resolve_dataset_export_read_dirs(str(root), normalized, "output", use_split_dirs=True)
+        )
+    ]
     root_results = []
     for index, output_root in enumerate(roots):
-        _assert_safe_path(root, output_root)
-        discovered, files, explicit_empty = _candidate_outputs(root, output_root, normalized)
+        if read_context is None:
+            _assert_safe_path(root, output_root)
+        else:
+            read_context.assert_safe_output_root(output_root)
+        discovered, files, explicit_empty = _candidate_outputs(
+            root, output_root, normalized, read_context
+        )
         root_results.append((output_root, discovered, files, explicit_empty, "canonical" if index == 0 else "legacy"))
 
     nonempty_roots = [result for result in root_results if result[2] or result[3]]
@@ -748,10 +1011,10 @@ def _compute_raw_app_output_identity(
     if not nonempty_roots:
         raise RawOutputValidationError("missing_output", "No valid app output exists for this image.")
     output_root, discovered, raw_files, explicit_empty, source_layout = nonempty_roots[0]
-    _validate_output_files(raw_files, labels)
+    _validate_output_files(raw_files, labels, read_context)
 
     api = importlib.import_module("gui.web.backend.api.annotations")
-    metadata_records = _metadata_records(root, normalized, roots)
+    metadata_records = _metadata_records(root, normalized, roots, read_context)
 
     ann_files = discovered
     def _finder(image_name: str, _dataset_path: str):
@@ -800,7 +1063,9 @@ def _compute_raw_app_output_identity(
         )
 
     coco_groups = None
-    with api.coco_annotation_cache():
+    with api.coco_annotation_cache(
+        read_context.coco_indices if read_context is not None else None
+    ):
         annotation = api._load_from_disk(
             dataset_path=str(root),
             rel_path=normalized,
@@ -865,10 +1130,19 @@ def compute_raw_app_output_identity(
     dataset_root: str | os.PathLike[str],
     rel_path: str,
     class_labels: Sequence[str],
+    *,
+    read_context: Any = None,
 ) -> RawAppOutputIdentity:
     """Compute a fail-closed identity for freshly parsed app output."""
     try:
-        return _compute_raw_app_output_identity(dataset_root, rel_path, class_labels)
+        if read_context is None:
+            return _compute_raw_app_output_identity(dataset_root, rel_path, class_labels)
+        from core.io.data_loader import annotation_read_context
+
+        with annotation_read_context(read_context):
+            return _compute_raw_app_output_identity(
+                dataset_root, rel_path, class_labels, read_context
+            )
     except RawOutputValidationError:
         raise
     except OSError as exc:

@@ -7,7 +7,7 @@ import unittest
 
 from PIL import Image
 
-from core.trainer.app_output_identity import compute_raw_app_output_identity
+from core.trainer.output_identity import compute_raw_app_output_identity
 from core.trainer.readiness import APPROVED_FOR_TRAINING, AppOutputLifecycle
 
 

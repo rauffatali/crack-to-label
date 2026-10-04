@@ -2,19 +2,30 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException
+from typing import Literal
 
-from core.trainer.app_output_identity import RawOutputValidationError
+from fastapi import APIRouter, HTTPException, Query
+
+from core.trainer.output_identity import RawOutputValidationError
 from core.trainer.readiness import (
     AppOutputLifecycle,
     LifecycleConflictError,
     LifecycleError,
+)
+from core.trainer.output_inventory import (
+    InventoryError,
+    build_inventory,
+    filter_and_page,
+    select_from_inventory,
 )
 from ..schemas import (
     TrainerAdoptionRequest,
     TrainerApprovalRequest,
     TrainerApprovalRevocationRequest,
     TrainerLifecycleResponse,
+    TrainerInventoryResponse,
+    TrainerSelectionRequest,
+    TrainerSelectionResponse,
 )
 from ..session import get_session
 
@@ -60,6 +71,68 @@ def _raise_lifecycle_error(exc: Exception) -> None:
             detail={"code": exc.code, "message": str(exc)},
         ) from exc
     raise exc
+
+
+def _raise_inventory_error(exc: InventoryError) -> None:
+    status_code = (
+        400
+        if exc.code == "no_dataset"
+        else 409
+        if exc.code in {"dataset_changed", "input_changed", "stale_inventory"}
+        else 422
+    )
+    raise HTTPException(
+        status_code=status_code,
+        detail={"code": exc.code, "message": str(exc)},
+    ) from exc
+
+
+@router.get("/inventory", response_model=TrainerInventoryResponse)
+def get_trainer_inventory(
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=50, ge=1, le=200),
+    state: Literal["invalid", "requires_adoption", "awaiting_approval", "stale", "approved"] | None = None,
+    eligible: bool | None = None,
+    annotation_mode: Literal["empty", "nonempty", "unknown"] | None = None,
+    path_contains: str | None = None,
+) -> TrainerInventoryResponse:
+    try:
+        inventory = build_inventory(get_session())
+        return TrainerInventoryResponse(
+            **filter_and_page(
+                inventory,
+                page=page,
+                page_size=page_size,
+                state=state,
+                eligible=eligible,
+                annotation_mode=annotation_mode,
+                path_contains=path_contains,
+            )
+        )
+    except InventoryError as exc:
+        _raise_inventory_error(exc)
+
+
+@router.post("/selection", response_model=TrainerSelectionResponse)
+def select_trainer_images(body: TrainerSelectionRequest) -> TrainerSelectionResponse:
+    if body.mode == "all_eligible" and (body.count is not None or body.stable_image_ids is not None):
+        raise HTTPException(status_code=422, detail="all_eligible does not accept count or stable_image_ids.")
+    if body.mode == "first_n_eligible" and (body.count is None or body.stable_image_ids is not None):
+        raise HTTPException(status_code=422, detail="first_n_eligible requires count and does not accept stable_image_ids.")
+    if body.mode == "explicit_ids" and (body.stable_image_ids is None or body.count is not None):
+        raise HTTPException(status_code=422, detail="explicit_ids requires stable_image_ids and does not accept count.")
+    try:
+        return TrainerSelectionResponse(
+            **select_from_inventory(
+                get_session(),
+                inventory_token=body.inventory_token,
+                mode=body.mode,
+                count=body.count,
+                stable_image_ids=body.stable_image_ids,
+            )
+        )
+    except InventoryError as exc:
+        _raise_inventory_error(exc)
 
 
 @router.get("/images/{image_id}", response_model=TrainerLifecycleResponse)

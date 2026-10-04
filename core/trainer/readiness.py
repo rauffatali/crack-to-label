@@ -15,7 +15,7 @@ import threading
 from typing import Any, Iterator, Mapping, Sequence
 
 from core.io.utils import resolve_dataset_export_dir
-from .app_output_identity import (
+from .output_identity import (
     RawAppOutputIdentity,
     RawOutputValidationError,
     class_map_digest,
@@ -117,8 +117,14 @@ def content_record_key(rel_path: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
 
 
-def canonical_output_root(dataset_root: str | os.PathLike[str], rel_path: str) -> Path:
+def canonical_output_root(
+    dataset_root: str | os.PathLike[str],
+    rel_path: str,
+    read_context: Any = None,
+) -> Path:
     normalized = normalize_rel_path(rel_path)
+    if read_context is not None:
+        return Path(read_context.output_roots(normalized)[0])
     return Path(
         resolve_dataset_export_dir(
             str(dataset_root), normalized, "output", use_split_dirs=True
@@ -126,17 +132,21 @@ def canonical_output_root(dataset_root: str | os.PathLike[str], rel_path: str) -
     )
 
 
-def content_record_path(dataset_root: str | os.PathLike[str], rel_path: str) -> Path:
+def content_record_path(
+    dataset_root: str | os.PathLike[str], rel_path: str, read_context: Any = None
+) -> Path:
     return (
-        canonical_output_root(dataset_root, rel_path)
+        canonical_output_root(dataset_root, rel_path, read_context)
         / "trainer"
         / "content"
         / f"{content_record_key(rel_path)}.json"
     )
 
 
-def approval_manifest_path(dataset_root: str | os.PathLike[str], rel_path: str) -> Path:
-    return canonical_output_root(dataset_root, rel_path) / "trainer" / "approvals.json"
+def approval_manifest_path(
+    dataset_root: str | os.PathLike[str], rel_path: str, read_context: Any = None
+) -> Path:
+    return canonical_output_root(dataset_root, rel_path, read_context) / "trainer" / "approvals.json"
 
 
 def _safe_create_parent(dataset_root: Path, parent: Path) -> None:
@@ -156,7 +166,19 @@ def _safe_create_parent(dataset_root: Path, parent: Path) -> None:
         _assert_safe_path(root, cursor)
 
 
-def _read_json(path: Path, dataset_root: Path) -> dict[str, Any] | None:
+def _read_json(
+    path: Path, dataset_root: Path, read_context: Any = None
+) -> dict[str, Any] | None:
+    if read_context is not None:
+        try:
+            payload = read_context.json_document(
+                path, dataset_root, max_bytes=_MAX_METADATA_BYTES
+            )
+        except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+            raise LifecycleError("repair_required", "Trainer metadata is malformed.") from exc
+        if payload is not None and not isinstance(payload, dict):
+            raise LifecycleError("repair_required", "Trainer metadata has an invalid structure.")
+        return payload
     _assert_safe_path(dataset_root, path)
     try:
         info = path.lstat()
@@ -209,8 +231,14 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any], dataset_root: Pat
             pass
 
 
-def _read_content(dataset_root: Path, rel_path: str) -> dict[str, Any] | None:
-    payload = _read_json(content_record_path(dataset_root, rel_path), dataset_root)
+def _read_content(
+    dataset_root: Path, rel_path: str, read_context: Any = None
+) -> dict[str, Any] | None:
+    payload = _read_json(
+        content_record_path(dataset_root, rel_path, read_context),
+        dataset_root,
+        read_context,
+    )
     if payload is None:
         return None
     if payload.get("schema_version") != CONTENT_RECORD_SCHEMA_VERSION:
@@ -245,8 +273,22 @@ def _valid_approval_record(record: Any) -> bool:
     return True
 
 
-def _read_approval_manifest(dataset_root: Path, rel_path: str) -> tuple[dict[str, Any], bool]:
-    payload = _read_json(approval_manifest_path(dataset_root, rel_path), dataset_root)
+def _read_approval_manifest(
+    dataset_root: Path, rel_path: str, read_context: Any = None
+) -> tuple[dict[str, Any], bool]:
+    manifest_path = approval_manifest_path(dataset_root, rel_path, read_context)
+    if read_context is not None:
+        return read_context.cached_annotation_parse(
+            manifest_path,
+            "approval-validation",
+            lambda: _validate_approval_manifest(
+                _read_json(manifest_path, dataset_root, read_context)
+            ),
+        )
+    return _validate_approval_manifest(_read_json(manifest_path, dataset_root))
+
+
+def _validate_approval_manifest(payload):
     if payload is None:
         return {"schema_version": APPROVAL_MANIFEST_SCHEMA_VERSION, "approvals": {}}, False
     version = payload.get("schema_version")
@@ -318,14 +360,21 @@ class AppOutputLifecycle:
         self.class_labels = tuple(str(label or "").strip() for label in class_labels)
         self.class_map_digest = class_map_digest(self.class_labels)
 
-    def current_identity(self, rel_path: str) -> RawAppOutputIdentity:
-        return compute_raw_app_output_identity(self.dataset_root, rel_path, self.class_labels)
+    def current_identity(
+        self, rel_path: str, *, read_context: Any = None
+    ) -> RawAppOutputIdentity:
+        return compute_raw_app_output_identity(
+            self.dataset_root,
+            rel_path,
+            self.class_labels,
+            read_context=read_context,
+        )
 
-    def status(self, rel_path: str) -> LifecycleStatus:
+    def status(self, rel_path: str, *, read_context: Any = None) -> LifecycleStatus:
         normalized = normalize_rel_path(rel_path)
         with dataset_lifecycle_lock(self.dataset_root):
             try:
-                raw = self.current_identity(normalized)
+                raw = self.current_identity(normalized, read_context=read_context)
             except RawOutputValidationError as exc:
                 return LifecycleStatus(
                     stable_image_id=content_record_key(normalized),
@@ -342,9 +391,27 @@ class AppOutputLifecycle:
                 )
 
             try:
-                content = _read_content(self.dataset_root, normalized)
-                manifest, legacy_manifest = _read_approval_manifest(self.dataset_root, normalized)
+                content = _read_content(self.dataset_root, normalized, read_context)
+                manifest, legacy_manifest = _read_approval_manifest(
+                    self.dataset_root, normalized, read_context
+                )
             except LifecycleError as exc:
+                return LifecycleStatus(
+                    stable_image_id=content_record_key(normalized),
+                    normalized_rel_path=normalized,
+                    current_raw_identity=raw.raw_identity_digest,
+                    adopted_identity=None,
+                    approved_identity=None,
+                    state="invalid",
+                    reason_code=exc.code,
+                    eligible=False,
+                    annotation_count=raw.annotation_count,
+                    class_map_digest=raw.class_map_digest,
+                    approval_state=None,
+                )
+            except RawOutputValidationError as exc:
+                if read_context is None:
+                    raise
                 return LifecycleStatus(
                     stable_image_id=content_record_key(normalized),
                     normalized_rel_path=normalized,

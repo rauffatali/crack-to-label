@@ -4,7 +4,7 @@ Pydantic v2 models for all API request / response shapes.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, Literal, Optional
+from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 from pydantic import field_validator
@@ -188,6 +188,86 @@ class TrainerLifecycleResponse(BaseModel):
     annotation_count: Optional[int] = None
     class_map_digest: Optional[str] = None
     approval_state: Optional[str] = None
+
+
+class TrainerInventoryItem(BaseModel):
+    image_id: int
+    stable_image_id: str
+    normalized_rel_path: str
+    current_raw_identity: Optional[str] = None
+    adopted_identity: Optional[str] = None
+    approved_identity: Optional[str] = None
+    state: Literal["invalid", "requires_adoption", "awaiting_approval", "stale", "approved"]
+    eligible: bool
+    reason_code: Optional[str] = None
+    annotation_count: Optional[int] = None
+    class_map_digest: Optional[str] = None
+    approval_state: Optional[str] = None
+    annotation_mode: Literal["empty", "nonempty", "unknown"]
+
+
+class TrainerInventorySummary(BaseModel):
+    total_images: int
+    candidate_images: int
+    invalid: int
+    requires_adoption: int
+    awaiting_approval: int
+    stale: int
+    approved: int
+    eligible: int
+    ineligible: int
+    confirmed_empty: int
+    nonempty_approved: int
+    matched_count: int
+
+
+class TrainerInventoryResponse(BaseModel):
+    schema_version: int
+    dataset_binding: str
+    inventory_token: str
+    ordering_version: str
+    summary: TrainerInventorySummary
+    matched_count: int
+    page: int
+    page_size: int
+    total_pages: int
+    items: List[TrainerInventoryItem]
+
+
+StableImageId = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
+class TrainerSelectionRequest(BaseModel):
+    inventory_token: str = Field(pattern=r"^[0-9a-f]{64}$")
+    mode: Literal["all_eligible", "first_n_eligible", "explicit_ids"]
+    count: Optional[int] = Field(default=None, ge=1)
+    stable_image_ids: Optional[List[StableImageId]] = None
+
+
+class TrainerSelectionItem(BaseModel):
+    stable_image_id: str
+    normalized_rel_path: str
+    current_raw_identity: Optional[str] = None
+    state: str
+    eligible: bool
+    annotation_count: Optional[int] = None
+    approval_state: Optional[str] = None
+
+
+class TrainerSelectionRejection(BaseModel):
+    stable_image_id: str
+    reason_code: str
+    state: Optional[str] = None
+
+
+class TrainerSelectionResponse(BaseModel):
+    fresh_inventory_token: str
+    selected: List[TrainerSelectionItem]
+    rejected: List[TrainerSelectionRejection]
+    available_eligible_count: int
+    selected_count: int
+    rejected_count: int
+    shortfall: Optional[int] = None
 
 
 # ---------------------------------------------------------------------------

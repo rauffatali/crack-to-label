@@ -177,7 +177,7 @@ def managed_output_files(dataset_root: Path, rel_path: str) -> Dict[str, Path]:
             if _is_managed_file(relative, stem) and entry.is_file():
                 result[relative.as_posix()] = Path(entry.path)
 
-    from core.trainer.app_output_identity import _assert_safe_path, normalize_rel_path
+    from core.trainer.output_identity import _assert_safe_path, normalize_rel_path
     from core.trainer.readiness import content_record_key
 
     normalized = normalize_rel_path(rel_path)

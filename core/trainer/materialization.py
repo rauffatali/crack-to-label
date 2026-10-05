@@ -1,0 +1,256 @@
+"""Selected-source capture and single-process atomic snapshot publication."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, replace
+import os
+from pathlib import Path
+import shutil
+import stat
+import tempfile
+import threading
+
+from .materialized_snapshot import (
+    MaterializationError, MaterializedFileDescriptor, MaterializedSnapshotMember,
+    build_manifest, canonical_annotation, canonical_json, sha256, verify_snapshot_directory,
+)
+from .output_identity import RawOutputValidationError, capture_app_output, class_map_digest
+from .output_inventory import (
+    InventoryError, InventoryReadContext, capture_session_binding,
+    validate_image_aliases, validate_session_binding,
+)
+from .paths import (
+    TrainerPathError, ensure_directory, inspect_path, resolve_training_root, snapshot_base, validate_training_root,
+    validate_source_components,
+)
+from .readiness import AppOutputLifecycle, dataset_lifecycle_lock
+from .snapshot_spec import SnapshotSpec, SnapshotSpecError, validate_snapshot_spec
+
+
+@dataclass(frozen=True)
+class MaterializationRequest:
+    spec: SnapshotSpec
+    binding: object
+
+
+_ROOT_LOCKS = {}
+_ROOT_LOCKS_GUARD = threading.Lock()
+
+
+@contextmanager
+def _root_lock(root):
+    key = os.path.normcase(os.path.realpath(root))
+    with _ROOT_LOCKS_GUARD:
+        lock, count = _ROOT_LOCKS.get(key, (threading.RLock(), 0))
+        _ROOT_LOCKS[key] = (lock, count + 1)
+    try:
+        with lock:
+            yield
+    finally:
+        with _ROOT_LOCKS_GUARD:
+            current, count = _ROOT_LOCKS[key]
+            if count == 1:
+                del _ROOT_LOCKS[key]
+            else:
+                _ROOT_LOCKS[key] = (current, count - 1)
+
+
+def _check_binding(session, binding, spec):
+    current = capture_session_binding(session)
+    if current is not None and current.labels != tuple(item.label for item in spec.class_map):
+        raise MaterializationError("class_map_changed", "The current class map differs from the frozen spec.")
+    validate_session_binding(session, binding)
+
+
+def _capture_selected(session, request):
+    binding, spec = request.binding, request.spec
+    _check_binding(session, binding, spec)
+    inspect_path(binding.dataset_root)
+    for relative in binding.normalized_paths:
+        validate_source_components(relative)
+    validate_image_aliases(binding)
+    active = set(binding.normalized_paths)
+    if any(member.normalized_rel_path not in active for member in spec.members):
+        raise MaterializationError("source_member_missing", "A selected source member is not active.")
+    if class_map_digest(binding.labels) != spec.class_map_digest:
+        raise MaterializationError("class_map_changed", "The current class-map digest differs.")
+    context = InventoryReadContext(binding.dataset_root)
+    service = AppOutputLifecycle(binding.dataset_root, binding.labels)
+    captured = []
+    for member in spec.members:
+        try:
+            evidence = capture_app_output(binding.dataset_root, member.normalized_rel_path,
+                                          binding.labels, read_context=context)
+        except RawOutputValidationError as exc:
+            code = "unsafe_path" if exc.code == "unsafe_path" else (
+                "source_member_missing" if exc.code == "missing_image" else "source_changed"
+            )
+            raise MaterializationError(code, "Selected source evidence cannot be validated.") from exc
+        raw = evidence.identity
+        if (raw.raw_identity_digest != member.current_raw_identity
+                or raw.annotation_count != member.annotation_count
+                or raw.class_map_digest != spec.class_map_digest):
+            raise MaterializationError("source_changed", "Selected source evidence differs from the spec.")
+        status = service.status(member.normalized_rel_path, read_context=context)
+        if (not status.eligible or status.state != "approved"
+                or status.current_raw_identity != member.current_raw_identity
+                or status.adopted_identity != member.adopted_identity
+                or status.approved_identity != member.approved_identity
+                or status.approval_state != member.approval_state
+                or status.annotation_count != member.annotation_count
+                or status.class_map_digest != spec.class_map_digest):
+            raise MaterializationError("approval_changed", "Current approval or eligibility differs from the spec.")
+        captured.append(evidence)
+        context.release_file_bytes(binding.dataset_root / member.normalized_rel_path)
+    context.verify_cached_inputs()
+    _check_binding(session, binding, spec)
+    return tuple(captured), context
+
+
+def _write_file(path: Path, encoded: bytes):
+    ensure_directory(path.parent)
+    if inspect_path(path) is not None:
+        raise MaterializationError("snapshot_write_failed", "Staged payload unexpectedly exists.")
+    with path.open("xb") as handle:
+        handle.write(encoded)
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _copy_image(binding, member, evidence, destination):
+    context = InventoryReadContext(binding.dataset_root)
+    source = binding.dataset_root / member.normalized_rel_path
+    encoded = context.read_bytes(source, binding.dataset_root)
+    if sha256(encoded) != evidence.image_sha256:
+        raise MaterializationError("source_changed", "Selected image changed before copying.")
+    _write_file(destination, encoded)
+    context.verify_cached_inputs()
+
+
+def _descriptor(stage, relative):
+    from .materialized_snapshot import _read_file
+
+    try:
+        encoded = _read_file(stage / relative)
+    except MaterializationError as exc:
+        raise MaterializationError("snapshot_verification_failed", "Produced file verification failed.") from exc
+    return MaterializedFileDescriptor(relative, len(encoded), sha256(encoded))
+
+
+def _cleanup_stage(stage, owner) -> bool:
+    """Remove only the unchanged, unlinked directory owned by this attempt."""
+    try:
+        info = inspect_path(stage)
+        if info is None:
+            return True
+        if (info.st_dev, info.st_ino) != owner or not stat.S_ISDIR(info.st_mode):
+            return False
+        from .materialized_snapshot import _inventory
+
+        _inventory(stage)
+        shutil.rmtree(stage)
+        return True
+    except (OSError, TrainerPathError, MaterializationError):
+        return False
+
+
+def _verify_produced(path, snapshot_id):
+    try:
+        return verify_snapshot_directory(path, snapshot_id)
+    except MaterializationError as exc:
+        raise MaterializationError("snapshot_verification_failed", "Produced snapshot verification failed.") from exc
+
+
+def materialize_snapshot(session, spec: SnapshotSpec, *, root=None, publication_guard=None):
+    """Realize an inert spec; publication_guard must coordinate backend writers.
+
+    Only one process may write a storage root. Final snapshots are never replaced.
+    """
+    try:
+        validate_snapshot_spec(spec)
+        binding = capture_session_binding(session)
+        if binding is None:
+            raise MaterializationError("no_dataset", "No dataset loaded.")
+        root = (resolve_training_root(dataset_root=binding.dataset_root) if root is None
+                else validate_training_root(root, dataset_root=binding.dataset_root))
+        with _root_lock(root):
+            return _materialize(session, MaterializationRequest(spec, binding), root, publication_guard)
+    except MaterializationError:
+        raise
+    except SnapshotSpecError as exc:
+        code = ("unsupported_spec_schema" if exc.code in {"unknown_schema", "unknown_raw_identity_schema"}
+                else "spec_digest_mismatch" if exc.code == "digest_mismatch" else "invalid_spec")
+        raise MaterializationError(code, "The snapshot specification is invalid.") from exc
+    except TrainerPathError as exc:
+        raise MaterializationError("unsafe_path", "Trainer storage is unsafe or unsupported.") from exc
+    except RawOutputValidationError as exc:
+        raise MaterializationError("unsafe_path" if exc.code == "unsafe_path" else "source_changed",
+                                   "Selected source evidence changed or is unsafe.") from exc
+    except InventoryError as exc:
+        code = "dataset_changed" if exc.code == "dataset_changed" else (
+            "unsafe_path" if exc.code in {"physical_image_alias", "duplicate_image_path", "invalid_dataset"} else "source_changed"
+        )
+        raise MaterializationError(code, "The active source context changed or is unsafe.") from exc
+    except OSError as exc:
+        raise MaterializationError("snapshot_write_failed", "Snapshot storage operation failed.") from exc
+
+
+def _materialize(session, request, root, publication_guard):
+    evidence, initial_context = _capture_selected(session, request)
+    base = snapshot_base(root)
+    ensure_directory(base / ".staging")
+    stage = Path(tempfile.mkdtemp(prefix="s-", dir=base / ".staging"))
+    owner_info = inspect_path(stage)
+    if owner_info is None or not stat.S_ISDIR(owner_info.st_mode):
+        raise MaterializationError("snapshot_write_failed", "Staging ownership could not be established.")
+    owner = (owner_info.st_dev, owner_info.st_ino)
+    try:
+        files, members = [], []
+        for selected, captured in zip(request.spec.members, evidence):
+            prefix = "m/" + selected.stable_image_id
+            image_path, annotation_path = prefix + "/image.bin", prefix + "/annotation.json"
+            _copy_image(request.binding, selected, captured, stage / image_path)
+            image_descriptor = _descriptor(stage, image_path)
+            if image_descriptor.sha256 != captured.image_sha256:
+                raise MaterializationError("snapshot_verification_failed", "Copied image integrity mismatch.")
+            _write_file(stage / annotation_path, canonical_json(canonical_annotation(request.spec, selected, captured)))
+            files.extend((image_descriptor, _descriptor(stage, annotation_path)))
+            members.append(MaterializedSnapshotMember(
+                selected.stable_image_id, selected.normalized_rel_path, selected.current_raw_identity,
+                captured.identity.source_layout, selected.approval_state, selected.annotation_count,
+                captured.identity.annotation_digest, image_path, annotation_path,
+            ))
+        _write_file(stage / "spec.json", canonical_json(request.spec.to_dict()))
+        files.append(_descriptor(stage, "spec.json"))
+        manifest = build_manifest(request.spec, members, files)
+        _write_file(stage / "manifest.json", canonical_json(manifest.to_dict()))
+        _verify_produced(stage, manifest.snapshot_id)
+        guard = publication_guard(request.binding.dataset_root) if publication_guard else nullcontext()
+        with guard:
+            with dataset_lifecycle_lock(request.binding.dataset_root):
+                # Recheck mutable approval and source evidence before publication.
+                _capture_selected(session, request)
+                initial_context.verify_cached_inputs()
+                with getattr(session, "_lock", nullcontext()):
+                    _check_binding(session, request.binding, request.spec)
+                    final = base / manifest.snapshot_id
+                    try:
+                        final_info = inspect_path(final)
+                    except TrainerPathError as exc:
+                        raise MaterializationError("snapshot_conflict", "The existing snapshot path is unsafe.") from exc
+                    if final_info is not None:
+                        try:
+                            existing = verify_snapshot_directory(final, manifest.snapshot_id)
+                            if existing.manifest != manifest or existing.spec != request.spec:
+                                raise MaterializationError("snapshot_conflict", "The existing realization differs.")
+                        except MaterializationError as exc:
+                            raise MaterializationError("snapshot_conflict", "An existing snapshot conflicts or is corrupt.") from exc
+                        return replace(existing, reused=True)
+                    inspect_path(stage)
+                    os.rename(stage, final)
+                    stage = None
+        return _verify_produced(final, manifest.snapshot_id)
+    finally:
+        if stage is not None and not _cleanup_stage(stage, owner):
+            raise MaterializationError("snapshot_write_failed", "Owned staging could not be removed safely.")

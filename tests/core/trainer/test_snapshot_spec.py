@@ -19,6 +19,8 @@ from core.trainer.snapshot_spec import (
     SnapshotSummary,
     create_snapshot_spec,
     validate_snapshot_spec,
+    snapshot_spec_from_dict,
+    snapshot_spec_from_json,
 )
 
 
@@ -247,6 +249,50 @@ class SnapshotSpecTests(unittest.TestCase):
         with self.assertRaises(SnapshotSpecError) as raw_schema_error:
             validate_snapshot_spec(replace(spec, raw_identity_schema_version=RAW_IDENTITY_SCHEMA_VERSION + 1))
         self.assertEqual(raw_schema_error.exception.code, "unknown_raw_identity_schema")
+
+    def valid_spec(self):
+        row = self.row("images/a.png", "a" * 64)
+        return self.create([row], [row["stable_image_id"]])
+
+    def test_durable_value_roundtrip(self):
+        spec = self.valid_spec()
+        self.assertEqual(snapshot_spec_from_dict(spec.to_dict()), spec)
+        self.assertEqual(snapshot_spec_from_json(snapshot_spec._canonical_json(spec.to_dict())), spec)
+
+    def test_durable_decoder_rejects_extra_fields(self):
+        for target in ("root", "member", "class", "summary"):
+            value = self.valid_spec().to_dict()
+            selected = {"root": value, "member": value["members"][0],
+                        "class": value["class_map"][0], "summary": value["summary"]}[target]
+            selected["unexpected"] = True
+            with self.assertRaises(SnapshotSpecError):
+                snapshot_spec_from_dict(value)
+
+    def test_durable_decoder_rejects_type_coercion(self):
+        for value in ("1", True, 1.0):
+            data = self.valid_spec().to_dict()
+            data["members"][0]["annotation_count"] = value
+            with self.assertRaises(SnapshotSpecError):
+                snapshot_spec_from_dict(data)
+
+    def test_durable_duplicate_json_keys_rejected(self):
+        encoded = snapshot_spec._canonical_json(self.valid_spec().to_dict())
+        with self.assertRaises(SnapshotSpecError):
+            snapshot_spec_from_json(b'{"schema_version":1,' + encoded[1:])
+
+    def test_timezone_aware_timestamp_required(self):
+        spec = self.valid_spec()
+        for value in ("", "2026-10-05", "2026-10-05T00:00:00", "malformed",
+                      "2026-02-30T00:00:00Z", "2026-10-05T00:00:00+25:00", "2026-10-05T00:00:00+04:99"):
+            with self.assertRaises(SnapshotSpecError):
+                validate_snapshot_spec(replace(spec, created_at=value))
+
+    def test_timezone_string_preserved_and_digest_unchanged(self):
+        spec = self.valid_spec()
+        for value in ("2026-10-05T00:00:00Z", "2026-10-05T00:00:00.123+04:00"):
+            updated = replace(spec, created_at=value)
+            self.assertEqual(snapshot_spec_from_dict(updated.to_dict()).created_at, value)
+            self.assertEqual(updated.spec_digest, spec.spec_digest)
 
 
 if __name__ == "__main__":

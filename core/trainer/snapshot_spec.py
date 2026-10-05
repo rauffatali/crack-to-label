@@ -307,8 +307,15 @@ def validate_snapshot_spec(spec: SnapshotSpec) -> None:
 
     if spec.summary != _summary_for(spec.members, spec.class_map):
         _raise_spec_error("invalid_summary", "The snapshot summary does not match its members.")
-    if not isinstance(spec.created_at, str) or not spec.created_at:
-        _raise_spec_error("invalid_metadata", "Creation time must be a nonempty string.")
+    if not isinstance(spec.created_at, str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)", spec.created_at
+    ):
+        _raise_spec_error("invalid_spec", "Creation time must be a timezone-aware ISO datetime.")
+    try:
+        if datetime.fromisoformat(spec.created_at).utcoffset() is None:
+            raise ValueError("naive timestamp")
+    except ValueError as exc:
+        raise SnapshotSpecError("invalid_spec", "Creation time must be a timezone-aware ISO datetime.") from exc
     if spec.app_version is not None and not isinstance(spec.app_version, str):
         _raise_spec_error("invalid_metadata", "Application version must be a string when provided.")
 
@@ -437,7 +444,7 @@ def create_snapshot_spec(
     selected_ids = _validate_selection_ids(stable_image_ids)
     if not isinstance(inventory_token, str) or not _SHA256_RE.fullmatch(inventory_token):
         _raise_spec_error("invalid_inventory_token", "The inventory token is malformed.")
-    timestamp = created_at or datetime.now(timezone.utc).isoformat()
+    timestamp = datetime.now(timezone.utc).isoformat() if created_at is None else created_at
 
     def finalize(inventory: InventoryBuild) -> SnapshotSpec:
         return _spec_from_inventory(
@@ -452,3 +459,48 @@ def create_snapshot_spec(
     if not isinstance(result, SnapshotSpec):
         raise InventoryError("invalid_inventory", "Snapshot construction returned an invalid value.")
     return result
+
+
+def _exact_fields(value, required, optional=()):
+    if type(value) is not dict or not set(required) <= value.keys() or value.keys() - set(required) - set(optional):
+        raise SnapshotSpecError("invalid_spec", "Unexpected or missing snapshot fields.")
+    return value
+
+
+def snapshot_spec_from_dict(value: object) -> SnapshotSpec:
+    """Decode an untrusted value without coercion or extra fields."""
+    required = ("schema_version", "raw_identity_schema_version", "spec_id", "spec_digest",
+                "class_map_digest", "class_map", "members", "summary", "created_at")
+    data = _exact_fields(value, required, ("app_version",))
+    if type(data["class_map"]) is not list or type(data["members"]) is not list:
+        raise SnapshotSpecError("invalid_spec", "Class map and members must be arrays.")
+    if "app_version" in data and data["app_version"] is not None and type(data["app_version"]) is not str:
+        raise SnapshotSpecError("invalid_spec", "Application version must be a string.")
+    classes = tuple(SnapshotClass(**_exact_fields(item, ("class_id", "label"))) for item in data["class_map"])
+    member_fields = tuple(SnapshotMember.__dataclass_fields__)
+    members = tuple(SnapshotMember(**_exact_fields(item, member_fields)) for item in data["members"])
+    summary = SnapshotSummary(**_exact_fields(data["summary"], tuple(SnapshotSummary.__dataclass_fields__)))
+    spec = SnapshotSpec(**{key: data[key] for key in required if key not in {"class_map", "members", "summary"}},
+                        class_map=classes, members=members, summary=summary, app_version=data.get("app_version"))
+    validate_snapshot_spec(spec)
+    return spec
+
+
+def snapshot_spec_from_json(encoded: bytes) -> SnapshotSpec:
+    """Reject duplicate keys in durable JSON before decoding the value."""
+    def pairs(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise SnapshotSpecError("invalid_spec", "Duplicate snapshot JSON key.")
+            result[key] = value
+        return result
+
+    try:
+        value = json.loads(encoded.decode("utf-8"), object_pairs_hook=pairs,
+                           parse_constant=lambda _: (_ for _ in ()).throw(ValueError("nonfinite")))
+        return snapshot_spec_from_dict(value)
+    except SnapshotSpecError:
+        raise
+    except (ValueError, TypeError, UnicodeError, RecursionError) as exc:
+        raise SnapshotSpecError("invalid_spec", "Snapshot JSON is invalid.") from exc

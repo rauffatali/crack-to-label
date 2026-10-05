@@ -4,7 +4,12 @@ from __future__ import annotations
 
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Response
+
+from core.trainer.materialization import materialize_snapshot
+from core.trainer.materialized_snapshot import MaterializationError, load_materialized_snapshot
+from core.trainer.paths import TrainerPathError, resolve_training_root
+from ..services.annotation_persistence.save_coordination import dataset_export_lock
 
 from core.trainer.output_identity import RawOutputValidationError
 from core.trainer.readiness import (
@@ -18,7 +23,7 @@ from core.trainer.output_inventory import (
     filter_and_page,
     select_from_inventory,
 )
-from core.trainer.snapshot_spec import SnapshotSpecError, create_snapshot_spec
+from core.trainer.snapshot_spec import SnapshotSpecError, create_snapshot_spec, snapshot_spec_from_dict
 from ..schemas import (
     TrainerAdoptionRequest,
     TrainerApprovalRequest,
@@ -29,11 +34,50 @@ from ..schemas import (
     TrainerSelectionResponse,
     TrainerSnapshotSpecRequest,
     TrainerSnapshotSpecResponse,
+    TrainerMaterializationRequest,
+    TrainerMaterializedSnapshotResponse,
 )
 from ..session import get_session
 
 
 router = APIRouter(prefix="/api/trainer", tags=["trainer-lifecycle"])
+
+
+def _raise_materialization_error(exc):
+    codes = {
+        "invalid_spec": 422, "unsupported_spec_schema": 422, "spec_digest_mismatch": 422,
+        "no_dataset": 400, "source_member_missing": 409, "source_changed": 409,
+        "approval_changed": 409, "class_map_changed": 409, "dataset_changed": 409,
+        "snapshot_conflict": 409, "snapshot_corrupt": 409, "unsupported_materialization_schema": 422,
+        "snapshot_not_found": 404, "unsafe_path": 422,
+        "snapshot_write_failed": 500, "snapshot_verification_failed": 500,
+    }
+    raise HTTPException(status_code=codes[exc.code], detail={"code": exc.code, "message": str(exc)}) from exc
+
+
+@router.post("/snapshots", response_model=TrainerMaterializedSnapshotResponse, status_code=201)
+def create_materialized_snapshot(body: TrainerMaterializationRequest, response: Response):
+    try:
+        spec = snapshot_spec_from_dict(body.spec.model_dump(exclude_none=True))
+        snapshot = materialize_snapshot(get_session(), spec, publication_guard=dataset_export_lock)
+        response.status_code = 200 if snapshot.reused else 201
+        return snapshot.response()
+    except SnapshotSpecError as exc:
+        code = ("unsupported_spec_schema" if exc.code in {"unknown_schema", "unknown_raw_identity_schema"}
+                else "spec_digest_mismatch" if exc.code == "digest_mismatch" else "invalid_spec")
+        _raise_materialization_error(MaterializationError(code, "The snapshot specification is invalid."))
+    except MaterializationError as exc:
+        _raise_materialization_error(exc)
+
+
+@router.get("/snapshots/{snapshot_id}", response_model=TrainerMaterializedSnapshotResponse)
+def get_materialized_snapshot(snapshot_id: str):
+    try:
+        return load_materialized_snapshot(resolve_training_root(), snapshot_id).response()
+    except TrainerPathError as exc:
+        _raise_materialization_error(MaterializationError("unsafe_path", "Trainer storage is unsafe or unsupported."))
+    except MaterializationError as exc:
+        _raise_materialization_error(exc)
 
 
 def _target(image_id: int):

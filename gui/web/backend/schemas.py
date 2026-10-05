@@ -278,11 +278,13 @@ class TrainerSnapshotSpecRequest(BaseModel):
 
 
 class TrainerSnapshotClass(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
     class_id: int = Field(ge=0)
     label: str
 
 
 class TrainerSnapshotMember(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
     stable_image_id: StableImageId
     normalized_rel_path: str
     current_raw_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -295,6 +297,7 @@ class TrainerSnapshotMember(BaseModel):
 
 
 class TrainerSnapshotSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
     member_count: int = Field(ge=1)
     annotation_count_total: int = Field(ge=0)
     confirmed_empty_count: int = Field(ge=0)
@@ -302,6 +305,7 @@ class TrainerSnapshotSummary(BaseModel):
 
 
 class TrainerSnapshotSpecResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
     schema_version: int
     raw_identity_schema_version: int
     spec_id: str = Field(pattern=r"^[0-9a-f]{64}$")
@@ -312,6 +316,22 @@ class TrainerSnapshotSpecResponse(BaseModel):
     summary: TrainerSnapshotSummary
     created_at: str
     app_version: Optional[str] = None
+
+
+class TrainerMaterializationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    spec: TrainerSnapshotSpecResponse
+
+
+class TrainerMaterializedSnapshotResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    snapshot_id: StableImageId
+    snapshot_digest: StableImageId
+    spec_digest: StableImageId
+    summary: TrainerSnapshotSummary
+    materialized: Literal[True]
+    verified: Literal[True]
+    reused: bool
 
 
 # ---------------------------------------------------------------------------

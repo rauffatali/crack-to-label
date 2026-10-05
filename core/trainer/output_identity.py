@@ -92,6 +92,42 @@ class RawAppOutputIdentity:
     invalid_labels: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class CapturedAppOutput:
+    """Identity and immutable serialization evidence from the same parse."""
+
+    identity: RawAppOutputIdentity
+    image_sha256: str
+    encoded_format: str
+    raw_size: tuple[int, int]
+    size: tuple[int, int]
+    exif_orientation: int
+    semantics_json: bytes
+    raw_identity_schema_version: int = RAW_IDENTITY_SCHEMA_VERSION
+
+    @property
+    def semantics(self) -> dict[str, Any]:
+        return json.loads(self.semantics_json)
+
+
+def raw_identity_digest(*, normalized_rel_path: str, image_sha256: str,
+                        annotation_digest: str, class_map_digest: str,
+                        source_layout: str, schema_version: int = RAW_IDENTITY_SCHEMA_VERSION) -> str:
+    """Shared composition for live identity and sealed evidence verification."""
+    return _digest_json({
+        "schema_version": schema_version,
+        "normalized_rel_path": normalized_rel_path,
+        "image_sha256": image_sha256,
+        "annotation_digest": annotation_digest,
+        "class_map_digest": class_map_digest,
+        "source_layout": source_layout,
+    })
+
+
+def annotation_semantic_digest(semantics: Mapping[str, Any]) -> str:
+    return _digest_json(semantics)
+
+
 def normalize_rel_path(rel_path: str) -> str:
     value = str(rel_path or "").replace("\\", "/")
     if not value or "\x00" in value or value.startswith("/"):
@@ -367,7 +403,7 @@ def _context_existing_file(dataset_root: Path, path: Path, read_context: Any) ->
 
 def _safe_image(
     dataset_root: Path, rel_path: str, read_context: Any = None
-) -> tuple[Path, str, tuple[int, int], int, tuple[int, int]]:
+) -> tuple[Path, str, tuple[int, int], int, tuple[int, int], str]:
     image_path = dataset_root / Path(*rel_path.split("/"))
     try:
         if read_context is None:
@@ -382,6 +418,7 @@ def _safe_image(
         from io import BytesIO
 
         with Image.open(BytesIO(image_bytes)) as image:
+            encoded_format = image.format
             orientation = 1
             try:
                 from core.io.image import get_exif_orientation
@@ -399,7 +436,7 @@ def _safe_image(
         raise RawOutputValidationError("unreadable_image", "The requested image cannot be decoded.") from exc
     if len(corrected_size) != 2 or min(corrected_size) <= 0:
         raise RawOutputValidationError("unreadable_image", "The requested image has invalid dimensions.")
-    return image_path, hashlib.sha256(image_bytes).hexdigest(), corrected_size, orientation, raw_size
+    return image_path, hashlib.sha256(image_bytes).hexdigest(), corrected_size, orientation, raw_size, encoded_format
 
 
 def _normal_image_key(value: str) -> str:
@@ -964,7 +1001,8 @@ def _compute_raw_app_output_identity(
     rel_path: str,
     class_labels: Sequence[str],
     read_context: Any = None,
-) -> RawAppOutputIdentity:
+    capture: bool = False,
+) -> RawAppOutputIdentity | CapturedAppOutput:
     """Re-read and validate app output, then digest its effective semantics."""
     normalized = normalize_rel_path(rel_path)
     root = Path(os.path.abspath(dataset_root))
@@ -976,7 +1014,7 @@ def _compute_raw_app_output_identity(
         if read_context is not None
         else class_map_digest(labels)
     )
-    image_path, image_digest, image_size, orientation, raw_size = _safe_image(
+    image_path, image_digest, image_size, orientation, raw_size, encoded_format = _safe_image(
         root, normalized, read_context
     )
 
@@ -1105,16 +1143,11 @@ def _compute_raw_app_output_identity(
     if coco_groups is not None:
         semantics["coco_instance_groups"] = coco_groups
     annotation_hash = _digest_json(semantics)
-    identity_payload = {
-        "schema_version": RAW_IDENTITY_SCHEMA_VERSION,
-        "normalized_rel_path": normalized,
-        "image_sha256": image_digest,
-        "annotation_digest": annotation_hash,
-        "class_map_digest": classes_digest,
-        "source_layout": source_layout,
-    }
-    raw_digest = _digest_json(identity_payload)
-    return RawAppOutputIdentity(
+    raw_digest = raw_identity_digest(
+        normalized_rel_path=normalized, image_sha256=image_digest,
+        annotation_digest=annotation_hash, class_map_digest=classes_digest, source_layout=source_layout,
+    )
+    identity = RawAppOutputIdentity(
         raw_identity_digest=raw_digest,
         annotation_digest=annotation_hash,
         class_map_digest=classes_digest,
@@ -1124,6 +1157,11 @@ def _compute_raw_app_output_identity(
         has_unresolved_review=unresolved,
         invalid_labels=invalid_labels,
     )
+    if capture:
+        encoded = json.dumps(semantics, ensure_ascii=False, allow_nan=False,
+                             sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return CapturedAppOutput(identity, image_digest, encoded_format, raw_size, image_size, orientation, encoded)
+    return identity
 
 
 def compute_raw_app_output_identity(
@@ -1132,16 +1170,17 @@ def compute_raw_app_output_identity(
     class_labels: Sequence[str],
     *,
     read_context: Any = None,
-) -> RawAppOutputIdentity:
+    capture: bool = False,
+) -> RawAppOutputIdentity | CapturedAppOutput:
     """Compute a fail-closed identity for freshly parsed app output."""
     try:
         if read_context is None:
-            return _compute_raw_app_output_identity(dataset_root, rel_path, class_labels)
+            return _compute_raw_app_output_identity(dataset_root, rel_path, class_labels, capture=capture)
         from core.io.data_loader import annotation_read_context
 
         with annotation_read_context(read_context):
             return _compute_raw_app_output_identity(
-                dataset_root, rel_path, class_labels, read_context
+                dataset_root, rel_path, class_labels, read_context, capture=capture
             )
     except RawOutputValidationError:
         raise
@@ -1153,3 +1192,9 @@ def compute_raw_app_output_identity(
         raise RawOutputValidationError(
             "malformed_annotations", "App-output annotations are malformed."
         ) from exc
+
+
+def capture_app_output(dataset_root, rel_path, class_labels, *, read_context=None) -> CapturedAppOutput:
+    return compute_raw_app_output_identity(
+        dataset_root, rel_path, class_labels, read_context=read_context, capture=True
+    )

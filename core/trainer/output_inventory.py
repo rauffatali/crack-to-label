@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -63,7 +63,7 @@ class StaleInventoryError(InventoryError):
 class _FileBytes:
     signature: tuple[int, int, int, int, int, int]
     digest: str
-    value: bytes
+    value: bytes | None
     path: Path
 
 
@@ -278,6 +278,12 @@ class InventoryReadContext:
                 raise RawOutputValidationError(
                     "repair_required", "Trainer metadata exceeds the supported size."
                 )
+            if cached.value is None:
+                signature, value, digest = self._read_current_bytes(target, max_bytes=max_bytes)
+                if digest != cached.digest:
+                    raise self._input_changed()
+                self._file_bytes[key] = _FileBytes(signature, digest, value, target)
+                return value
             return cached.value
         signature, value, digest = self._read_current_bytes(
             target, max_bytes=max_bytes, check_after_read=False
@@ -285,6 +291,12 @@ class InventoryReadContext:
         self._file_bytes[key] = _FileBytes(signature, digest, value, target)
         self._missing_inputs.pop(key, None)
         return value
+
+    def release_file_bytes(self, path: str | os.PathLike[str]) -> None:
+        """Keep the content proof while releasing a member's image buffer."""
+        key = self._key(path)
+        if key in self._file_bytes:
+            self._file_bytes[key] = replace(self._file_bytes[key], value=None)
 
     def verify_cached_inputs(self) -> None:
         cached_files = tuple(self._file_bytes.items())
@@ -575,6 +587,20 @@ def _assert_session_unchanged(session, snapshot: _SessionSnapshot) -> None:
         or current.app_state is not snapshot.app_state
     ):
         raise DatasetChangedError()
+
+
+def capture_session_binding(session):
+    return _capture_session(session)
+
+
+def validate_session_binding(session, binding) -> None:
+    _assert_session_unchanged(session, binding)
+
+
+def validate_image_aliases(binding) -> None:
+    for relative in binding.normalized_paths:
+        _assert_safe_path(binding.dataset_root, binding.dataset_root / Path(*relative.split("/")))
+    _assert_no_physical_aliases(binding.dataset_root, binding.normalized_paths)
 
 
 def _has_output_evidence(

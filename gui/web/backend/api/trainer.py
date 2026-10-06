@@ -5,6 +5,10 @@ from __future__ import annotations
 from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi.exceptions import RequestValidationError
+from fastapi.routing import APIRoute
+
+from core.trainer.dataset_split_plan import DatasetSplitPlanError, create_dataset_split_plan
 
 from core.trainer.materialization import materialize_snapshot
 from core.trainer.materialized_snapshot import MaterializationError, load_materialized_snapshot
@@ -36,11 +40,49 @@ from ..schemas import (
     TrainerSnapshotSpecResponse,
     TrainerMaterializationRequest,
     TrainerMaterializedSnapshotResponse,
+    TrainerDatasetSplitPlanRequest,
+    TrainerDatasetSplitPlanResponse,
 )
 from ..session import get_session
 
 
 router = APIRouter(prefix="/api/trainer", tags=["trainer-lifecycle"])
+
+
+class _DatasetSplitPlanRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def validate_request(request):
+            try:
+                # Cache parsed JSON before FastAPI converts parser failures to HTTP 400.
+                await request.json()
+            except (ValueError, UnicodeError, RecursionError) as exc:
+                raise HTTPException(422, detail={"code": "invalid_split_plan",
+                                                "message": "The split plan request JSON is invalid."}) from exc
+            try:
+                return await handler(request)
+            except RequestValidationError as exc:
+                raise HTTPException(422, detail={"code": "invalid_split_plan",
+                                                "message": "The split plan request is invalid."}) from exc
+
+        return validate_request
+
+
+def create_split_plan(body: TrainerDatasetSplitPlanRequest):
+    try:
+        return create_dataset_split_plan(body.snapshot_id, body.split.model_dump(), root=resolve_training_root())
+    except DatasetSplitPlanError as exc:
+        raise HTTPException(422, detail={"code": exc.code, "message": str(exc)}) from exc
+    except TrainerPathError:
+        _raise_materialization_error(MaterializationError("unsafe_path", "Trainer storage is unsafe or unsupported."))
+    except MaterializationError as exc:
+        _raise_materialization_error(exc)
+
+
+router.add_api_route("/dataset-split-plans", create_split_plan, methods=["POST"],
+                     response_model=TrainerDatasetSplitPlanResponse, response_model_exclude_none=True,
+                     route_class_override=_DatasetSplitPlanRoute)
 
 
 def _raise_materialization_error(exc):

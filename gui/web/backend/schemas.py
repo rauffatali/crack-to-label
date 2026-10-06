@@ -334,6 +334,73 @@ class TrainerMaterializedSnapshotResponse(BaseModel):
     reused: bool
 
 
+class TrainerAutomaticSplitPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    kind: Literal["automatic"]
+    algorithm_version: int = Field(ge=1, le=1)
+    seed: int = Field(ge=0, le=2147483647)
+    validation_percent: int = Field(ge=1, le=50)
+
+
+class TrainerExplicitSplitPolicy(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    kind: Literal["explicit"]
+    policy_version: int = Field(ge=1, le=1)
+
+
+class TrainerExplicitSplitRequest(TrainerExplicitSplitPolicy):
+    train_member_ids: List[StableImageId] = Field(min_length=1)
+    validation_member_ids: List[StableImageId] = Field(min_length=1)
+
+
+class TrainerDatasetSplitPlanRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    snapshot_id: str
+    split: Annotated[TrainerAutomaticSplitPolicy | TrainerExplicitSplitRequest, Field(discriminator="kind")]
+
+
+class TrainerDatasetSplitPlan(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    schema_version: int = Field(ge=1, le=1)
+    split_plan_id: StableImageId
+    split_plan_digest: StableImageId
+    snapshot_id: StableImageId
+    spec_digest: StableImageId
+    class_map_digest: StableImageId
+    split_policy: Annotated[TrainerAutomaticSplitPolicy | TrainerExplicitSplitPolicy, Field(discriminator="kind")]
+    train_member_ids: List[StableImageId] = Field(min_length=1)
+    validation_member_ids: List[StableImageId] = Field(min_length=1)
+
+
+class TrainerSplitSummary(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    member_count: int = Field(ge=1)
+    positive_member_count: int = Field(ge=0)
+    confirmed_empty_member_count: int = Field(ge=0)
+    annotation_primitive_count: int = Field(ge=0)
+
+
+class TrainerSplitSummaries(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    train: TrainerSplitSummary
+    validation: TrainerSplitSummary
+
+
+class TrainerSplitDiagnostic(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    code: Literal["zero_positive_members", "empty_class_map", "tiny_validation_split",
+                  "high_confirmed_empty_fraction", "split_allocation_adjusted"]
+    split: Optional[Literal["train", "validation"]] = None
+
+
+class TrainerDatasetSplitPlanResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    split_plan: TrainerDatasetSplitPlan
+    class_map: List[TrainerSnapshotClass]
+    summaries: TrainerSplitSummaries
+    diagnostics: List[TrainerSplitDiagnostic]
+
+
 # ---------------------------------------------------------------------------
 # AI
 # ---------------------------------------------------------------------------

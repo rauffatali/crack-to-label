@@ -55,8 +55,11 @@ jobs:
         run: |
           uv venv --python 3.12 .venv
           uv pip sync --python .venv/bin/python .github/ci/requirements.lock
+          uv pip install --python .venv/bin/python "httpx==0.28.1" "requests==2.32.5"
       - name: Run tracked CI regressions
         run: .venv/bin/python -m unittest discover -s tests/ci -v
+      - name: Run DatasetSplitPlan core and API regressions
+        run: .venv/bin/python -m unittest tests.core.trainer.test_dataset_split_plan tests.backend.api.test_trainer_dataset_split_plan_api -v
 
   frontend:
     name: Frontend Build
@@ -101,9 +104,14 @@ jobs:
       - name: Install locked CI dependencies
         run: |
           uv venv --python 3.12 .venv
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           uv pip sync --python .venv/Scripts/python.exe .github/ci/requirements.lock
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv pip install --python .venv/Scripts/python.exe "httpx==0.28.1" "requests==2.32.5"
       - name: Run tracked CI regressions
         run: .venv/Scripts/python.exe -m unittest discover -s tests/ci -v
+      - name: Run DatasetSplitPlan core and API regressions
+        run: .venv/Scripts/python.exe -m unittest tests.core.trainer.test_dataset_split_plan tests.backend.api.test_trainer_dataset_split_plan_api -v
 
   quality-gate:
     name: PR Quality Gate

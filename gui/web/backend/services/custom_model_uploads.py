@@ -7,10 +7,14 @@ import logging
 import os
 from pathlib import Path
 import re
+import stat
 import threading
 import time
 import uuid
 from typing import Any, Mapping
+
+from core.trainer.checkpoint_identity import CheckpointIdentityError
+from core.trainer.paths import TrainerPathError, inspect_path
 
 
 logger = logging.getLogger(__name__)
@@ -123,6 +127,31 @@ def resolve_managed_upload_reference(reference: str, root: Path) -> Path | None:
     if not candidate.is_file():
         raise UploadPolicyError(404, "The managed custom-model upload was not found.")
     return candidate
+
+
+def resolve_managed_checkpoint_reference(reference: str, root: Path) -> Path:
+    """Resolve an existing opaque upload for reading without following aliases."""
+    if type(reference) is not str or not reference.startswith(MANAGED_REFERENCE_PREFIX):
+        raise CheckpointIdentityError("invalid_checkpoint_reference", "The managed checkpoint reference is invalid.")
+    filename = reference[len(MANAGED_REFERENCE_PREFIX):]
+    if not _MANAGED_FILENAME_RE.fullmatch(filename):
+        raise CheckpointIdentityError("invalid_checkpoint_reference", "The managed checkpoint reference is invalid.")
+    root = Path(root)
+    candidate = root / filename
+    try:
+        root_info = inspect_path(root)
+        info = inspect_path(candidate)
+        if root_info is None or info is None:
+            raise CheckpointIdentityError("checkpoint_not_found", "The managed checkpoint was not found.")
+        if not stat.S_ISDIR(root_info.st_mode) or not stat.S_ISREG(info.st_mode):
+            raise CheckpointIdentityError("checkpoint_not_regular_file", "The managed checkpoint must be a regular file.")
+        if candidate.parent != root or candidate.resolve(strict=True) != candidate:
+            raise TrainerPathError("Aliased managed paths are unsupported.")
+        return candidate
+    except (TrainerPathError, OSError, ValueError) as exc:
+        if isinstance(exc, CheckpointIdentityError):
+            raise
+        raise CheckpointIdentityError("unsafe_path", "The managed checkpoint path cannot be inspected safely.") from exc
 
 
 def _safe_original_name(raw_name: str | None) -> tuple[str, str]:

@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from typing import Literal
+from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 
 from core.trainer.dataset_split_plan import DatasetSplitPlanError, create_dataset_split_plan
+from core.trainer.checkpoint_identity import CheckpointIdentityError, identify_managed_checkpoint, strict_json
+from ..services.custom_model_uploads import managed_weights_root, resolve_managed_checkpoint_reference
 
 from core.trainer.materialization import materialize_snapshot
 from core.trainer.materialized_snapshot import MaterializationError, load_materialized_snapshot
@@ -42,11 +45,50 @@ from ..schemas import (
     TrainerMaterializedSnapshotResponse,
     TrainerDatasetSplitPlanRequest,
     TrainerDatasetSplitPlanResponse,
+    TrainerCheckpointIdentityRequest,
+    TrainerCheckpointIdentityResponse,
 )
 from ..session import get_session
 
 
 router = APIRouter(prefix="/api/trainer", tags=["trainer-lifecycle"])
+
+
+class _CheckpointIdentityRoute(APIRoute):
+    def get_route_handler(self):
+        handler = super().get_route_handler()
+
+        async def validate_request(request):
+            try:
+                request._json = strict_json(await request.body())
+                return await handler(request)
+            except (CheckpointIdentityError, RequestValidationError) as exc:
+                raise HTTPException(422, detail={"code": "invalid_checkpoint_reference",
+                                                "message": "The managed checkpoint request is invalid."}) from exc
+
+        return validate_request
+
+
+def create_checkpoint_identity(body: TrainerCheckpointIdentityRequest):
+    try:
+        root = managed_weights_root(Path(__file__).resolve().parents[4])
+    except OSError as exc:
+        raise HTTPException(422, detail={"code": "unsafe_path",
+                                        "message": "Managed checkpoint storage cannot be inspected safely."}) from exc
+    try:
+        identity = identify_managed_checkpoint(
+            body.managed_reference,
+            resolve_reference=lambda reference: resolve_managed_checkpoint_reference(reference, root))
+        return {"managed_reference": body.managed_reference, "content_identity": identity.to_dict()}
+    except CheckpointIdentityError as exc:
+        status = (404 if exc.code == "checkpoint_not_found" else
+                  409 if exc.code in {"checkpoint_unreadable", "checkpoint_changed_during_identity"} else 422)
+        raise HTTPException(status, detail={"code": exc.code, "message": str(exc)}) from exc
+
+
+router.add_api_route("/checkpoint-identities", create_checkpoint_identity, methods=["POST"],
+                     response_model=TrainerCheckpointIdentityResponse,
+                     route_class_override=_CheckpointIdentityRoute)
 
 
 class _DatasetSplitPlanRoute(APIRoute):

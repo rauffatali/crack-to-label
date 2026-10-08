@@ -62,6 +62,8 @@ jobs:
         run: .venv/bin/python -m unittest tests.core.trainer.test_dataset_split_plan tests.backend.api.test_trainer_dataset_split_plan_api -v
       - name: Run managed checkpoint content identity core and API regressions
         run: .venv/bin/python -m unittest tests.core.trainer.test_checkpoint_identity tests.backend.api.test_trainer_checkpoint_identity_api -v
+      - name: Run immutable training task identity regressions
+        run: .venv/bin/python -B -m unittest tests.core.trainer.test_task_identity -v
 
   frontend:
     name: Frontend Build
@@ -116,6 +118,8 @@ jobs:
         run: .venv/Scripts/python.exe -m unittest tests.core.trainer.test_dataset_split_plan tests.backend.api.test_trainer_dataset_split_plan_api -v
       - name: Run managed checkpoint content identity core and API regressions
         run: .venv/Scripts/python.exe -m unittest tests.core.trainer.test_checkpoint_identity tests.backend.api.test_trainer_checkpoint_identity_api -v
+      - name: Run immutable training task identity regressions
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_task_identity -v
 
   quality-gate:
     name: PR Quality Gate

@@ -353,6 +353,27 @@ class TrainerExplicitSplitRequest(TrainerExplicitSplitPolicy):
     validation_member_ids: List[StableImageId] = Field(min_length=1)
 
 
+class TrainerCheckpointIdentityRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    managed_reference: str
+
+
+class TrainerCheckpointContentIdentity(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    schema_version: Literal[1]
+    artifact_kind: Literal["opaque_checkpoint_file"]
+    byte_count: int = Field(ge=0)
+    sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    checkpoint_content_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    checkpoint_content_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class TrainerCheckpointIdentityResponse(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    managed_reference: str
+    content_identity: TrainerCheckpointContentIdentity
+
+
 class TrainerDatasetSplitPlanRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     snapshot_id: str

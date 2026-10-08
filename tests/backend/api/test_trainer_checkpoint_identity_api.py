@@ -189,7 +189,7 @@ class TrainerCheckpointIdentityApiTests(unittest.TestCase):
         self.assertIn("200", operations["post"]["responses"])
         for method in ("GET", "DELETE", "PUT", "PATCH"):
             self.assertEqual(self.client.request(method, ROUTE).status_code, 405)
-        paths = [route.path for route in self.app.routes if "checkpoint" in route.path]
+        paths = [path for path in self.app.openapi()["paths"] if "checkpoint" in path]
         self.assertEqual(paths, [ROUTE])
 
     def test_no_session_dataset_or_snapshot_dependency(self):

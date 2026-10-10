@@ -64,6 +64,8 @@ jobs:
         run: .venv/bin/python -m unittest tests.core.trainer.test_checkpoint_identity tests.backend.api.test_trainer_checkpoint_identity_api -v
       - name: Run immutable training task identity regressions
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_task_identity -v
+      - name: Run immutable training adapter identity regressions
+        run: .venv/bin/python -B -m unittest tests.core.trainer.test_adapter_identity -v
 
   frontend:
     name: Frontend Build
@@ -120,6 +122,8 @@ jobs:
         run: .venv/Scripts/python.exe -m unittest tests.core.trainer.test_checkpoint_identity tests.backend.api.test_trainer_checkpoint_identity_api -v
       - name: Run immutable training task identity regressions
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_task_identity -v
+      - name: Run immutable training adapter identity regressions
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_adapter_identity -v
 
   quality-gate:
     name: PR Quality Gate

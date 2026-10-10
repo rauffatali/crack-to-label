@@ -66,6 +66,8 @@ jobs:
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_task_identity -v
       - name: Run immutable training adapter identity regressions
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_adapter_identity -v
+      - name: Run typed Ultralytics YOLO training configuration regressions
+        run: .venv/bin/python -B -m unittest tests.models.ultralytics.train.test_training_config -v
 
   frontend:
     name: Frontend Build
@@ -124,6 +126,8 @@ jobs:
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_task_identity -v
       - name: Run immutable training adapter identity regressions
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_adapter_identity -v
+      - name: Run typed Ultralytics YOLO training configuration regressions
+        run: .venv/Scripts/python.exe -B -m unittest tests.models.ultralytics.train.test_training_config -v
 
   quality-gate:
     name: PR Quality Gate

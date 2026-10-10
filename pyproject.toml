@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "crack-to-label"
-version = "0.2.10.dev0"
+version = "0.2.10"
 description = "Annotation tool for annotating crack objects on road pavement surfaces"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"

@@ -4,29 +4,33 @@ from dataclasses import FrozenInstanceError, replace
 import hashlib
 import json
 from pathlib import Path
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 from core.trainer import dataset_split_plan as engine
-from core.trainer.materialized_snapshot import canonical_json
+from core.trainer.materialized_snapshot import (canonical_json, MaterializedSnapshot,
+    MaterializedSnapshotManifest, MaterializedSnapshotMember, MaterializedFileDescriptor)
+from core.trainer.snapshot_spec import SnapshotSpec, SnapshotClass, SnapshotSummary
 from tests.core.trainer.test_materialization import SnapshotFixture
 
 
 def fixture(count=5, *, empty=False, classes=True):
     """Already-verified evidence for pure partition tests; no filesystem authority."""
     ids = tuple(f"{index:064x}" for index in range(1, count + 1))
-    members = tuple(SimpleNamespace(stable_image_id=item, image_path=f"images/{item}.png",
-                                   annotation_count=0 if empty else index + 1,
-                                   approval_state="confirmed_empty" if empty else "approved_for_training")
+    members = tuple(MaterializedSnapshotMember(item, f"images/{item}.png", "d" * 64, "polygons",
+                                   "confirmed_empty" if empty else "approved_for_training",
+                                   0 if empty else index + 1, "e" * 64,
+                                   f"images/{item}.png", f"annotations/{item}.json")
                     for index, item in enumerate(ids))
-    files = tuple(SimpleNamespace(relative_path=member.image_path,
-                                  sha256=hashlib.sha256(member.stable_image_id.encode()).hexdigest())
+    files = tuple(MaterializedFileDescriptor(member.image_path, 0,
+                                  hashlib.sha256(member.stable_image_id.encode()).hexdigest())
                   for member in members)
-    return SimpleNamespace(manifest=SimpleNamespace(snapshot_id="a" * 64, members=members, files=files),
-                           spec=SimpleNamespace(spec_digest="b" * 64, class_map_digest="c" * 64,
-                                                class_map=(SimpleNamespace(to_dict=lambda: {"class_id": 0, "label": "crack"}),)
-                                                if classes else ()))
+    class_map = (SnapshotClass(0, "crack"),) if classes else ()
+    summary = SnapshotSummary(count, sum(m.annotation_count for m in members), count if empty else 0, len(class_map))
+    manifest = MaterializedSnapshotManifest("trainer_materialized_snapshot_v1", 1, 1, "a" * 64,
+        "a" * 64, "b" * 64, "c" * 64, summary, len(files), 0, files, members)
+    spec = SnapshotSpec(1, 1, "b" * 64, "b" * 64, "c" * 64, class_map, (), summary, "fixture")
+    return MaterializedSnapshot(Path("unused"), manifest, spec)
 
 
 AUTO = {"kind": "automatic", "algorithm_version": 1, "seed": 123, "validation_percent": 20}
@@ -188,7 +192,8 @@ class DatasetSplitPlanTests(unittest.TestCase):
         first = self.create()
         self.assertEqual(first, self.create())
         reversed_snapshot = fixture()
-        reversed_snapshot.manifest.members = tuple(reversed(reversed_snapshot.manifest.members))
+        reversed_snapshot = replace(reversed_snapshot, manifest=replace(reversed_snapshot.manifest,
+                                    members=tuple(reversed(reversed_snapshot.manifest.members))))
         self.assertEqual(first, self.create(snapshot=reversed_snapshot))
         for key in ("train_member_ids", "validation_member_ids"):
             self.assertEqual(first["split_plan"][key], sorted(first["split_plan"][key]))
@@ -237,8 +242,8 @@ class DatasetSplitPlanTests(unittest.TestCase):
 
     def test_confirmed_empty_preserved_and_summary(self):
         snapshot = fixture()
-        snapshot.manifest.members[0].annotation_count = 0
-        snapshot.manifest.members[0].approval_state = "confirmed_empty"
+        object.__setattr__(snapshot.manifest.members[0], "annotation_count", 0)
+        object.__setattr__(snapshot.manifest.members[0], "approval_state", "confirmed_empty")
         result = self.create(self.explicit(self.ids[1:], self.ids[:1]), snapshot)
         self.assertEqual(result["summaries"]["validation"], {"member_count": 1, "positive_member_count": 0,
             "confirmed_empty_member_count": 1, "annotation_primitive_count": 0})
@@ -263,12 +268,12 @@ class DatasetSplitPlanTests(unittest.TestCase):
 
     def test_high_empty_fraction_threshold(self):
         snapshot = fixture(4)
-        snapshot.manifest.members[0].approval_state = "confirmed_empty"
+        object.__setattr__(snapshot.manifest.members[0], "approval_state", "confirmed_empty")
         result = self.create(self.explicit(self.ids[:2], self.ids[2:4]), snapshot)
         self.assertFalse(any(item["code"] == "high_confirmed_empty_fraction" for item in result["diagnostics"]))
 
     def duplicate(self, snapshot, first, second):
-        snapshot.manifest.files[second].sha256 = snapshot.manifest.files[first].sha256
+        object.__setattr__(snapshot.manifest.files[second], "sha256", snapshot.manifest.files[first].sha256)
 
     def test_duplicates_within_train_allowed(self):
         snapshot = fixture()

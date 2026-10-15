@@ -30,7 +30,7 @@ class SnapshotFixture:
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="ctl-snapshot-")
         self.addCleanup(self.temp.cleanup)
-        self.workspace = Path(self.temp.name)
+        self.workspace = Path(self.temp.name).resolve()
         self.dataset = self.workspace / "data"
         self.storage = self.workspace / "training"
         self.images = ["images/a.png", "images/b.png", "images/empty.png"]
@@ -75,6 +75,15 @@ class SnapshotFixture:
 
     def materialize(self, spec=None, **kwargs):
         return materialize_snapshot(self.session, spec or self.spec, root=self.storage, **kwargs)
+
+    def use_project_storage(self):
+        from core.trainer.paths import prepare_training_project, resolve_training_root
+        environment = patch.dict(os.environ, {"CRACK_TO_LABEL_APP_ROOT": str(self.workspace / "app")})
+        environment.start()
+        self.addCleanup(environment.stop)
+        os.environ.pop("CRACK_TO_LABEL_TRAINING_ROOT", None)
+        self.project_storage = prepare_training_project(self.dataset)
+        self.storage = resolve_training_root(project=self.project_storage)
 
     def assert_error(self, code, action=None):
         with self.assertRaises(MaterializationError) as caught:
@@ -379,7 +388,7 @@ class MaterializationTests(SnapshotFixture, unittest.TestCase):
                                                   "summary", "materialized", "verified", "reused"})
         manifest = snapshot.manifest.to_dict()
         self.assertFalse({"split", "checkpoint", "task", "model", "run"} & manifest.keys())
-        self.assertEqual(set(p.name for p in self.storage.iterdir()), {"snapshots"})
+        self.assertEqual(set(p.name for p in self.storage.iterdir()), {"snapshots", ".storage.lock"})
 
 
 if __name__ == "__main__":

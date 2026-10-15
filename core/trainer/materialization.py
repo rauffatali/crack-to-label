@@ -1,4 +1,4 @@
-"""Selected-source capture and single-process atomic snapshot publication."""
+"""Selected-source capture and coordinated atomic snapshot publication."""
 
 from __future__ import annotations
 
@@ -22,8 +22,9 @@ from .output_inventory import (
 )
 from .paths import (
     TrainerPathError, ensure_directory, inspect_path, resolve_training_root, snapshot_base, validate_training_root,
-    validate_source_components,
+    validate_source_components, prepare_training_project, snapshot_publication_lock,
 )
+from core.storage import StorageError, ProjectStorage
 from .readiness import AppOutputLifecycle, dataset_lifecycle_lock
 from .snapshot_spec import SnapshotSpec, SnapshotSpecError, validate_snapshot_spec
 
@@ -162,22 +163,42 @@ def _verify_produced(path, snapshot_id):
         raise MaterializationError("snapshot_verification_failed", "Produced snapshot verification failed.") from exc
 
 
-def materialize_snapshot(session, spec: SnapshotSpec, *, root=None, publication_guard=None):
+def materialize_snapshot(session, spec: SnapshotSpec, *, root=None, project=None, publication_guard=None):
     """Realize an inert spec; publication_guard must coordinate backend writers.
 
-    Only one process may write a storage root. Final snapshots are never replaced.
+    Default writes register project storage. An explicit root remains a low-level
+    realization locator for fixtures and callers deliberately choosing that root.
+    Final snapshots are never replaced.
     """
     try:
         validate_snapshot_spec(spec)
         binding = capture_session_binding(session)
         if binding is None:
             raise MaterializationError("no_dataset", "No dataset loaded.")
-        root = (resolve_training_root(dataset_root=binding.dataset_root) if root is None
-                else validate_training_root(root, dataset_root=binding.dataset_root))
+        if root is not None and project is not None:
+            raise MaterializationError("unsafe_path", "Trainer storage selectors conflict.")
+        if root is None:
+            project = prepare_training_project(binding.dataset_root) if project is None else project
+            if type(project) is not ProjectStorage:
+                raise MaterializationError("unsafe_path", "Trainer project storage is invalid.")
+            from core.storage import paths
+            source = paths.canonical_directory(binding.dataset_root)
+            if source != project.project_root:
+                raise MaterializationError("unsafe_path", "Trainer project storage does not match the selected source.")
+            root = resolve_training_root(project=project, dataset_root=binding.dataset_root)
+        else:
+            root = validate_training_root(root, dataset_root=binding.dataset_root)
         with _root_lock(root):
-            return _materialize(session, MaterializationRequest(spec, binding), root, publication_guard)
+            request = MaterializationRequest(spec, binding)
+            captured = _capture_selected(session, request)
+            with snapshot_publication_lock(root):
+                return _materialize(session, request, root, publication_guard, captured)
     except MaterializationError:
         raise
+    except StorageError as exc:
+        code = (exc.code if exc.code in {"storage_busy", "legacy_training_root_conflict"} else
+                "snapshot_write_failed" if exc.code == "storage_unavailable" else "unsafe_path")
+        raise MaterializationError(code, "Trainer project storage is unavailable, conflicting or unsafe.") from None
     except SnapshotSpecError as exc:
         code = ("unsupported_spec_schema" if exc.code in {"unknown_schema", "unknown_raw_identity_schema"}
                 else "spec_digest_mismatch" if exc.code == "digest_mismatch" else "invalid_spec")
@@ -196,8 +217,8 @@ def materialize_snapshot(session, spec: SnapshotSpec, *, root=None, publication_
         raise MaterializationError("snapshot_write_failed", "Snapshot storage operation failed.") from exc
 
 
-def _materialize(session, request, root, publication_guard):
-    evidence, initial_context = _capture_selected(session, request)
+def _materialize(session, request, root, publication_guard, captured):
+    evidence, initial_context = captured
     base = snapshot_base(root)
     ensure_directory(base / ".staging")
     stage = Path(tempfile.mkdtemp(prefix="s-", dir=base / ".staging"))

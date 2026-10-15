@@ -15,7 +15,9 @@ from ..services.custom_model_uploads import managed_weights_root, resolve_manage
 
 from core.trainer.materialization import materialize_snapshot
 from core.trainer.materialized_snapshot import MaterializationError, load_materialized_snapshot
-from core.trainer.paths import TrainerPathError, resolve_training_root
+from core.trainer.paths import TrainerPathError, resolve_training_root, prepare_training_project
+from core.storage import ApplicationStorage, StorageError
+from core.storage import paths as storage_paths
 from ..services.annotation_persistence.save_coordination import dataset_export_lock
 
 from core.trainer.output_identity import RawOutputValidationError
@@ -111,9 +113,33 @@ class _DatasetSplitPlanRoute(APIRoute):
         return validate_request
 
 
-def create_split_plan(body: TrainerDatasetSplitPlanRequest):
+def _project_training_root(project_scope):
+    if project_scope is not None:
+        storage_paths.validate_scope_id(project_scope)
+    root = storage_paths.resolve_application_root()
+    if storage_paths.inspect_path(root) is None:
+        raise MaterializationError("snapshot_not_found", "Trainer project history was not found.")
+    app = ApplicationStorage.open(root_override=root)
+    if project_scope is None:
+        session = get_session()
+        source = storage_paths.canonical_directory(session.dataset_path)
+        project_scope = storage_paths.project_scope_id(
+            storage_paths.canonical_path_text(str(source), storage_paths.platform_name()), storage_paths.platform_name())
+    return resolve_training_root(project=app.open_project(project_scope))
+
+
+def _raise_storage_error(exc):
+    code = (exc.code if exc.code in {"storage_busy", "legacy_training_root_conflict"} else
+            "storage_unavailable" if exc.code == "storage_unavailable" else
+            "snapshot_not_found" if exc.code == "project_not_found" else "unsafe_path")
+    _raise_materialization_error(MaterializationError(code, "Trainer project storage cannot be opened safely."))
+
+
+def create_split_plan(body: TrainerDatasetSplitPlanRequest, project_scope: str | None = Query(None)):
     try:
-        return create_dataset_split_plan(body.snapshot_id, body.split.model_dump(), root=resolve_training_root())
+        return create_dataset_split_plan(body.snapshot_id, body.split.model_dump(), root=_project_training_root(project_scope))
+    except StorageError as exc:
+        _raise_storage_error(exc)
     except DatasetSplitPlanError as exc:
         raise HTTPException(422, detail={"code": exc.code, "message": str(exc)}) from exc
     except TrainerPathError:
@@ -134,6 +160,8 @@ def _raise_materialization_error(exc):
         "approval_changed": 409, "class_map_changed": 409, "dataset_changed": 409,
         "snapshot_conflict": 409, "snapshot_corrupt": 409, "unsupported_materialization_schema": 422,
         "snapshot_not_found": 404, "unsafe_path": 422,
+        "storage_busy": 409, "legacy_training_root_conflict": 409,
+        "storage_unavailable": 503,
         "snapshot_write_failed": 500, "snapshot_verification_failed": 500,
     }
     raise HTTPException(status_code=codes[exc.code], detail={"code": exc.code, "message": str(exc)}) from exc
@@ -143,9 +171,19 @@ def _raise_materialization_error(exc):
 def create_materialized_snapshot(body: TrainerMaterializationRequest, response: Response):
     try:
         spec = snapshot_spec_from_dict(body.spec.model_dump(exclude_none=True))
-        snapshot = materialize_snapshot(get_session(), spec, publication_guard=dataset_export_lock)
+        session = get_session()
+        if session.dataset_path is None:
+            raise MaterializationError("no_dataset", "No dataset loaded.")
+        project = prepare_training_project(session.dataset_path)
+        snapshot = materialize_snapshot(session, spec, project=project, publication_guard=dataset_export_lock)
         response.status_code = 200 if snapshot.reused else 201
+        scope_header = "X-Crack-To-Label-Project-Scope"
+        response.headers[scope_header] = project.scope_id
+        # Cross-origin browser clients need the operational locator for offline reads.
+        response.headers["Access-Control-Expose-Headers"] = scope_header
         return snapshot.response()
+    except StorageError as exc:
+        _raise_storage_error(exc)
     except SnapshotSpecError as exc:
         code = ("unsupported_spec_schema" if exc.code in {"unknown_schema", "unknown_raw_identity_schema"}
                 else "spec_digest_mismatch" if exc.code == "digest_mismatch" else "invalid_spec")
@@ -155,9 +193,11 @@ def create_materialized_snapshot(body: TrainerMaterializationRequest, response: 
 
 
 @router.get("/snapshots/{snapshot_id}", response_model=TrainerMaterializedSnapshotResponse)
-def get_materialized_snapshot(snapshot_id: str):
+def get_materialized_snapshot(snapshot_id: str, project_scope: str | None = Query(None)):
     try:
-        return load_materialized_snapshot(resolve_training_root(), snapshot_id).response()
+        return load_materialized_snapshot(_project_training_root(project_scope), snapshot_id).response()
+    except StorageError as exc:
+        _raise_storage_error(exc)
     except TrainerPathError as exc:
         _raise_materialization_error(MaterializationError("unsafe_path", "Trainer storage is unsafe or unsupported."))
     except MaterializationError as exc:

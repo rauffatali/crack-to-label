@@ -3,6 +3,8 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import replace
 import os
+from pathlib import Path
+import shutil
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +14,7 @@ from fastapi.testclient import TestClient
 from core.trainer import materialization as engine
 from core.trainer.output_identity import capture_app_output
 from core.trainer import snapshot_spec as logical
+from core.storage import ownership
 from gui.web.backend.api import trainer
 from tests.core.trainer.test_materialization import SnapshotFixture
 
@@ -19,9 +22,7 @@ from tests.core.trainer.test_materialization import SnapshotFixture
 class TrainerMaterializationApiTests(SnapshotFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
-        root_patch = patch.dict(os.environ, {"CRACK_TO_LABEL_TRAINING_ROOT": str(self.storage)})
-        root_patch.start()
-        self.addCleanup(root_patch.stop)
+        self.use_project_storage()
         session_patch = patch.object(trainer, "get_session", return_value=self.session)
         session_patch.start()
         self.addCleanup(session_patch.stop)
@@ -128,6 +129,25 @@ class TrainerMaterializationApiTests(SnapshotFixture, unittest.TestCase):
         self.assertNotIn(str(self.storage), new.text)
         self.assertNotIn(str(self.dataset), new.text)
 
+    def test_post_publishes_in_project_application_storage(self):
+        from pathlib import Path
+        from core.trainer.materialized_snapshot import load_materialized_snapshot
+        before = {p.relative_to(self.dataset):p.read_bytes() for p in self.dataset.rglob("*") if p.is_file()}
+        with patch.object(Path,"home",side_effect=AssertionError("real home forbidden")):
+            response = self.post()
+        self.assertEqual(response.status_code,201,response.text)
+        expected = self.workspace/"app"/"projects"/"v1"/self.project_storage.scope_id/"trainer"
+        snapshot = load_materialized_snapshot(expected,response.json()["snapshot_id"])
+        self.assertEqual(snapshot.path,expected/"snapshots"/"v1"/response.json()["snapshot_id"])
+        self.assertEqual({p.relative_to(self.dataset):p.read_bytes() for p in self.dataset.rglob("*") if p.is_file()},before)
+
+    def test_legacy_selector_conflict_is_explicit(self):
+        old = self.workspace / "legacy"
+        with patch.dict(os.environ,{"CRACK_TO_LABEL_TRAINING_ROOT":str(old)}):
+            self.error(self.post(),409,"legacy_training_root_conflict")
+        self.assertFalse(old.exists())
+        self.assertFalse(self.storage.exists())
+
     def test_post_roundtrip_optional_null_metadata(self):
         value = self.spec.to_dict()
         value["app_version"] = None
@@ -142,7 +162,8 @@ class TrainerMaterializationApiTests(SnapshotFixture, unittest.TestCase):
     def test_get_without_dataset(self):
         snapshot_id = self.post().json()["snapshot_id"]
         with patch.object(trainer, "get_session", side_effect=AssertionError("GET must not consult live session")):
-            response = self.client.get("/api/trainer/snapshots/" + snapshot_id)
+            response = self.client.get("/api/trainer/snapshots/" + snapshot_id,
+                                       params={"project_scope": self.project_storage.scope_id})
         self.assertEqual(response.status_code, 200, response.text)
         self.assertTrue(response.json()["verified"])
 
@@ -178,6 +199,126 @@ class TrainerMaterializationApiTests(SnapshotFixture, unittest.TestCase):
     def test_error_contract_storage_failure(self):
         with patch.object(engine.os, "rename", side_effect=PermissionError("private host details")):
             self.error(self.post(), 500, "snapshot_write_failed")
+
+    def storage_bytes(self):
+        root = self.workspace / "app"
+        return {p.relative_to(root).as_posix():p.read_bytes() if p.is_file() else None
+                for p in root.rglob("*")}
+
+    def assert_history_routes(self, snapshot_id, scope, status=200, code=None):
+        params = {"project_scope":scope}
+        responses = [self.client.get("/api/trainer/snapshots/"+snapshot_id,params=params),
+                     self.client.post("/api/trainer/dataset-split-plans",params=params,
+                                      json={"snapshot_id":snapshot_id,"split":{"kind":"automatic",
+                                            "algorithm_version":1,"seed":123,"validation_percent":20}})]
+        for response in responses:
+            self.assertEqual(response.status_code,status,response.text)
+            if code:
+                self.assertEqual(response.json()["detail"]["code"],code)
+            self.assertNotIn(str(self.workspace),response.text)
+            self.assertNotIn("private failure",response.text)
+
+    def test_public_locator_survives_unload_source_removal_and_project_switch(self):
+        from core.trainer.paths import prepare_training_project
+        from core.trainer.materialized_snapshot import load_materialized_snapshot
+        with patch.object(Path,"home",side_effect=AssertionError("real home forbidden")):
+            response = self.post()
+            self.assertEqual(response.status_code,201,response.text)
+            scope = response.headers["X-Crack-To-Label-Project-Scope"]
+            snapshot_id = response.json()["snapshot_id"]
+            self.assertRegex(scope,r"^[0-9a-f]{64}$")
+            root = self.workspace/"app"/"projects"/"v1"/scope/"trainer"
+            self.assertEqual(load_materialized_snapshot(root,snapshot_id).response(),response.json())
+            self.assertNotIn(str(self.workspace),str(dict(response.headers))+response.text)
+            reused = self.post()
+            self.assertEqual(reused.status_code,200)
+            self.assertEqual(reused.headers["X-Crack-To-Label-Project-Scope"],scope)
+            self.session.dataset_path = None
+            shutil.rmtree(self.dataset)
+            before = self.storage_bytes()
+            with patch.object(trainer,"get_session",side_effect=AssertionError("offline session access")):
+                self.assert_history_routes(snapshot_id,scope)
+            self.assertFalse(self.dataset.exists())
+            self.assertEqual(self.storage_bytes(),before)
+            other = self.workspace/"other-project";other.mkdir()
+            prepare_training_project(other)
+            self.session.dataset_path = other
+            before = self.storage_bytes()
+            self.assert_history_routes(snapshot_id,scope)
+            self.assertEqual(self.storage_bytes(),before)
+
+    def test_locator_header_exposed_with_existing_cors_policy(self):
+        import ast
+        from fastapi.middleware.cors import CORSMiddleware
+        source = Path(trainer.__file__).parents[1]/"main.py"
+        tree = ast.parse(source.read_text(encoding="utf-8"))
+        call = next(node for node in ast.walk(tree) if isinstance(node,ast.Call)
+                    and isinstance(node.func,ast.Attribute) and node.func.attr=="add_middleware"
+                    and node.args and isinstance(node.args[0],ast.Name) and node.args[0].id=="CORSMiddleware")
+        policy = {item.arg:ast.literal_eval(item.value) for item in call.keywords}
+        app = FastAPI();app.include_router(trainer.router);app.add_middleware(CORSMiddleware,**policy)
+        with TestClient(app) as client:
+            response = client.post("/api/trainer/snapshots",json={"spec":self.spec.to_dict()},
+                                   headers={"Origin":"http://localhost:5173"})
+        self.assertEqual(response.status_code,201,response.text)
+        self.assertEqual(response.headers["access-control-allow-origin"],"http://localhost:5173")
+        self.assertIn("x-crack-to-label-project-scope",
+                      response.headers["access-control-expose-headers"].lower().split(","))
+        self.assertRegex(response.headers["x-crack-to-label-project-scope"],r"^[0-9a-f]{64}$")
+
+    def test_unreadable_application_and_project_markers_are_unavailable(self):
+        response = self.post();snapshot_id=response.json()["snapshot_id"]
+        scope=response.headers["X-Crack-To-Label-Project-Scope"]
+        before=self.storage_bytes()
+        original=ownership.os.open
+        for marker in ("application.json","project.json"):
+            for error in (PermissionError,OSError):
+                def denied(path,*args,**kwargs):
+                    if Path(path).name==marker:raise error("private failure")
+                    return original(path,*args,**kwargs)
+                with self.subTest(marker=marker,error=error),patch.object(ownership.os,"open",denied):
+                    self.assert_history_routes(snapshot_id,scope,503,"storage_unavailable")
+                self.assertEqual(self.storage_bytes(),before)
+
+    def test_incomplete_and_corrupt_markers_are_not_missing_history(self):
+        response=self.post();snapshot_id=response.json()["snapshot_id"]
+        scope=response.headers["X-Crack-To-Label-Project-Scope"]
+        root=self.workspace/"app"
+        for path in (root/"application.json",root/"projects"/"v1"/scope/"project.json",root/".storage.lock"):
+            original=path.read_bytes()
+            try:
+                path.unlink();before=self.storage_bytes()
+                self.assert_history_routes(snapshot_id,scope,503,"storage_unavailable")
+                self.assertEqual(self.storage_bytes(),before)
+            finally:path.write_bytes(original)
+        for path in (root/"application.json",root/"projects"/"v1"/scope/"project.json"):
+            original=path.read_bytes()
+            try:
+                path.write_bytes(b"{");before=self.storage_bytes()
+                self.assert_history_routes(snapshot_id,scope,422,"unsafe_path")
+                self.assertEqual(self.storage_bytes(),before)
+            finally:path.write_bytes(original)
+
+    def test_history_absence_scope_validation_and_conflicts_remain_distinct(self):
+        response=self.post();snapshot_id=response.json()["snapshot_id"]
+        scope=response.headers["X-Crack-To-Label-Project-Scope"]
+        before=self.storage_bytes()
+        self.assert_history_routes("f"*64,scope,404,"snapshot_not_found")
+        self.assert_history_routes(snapshot_id,"f"*64,404,"snapshot_not_found")
+        for invalid in ("","../outside","A"*64):
+            self.assert_history_routes(snapshot_id,invalid,422,"unsafe_path")
+        with patch.dict(os.environ,{"CRACK_TO_LABEL_TRAINING_ROOT":str(self.workspace/"old")}):
+            self.assert_history_routes(snapshot_id,scope,409,"legacy_training_root_conflict")
+        self.assertEqual(self.storage_bytes(),before)
+        with patch.dict(os.environ,{"CRACK_TO_LABEL_APP_ROOT":str(self.workspace/"absent-app")}):
+            self.assert_history_routes(snapshot_id,scope,404,"snapshot_not_found")
+        self.assertFalse((self.workspace/"absent-app").exists())
+
+    def test_failed_publication_does_not_return_locator_header(self):
+        with patch.object(engine.os,"rename",side_effect=PermissionError("private failure")):
+            response=self.post()
+        self.error(response,500,"snapshot_write_failed")
+        self.assertNotIn("X-Crack-To-Label-Project-Scope",response.headers)
 
 
 if __name__ == "__main__":

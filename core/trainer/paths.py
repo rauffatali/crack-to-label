@@ -5,6 +5,7 @@ Mapped network drives cannot be reliably identified here and remain unsupported.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -92,6 +93,8 @@ def _canonical_directory(path: Path) -> Path:
 
 
 def validate_training_root(root, *, dataset_root=None) -> Path:
+    if type(root) not in (str, type(Path())) or (dataset_root is not None and type(dataset_root) not in (str, type(Path()))):
+        raise TrainerPathError("Trainer roots require native paths or strings.")
     root = Path(root)
     _validate_root_form(root)
     dataset_path = None
@@ -110,7 +113,38 @@ def validate_training_root(root, *, dataset_root=None) -> Path:
     return root
 
 
-def resolve_training_root(*, dataset_root=None) -> Path:
+def _check_legacy_selector(root):
+    from core.storage import paths
+    configured = os.environ.get("CRACK_TO_LABEL_TRAINING_ROOT")
+    if configured is not None and paths.canonical_directory(configured, must_exist=False) != root:
+        paths.fail("legacy_training_root_conflict")
+
+
+def prepare_training_project(dataset_root, *, root_override=None):
+    """Explicitly register the selected source before a managed snapshot write."""
+    from core.storage import ApplicationStorage
+    from core.storage import paths
+    source = paths.canonical_directory(dataset_root)
+    app_root = paths.resolve_application_root(root_override=root_override)
+    paths.reject_overlap(app_root, source)
+    scope = paths.project_scope_id(paths.canonical_path_text(str(source), paths.platform_name()), paths.platform_name())
+    _check_legacy_selector(app_root / "projects" / "v1" / scope / "trainer")
+    return ApplicationStorage.initialize(root_override=app_root).register_project(source)
+
+
+def resolve_training_root(*, project=None, dataset_root=None) -> Path:
+    """Adapt owned project storage, or locate legacy storage for explicit reads.
+
+    Managed writes must supply a project; the legacy branch never registers one.
+    """
+    if project is not None:
+        from core.storage import ProjectStorage
+        from core.storage.paths import fail
+        if type(project) is not ProjectStorage:
+            fail("invalid_storage_value")
+        root = project.trainer_root
+        _check_legacy_selector(root)
+        return validate_training_root(root, dataset_root=dataset_root)
     configured = os.environ.get("CRACK_TO_LABEL_TRAINING_ROOT")
     if configured is not None:
         root = Path(configured)
@@ -124,6 +158,16 @@ def resolve_training_root(*, dataset_root=None) -> Path:
     else:
         root = Path(os.environ.get("XDG_DATA_HOME", str(Path.home() / ".local" / "share"))) / "crack-to-label" / "training"
     return validate_training_root(root, dataset_root=dataset_root)
+
+
+@contextmanager
+def snapshot_publication_lock(root):
+    """Coordinate snapshot writers; sealed readers do not acquire this lock."""
+    from core.storage import ownership, paths
+    root = paths.canonical_directory(root, must_exist=False)
+    paths.ensure_directory(root)
+    with ownership.initialization_lock(root, create=True):
+        yield
 
 
 def snapshot_base(root: Path) -> Path:

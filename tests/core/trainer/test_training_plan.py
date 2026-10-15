@@ -606,7 +606,8 @@ assert {n for n in sys.modules if n.split('.')[0] in {'core','models'}} <= allow
         self.assertIs(split.MaterializedSnapshot, MaterializedSnapshot)
         self.assertEqual(split.canonical_json(self.wire), canonical(self.wire).encode())
         fresh_script('''
-import subprocess, sys, types, typing
+import typing
+from pathlib import Path
 from core.trainer import dataset_split_plan as candidate
 from core.trainer.materialized_snapshot import MaterializedSnapshot
 from core.trainer.dataset_split_plan import MaterializedSnapshot as explicit
@@ -614,14 +615,29 @@ assert explicit is candidate.MaterializedSnapshot is MaterializedSnapshot
 ns = {}
 exec("from core.trainer.dataset_split_plan import *", ns)
 assert ns["MaterializedSnapshot"] is MaterializedSnapshot
-baseline = types.ModuleType(candidate.__name__)
-sys.modules[baseline.__name__] = baseline
-try:
-    source = subprocess.check_output(["git", "show", "HEAD:core/trainer/dataset_split_plan.py"])
-    exec(compile(source, "<baseline-split>", "exec"), baseline.__dict__)
-finally:
-    sys.modules[candidate.__name__] = candidate
-public = {name for name in baseline.__dict__ if not name.startswith("_")}
+# Released public names and resolved hints are independent of checkout history.
+public = frozenset({
+    "AutomaticSplitPolicy", "DatasetSplitPlan", "DatasetSplitPlanError", "ExplicitSplitPolicy",
+    "MaterializedSnapshot", "Path", "SPLIT_ASSIGNMENT_DOMAIN", "SPLIT_PLAN_DOMAIN",
+    "SPLIT_PLAN_SCHEMA_VERSION", "annotations", "asdict", "canonical_json",
+    "create_dataset_split_plan", "dataclass", "dataset_split_plan_from_dict",
+    "dataset_split_plan_from_json", "dataset_split_plan_response", "hashlib", "json",
+    "load_materialized_snapshot", "re", "validate_dataset_split_plan",
+})
+expected_hints = {
+    "asdict": {},
+    "canonical_json": {"return": bytes},
+    "create_dataset_split_plan": {
+        "snapshot_id": str, "split": dict, "root": Path, "return": dict},
+    "dataclass": {},
+    "dataset_split_plan_from_dict": {"return": candidate.DatasetSplitPlan},
+    "dataset_split_plan_from_json": {"value": str | bytes, "return": candidate.DatasetSplitPlan},
+    "dataset_split_plan_response": {
+        "plan": candidate.DatasetSplitPlan, "snapshot": MaterializedSnapshot, "return": dict},
+    "load_materialized_snapshot": {"snapshot_id": str, "return": MaterializedSnapshot},
+    "validate_dataset_split_plan": {
+        "plan": candidate.DatasetSplitPlan, "snapshot": MaterializedSnapshot, "return": type(None)},
+}
 assert set(ns) - {"__builtins__"} == public
 assert len(public) == 22 and set(candidate.__all__) == public
 for _ in range(3):
@@ -629,16 +645,8 @@ for _ in range(3):
     repeated = {}
     exec("from core.trainer.dataset_split_plan import *", repeated)
     assert set(repeated) - {"__builtins__"} == public
-    for name in public:
-        if not isinstance(baseline.__dict__[name], types.FunctionType):
-            continue
-        expected = typing.get_type_hints(getattr(baseline, name))
-        actual = typing.get_type_hints(getattr(candidate, name))
-        for key, annotation in list(expected.items()):
-            for public_name in public:
-                if annotation is baseline.__dict__[public_name] and isinstance(annotation, type):
-                    expected[key] = getattr(candidate, public_name)
-        assert actual == expected, name
+    for name, expected in expected_hints.items():
+        assert typing.get_type_hints(getattr(candidate, name)) == expected, name
     assert typing.get_type_hints(candidate.load_materialized_snapshot) == {
         "snapshot_id": str, "return": MaterializedSnapshot}
 ''')

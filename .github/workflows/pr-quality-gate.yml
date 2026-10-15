@@ -72,6 +72,8 @@ jobs:
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_model_identity tests.models.ultralytics.train.test_model_support -v
       - name: Run immutable training geometry policy regressions
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_geometry_policy -v
+      - name: Run immutable training plan regressions
+        run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_plan tests.core.trainer.test_training_plan_builder -v
 
   frontend:
     name: Frontend Build
@@ -136,6 +138,8 @@ jobs:
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_model_identity tests.models.ultralytics.train.test_model_support -v
       - name: Run immutable training geometry policy regressions
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_geometry_policy -v
+      - name: Run immutable training plan regressions
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_plan tests.core.trainer.test_training_plan_builder -v
 
   quality-gate:
     name: PR Quality Gate

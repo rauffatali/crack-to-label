@@ -20,11 +20,9 @@ from tests.core.trainer.test_dataset_split_plan import AUTO
 class TrainerDatasetSplitPlanApiTests(SnapshotFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
+        self.use_project_storage()
         self.snapshot = self.materialize(self.make_spec(self.images))
         self.ids = [item.stable_image_id for item in self.snapshot.manifest.members]
-        root_patch = patch.dict(os.environ, {"CRACK_TO_LABEL_TRAINING_ROOT": str(self.storage)})
-        root_patch.start()
-        self.addCleanup(root_patch.stop)
         session_patch = patch.object(trainer, "get_session", side_effect=AssertionError("Live session access is forbidden"))
         self.session_access = session_patch.start()
         self.addCleanup(session_patch.stop)
@@ -44,7 +42,8 @@ class TrainerDatasetSplitPlanApiTests(SnapshotFixture, unittest.TestCase):
                 "validation_member_ids": self.ids[-1:] if validation is None else validation}
 
     def post(self, payload=None):
-        return self.client.post("/api/trainer/dataset-split-plans", json=self.payload() if payload is None else payload)
+        return self.client.post("/api/trainer/dataset-split-plans", json=self.payload() if payload is None else payload,
+                                params={"project_scope": self.project_storage.scope_id})
 
     def error(self, payload, status=422, code="invalid_split_plan"):
         response = self.post(payload)

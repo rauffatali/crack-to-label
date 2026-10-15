@@ -74,6 +74,10 @@ jobs:
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_geometry_policy -v
       - name: Run immutable training plan regressions
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_plan tests.core.trainer.test_training_plan_builder -v
+      - name: Run application storage foundation regressions
+        run: .venv/bin/python -B -m unittest tests.core.storage.test_paths tests.core.storage.test_application_storage tests.core.storage.test_project_storage -v
+      - name: Run managed Trainer storage adoption regressions
+        run: .venv/bin/python -B -m unittest tests.core.trainer.test_storage_adoption tests.backend.api.test_trainer_materialization_api -v
 
   frontend:
     name: Frontend Build
@@ -140,6 +144,10 @@ jobs:
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_geometry_policy -v
       - name: Run immutable training plan regressions
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_plan tests.core.trainer.test_training_plan_builder -v
+      - name: Run application storage foundation regressions
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.storage.test_paths tests.core.storage.test_application_storage tests.core.storage.test_project_storage -v
+      - name: Run managed Trainer storage adoption regressions
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_storage_adoption tests.backend.api.test_trainer_materialization_api -v
 
   quality-gate:
     name: PR Quality Gate

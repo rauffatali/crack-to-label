@@ -50,6 +50,21 @@ class StoreFixture:
 
 
 class PathTests(StoreFixture, unittest.TestCase):
+    def test_executor_namespace_is_noncreating_and_not_recursively_read(self):
+        TrainingRunStore.initialize(project=self.project)
+        (self.root / 'data').mkdir()
+        (self.root / '.executor.lock').write_bytes(b'\0')
+        (self.root / 'data' / 'foreign-sentinel').write_bytes(b'preserve')
+        before = self.inventory()
+        original = Path.iterdir
+        def bounded(path):
+            if path == self.root / 'data':
+                raise AssertionError('historical read traversed runtime')
+            return original(path)
+        with patch.object(Path, 'iterdir', bounded):
+            self.assertEqual(TrainingRunStore.open(project=self.project).list_runs(), ())
+        self.assertEqual(self.inventory(), before)
+
     def test_absent_reads_do_not_create_and_owner_types_are_exact(self):
         before = self.inventory()
         self.error("run_store_not_found", lambda: TrainingRunStore.open(project=self.project))

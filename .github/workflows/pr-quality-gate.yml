@@ -80,6 +80,12 @@ jobs:
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_storage_adoption tests.backend.api.test_trainer_materialization_api -v
       - name: Run durable TrainingRun persistence regressions
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_run tests.core.trainer.test_training_run_paths tests.core.trainer.test_training_run_store tests.core.trainer.test_training_run_service -v
+      - name: Run executor protocol foundation regressions
+        run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_executor_protocol -v
+      - name: Run native process identity foundation regressions
+        run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_process -v
+      - name: Run runtime ownership foundation regressions
+        run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_runtime -v
 
   frontend:
     name: Frontend Build
@@ -152,6 +158,12 @@ jobs:
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_storage_adoption tests.backend.api.test_trainer_materialization_api -v
       - name: Run durable TrainingRun persistence regressions
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_run tests.core.trainer.test_training_run_paths tests.core.trainer.test_training_run_store tests.core.trainer.test_training_run_service -v
+      - name: Run executor protocol foundation regressions
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_executor_protocol -v
+      - name: Run native process identity foundation regressions
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_process -v
+      - name: Run runtime ownership foundation regressions
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_runtime -v
 
   quality-gate:
     name: PR Quality Gate

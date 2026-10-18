@@ -20,6 +20,35 @@ from core.trainer import training_run as d
 from tests.core.trainer.test_training_executor_protocol import bootstrap
 
 
+class PreallocationDeadlineTests(unittest.TestCase):
+    def test_late_deadline_has_call_bound_proof_before_pipe_or_spawn(self):
+        deadline = time.monotonic() + 10
+        clock = types.SimpleNamespace(monotonic=lambda: deadline - 1)
+        command = e._worker_command(); token = object()
+        def late_command():
+            clock.monotonic = lambda: deadline
+            return command
+        with e._disposable_fixture() as cap:
+            cap._consume(); e._deadline(deadline)
+            with mock.patch.object(native.sys, 'platform', 'linux'), \
+                    mock.patch.object(native.identity, '_supported', return_value=True), \
+                    mock.patch.object(native, 'time', clock), \
+                    mock.patch.object(e, '_worker_command', side_effect=late_command), \
+                    mock.patch.object(native.os, 'pipe2', create=True) as pipes, \
+                    mock.patch.object(native, '_atomic_spawn') as spawn:
+                with self.assertRaises(TimeoutError) as caught:
+                    native._create(command, deadline, runtime=cap, _creation_token=token)
+            error = caught.exception
+            self.assertTrue(native._is_preallocation_deadline(error, cap, deadline, token))
+            self.assertFalse(native._is_preallocation_deadline(error, cap, deadline, object()))
+            self.assertFalse(native._is_preallocation_deadline(error, object(), deadline, token))
+            self.assertFalse(native._is_preallocation_deadline(error, cap, deadline + 1, token))
+            self.assertFalse(native._is_preallocation_deadline(TimeoutError(), cap, deadline, token))
+            with self.assertRaises(TypeError): native._PreallocationDeadline(None, cap, deadline, token)
+            pipes.assert_not_called(); spawn.assert_not_called()
+            self.assertIsNone(cap.native)
+
+
 class LibcCompatibilityTests(unittest.TestCase):
     """Simulated libc boundaries; these do not qualify a native Linux host."""
 

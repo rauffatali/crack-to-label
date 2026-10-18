@@ -1,4 +1,4 @@
-"""Private disposable probe launcher; no durable runtime or lifecycle authority."""
+"""Private capability-bound fixed probe launcher; no lifecycle mutation authority."""
 
 from contextlib import contextmanager
 from functools import wraps
@@ -60,7 +60,37 @@ class _FixtureCapability:
         self.pending_creation = True
 
 
+class _CreationBoundary:
+    def __init__(self, runtime, deadline):
+        self.runtime, self.deadline = runtime, deadline
+        self.rejected = self.attempted = False
+        self.token = object()
+
+    def enter(self):
+        try:
+            _deadline(self.deadline)
+        except TimeoutError:
+            self.rejected = True
+            raise
+        self.attempted = True
+
+
+def _creation_absent(runtime):
+    boundary = getattr(runtime, "_creation_boundary", None)
+    return (type(boundary) is _CreationBoundary and boundary.runtime is runtime
+            and boundary.rejected and not boundary.attempted
+            and runtime.native is None and runtime.child is None)
+
+
 def _authorize_creation(runtime):
+    from core.trainer.training_runtime import VerifiedRuntime
+    if type(runtime) is VerifiedRuntime:
+        runtime._authorize_creation()
+        boundary = getattr(runtime, "_creation_boundary", None)
+        if type(boundary) is _CreationBoundary and boundary.runtime is runtime:
+            # Both backends call this before allocating any native resources.
+            boundary.enter()
+        return
     if (type(runtime) is not _FixtureCapability or not runtime.active or not runtime.used
             or not runtime.pending_creation or runtime.thread != threading.get_ident()):
         raise TypeError("single-use disposable creation authority required")
@@ -106,22 +136,48 @@ def _worker_command():
 
 
 def _spawn(*, runtime, bootstrap, deadline):
-    """2a accepts disposable authority only; VerifiedRuntime belongs to 2b."""
+    """Create in a positively owned disposable fixture only."""
     if type(runtime) is not _FixtureCapability:
         raise TypeError("disposable capability required")
+    return _launch(runtime, bootstrap, deadline, verified=False)
+
+
+def _spawn_verified(*, runtime, bootstrap, deadline):
+    from core.trainer.training_runtime import VerifiedRuntime
+    if type(runtime) is not VerifiedRuntime:
+        raise TypeError("VerifiedRuntime required")
+    return _launch(runtime, bootstrap, deadline, verified=True)
+
+
+def _launch(runtime, bootstrap, deadline, *, verified):
     if type(bootstrap) is not p.Bootstrap:
         raise TypeError("Bootstrap required")
     p.Bootstrap.decode(bootstrap._encoded)
     deadline = min(_deadline(deadline), time.monotonic() + READY_SECONDS)
     command = _worker_command()
-    runtime._consume()
+    if verified:
+        runtime._consume(bootstrap)
+        runtime._creation_boundary = _CreationBoundary(runtime, deadline)
+    else:
+        runtime._consume()
     if sys.platform == "win32":
         from core.trainer import training_launch_windows as native
     elif sys.platform == "linux":
         from core.trainer import training_launch_linux as native
     else:
         d._fail("executor_unavailable")
-    created = native._create(command, deadline, runtime=runtime)
+    if verified:
+        boundary = runtime._creation_boundary
+        try:
+            created = native._create(command, deadline, runtime=runtime,
+                                     _creation_token=boundary.token)
+        except TimeoutError as error:
+            verify = getattr(native, "_is_preallocation_deadline", None)
+            if verify is not None and verify(error, runtime, deadline, boundary.token):
+                boundary.rejected, boundary.attempted = True, False
+            raise
+    else:
+        created = native._create(command, deadline, runtime=runtime)
     try:
         child = OwnedChild(_TOKEN, created, bootstrap)
     except BaseException:

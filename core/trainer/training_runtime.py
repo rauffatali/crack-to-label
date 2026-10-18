@@ -195,22 +195,54 @@ def _guard_errors():
         d._fail("runtime_conflict")
 
 
-def _prepare_lease(store):
+@contextmanager
+def _observation_lock(root):
+    """Coordinate through an existing lock without initialization or repair."""
+    with _guard_errors(), _pin(root) as directory, directory.file(".storage.lock", os.O_RDWR) as fd:
+        if os.fstat(fd).st_size != 1:
+            d._fail("run_store_unavailable")
+        acquired = False
+        deadline = time.monotonic() + 5
+        try:
+            while True:
+                try:
+                    _native_lock(fd, True)
+                    acquired = True
+                    break
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                        raise
+                    if time.monotonic() >= deadline:
+                        d._fail("run_store_busy")
+                    time.sleep(min(.01, max(0, deadline - time.monotonic())))
+            if os.fstat(fd).st_size != 1:
+                d._fail("run_store_unavailable")
+            yield
+        finally:
+            if acquired:
+                _native_lock(fd, False)
+
+
+def _prepare_lease(store, *, create=True):
     """Prepare a persistent lock under the short run lock, without acquiring it."""
     from .training_run_store import _verify_recovery_binding
+    if type(create) is not bool:
+        d._fail("runtime_conflict")
     root = _store(store)
     retained = None
     try:
-        with p._mutex(root), p._lock(root), _guard_errors():
+        with p._mutex(root), (p._lock(root) if create else _observation_lock(root)), _guard_errors():
             p._verify(store._project, root, store._marker, coordinated=True)
             _verify_recovery_binding(root, store._marker)
             with _pin(root) as directory:
                 flags = os.O_RDWR
-                create = p._regular(root / ".executor.lock", required=False) is None
-                if create:
+                missing = p._regular(root / ".executor.lock", required=False) is None
+                if missing and not create:
+                    d._fail("runtime_missing")
+                if missing:
                     flags |= os.O_CREAT | os.O_EXCL
                 with directory.file(".executor.lock", flags) as fd:
-                    if create:
+                    if missing:
                         if os.write(fd, b"\0") != 1:
                             d._fail("runtime_conflict")
                         os.fsync(fd)
@@ -378,3 +410,76 @@ def _verify_runtime(store, run_id, *, nonce):
         value = _claim(connection, store, run_id, nonce)
         with _pin(root) as directory, directory.child("data") as data, data.child(run_id) as runtime:
             return _owner(runtime, value)
+
+
+class VerifiedRuntime:
+    """Thread-bound, single-creation authority retaining physical runtime pins."""
+
+    def __init__(self, token, store, lease, directories, marker_fd, marker, value):
+        if token is not _TOKEN:
+            d._fail("runtime_conflict")
+        self._store, self._lease = store, lease
+        self._directories, self._marker_fd = directories, marker_fd
+        self._marker, self._marker_identity = marker, _identity(os.fstat(marker_fd))
+        self._binding = {"store_id": value["store_id"], "scope_id": value["scope_id"],
+                         "run_id": value["run_id"], "launch_nonce": value["launch"]["nonce"],
+                         "controller_id": value["launch"]["controller_id"]}
+        self._active, self._used, self._pending = True, False, False
+        self.child = self.native = None
+
+    def _check(self):
+        if not self._active:
+            d._fail("runtime_conflict")
+        self._lease.check(self._store)
+        with _guard_errors():
+            for directory in self._directories:
+                directory.check()
+            directory = self._directories[-1]
+            directory.same_file("owner.json", self._marker_fd)
+            if directory.read("owner.json", expected_identity=self._marker_identity) != self._marker:
+                d._fail("runtime_conflict")
+            root = self._directories[0]
+            root.same_file(".executor.lock", self._lease.prepared.fd)
+
+    def _consume(self, bootstrap):
+        self._check()
+        if self._used:
+            d._fail("runtime_conflict")
+        from .training_executor_protocol import Bootstrap
+        if type(bootstrap) is not Bootstrap:
+            raise TypeError("Bootstrap required")
+        wire = d._decode(Bootstrap.decode(bootstrap._encoded)._encoded)
+        if any(wire.get(k) != v for k, v in self._binding.items()):
+            d._fail("runtime_conflict")
+        self._used = self._pending = True
+
+    def _authorize_creation(self):
+        self._check()
+        if not self._used or not self._pending:
+            d._fail("runtime_conflict")
+        self._pending = False
+
+
+@contextmanager
+def _hold_runtime(store, run_id, *, nonce, lease):
+    if type(lease) is not _ExecutorLease:
+        d._fail("runtime_conflict")
+    lease.check(store)
+    root = _store(store)
+    with ExitStack() as pins, _guard_errors():
+        with store._session() as connection:
+            value = _claim(connection, store, run_id, nonce)
+            if value["state"] != "STARTING" or value["launch"]["runtime_identity"] is None:
+                d._fail("run_conflict")
+            directory = pins.enter_context(_pin(root))
+            data = pins.enter_context(directory.child("data"))
+            runtime = pins.enter_context(data.child(run_id))
+            fd = pins.enter_context(runtime.file("owner.json", os.O_RDONLY))
+            marker = _owner(runtime, value, expected_identity=_identity(os.fstat(fd)))
+            capability = VerifiedRuntime(_TOKEN, store, lease, (directory, data, runtime),
+                                         fd, marker._encoded, value)
+            capability._check()
+        try:
+            yield capability
+        finally:
+            capability._active = False

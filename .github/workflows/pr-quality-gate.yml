@@ -94,6 +94,8 @@ jobs:
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_launch_windows -v
       - name: Run fixed probe worker regressions
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_probe_worker -v
+      - name: Run explicit TrainingRun supervisor regressions
+        run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_supervisor -v
 
   frontend:
     name: Frontend Build
@@ -180,6 +182,8 @@ jobs:
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_launch_windows -v
       - name: Run fixed probe worker regressions
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_probe_worker -v
+      - name: Run explicit TrainingRun supervisor regressions
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_supervisor -v
 
   quality-gate:
     name: PR Quality Gate

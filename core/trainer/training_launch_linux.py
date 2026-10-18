@@ -252,7 +252,24 @@ def _atomic_spawn(command, incoming, outgoing, errors, parent):
     return _PidfdProcess(result.value, libc)
 
 
-def _create(command, deadline, *, runtime):
+_PREALLOCATION_TOKEN = object()
+
+
+class _PreallocationDeadline(TimeoutError):
+    def __init__(self, token, runtime, deadline, creation_token):
+        if token is not _PREALLOCATION_TOKEN:
+            raise TypeError("private deadline outcome required")
+        super().__init__("probe creation deadline")
+        self._proof = (runtime, deadline, creation_token)
+
+
+def _is_preallocation_deadline(error, runtime, deadline, creation_token):
+    return (type(error) is _PreallocationDeadline and creation_token is not None
+            and error._proof[0] is runtime and error._proof[1] == deadline
+            and error._proof[2] is creation_token)
+
+
+def _create(command, deadline, *, runtime, _creation_token=None):
     from core.trainer.training_executor import _authorize_creation
     _authorize_creation(runtime)
     if sys.platform != "linux" or not identity._supported():
@@ -261,7 +278,7 @@ def _create(command, deadline, *, runtime):
     if command != _worker_command():
         raise TypeError("fixed worker required")
     if time.monotonic() >= deadline:
-        raise TimeoutError("probe creation deadline")
+        raise _PreallocationDeadline(_PREALLOCATION_TOKEN, runtime, deadline, _creation_token)
     parent = identity._identity(os.getpid())
     fds = []
     process = None

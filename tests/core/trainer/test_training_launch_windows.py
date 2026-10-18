@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sys
 import time
+import types
 import unittest
 from unittest import mock
 
@@ -13,6 +14,32 @@ from core.trainer import training_executor as e
 from core.trainer import training_launch_windows as native
 from core.trainer import training_run as d
 from tests.core.trainer.test_training_executor_protocol import bootstrap
+
+
+class PreallocationDeadlineTests(unittest.TestCase):
+    def test_late_deadline_has_call_bound_proof_before_native_api(self):
+        deadline = time.monotonic() + 10
+        clock = types.SimpleNamespace(monotonic=lambda: deadline - 1)
+        command = e._worker_command(); token = object()
+        def late_command():
+            clock.monotonic = lambda: deadline
+            return command
+        with e._disposable_fixture() as cap:
+            cap._consume(); e._deadline(deadline)
+            with mock.patch.object(native, 'time', clock), \
+                    mock.patch.object(e, '_worker_command', side_effect=late_command), \
+                    mock.patch.object(native, '_api') as allocation:
+                with self.assertRaises(TimeoutError) as caught:
+                    native._create(command, deadline, runtime=cap, _creation_token=token)
+            error = caught.exception
+            self.assertTrue(native._is_preallocation_deadline(error, cap, deadline, token))
+            self.assertFalse(native._is_preallocation_deadline(error, cap, deadline, object()))
+            self.assertFalse(native._is_preallocation_deadline(error, object(), deadline, token))
+            self.assertFalse(native._is_preallocation_deadline(error, cap, deadline + 1, token))
+            self.assertFalse(native._is_preallocation_deadline(TimeoutError(), cap, deadline, token))
+            with self.assertRaises(TypeError): native._PreallocationDeadline(None, cap, deadline, token)
+            allocation.assert_not_called()
+            self.assertIsNone(cap.native)
 
 
 @unittest.skipUnless(sys.platform == 'win32', 'requires real Windows jobs and overlapped named pipes')

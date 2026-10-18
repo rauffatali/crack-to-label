@@ -653,3 +653,160 @@ timer.cancel();print('released',flush=True)
         self.error("unsafe_path",self.provision)
         self.assertEqual(hashlib.sha256(sentinel.read_bytes()).hexdigest(),before)
         self.assertEqual({p.name for p in target.iterdir()},{"keep"})
+
+
+class RetainedRuntimeTests(StoreFixture, unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        self.store = s.TrainingRunStore.initialize(project=self.project)
+        self.run = self.store._create(training_plan.training_plan_from_dict(header()["plan"]))
+
+    claim = RuntimeTests.claim
+    provision = RuntimeTests.provision
+
+    @contextmanager
+    def retained(self):
+        with r._prepare_lease(self.store) as prepared, prepared.acquire() as lease:
+            run = self.claim()
+            marker = r._provision(self.store, run.run_id, nonce=NONCE, lease=lease)
+            run = self.store._register_runtime(run.run_id, expected_revision=run.revision,
+                nonce=NONCE, controller_id=CONTROLLER,
+                runtime_identity=marker.to_dict()["directory_identity"])
+            with r._hold_runtime(self.store, run.run_id, nonce=NONCE, lease=lease) as cap:
+                yield cap, lease, run
+
+    def bootstrap(self, run, **changes):
+        from core.trainer.training_executor_protocol import Bootstrap
+        return Bootstrap.create(**{"store_id":run.to_dict()["store_id"], "scope_id":run.to_dict()["scope_id"],
+            "run_id":run.run_id, "launch_nonce":NONCE, "controller_id":CONTROLLER, **changes})
+
+    def test_noncreating_prepare_missing_lock_preserves_every_byte(self):
+        before = self.inventory()
+        with patch.object(os, "write", side_effect=AssertionError("write")), \
+                patch.object(os, "mkdir", side_effect=AssertionError("mkdir")):
+            self.error("runtime_missing", lambda:r._prepare_lease(self.store, create=False))
+        self.assertEqual(self.inventory(), before)
+        self.assertFalse((self.root / ".executor.lock").exists())
+
+    def test_noncreating_existing_lock_is_unchanged_and_acquirable(self):
+        with r._prepare_lease(self.store):
+            pass
+        before = self.inventory()
+        with patch.object(os, "write", side_effect=AssertionError("write")), \
+                patch.object(os, "fsync", side_effect=AssertionError("fsync")):
+            with r._prepare_lease(self.store, create=False) as prepared, prepared.acquire(timeout=0):
+                pass
+        self.assertEqual(self.inventory(), before)
+
+    def test_noncreating_prepare_never_repairs_zero_short_coordination_lock(self):
+        with r._prepare_lease(self.store):
+            pass
+        short=self.root/".storage.lock";short.write_bytes(b"")
+        before=self.inventory()
+        with patch.object(os,"write",side_effect=AssertionError("repair write")), \
+                patch.object(os,"fsync",side_effect=AssertionError("repair fsync")):
+            self.error("run_store_unavailable",lambda:r._prepare_lease(self.store,create=False))
+        self.assertEqual(self.inventory(),before)
+
+    def test_retained_physical_marker_binding_expiry_and_single_use(self):
+        with self.retained() as (cap, lease, run):
+            cap._check()
+            self.assertTrue(lease.active)
+            self.assertEqual(r._identity(os.fstat(cap._marker_fd)), cap._marker_identity)
+            self.assertEqual(os.fstat(cap._marker_fd).st_nlink, 1)
+            self.assertEqual(cap._binding["controller_id"], CONTROLLER)
+            for field in ("store_id", "run_id", "launch_nonce", "controller_id"):
+                self.error("runtime_conflict", lambda:cap._consume(self.bootstrap(run, **{field:"55555555555545558555555555555555"})))
+            cap._consume(self.bootstrap(run))
+            cap._authorize_creation()
+            self.error("runtime_conflict", cap._authorize_creation)
+            self.error("runtime_conflict", lambda:cap._consume(self.bootstrap(run)))
+        self.error("runtime_conflict", cap._check)
+        self.assertFalse(lease.active)
+        with self.assertRaises(OSError):
+            os.fstat(cap._marker_fd)
+
+    def test_runtime_requires_registered_claim_and_exact_live_lease(self):
+        with r._prepare_lease(self.store) as prepared, prepared.acquire() as lease:
+            self.claim()
+            self.error("run_conflict", lambda:r._hold_runtime(self.store,self.run.run_id,nonce=NONCE,lease=lease).__enter__())
+        self.error("runtime_conflict", lambda:r._hold_runtime(self.store,self.run.run_id,nonce=NONCE,lease=lease).__enter__())
+        self.error("runtime_conflict", lambda:r.VerifiedRuntime(None,None,None,None,None,None,None))
+
+    def test_cross_thread_check_never_transfers_lease(self):
+        with self.retained() as (cap, _, run):
+            failures=[]
+            def foreign():
+                try:
+                    cap._consume(self.bootstrap(run))
+                except d.TrainingRunError as error:
+                    failures.append(error.code)
+            thread=threading.Thread(target=foreign);thread.start();thread.join(5)
+            self.assertFalse(thread.is_alive())
+            self.assertEqual(failures,["runtime_conflict"])
+            self.assertFalse(cap._used)
+
+    def test_retained_marker_bytes_and_hardlink_revalidated(self):
+        with self.retained() as (cap, _, _):
+            owner=self.root/"data"/self.run.run_id/"owner.json"
+            original=owner.read_bytes()
+            try:
+                owner.write_bytes(b"wrong")
+            except PermissionError as error:
+                self.assertEqual(sys.platform,"win32")
+                self.assertEqual(error.winerror,32)
+                self.assertEqual(owner.read_bytes(),original)
+            else:
+                try:
+                    self.error("runtime_conflict", cap._check)
+                finally:
+                    owner.write_bytes(original)
+            cap._check()
+
+    def test_linked_marker_cannot_mint_retained_authority(self):
+        with r._prepare_lease(self.store) as prepared,prepared.acquire() as lease:
+            run=self.claim()
+            marker=r._provision(self.store,run.run_id,nonce=NONCE,lease=lease)
+            self.store._register_runtime(run.run_id,expected_revision=run.revision,nonce=NONCE,
+                controller_id=CONTROLLER,runtime_identity=marker.to_dict()["directory_identity"])
+        owner=self.root/"data"/run.run_id/"owner.json";alias=self.workspace/"marker-alias"
+        os.link(owner,alias)
+        before=alias.read_bytes()
+        try:
+            with r._prepare_lease(self.store,create=False) as prepared,prepared.acquire() as lease:
+                self.error("unsafe_path",lambda:r._hold_runtime(self.store,run.run_id,nonce=NONCE,lease=lease).__enter__())
+                self.assertEqual(alias.read_bytes(),before)
+        finally:
+            alias.unlink()
+
+    def test_no_short_store_lock_or_transaction_survives_yield(self):
+        depth=[0]
+        session=s.TrainingRunStore._session
+        @contextmanager
+        def observed(store, **kwargs):
+            with session(store, **kwargs) as connection:
+                depth[0]+=1
+                try:
+                    yield connection
+                finally:
+                    depth[0]-=1
+        with patch.object(s.TrainingRunStore,"_session",observed):
+            with self.retained() as (cap, _, _):
+                self.assertEqual(depth[0],0)
+                cap._check()
+                self.assertEqual(depth[0],0)
+
+    def test_native_runtime_directory_pins_or_substitution_fail_closed(self):
+        with self.retained() as (cap, _, _):
+            directory=self.root/"data"/self.run.run_id
+            retired=self.workspace/"retired-runtime"
+            if sys.platform=="win32":
+                with self.assertRaises(OSError):
+                    directory.rename(retired)
+            else:
+                directory.rename(retired)
+                directory.mkdir()
+                try:
+                    self.error("unsafe_path",cap._check)
+                finally:
+                    directory.rmdir();retired.rename(directory)

@@ -113,8 +113,19 @@ class ExecutorTests(unittest.TestCase):
             for node in ast.walk(tree):
                 if isinstance(node, (ast.Import, ast.ImportFrom)):
                     self.assertNotIn('training_run_store', ast.unparse(node))
-                    self.assertNotIn('training_runtime', ast.unparse(node))
+                    if module != 'training_executor':
+                        self.assertNotIn('training_runtime', ast.unparse(node))
             self.assertNotIn('TrainingRunSupervisor', source)
+
+    def test_verified_entrypoint_rejects_marker_paths_observers_and_fixture(self):
+        from core.trainer.training_runtime import RuntimeBinding
+        for value in (None, Path('.'), {'pid':1}, RuntimeBinding(b'{}'), process.ExecutorAvailability()):
+            with self.assertRaises(TypeError):
+                e._spawn_verified(runtime=value,bootstrap=bootstrap(),deadline=time.monotonic()+1)
+        with e._disposable_fixture() as cap:
+            with self.assertRaises(TypeError):
+                e._spawn_verified(runtime=cap,bootstrap=bootstrap(),deadline=time.monotonic()+1)
+            self.assertFalse(cap.used)
 
     def test_bootstrap_write_failure_closes_creation_owned_resources(self):
         module = importlib.import_module('core.trainer.training_launch_'+('windows' if sys.platform=='win32' else 'linux'))

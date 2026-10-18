@@ -3,8 +3,10 @@
 import ctypes as c
 from contextlib import ExitStack, contextmanager
 import errno
+import json
 import os
 from pathlib import Path
+import platform
 import signal
 import sys
 import tempfile
@@ -345,13 +347,170 @@ pathlib.Path(sys.argv[2], 'passed').write_bytes(b'cleanup confirmed')
                 child._native.write(b'x'*(1024*1024), time.monotonic()+.2)
 
     def test_stopped_worker_requires_pidfd_kill_escalation(self):
-        with e._disposable_fixture() as cap:
-            child=e._spawn(runtime=cap, bootstrap=bootstrap(), deadline=time.monotonic()+10)
-            signal.pidfd_send_signal(child._native.pidfd, signal.SIGSTOP)
-            with mock.patch.object(native.signal, 'pidfd_send_signal', wraps=signal.pidfd_send_signal) as sent:
-                child._native.close()
-            self.assertEqual([call.args[1] for call in sent.call_args_list], [signal.SIGTERM,signal.SIGKILL])
-            self.assertEqual(child._native.exit_code, -signal.SIGKILL)
+        self._stop_kill_evidence(confirmed_stop=True)
+
+    def test_immediate_stop_close_ordering_is_diagnostic(self):
+        self._stop_kill_evidence(confirmed_stop=False)
+
+    def _stop_kill_evidence(self, *, confirmed_stop):
+        started = time.monotonic()
+        trace = {'case': 'B_confirmed_stop' if confirmed_stop else 'A_immediate_close',
+            'escalation_qualification': confirmed_stop, 'events': [], 'dropped': 0,
+            'environment': {'os': platform.freedesktop_os_release(),
+                'kernel': platform.release(), 'machine': platform.machine(),
+                'python': sys.version, 'glibc': native._spawn_api().gnu_get_libc_version().decode(),
+                'sigchld': repr(signal.getsignal(signal.SIGCHLD))}}
+
+        def record(event, **details):
+            if len(trace['events']) < 512:
+                trace['events'].append({'t': round(time.monotonic() - started, 6),
+                    'event': event, **details})
+            else:
+                trace['dropped'] += 1
+
+        send_signal, waitid, poll = signal.pidfd_send_signal, os.waitid, native.select.poll
+        wait_child, alive = native._Child.wait, native._Child.alive
+        signals = []
+
+        def observed_signal(fd, sig, *args, **kwargs):
+            record('signal_send', fd=fd, signal=int(sig))
+            signals.append((fd, sig))
+            try:
+                result = send_signal(fd, sig, *args, **kwargs)
+            except BaseException as error:
+                record('signal_error', error=repr(error))
+                raise
+            record('signal_result', result=result)
+            return result
+
+        def observed_waitid(kind, fd, options):
+            try:
+                result = waitid(kind, fd, options)
+            except BaseException as error:
+                record('waitid_error', fd=fd, options=options, error=repr(error))
+                raise
+            record('waitid', fd=fd, kind=kind, options=options,
+                result=None if result is None else list(result))
+            return result
+
+        class ObservedPoll:
+            def __init__(self):
+                self.delegate = poll()
+
+            def __getattr__(self, name):
+                return getattr(self.delegate, name)
+
+            def poll(self, *args, **kwargs):
+                result = self.delegate.poll(*args, **kwargs)
+                record('poll', args=args, result=result)
+                return result
+
+        def observed_alive(child):
+            result = alive(child)
+            record('alive', fd=child.pidfd, result=result)
+            return result
+
+        def observed_wait(child, deadline):
+            record('wait_begin', fd=child.pidfd, remaining=deadline - time.monotonic())
+            try:
+                result = wait_child(child, deadline)
+            except BaseException as error:
+                record('wait_error', error=repr(error))
+                raise
+            record('wait_result', exit_code=result)
+            return result
+
+        owned = None
+        try:
+            with tempfile.TemporaryDirectory(prefix='ctl-pidfd-evidence-') as owned:
+                sentinel = Path(owned, 'sentinel')
+                sentinel.write_bytes(b'fixture boundary')
+                with mock.patch.object(tempfile, 'tempdir', owned):
+                    with e._disposable_fixture() as cap:
+                        child = e._spawn(runtime=cap, bootstrap=bootstrap(),
+                            deadline=time.monotonic() + 10)
+                        process = child._native
+                        record('spawn_ready', pidfd=process.pidfd,
+                            process_pidfd=process.process.pidfd, identity=child.creation_identity)
+                        backup = os.dup(process.pidfd)
+                        descriptors = (process.incoming, process.outgoing, process.errors, process.pidfd)
+                        emergency = False
+                        try:
+                            self.assertEqual(process.pidfd, process.process.pidfd)
+                            with ExitStack() as stack:
+                                stack.enter_context(mock.patch.object(signal, 'pidfd_send_signal', observed_signal))
+                                stack.enter_context(mock.patch.object(os, 'waitid', observed_waitid))
+                                stack.enter_context(mock.patch.object(native.select, 'poll', ObservedPoll))
+                                stack.enter_context(mock.patch.object(native._Child, 'alive', observed_alive))
+                                stack.enter_context(mock.patch.object(native._Child, 'wait', observed_wait))
+                                signal.pidfd_send_signal(process.pidfd, signal.SIGSTOP)
+                                if confirmed_stop:
+                                    deadline = time.monotonic() + 2
+                                    options = os.WSTOPPED | os.WEXITED | os.WNOHANG | os.WNOWAIT
+                                    while True:
+                                        status = os.waitid(os.P_PIDFD, process.pidfd, options)
+                                        if status is not None:
+                                            record('stop_observation', code=status.si_code,
+                                                status=status.si_status, pid=status.si_pid)
+                                            self.assertEqual(status.si_pid, child.creation_identity['pid'])
+                                            self.assertEqual(status.si_code, os.CLD_STOPPED,
+                                                'child exited before stop acknowledgement')
+                                            self.assertEqual(status.si_status, signal.SIGSTOP)
+                                            break
+                                        self.assertLess(time.monotonic(), deadline,
+                                            'creation-pidfd stop acknowledgement timed out')
+                                        time.sleep(.005)
+                                    self.assertTrue(process.alive(), 'confirmed-stopped child is not live')
+                                process.close()
+                            record('primary_close', closed=process.closed, exit_code=process.exit_code,
+                                reaped_returncode=process.process.returncode)
+                            if confirmed_stop:
+                                self.assertEqual(signals, [(process.pidfd, sig) for sig in
+                                    (signal.SIGSTOP, signal.SIGTERM, signal.SIGKILL)])
+                                self.assertEqual(process.exit_code, -signal.SIGKILL)
+                            else:
+                                record('diagnostic_only', escalation_qualified=False)
+                            self.assertTrue(process.closed)
+                            self.assertIsNotNone(process.process.returncode)
+                            for fd in descriptors:
+                                with self.assertRaises(OSError) as caught:
+                                    os.fstat(fd)
+                                self.assertEqual(caught.exception.errno, errno.EBADF)
+                            record('primary_descriptors_closed', fds=descriptors)
+                        finally:
+                            # Keep creation-derived authority if close fails or closes its pidfd.
+                            try:
+                                readiness = poll()
+                                readiness.register(backup, native.select.POLLIN)
+                                events = readiness.poll(0)
+                                record('cleanup_poll', fd=backup, result=events)
+                                if not events:
+                                    emergency = True
+                                    record('emergency_cleanup_kill', fd=backup)
+                                    send_signal(backup, signal.SIGKILL)
+                                if process.process.returncode is None:
+                                    reaper = (native._PidfdProcess(backup, process.process.libc)
+                                        if process.closed else process.process)
+                                    record('cleanup_reap', exit_code=reaper.wait(timeout=2))
+                                if not process.closed:
+                                    process.close()
+                            finally:
+                                os.close(backup)
+                                record('backup_closed', fd=backup)
+                        self.assertFalse(emergency, 'primary close required emergency fixture cleanup')
+                self.assertEqual(sentinel.read_bytes(), b'fixture boundary')
+                self.assertEqual(list(Path(owned).iterdir()), [sentinel])
+                record('fixture_cleanup', sentinel_unchanged=True, disposable_root_removed=True)
+            record('evidence_root_removed', result=not Path(owned).exists())
+            self.assertFalse(Path(owned).exists())
+            self.assertEqual(trace['dropped'], 0, 'diagnostic event limit exceeded')
+        except BaseException as error:
+            record('case_error', error=repr(error))
+            raise
+        finally:
+            if owned is not None:
+                record('final_root_state', removed=not Path(owned).exists())
+            print('PIDFD_STOP_KILL_EVIDENCE ' + json.dumps(trace, sort_keys=True), flush=True)
 
     def test_no_preexec_or_pid_signal_fallback(self):
         source=Path(native.__file__).read_text()

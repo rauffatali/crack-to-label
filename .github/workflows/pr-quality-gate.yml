@@ -35,7 +35,7 @@ jobs:
 
   python-core:
     name: Python Core
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -86,6 +86,14 @@ jobs:
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_process -v
       - name: Run runtime ownership foundation regressions
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_runtime -v
+      - name: Run private executor regressions
+        run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_executor -v
+      - name: Run Linux native launch regressions
+        run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_launch_linux -v
+      - name: Run Windows native launch regressions
+        run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_launch_windows -v
+      - name: Run fixed probe worker regressions
+        run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_probe_worker -v
 
   frontend:
     name: Frontend Build
@@ -164,6 +172,14 @@ jobs:
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_process -v
       - name: Run runtime ownership foundation regressions
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_runtime -v
+      - name: Run private executor regressions
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_executor -v
+      - name: Run Linux native launch regressions
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_launch_linux -v
+      - name: Run Windows native launch regressions
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_launch_windows -v
+      - name: Run fixed probe worker regressions
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_probe_worker -v
 
   quality-gate:
     name: PR Quality Gate

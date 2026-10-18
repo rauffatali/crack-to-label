@@ -1,0 +1,332 @@
+"""Linux-native ownership and containment cases; never passed by a Windows skip."""
+
+import ctypes as c
+from contextlib import ExitStack, contextmanager
+import errno
+import os
+from pathlib import Path
+import signal
+import sys
+import tempfile
+import time
+import types
+import unittest
+from unittest import mock
+
+from core.trainer import training_executor as e
+from core.trainer import training_launch_linux as native
+from core.trainer import training_process_linux as identity
+from core.trainer import training_run as d
+from tests.core.trainer.test_training_executor_protocol import bootstrap
+
+
+class LibcCompatibilityTests(unittest.TestCase):
+    """Simulated libc boundaries; these do not qualify a native Linux host."""
+
+    def _libc(self, release=b'2.40'):
+        functions = ['pidfd_spawn', 'pidfd_getpid',
+            'posix_spawn_file_actions_init', 'posix_spawn_file_actions_destroy',
+            'posix_spawn_file_actions_adddup2', 'posix_spawn_file_actions_addopen',
+            'posix_spawn_file_actions_addclosefrom_np', 'posix_spawn_file_actions_addchdir_np']
+        return types.SimpleNamespace(gnu_get_libc_version=mock.Mock(return_value=release),
+            **{name: mock.Mock(return_value=0) for name in functions})
+
+    @contextmanager
+    def _boundary(self, libc):
+        with ExitStack() as stack:
+            stack.enter_context(mock.patch.object(native.sys, 'platform', 'linux'))
+            stack.enter_context(mock.patch.object(native.os, 'P_PIDFD', 3, create=True))
+            stack.enter_context(mock.patch.object(native.os, 'waitid', create=True))
+            stack.enter_context(mock.patch.object(native.c, 'CDLL', return_value=libc))
+            sent = stack.enter_context(mock.patch.object(native.signal, 'pidfd_send_signal', create=True))
+            lookup = stack.enter_context(mock.patch.object(native.os, 'pidfd_open', create=True))
+            closed = stack.enter_context(mock.patch.object(native.os, 'close'))
+            fcntl = types.SimpleNamespace(F_DUPFD_CLOEXEC=1030, fcntl=mock.Mock())
+            stack.enter_context(mock.patch.dict(sys.modules, {'fcntl': fcntl}))
+            yield fcntl, sent, lookup, closed
+
+    def _unavailable(self, action):
+        with self.assertRaises(d.TrainingRunError) as caught:
+            action()
+        self.assertEqual(caught.exception.code, 'executor_unavailable')
+
+    def test_unverified_239_rejected_before_native_resource_acquisition(self):
+        libc = self._libc(b'2.39')
+        with self._boundary(libc) as (fcntl, sent, lookup, closed):
+            fcntl.fcntl.side_effect = AssertionError('unsupported libc acquired a descriptor')
+            self._unavailable(lambda: native._atomic_spawn([], 100, 101, 102, {}))
+            fcntl.fcntl.assert_not_called()
+            libc.posix_spawn_file_actions_init.assert_not_called()
+            libc.pidfd_spawn.assert_not_called()
+            sent.assert_not_called()
+            lookup.assert_not_called()
+            closed.assert_not_called()
+
+    def test_fixed_baselines_are_eligible_without_spawning(self):
+        for release in (b'2.40', b'2.41', b'2.44'):
+            libc = self._libc(release)
+            with self.subTest(release=release), self._boundary(libc):
+                self.assertIs(native._spawn_api(), libc)
+                libc.pidfd_spawn.assert_not_called()
+
+    def test_ambiguous_or_unsupported_libc_identity_fails_closed(self):
+        for release in (b'2.38', b'2.39.99', b'2.39-patched', b'2.40-vendor',
+                b'2.40.1', b'02.40', b' 2.40', b'2', b'3.0', b'', b'\xff', None):
+            libc = self._libc(release)
+            with self.subTest(release=release), self._boundary(libc):
+                self._unavailable(native._spawn_api)
+                libc.pidfd_spawn.assert_not_called()
+
+    def test_missing_or_invalid_required_symbols_fail_closed(self):
+        names = list(vars(self._libc()))
+        for name in names:
+            for missing in (True, False):
+                libc = self._libc()
+                if missing:
+                    delattr(libc, name)
+                else:
+                    setattr(libc, name, None)
+                with self.subTest(name=name, missing=missing), self._boundary(libc):
+                    self._unavailable(native._spawn_api)
+
+    def test_missing_wait_or_signal_capability_fails_closed(self):
+        libc = self._libc()
+        with self._boundary(libc):
+            with mock.patch.object(native, 'os', types.SimpleNamespace(waitid=mock.Mock())):
+                self._unavailable(native._spawn_api)
+            for target, name in ((native.os, 'waitid'), (native.signal, 'pidfd_send_signal')):
+                with self.subTest(name=name), mock.patch.object(target, name, None):
+                    self._unavailable(native._spawn_api)
+            with mock.patch.object(native.c, 'CDLL', side_effect=OSError('libc unavailable')):
+                self._unavailable(native._spawn_api)
+        libc.pidfd_spawn.assert_not_called()
+
+    def test_in_spawn_failure_closes_only_caller_duplicates_without_signaling(self):
+        for error in (errno.ENOENT, errno.ENOSYS, errno.ENOTSUP):
+            libc = self._libc()
+            def fail_spawn(result, *args):
+                self.assertEqual(result._obj.value, -1)
+                return error
+            libc.pidfd_spawn.side_effect = fail_spawn
+            with self.subTest(error=error), self._boundary(libc) as (fcntl, sent, lookup, closed):
+                fcntl.fcntl.side_effect = [110, 111, 112] * 3
+                for _ in range(3):
+                    action = lambda: native._atomic_spawn(['/fixed/probe'], 100, 101, 102,
+                        {'pid': 1, 'boot_id': 'test', 'start_ticks': '1'})
+                    if error == errno.ENOENT:
+                        with self.assertRaises(OSError) as caught:
+                            action()
+                        self.assertEqual(caught.exception.errno, error)
+                    else:
+                        self._unavailable(action)
+                self.assertEqual(libc.pidfd_spawn.call_count, 3)
+                self.assertEqual(libc.posix_spawn_file_actions_destroy.call_count, 3)
+                self.assertEqual(closed.call_args_list, [mock.call(fd) for fd in (110, 111, 112) * 3])
+                sent.assert_not_called()
+                lookup.assert_not_called()
+
+
+class AtomicOwnershipTests(unittest.TestCase):
+    def test_reaped_reused_pid_never_becomes_signaling_authority(self):
+        self._simulate_reuse(fail_creation=False)
+
+    def test_failure_cleanup_never_signals_the_unrelated_reference(self):
+        self._simulate_reuse(fail_creation=True)
+
+    def _simulate_reuse(self, *, fail_creation):
+        created_pidfd, unrelated_pidfd=901,990
+        process=mock.Mock(pid=123,pidfd=created_pidfd)
+        process.wait.return_value=0
+        fake_identity={'platform':'linux','pid':123,'boot_id':'11111111-1111-4111-8111-111111111111','start_ticks':'1'}
+        with e._disposable_fixture() as cap:
+            cap._consume()
+            pipes=iter([(100,101),(102,103),(104,105)])
+            with ExitStack() as stack:
+                for target,name,value in [(native.signal,'SIGKILL',9),(native.os,'O_CLOEXEC',0x80000),(native.os,'O_NONBLOCK',0x800),(native.sys,'platform','linux')]:
+                    stack.enter_context(mock.patch.object(target,name,value,create=True))
+                stack.enter_context(mock.patch.object(native.identity,'_supported',return_value=True))
+                stack.enter_context(mock.patch.object(native.identity,'_identity',return_value=fake_identity))
+                alive=stack.enter_context(mock.patch.object(native.identity,'_alive',return_value=fail_creation))
+                stack.enter_context(mock.patch.object(native.os,'pipe2',create=True,side_effect=lambda flags:next(pipes)))
+                stack.enter_context(mock.patch.object(native.os,'close'))
+                lookup=stack.enter_context(mock.patch.object(native.os,'pidfd_open',create=True,return_value=unrelated_pidfd))
+                stack.enter_context(mock.patch('subprocess.Popen',return_value=process))
+                stack.enter_context(mock.patch.object(native,'_atomic_spawn',create=True,return_value=process))
+                signal_owned=stack.enter_context(mock.patch.object(native.signal,'pidfd_send_signal',create=True))
+                if fail_creation:
+                    stack.enter_context(mock.patch.object(native,'_Child',side_effect=OSError('post-create failure')))
+                    with self.assertRaises(OSError):
+                        native._create(e._worker_command(),time.monotonic()+10,runtime=cap)
+                    self.assertEqual(signal_owned.call_args.args[0],created_pidfd)
+                    lookup.assert_not_called()
+                    return
+                child=None
+                try:
+                    child=native._create(e._worker_command(),time.monotonic()+10,runtime=cap)
+                    self.assertEqual(child.pidfd,created_pidfd)
+                    lookup.assert_not_called()
+                    signal_owned.assert_not_called()
+                finally:
+                    if child is not None:
+                        alive.return_value=False
+                        child.close()
+
+
+@unittest.skipUnless(sys.platform == 'linux', 'requires real Linux pidfd/PDEATHSIG kernel')
+class LinuxLaunchTests(unittest.TestCase):
+    def test_repeated_native_exec_failure_has_no_descriptor_or_child_leak(self):
+        native._spawn_api()
+        script = '''
+import errno, os, pathlib, sys
+from unittest import mock
+sys.path.insert(0, sys.argv[1])
+from core.trainer import training_launch_linux as native
+from core.trainer.training_probe_worker import _linux_parent
+_linux_parent(int(sys.argv[-3]), sys.argv[-2], sys.argv[-1])
+native._spawn_api()
+fds = []
+try:
+    for _ in range(3):
+        fds.extend(os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK))
+    baseline = set(os.listdir('/proc/self/fd'))
+    missing = str(pathlib.Path(sys.argv[2]) / 'nonexistent-executable')
+    parent = native.identity._identity(os.getpid())
+    with mock.patch.object(native.signal, 'pidfd_send_signal', side_effect=AssertionError('unexpected signal')), mock.patch.object(os, 'pidfd_open', side_effect=AssertionError('numeric lookup')), mock.patch.object(os, 'waitpid', side_effect=AssertionError('numeric wait')):
+        for _ in range(20):
+            try:
+                native._atomic_spawn([missing], fds[0], fds[3], fds[5], parent)
+            except OSError as error:
+                assert error.errno == errno.ENOENT, error
+            else:
+                raise AssertionError('missing executable unexpectedly launched')
+            assert set(os.listdir('/proc/self/fd')) == baseline, 'pidfd or duplicate leaked'
+            try:
+                os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOHANG)
+            except ChildProcessError:
+                pass
+            else:
+                raise AssertionError('unreaped or live child remains')
+finally:
+    for fd in fds:
+        os.close(fd)
+pathlib.Path(sys.argv[2], 'passed').write_bytes(b'cleanup confirmed')
+'''
+        with tempfile.TemporaryDirectory(prefix='ctl-glibc-') as owned:
+            fds = []
+            process = child = None
+            try:
+                for _ in range(3):
+                    fds.extend(os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK))
+                parent = identity._identity(os.getpid())
+                command = [sys.executable, '-I', '-S', '-B', '-c', script,
+                    str(Path(native.__file__).resolve().parents[2]), owned]
+                process = native._atomic_spawn(command, fds[0], fds[3], fds[5], parent)
+                child = native._Child(process, process.pidfd, fds[2], fds[1], fds[4])
+                retained = {child.incoming, child.outgoing, child.errors}
+                fds = [fd for fd in fds if fd not in retained]
+                for fd in list(fds):
+                    os.close(fd)
+                    fds.remove(fd)
+                self.assertEqual(child.wait(time.monotonic() + 15), 0)
+                self.assertEqual(Path(owned, 'passed').read_bytes(), b'cleanup confirmed')
+            finally:
+                try:
+                    if child is not None:
+                        child.close()
+                    elif process is not None:
+                        try:
+                            if identity._alive(process.pidfd):
+                                signal.pidfd_send_signal(process.pidfd, signal.SIGKILL)
+                            process.wait(timeout=2)
+                        finally:
+                            os.close(process.pidfd)
+                finally:
+                    for fd in fds:
+                        os.close(fd)
+
+    def test_required_native_support_is_not_optional(self):
+        self.assertTrue(identity._supported(), 'executor_unavailable: required pidfd support missing')
+        self.assertTrue(callable(native._spawn_api().pidfd_spawn))
+
+    def test_atomic_creation_while_sigchld_is_explicitly_ignored(self):
+        previous=signal.signal(signal.SIGCHLD,signal.SIG_IGN)
+        try:
+            with e._disposable_fixture() as cap:
+                try:
+                    with mock.patch.object(os,'pidfd_open',side_effect=AssertionError('numeric PID lookup')):
+                        child=e._spawn(runtime=cap,bootstrap=bootstrap(),deadline=time.monotonic()+10)
+                finally:
+                    signal.signal(signal.SIGCHLD,previous)
+                child._admit(admission_revision=1,deadline=time.monotonic()+5)
+                self.assertTrue(child._result(deadline=time.monotonic()+5)['passed'])
+        finally:
+            signal.signal(signal.SIGCHLD,previous)
+
+    def test_atomic_creation_while_sa_nocldwait_is_set(self):
+        class Action(c.Structure):
+            _fields_=[('handler',c.c_void_p),('mask',c.c_ulong*(128//c.sizeof(c.c_ulong))),('flags',c.c_int),('restorer',c.c_void_p)]
+        libc=native._spawn_api(); api=libc.sigaction
+        api.argtypes=[c.c_int,c.POINTER(Action),c.POINTER(Action)]; api.restype=c.c_int
+        previous=Action(); self.assertEqual(api(signal.SIGCHLD,None,c.byref(previous)),0)
+        altered=Action.from_buffer_copy(previous); altered.flags |= 2
+        self.assertEqual(api(signal.SIGCHLD,c.byref(altered),None),0)
+        try:
+            with e._disposable_fixture() as cap:
+                try:
+                    with mock.patch.object(os,'pidfd_open',side_effect=AssertionError('numeric PID lookup')):
+                        child=e._spawn(runtime=cap,bootstrap=bootstrap(),deadline=time.monotonic()+10)
+                finally:
+                    self.assertEqual(api(signal.SIGCHLD,c.byref(previous),None),0)
+                child._admit(admission_revision=1,deadline=time.monotonic()+5)
+                self.assertTrue(child._result(deadline=time.monotonic()+5)['passed'])
+        finally:
+            self.assertEqual(api(signal.SIGCHLD,c.byref(previous),None),0)
+
+    def test_real_pidfd_identity_exit_and_descriptor_cleanup(self):
+        before=len(os.listdir('/proc/self/fd'))
+        with e._disposable_fixture() as cap:
+            child=e._spawn(runtime=cap, bootstrap=bootstrap(), deadline=time.monotonic()+10)
+            self.assertEqual(child.creation_identity, child.identity)
+            child._admit(admission_revision=1, deadline=time.monotonic()+5)
+            self.assertTrue(child._result(deadline=time.monotonic()+5)['passed'])
+        self.assertEqual(len(os.listdir('/proc/self/fd')), before)
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(child.identity['pid'], os.WNOHANG)
+
+    def test_claim_mismatch_never_acquires_stop_authority(self):
+        with e._disposable_fixture() as cap:
+            child=e._spawn(runtime=cap, bootstrap=bootstrap(), deadline=time.monotonic()+10)
+            with self.assertRaises(d.TrainingRunError):
+                child._native.verify_worker({**child.identity, 'start_ticks':'1'})
+            self.assertTrue(child._native.alive())
+
+    def test_term_and_kill_use_only_creation_pidfd(self):
+        with e._disposable_fixture() as cap:
+            child=e._spawn(runtime=cap, bootstrap=bootstrap(), deadline=time.monotonic()+10)
+            with mock.patch.object(native.signal, 'pidfd_send_signal', wraps=signal.pidfd_send_signal) as sent:
+                child._native.close()
+            self.assertEqual(sent.call_args_list[0].args, (child._native.pidfd, signal.SIGTERM))
+            self.assertTrue(child._native.closed)
+
+    def test_pipe_backpressure_is_bounded(self):
+        with e._disposable_fixture() as cap:
+            child=e._spawn(runtime=cap, bootstrap=bootstrap(), deadline=time.monotonic()+10)
+            # A malformed prefix forces an early, contained worker failure.
+            with self.assertRaises((BrokenPipeError, TimeoutError)):
+                child._native.write(b'x'*(1024*1024), time.monotonic()+.2)
+
+    def test_stopped_worker_requires_pidfd_kill_escalation(self):
+        with e._disposable_fixture() as cap:
+            child=e._spawn(runtime=cap, bootstrap=bootstrap(), deadline=time.monotonic()+10)
+            signal.pidfd_send_signal(child._native.pidfd, signal.SIGSTOP)
+            with mock.patch.object(native.signal, 'pidfd_send_signal', wraps=signal.pidfd_send_signal) as sent:
+                child._native.close()
+            self.assertEqual([call.args[1] for call in sent.call_args_list], [signal.SIGTERM,signal.SIGKILL])
+            self.assertEqual(child._native.exit_code, -signal.SIGKILL)
+
+    def test_no_preexec_or_pid_signal_fallback(self):
+        source=Path(native.__file__).read_text()
+        self.assertNotIn('preexec_fn=', source)
+        self.assertNotIn('os.kill(', source)
+        with self.assertRaises(TypeError):
+            native._create(['arbitrary'], time.monotonic()+1)

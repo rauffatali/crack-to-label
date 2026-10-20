@@ -2,13 +2,56 @@ const path = require('path')
 const http = require('http')
 const net = require('net')
 const fs = require('fs')
+const { URL } = require('url')
 const { spawn, spawnSync } = require('child_process')
-const { app, BrowserWindow, ipcMain, dialog } = require('electron')
+const { app, BrowserWindow, ipcMain, dialog, shell } = require('electron')
 
-const FRONTEND_URL = process.env.CTL_DESKTOP_URL || 'http://127.0.0.1:5173'
-const BACKEND_HOST = process.env.CTL_BACKEND_HOST || '127.0.0.1'
-const BACKEND_PORT = Number(process.env.CTL_BACKEND_PORT || 7878)
-const BACKEND_HEALTH = `http://${BACKEND_HOST}:${BACKEND_PORT}/api/health`
+class LocalConfigurationError extends Error {}
+
+function localUrl(value, name, allowHttps = false) {
+  const fail = () => {
+    throw new LocalConfigurationError(
+      `${name} must use ${allowHttps ? 'http or https' : 'http'} with literal 127.0.0.1 or [::1], without credentials.`,
+    )
+  }
+  // Check the original authority before URL parsing can normalize numeric aliases.
+  if (typeof value !== 'string' || /[\s\\\x00-\x1f\x7f]/.test(value)) fail()
+  const authority = /^(https?):\/\/(127\.0\.0\.1|\[::1\])(?::([1-9][0-9]{0,4}))?(?=\/|$|[?#])/.exec(value)
+  if (!authority || (!allowHttps && authority[1] !== 'http')) fail()
+  if (authority[3] && Number(authority[3]) > 65535) fail()
+  try {
+    const parsed = new URL(value)
+    if (parsed.username || parsed.password) fail()
+  } catch {
+    fail()
+  }
+  return value
+}
+
+function localConfiguration(env) {
+  const backendHost = env.CTL_BACKEND_HOST === undefined ? '127.0.0.1' : env.CTL_BACKEND_HOST
+  if (backendHost !== '127.0.0.1' && backendHost !== '::1') {
+    throw new LocalConfigurationError('CTL_BACKEND_HOST must be exactly 127.0.0.1 or ::1.')
+  }
+  const port = env.CTL_BACKEND_PORT === undefined ? '7878' : env.CTL_BACKEND_PORT
+  if (!/^[1-9][0-9]{0,4}$/.test(port) || Number(port) > 65535) {
+    throw new LocalConfigurationError('CTL_BACKEND_PORT must be a decimal integer from 1 to 65535.')
+  }
+  const frontendUrl = localUrl(
+    env.CTL_DESKTOP_URL === undefined ? 'http://127.0.0.1:5173' : env.CTL_DESKTOP_URL,
+    'CTL_DESKTOP_URL',
+  )
+  localUrl(env.CTL_API_BASE === undefined ? 'http://127.0.0.1:7878/api' : env.CTL_API_BASE, 'CTL_API_BASE', true)
+  const urlHost = backendHost === '::1' ? '[::1]' : backendHost
+  return Object.freeze({
+    backendHost,
+    backendPort: Number(port),
+    backendHealth: `http://${urlHost}:${port}/api/health`,
+    frontendUrl,
+    skipBackend: env.CTL_SKIP_BACKEND === '1',
+    skipFrontend: env.CTL_SKIP_FRONTEND === '1' || env.CTL_DESKTOP_URL !== undefined,
+  })
+}
 
 const frontendDir = path.resolve(__dirname, '..')
 // frontendDir = <repo>/gui/web/frontend, so repo root is three levels up.
@@ -105,9 +148,9 @@ function resolvePython() {
   return process.platform === 'win32' ? 'python' : 'python3'
 }
 
-async function startBackend() {
-  if (process.env.CTL_SKIP_BACKEND === '1') return
-  await assertPortAvailable(BACKEND_HOST, BACKEND_PORT)
+async function startBackend(config) {
+  if (config.skipBackend) return
+  await assertPortAvailable(config.backendHost, config.backendPort)
 
   const python = resolvePython()
   const args = [
@@ -115,9 +158,9 @@ async function startBackend() {
     'uvicorn',
     'gui.web.backend.main:app',
     '--host',
-    BACKEND_HOST,
+    config.backendHost,
     '--port',
-    String(BACKEND_PORT),
+    String(config.backendPort),
   ]
   const existingPyPath = process.env.PYTHONPATH || ''
   const mergedPyPath = existingPyPath
@@ -137,9 +180,8 @@ async function startBackend() {
   })
 }
 
-function startFrontendDevServer() {
-  if (process.env.CTL_SKIP_FRONTEND === '1') return
-  if (process.env.CTL_DESKTOP_URL) return // user provides their own URL
+function startFrontendDevServer(config) {
+  if (config.skipFrontend) return
   // Start Vite dev server bound to localhost.
   // Use shell=true for Windows reliability (avoids spawn EINVAL for .cmd resolution).
   const cmd =
@@ -161,8 +203,59 @@ function startFrontendDevServer() {
   frontendProc.stderr.on('data', (d) => process.stderr.write(String(d)))
 }
 
+function confineNavigation(contents, frontendUrl) {
+  const origin = new URL(frontendUrl).origin
+  const sameOrigin = (value) => {
+    try {
+      return new URL(localUrl(value, 'Navigation URL')).origin === origin
+    } catch {
+      return false
+    }
+  }
+  let inputAt = null
+  const confine = (event) => {
+    inputAt = null
+    if (!sameOrigin(event.url)) event.preventDefault()
+  }
+  contents.on('will-navigate', confine)
+  contents.on('will-redirect', (event) => {
+    if (event.isMainFrame) confine(event)
+  })
+  // Window-open details have no user-gesture flag; consume recent native input.
+  contents.on('input-event', (_event, input) => {
+    if (input.type === 'mouseUp' || input.type === 'gestureTap') inputAt = Date.now()
+  })
+  contents.on('before-input-event', (_event, input) => {
+    if (input.type === 'keyDown' && (input.key === 'Enter' || input.key === ' ')) inputAt = Date.now()
+  })
+  contents.on('render-process-gone', () => { inputAt = null })
+  contents.setWindowOpenHandler((details) => {
+    const elapsed = inputAt === null ? Infinity : Date.now() - inputAt
+    inputAt = null
+    if (elapsed < 0 || elapsed > 1000 || !sameOrigin(contents.getURL()) || details.postBody ||
+        !['foreground-tab', 'background-tab', 'new-window'].includes(details.disposition)) {
+      return { action: 'deny' }
+    }
+    try {
+      const value = details.url
+      if (typeof value !== 'string' || /[\s\\\x00-\x1f\x7f]/.test(value) || !/^https?:\/\//.test(value)) {
+        return { action: 'deny' }
+      }
+      const target = new URL(value)
+      const authority = /^https?:\/\/([^/?#]+)/.exec(value)
+      if (!authority || target.host !== authority[1] || target.username || target.password || target.origin === origin) {
+        return { action: 'deny' }
+      }
+      void shell.openExternal(target.href).catch(() => {
+        dialog.showErrorBox('Unable to open link', 'Open this documentation link in your browser.')
+      })
+    } catch {}
+    return { action: 'deny' }
+  })
+}
+
 /** Create the main desktop window that hosts the existing web UI. */
-function createWindow() {
+function createWindow(frontendUrl) {
   const win = new BrowserWindow({
     width: 1360,
     height: 800,
@@ -173,7 +266,8 @@ function createWindow() {
     },
   })
 
-  win.loadURL(FRONTEND_URL)
+  confineNavigation(win.webContents, frontendUrl)
+  win.loadURL(frontendUrl)
   mainWindow = win
 }
 
@@ -201,23 +295,25 @@ ipcMain.handle('browse-weights-file', async () => {
 })
 
 app.whenReady().then(async () => {
+  let config
   try {
-    await startBackend()
-    startFrontendDevServer()
+    config = localConfiguration(process.env)
+    await startBackend(config)
+    startFrontendDevServer(config)
 
     // Wait for backend health + frontend availability before opening the window
-    await Promise.all([waitForHttp(BACKEND_HEALTH, 90_000), waitForHttp(FRONTEND_URL, 90_000)])
-    createWindow()
+    await Promise.all([waitForHttp(config.backendHealth, 90_000), waitForHttp(config.frontendUrl, 90_000)])
+    createWindow(config.frontendUrl)
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
-    console.error(err)
+    console.error(err instanceof LocalConfigurationError ? message : err)
     dialog.showErrorBox('Crack-to-Label startup failed', message)
     app.quit()
     return
   }
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow()
+    if (BrowserWindow.getAllWindows().length === 0) createWindow(config.frontendUrl)
   })
 })
 

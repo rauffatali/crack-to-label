@@ -23,9 +23,10 @@ if str(PROJECT_ROOT) not in sys.path:
 
 # Third-party imports (after path fix)
 from fastapi import FastAPI, Request
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+
+from gui.web.backend.local_security import install_local_security
 
 from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     ai,
@@ -68,23 +69,10 @@ app = FastAPI(
 )
 
 # ---------------------------------------------------------------------------
-# CORS – allow the Vite dev server and common localhost origins
+# Local admission and CORS
 # ---------------------------------------------------------------------------
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",  # Vite default
-        "http://localhost:3000",  # CRA / other dev servers
-        "http://localhost:7878",  # Same-origin when serving the SPA
-        "http://127.0.0.1:5173",
-        "http://127.0.0.1:3000",
-        "http://127.0.0.1:7878",
-    ],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+install_local_security(app)
 
 # ---------------------------------------------------------------------------
 # Mount API routers

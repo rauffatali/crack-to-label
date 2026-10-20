@@ -191,18 +191,10 @@ Optional local configuration includes:
 - `HF_TOKEN`, `HUGGING_FACE_HUB_TOKEN`, or `HUGGINGFACE_HUB_TOKEN`: access to
   gated Hugging Face models.
 - `GOOGLE_MAPS_API_KEY` and `MAPILLARY_ACCESS_TOKEN`: collector integrations.
-- `CTL_CUSTOM_UPLOAD_MAX_FILE_BYTES`: managed custom-upload per-file limit;
-  defaults to 2 GiB. Invalid or non-positive values fall back to the default.
-- `CTL_CUSTOM_UPLOAD_MAX_MANAGED_BYTES`: total managed-upload quota; defaults
-  to 8 GiB. Invalid or non-positive values fall back to the default, and a
-  value below the per-file limit is raised to that limit.
-- `CTL_BACKEND_HOST` and `CTL_BACKEND_PORT`: Electron-managed backend bind;
-  default to `127.0.0.1:7878`. Non-loopback binding changes the trusted-local
-  security assumptions described in this project.
-- `CTL_PYTHON`: Python executable used by the Electron launcher.
-- `CTL_DESKTOP_URL`, `CTL_API_BASE`, `CTL_SKIP_BACKEND`, and
-  `CTL_SKIP_FRONTEND`: advanced Electron/development overrides.
-- `VITE_API_BASE`: web frontend API-base override.
+
+For optional upload limits, desktop/development overrides, and local-only
+HTTP/WebSocket and desktop navigation policies, see
+[Local configuration and security](docs/user-guide.md#local-configuration-and-upload-limits).
 
 ## Dataset structure
 The app supports flat datasets or split datasets.

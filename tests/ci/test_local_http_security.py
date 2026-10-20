@@ -148,9 +148,25 @@ class LocalSecurityTests(unittest.TestCase):
                     and isinstance(n.value.func, ast.Name) and n.value.func.id == 'install_local_security']
         self.assertEqual(len(installs), 1)
         self.assertEqual(ast.unparse(installs[0].value), 'install_local_security(app)')
-        stack = self.app.build_middleware_stack()
-        self.assertIsInstance(stack.app, LocalAdmission)
-        self.assertIsInstance(stack.app.app, CORSMiddleware)
+        self.denied([(b'host', b'evil.example')], status=400)
+        stack = self.app.middleware_stack
+        layers = []
+        seen = set()
+        for _ in range(32):
+            self.assertNotIn(id(stack), seen, 'Middleware chain contains a cycle')
+            seen.add(id(stack))
+            self.assertTrue(callable(stack), 'Middleware chain contains a non-ASGI layer')
+            layers.append(stack)
+            if stack is self.app.router:
+                break
+            self.assertTrue(hasattr(stack, 'app'), 'Middleware chain does not reach the router')
+            stack = stack.app
+        else:
+            self.fail('Middleware chain exceeds the inspection bound')
+        admission = [layer for layer in layers if isinstance(layer, LocalAdmission)]
+        self.assertEqual(len(admission), 1)
+        self.assertIs(type(admission[0]), LocalAdmission)
+        self.assertIsInstance(admission[0].app, CORSMiddleware)
         for module in ['ai', 'export', 'dataset', 'collector']:
             tree = ast.parse((backend / 'api' / (module + '.py')).read_text(encoding='utf-8'))
             paths = [d.args[0].value for n in ast.walk(tree) if isinstance(n, ast.AsyncFunctionDef)

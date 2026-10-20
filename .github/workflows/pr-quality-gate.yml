@@ -110,6 +110,9 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: gui/web/frontend/package-lock.json
+      - name: Run mocked Electron locality regressions
+        working-directory: gui/web/frontend
+        run: node --test electron/main.test.cjs
       - name: Install locked frontend dependencies
         working-directory: gui/web/frontend
         env:
@@ -127,6 +130,12 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+      - name: Run mocked Electron locality regressions
+        working-directory: gui/web/frontend
+        run: node --test electron/main.test.cjs
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"

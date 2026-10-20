@@ -57,6 +57,99 @@ npm run dev
 
 Open the frontend URL shown by Vite. An optional Electron wrapper is available with `npm run desktop` from `gui/web/frontend`.
 
+### Local configuration and upload limits
+
+Typical dataset-free or model-free startup needs no environment-variable entries,
+including in an `.env` file. The options below are optional overrides; they do
+not replace local-only service configuration. `CTL_*` options apply to the
+desktop launcher or backend, while `VITE_API_BASE` configures the web frontend.
+
+- `CTL_CUSTOM_UPLOAD_MAX_FILE_BYTES`: managed custom-upload per-file limit;
+  defaults to 2 GiB. Invalid or non-positive values fall back to the default.
+- `CTL_CUSTOM_UPLOAD_MAX_MANAGED_BYTES`: total managed-upload quota; defaults
+  to 8 GiB. Invalid or non-positive values fall back to the default, and a
+  value below the per-file limit is raised to that limit.
+
+### Advanced desktop and development overrides
+
+- `CTL_BACKEND_HOST` and `CTL_BACKEND_PORT`: Electron-managed backend bind;
+  default to `127.0.0.1:7878`. The host must be exactly `127.0.0.1` or `::1`,
+  and the port must be a canonical decimal integer from 1 to 65535. Empty values,
+  whitespace, `localhost`, wildcard/LAN/public addresses, other hostnames,
+  numeric aliases and bracketed bind hosts are rejected before probing,
+  spawning, connecting or loading the renderer. IPv6 uses plain `::1` for
+  the bind argument and `[::1]` in URLs.
+- `CTL_PYTHON`: Python executable used by the Electron launcher.
+- `CTL_DESKTOP_URL`, `CTL_API_BASE`, `CTL_SKIP_BACKEND`, and
+  `CTL_SKIP_FRONTEND`: advanced Electron/development overrides. Electron
+  validates all effective connection options before startup, including when
+  either skip flag is `1`. `CTL_DESKTOP_URL` defaults to
+  `http://127.0.0.1:5173`; an explicit value uses an externally managed
+  frontend and must be an `http` URL with literal host `127.0.0.1` or `[::1]`.
+  `CTL_API_BASE` defaults independently to `http://127.0.0.1:7878/api` and
+  accepts `http` or `https` URLs with those same literal hosts. URLs with
+  credentials, whitespace, backslashes, remote hosts or numeric aliases are
+  rejected without echoing their contents. URL ports must be canonical
+  decimal integers from 1 to 65535. When changing the backend host or port,
+  set `CTL_API_BASE` to its matching local URL, for example
+  `http://[::1]:7890/api`. Desktop API injection takes precedence over
+  `VITE_API_BASE`.
+- `VITE_API_BASE`: web frontend API-base override.
+
+`CTL_SKIP_BACKEND=1` skips the Electron-managed backend;
+`CTL_SKIP_FRONTEND=1` skips the managed frontend. An explicit `CTL_DESKTOP_URL`
+also selects an externally managed frontend. Effective endpoints are still
+validated when either skip flag is `1`; the operator remains responsible for
+the external services' listening interfaces.
+
+### Local access and trust model
+
+Electron's managed backend and frontend use loopback. With
+`CTL_SKIP_BACKEND=1`, the launcher connects to the validated local backend
+host/port but cannot prove that the externally managed server is not also
+listening on other interfaces. The operator must restrict that server's
+binding; the same trust assumption applies to externally managed frontends
+and API targets. Remote and multi-user deployment is unsupported. Loopback
+does not authenticate the operating-system user or exclude other local
+processes. Manual/external services must listen only on loopback; wildcard
+listeners, remote tunnels and remote reverse proxies are unsupported. A local
+connection or accepted Host header cannot prove the listener's interfaces.
+
+The backend admits HTTP and browser WebSocket requests only with a single
+canonical Host authority: `127.0.0.1`, `[::1]` or exact `localhost`, optionally
+with a decimal port from 1 to 65535. `localhost` preserves browser/Vite
+compatibility; its DNS resolution is not attested and it remains disallowed
+as an Electron-managed bind host. Forwarded headers do not authorize requests.
+Present Origins must be single HTTP/HTTPS local origins with those same
+authorities and optional canonical ports; paths, credentials, `null` and remote
+origins are rejected before route/session/storage access. CORS supports local
+custom ports and IPv6 and exposes `X-Crack-To-Label-Project-Scope`, an operational
+locator, not a credential. HTTP requests without Origin remain supported for
+health checks, same-origin requests and local clients. Browser WebSockets require
+an allowed Origin. Explicit cross-site Fetch Metadata is rejected. These checks
+block hostile Host/Origin inputs; they do not authenticate local applications.
+
+These checks support a single-user, same-computer deployment. They do not
+authenticate local users or applications, prove listener binding, or replace
+CSRF or operating-system user protections. Allowed Origins have no query or
+fragment, and their optional ports use canonical decimal notation.
+
+### Desktop navigation and external links
+
+Electron keeps top-level navigation and redirects within the exact selected
+frontend origin, including its scheme and port. Local routes, fragments and
+reloads are allowed; remote or different-origin navigation is cancelled without
+opening a browser. Additional Electron windows are denied. Credential-free,
+unambiguous HTTP/HTTPS documentation links can open in the system browser after
+recent native mouse/touch/keyboard input, consumed once; automatic popups and
+other schemes are denied. The local frontend remains trusted: this is not a
+subresource/network sandbox or an OS-user authentication boundary. External
+browser integration and listener interfaces require separate native validation.
+
+Recent native input is a limited timing signal, not proof of intent to open a
+particular URL. The policy does not establish end-to-end browser completion;
+native OS/browser integration needs separate verification.
+
 ## 2. Prepare a dataset
 
 Crack-to-Label accepts either a flat dataset or a split-aware dataset.

@@ -248,16 +248,9 @@ class TrainerMaterializationApiTests(SnapshotFixture, unittest.TestCase):
             self.assertEqual(self.storage_bytes(),before)
 
     def test_locator_header_exposed_with_existing_cors_policy(self):
-        import ast
-        from fastapi.middleware.cors import CORSMiddleware
-        source = Path(trainer.__file__).parents[1]/"main.py"
-        tree = ast.parse(source.read_text(encoding="utf-8"))
-        call = next(node for node in ast.walk(tree) if isinstance(node,ast.Call)
-                    and isinstance(node.func,ast.Attribute) and node.func.attr=="add_middleware"
-                    and node.args and isinstance(node.args[0],ast.Name) and node.args[0].id=="CORSMiddleware")
-        policy = {item.arg:ast.literal_eval(item.value) for item in call.keywords}
-        app = FastAPI();app.include_router(trainer.router);app.add_middleware(CORSMiddleware,**policy)
-        with TestClient(app) as client:
+        from gui.web.backend.local_security import install_local_security
+        app = FastAPI();app.include_router(trainer.router);install_local_security(app)
+        with TestClient(app, base_url="http://127.0.0.1") as client:
             response = client.post("/api/trainer/snapshots",json={"spec":self.spec.to_dict()},
                                    headers={"Origin":"http://localhost:5173"})
         self.assertEqual(response.status_code,201,response.text)

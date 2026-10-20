@@ -6,6 +6,7 @@ import SetupPage from './pages/SetupPage'
 import AnnotatorPage from './pages/AnnotatorPage'
 import CollectorPage from './pages/CollectorPage'
 import AnalyticsPage from './pages/AnalyticsPage'
+import ComparePage from './pages/ComparePage'
 import { tryRestoreWebSession } from './lib/sessionRestore'
 import { formatShortcutLabel } from './lib/platform'
 import type { Toast } from './types'
@@ -356,6 +357,7 @@ export default function App() {
         <Route path="/annotate" element={<AnnotatorPage />} />
         <Route path="/collector" element={<CollectorPage />} />
         <Route path="/analytics" element={<AnalyticsPage />} />
+        <Route path="/compare" element={<ComparePage />} />
         {/* Catch-all */}
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

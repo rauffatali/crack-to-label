@@ -19,6 +19,7 @@ import {
   IcoPoints,
   IcoPolygon,
   IcoChartBars,
+  IcoCompare,
   IcoRedo,
   IcoSettings,
   IcoTag,
@@ -186,6 +187,11 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
         <ToolBtn label="Analytics" onClick={() => navigate('/analytics')}>
           <IcoChartBars />
           <span className="hidden sm:inline">Analytics</span>
+        </ToolBtn>
+
+        <ToolBtn label="Compare images by class" onClick={() => navigate('/compare')}>
+          <IcoCompare />
+          <span className="hidden sm:inline">Compare</span>
         </ToolBtn>
 
         <span className="flex-1" />

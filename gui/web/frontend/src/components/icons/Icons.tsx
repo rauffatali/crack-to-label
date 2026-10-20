@@ -183,6 +183,13 @@ export const IcoChartBars = () => (
   </Icon>
 )
 
+export const IcoCompare = () => (
+  <Icon>
+    <rect x="3" y="5" width="7" height="14" rx="1" />
+    <rect x="14" y="5" width="7" height="14" rx="1" />
+  </Icon>
+)
+
 export const IcoTag = () => (
   <Icon>
     <path d="M3 12l9 9 9-9V3H12z" />

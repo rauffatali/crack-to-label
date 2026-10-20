@@ -221,7 +221,8 @@ def resolve_sam3_bpe_path(_sam3_root: Path) -> str:
 def resolve_sam2_config_path(_sam2_root: Path, relative_path: Path) -> str:
     if _sam2_root is None:
         raise ImportError("SAM 2 dependencies are missing.")
-    return str((_sam2_root / relative_path).resolve())
+    return str(relative_path)
+
 
 
 def ensure_sam3_checkpoint(info: dict, token: str | None = None) -> str:

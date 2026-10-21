@@ -391,3 +391,23 @@ def revoke_image_approval(
         return _response(status)
     except (RawOutputValidationError, LifecycleError) as exc:
         _raise_lifecycle_error(exc)
+
+from ..services.training_run_reads import read_runs
+from ..schemas import TrainerRunListResponse, TrainerRunDetailResponse, TrainerRunEventsResponse
+
+
+@router.get("/runs", response_model=TrainerRunListResponse)
+def list_training_runs(project_scope: str = Query(...), after_run_id: str | None = Query(None),
+                       limit: str = Query("100")):
+    return read_runs(project_scope, cursor=after_run_id, limit=limit)
+
+
+@router.get("/runs/{run_id}", response_model=TrainerRunDetailResponse)
+def get_training_run(run_id: str, project_scope: str = Query(...)):
+    return read_runs(project_scope, run_id=run_id)
+
+
+@router.get("/runs/{run_id}/events", response_model=TrainerRunEventsResponse)
+def get_training_run_events(run_id: str, project_scope: str = Query(...),
+                           after_sequence: str = Query("0"), limit: str = Query("100")):
+    return read_runs(project_scope, run_id=run_id, sequence=after_sequence, limit=limit, events=True)

@@ -185,10 +185,19 @@ def publish_marker(path, value, kind):
 
 
 @contextmanager
-def initialization_lock(root, *, create=False):
+def initialization_lock(root, *, create=False, passive=False):
     """Never unlink a coordination file: waiters must share the same inode."""
     path = root / ".storage.lock"
     before = inspect_path(path)
+    if passive:
+        if create:
+            fail("invalid_storage_value")
+        if before is None:
+            fail("storage_unavailable")
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            fail("unsafe_path")
+        if before.st_size != 1:
+            fail("storage_unavailable")
     if before is None and not create:
         fail("storage_unavailable")
     flags = os.O_RDWR | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -207,6 +216,9 @@ def initialization_lock(root, *, create=False):
             fail("unsafe_path")
         if info.st_size not in (0, 1):
             fail("application_binding_mismatch")
+        if passive and (_file_state(info) != _file_state(before)
+                        or _file_state(current) != _file_state(before)):
+            fail("unsafe_path")
         deadline = time.monotonic() + 5.0
         while True:
             try:
@@ -225,11 +237,24 @@ def initialization_lock(root, *, create=False):
                 if time.monotonic() >= deadline:
                     fail("storage_busy")
                 time.sleep(0.01)
-        if os.fstat(fd).st_size == 0:
+        if passive:
+            current = inspect_path(path)
+            if (current is None or _file_state(current) != _file_state(before)
+                    or _file_state(os.fstat(fd)) != _file_state(before)):
+                fail("unsafe_path")
+            os.lseek(fd, 0, os.SEEK_SET)
+            if os.read(fd, 2) != b"\0":
+                fail("application_binding_mismatch")
+        elif os.fstat(fd).st_size == 0:
             os.lseek(fd, 0, os.SEEK_SET)
             os.write(fd, b"\0")
             os.fsync(fd)
         yield
+        if passive:
+            current = inspect_path(path)
+            if (current is None or _file_state(current) != _file_state(before)
+                    or _file_state(os.fstat(fd)) != _file_state(before)):
+                fail("unsafe_path")
     except OSError:
         fail("storage_unavailable")
     finally:

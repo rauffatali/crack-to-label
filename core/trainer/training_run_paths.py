@@ -149,7 +149,7 @@ def _mutex(root):
 @contextmanager
 def _lock(root, *, create=False):
     try:
-        with ownership.initialization_lock(root, create=create):
+        with ownership.initialization_lock(root, create=create, passive=not create):
             yield
     except StorageError as exc:
         mapping = {"storage_busy": "run_store_busy", "storage_unavailable": "run_store_unavailable",

@@ -805,3 +805,137 @@ class SettingsGroupSchema(BaseModel):
 
 class SettingsSchemaResponse(BaseModel):
     groups: List[SettingsGroupSchema]
+
+# Passive persisted-run projections. These values do not attest process liveness.
+from pydantic import AfterValidator
+
+
+def _run_uuid(value):
+    from core.trainer.training_run import _uuid
+    _uuid(value)
+    return value
+
+
+def _run_scope(value):
+    from core.trainer.training_run import _sha
+    _sha(value)
+    return value
+
+
+def _run_time(value):
+    from core.trainer.training_run import _timestamp
+    _timestamp(value)
+    return value
+
+
+RunId = Annotated[str, AfterValidator(_run_uuid)]
+RunScope = Annotated[str, AfterValidator(_run_scope)]
+RunTime = Annotated[str, AfterValidator(_run_time)]
+
+
+class _RunReadModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class TrainerRunProgress(_RunReadModel):
+    phase: Literal["contract_probe"]
+    completed: Annotated[int, Field(ge=0, le=1)]
+    total: Literal[1]
+
+
+class TrainerRunResult(_RunReadModel):
+    kind: Literal["contract_probe"]
+    passed: Literal[True]
+    worker_protocol_version: Literal[1]
+
+
+class TrainerRunError(_RunReadModel):
+    code: Literal["plan_revalidation_failed", "executor_unavailable", "runtime_missing",
+                  "runtime_conflict", "worker_start_failed", "worker_start_timeout",
+                  "worker_protocol_mismatch", "worker_exit_nonzero", "worker_terminal_missing",
+                  "worker_lost", "ownership_unverified", "cancellation_requires_intervention"]
+
+
+class TrainerRunExit(_RunReadModel):
+    observed_at: RunTime
+    exit_code: Annotated[int, Field(ge=-(2 ** 31), le=2 ** 32 - 1)]
+
+
+class TrainerRunRecord(_RunReadModel):
+    run_id: RunId
+    plan_id: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    execution_kind: Literal["contract_probe"]
+    state: Literal["CREATED", "STARTING", "RUNNING", "CANCEL_REQUESTED",
+                   "SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"]
+    revision: Annotated[int, Field(ge=1, le=65535)]
+    last_event_sequence: Annotated[int, Field(ge=1, le=65535)]
+    created_at: RunTime
+    updated_at: RunTime
+    started_at: RunTime | None
+    finished_at: RunTime | None
+    cancel_requested_at: RunTime | None
+    progress: TrainerRunProgress
+    result: TrainerRunResult | None
+    error: TrainerRunError | None
+    process_exit: TrainerRunExit | None
+
+
+class TrainerRunListResponse(_RunReadModel):
+    schema_version: Literal[1] = 1
+    project_scope: RunScope
+    items: list[TrainerRunRecord]
+    has_more: bool
+    next_after_run_id: RunId | None
+
+
+class TrainerRunDetailResponse(_RunReadModel):
+    schema_version: Literal[1] = 1
+    project_scope: RunScope
+    run: TrainerRunRecord
+
+
+class _RunEmptyPayload(_RunReadModel):
+    pass
+
+
+class _RunProgressPayload(_RunReadModel):
+    progress: TrainerRunProgress
+
+
+class _RunTerminalPayload(_RunReadModel):
+    state: Literal["SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"]
+    result: TrainerRunResult | None
+    error: TrainerRunError | None
+
+
+class _RunExitPayload(_RunReadModel):
+    process_exit: TrainerRunExit
+
+
+class TrainerRunEvent(_RunReadModel):
+    run_id: RunId
+    sequence: Annotated[int, Field(ge=1, le=65535)]
+    timestamp: RunTime
+    kind: Literal["created", "launch_claimed", "runtime_registered", "worker_ready",
+                  "worker_admitted", "cancel_requested", "progress_updated",
+                  "execution_terminal", "process_exit_observed"]
+    payload: _RunEmptyPayload | _RunProgressPayload | _RunTerminalPayload | _RunExitPayload
+
+    @field_validator("payload")
+    @classmethod
+    def payload_matches_kind(cls, payload, info):
+        expected = {"progress_updated": _RunProgressPayload,
+                    "execution_terminal": _RunTerminalPayload,
+                    "process_exit_observed": _RunExitPayload}.get(info.data.get("kind"), _RunEmptyPayload)
+        if type(payload) is not expected:
+            raise ValueError("Invalid public event payload.")
+        return payload
+
+
+class TrainerRunEventsResponse(_RunReadModel):
+    schema_version: Literal[1] = 1
+    project_scope: RunScope
+    run_id: RunId
+    items: list[TrainerRunEvent]
+    has_more: bool
+    next_after_sequence: Annotated[int, Field(ge=1, le=65535)] | None

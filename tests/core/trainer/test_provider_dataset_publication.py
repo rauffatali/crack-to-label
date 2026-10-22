@@ -9,6 +9,7 @@ import os
 import sys
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -349,15 +350,86 @@ class PublicationTests(unittest.TestCase):
         self.assertTrue(data.exists())
 
     def test_same_id_threads_only_one_commits(self):
-        def producer(_):
-            try:
-                self.publish()
-                return "committed"
-            except p.PublicationError as error:
-                return error.code
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            outcomes = list(pool.map(producer, range(2)))
-        self.assertCountEqual(outcomes, ["committed", "publication_conflict"])
+        for marker_first, number in ((False, 1), (True, 2)):
+            with self.subTest(marker_first=marker_first):
+                ready, contender, release = (threading.Event() for _ in range(3))
+                original_write = p._write
+                original_publish = p.native._Directory.publish
+                original_lock = p.ownership.initialization_lock
+                original_entries = p._entries
+                observations = []
+
+                def write(directory, name, data, owned):
+                    result = original_write(directory, name, data, owned)
+                    if name.startswith(".owner.") and not marker_first:
+                        ready.set()
+                        self.assertTrue(release.wait(15))
+                    return result
+
+                def publish(directory, pending, target, **kwargs):
+                    if marker_first:
+                        ready.set()
+                        self.assertTrue(contender.wait(15))
+                    return original_publish(directory, pending, target, **kwargs)
+
+                @contextmanager
+                def lock(*args, **kwargs):
+                    if threading.current_thread().name == "publication-loser":
+                        contender.set()
+                    with original_lock(*args, **kwargs):
+                        yield
+
+                def entries(directory):
+                    actual = original_entries(directory)
+                    if (threading.current_thread().name == "publication-loser"
+                            and directory.path.name == f"{number:064x}"):
+                        observations.append("committed" if "owner.json" in actual else "pending")
+                    return actual
+
+                def producer(role):
+                    threading.current_thread().name = "publication-" + role
+                    try:
+                        self.publish(number, assets=(("data.txt", role.encode("ascii")),))
+                        return "committed"
+                    except p.PublicationError as error:
+                        return error.code
+                    finally:
+                        if role == "loser":
+                            release.set()
+
+                with patch.object(p, "_write", side_effect=write), patch.object(
+                        p.native._Directory, "publish", publish), patch.object(
+                        p.ownership, "initialization_lock", lock), patch.object(
+                        p, "_entries", side_effect=entries), ThreadPoolExecutor(max_workers=2) as pool:
+                    winner = pool.submit(producer, "winner")
+                    try:
+                        self.assertTrue(ready.wait(15))
+                        loser = pool.submit(producer, "loser")
+                        outcomes = [winner.result(timeout=20), loser.result(timeout=20)]
+                    finally:
+                        release.set()
+                        contender.set()
+                self.assertEqual(outcomes, ["committed", "publication_conflict"])
+                self.assertTrue(observations)
+                self.assertEqual(set(observations), {"committed" if marker_first else "pending"})
+                committed = p.read_publication(self.destination, f"{number:064x}")
+                self.assertEqual(committed.assets, (("data.txt", b"winner"),))
+                print(json.dumps({"phase": "same_id_contention_verified", "platform": sys.platform,
+                                  "marker_first": marker_first, "outcomes": outcomes}), flush=True)
+        reopened = ApplicationStorage.open(root_override=self.root).open_project(self.project.scope_id)
+        state = p.diagnose(reopened.provider_dataset_destination())
+        self.assertEqual((state["reservations"], state["committed_markers"], state["charged_bytes"]),
+                         (2, 2, 1 + 2 * p.MAX_BYTES))
+
+    def test_same_id_foreign_reservation_still_fails_closed(self):
+        self.publish()
+        data = self.base / f"{1:064x}" / "data.txt"
+        data.unlink()  # disposable fixture substitution
+        os.link(self.sentinel, data)
+        self.error("unsafe_publication", self.publish)
+        self.assertEqual(data.read_bytes(), b"preserve")
+        self.assertEqual(data.stat().st_ino, self.sentinel.stat().st_ino)
+        self.assertEqual(self.sentinel.read_bytes(), b"preserve")
 
     def test_cross_process_final_capacity_slot_has_one_winner(self):
         for number in range(p.MAX_RESERVATIONS - 1):

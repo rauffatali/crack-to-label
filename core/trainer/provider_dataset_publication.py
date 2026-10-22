@@ -292,7 +292,7 @@ def publish(destination, publication_id, *, provenance, assets):
                     _write(stage, "reservation.json", reservation, owned)
                     if parent.fd is not None:
                         os.fsync(parent.fd)
-                # No lock is held during copying or native marker publication.
+                # Copying does not hold the admission lock.
                 # Every write was included in this reservation's upfront charge.
                 try:
                     for name, encoded in sorted(assets):
@@ -307,13 +307,16 @@ def publish(destination, publication_id, *, provenance, assets):
                     validate_destination(destination)
                     if _entries(stage) != set(owned):
                         _fail("publication_changed")
-                    try:
-                        stage.publish(pending, "owner.json", identity=identity)
-                    except OSError:
-                        # A lost completion response is success only if an exact
-                        # nonmutating readback proves our already committed bytes.
-                        if read_file(stage, "owner.json", limit=8192) != marker:
-                            raise
+                    # Accounting enumerates pending names under this same lock;
+                    # their rename must not race its pinned file opens.
+                    with ownership.initialization_lock(parent.path):
+                        try:
+                            stage.publish(pending, "owner.json", identity=identity)
+                        except OSError:
+                            # A lost completion response is success only if an exact
+                            # nonmutating readback proves our already committed bytes.
+                            if read_file(stage, "owner.json", limit=8192) != marker:
+                                raise
                 finally:
                     # No name-based deletion, retry, repair or quota release.
                     pass

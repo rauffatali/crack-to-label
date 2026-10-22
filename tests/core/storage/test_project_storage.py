@@ -46,6 +46,21 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual((sentinel.read_bytes(),self.source.stat().st_mtime_ns),before)
         self.assertEqual({p.name for p in project.root.iterdir()},{"project.json"})
 
+    def test_provider_destination_is_noncreating_and_revalidates_project(self):
+        from core.trainer import provider_dataset_publication as publication
+        project = self.app.register_project(self.source)
+        with self.assertRaises(publication.PublicationError):
+            project.provider_dataset_destination()
+        self.assertFalse(project.trainer_root.exists())
+        project.trainer_root.mkdir()
+        capability = project.provider_dataset_destination()
+        self.assertEqual(publication.validate_destination(capability), project)
+        self.assertEqual(list(project.trainer_root.iterdir()), [])
+        marker = project.root / "project.json"
+        marker.write_bytes(b"foreign")
+        with self.assertRaises(publication.PublicationError):
+            publication.validate_destination(capability)
+
     def test_repeated_registration_does_not_rewrite(self):
         project=self.app.register_project(self.source);marker=project.root/"project.json"
         before=marker.read_bytes(),marker.stat().st_mtime_ns

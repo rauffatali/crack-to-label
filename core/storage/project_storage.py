@@ -36,6 +36,11 @@ class ProjectStorage:
     def to_json(self):
         return _paths.canonical_json(self.to_dict()).decode("utf-8")
 
+    def provider_dataset_destination(self):
+        """Capture noncreating authority for the fixed provider preparation namespace."""
+        from core.trainer.provider_dataset_publication import _destination
+        return _destination(self)
+
     @property
     def trainer_root(self):
         """Validate owned provenance without consulting the source project."""

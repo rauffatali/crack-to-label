@@ -207,7 +207,7 @@ def inventory(root):
     return result
 
 
-def children(root, abi, execute=False):
+def children(root, abi, execute=False, producer=None):
     key = os.urandom(32)
     binding = {"run_id": os.urandom(16).hex(), "plan_sha256": hashlib.sha256(SENTINEL).hexdigest(),
                "publication_sha256": hashlib.sha256(b"disposable-publication").hexdigest()}
@@ -226,6 +226,8 @@ def children(root, abi, execute=False):
                     payload = {"custody": custody, "uid": os.getuid(), "kind": "execute" if execute else "matrix"}
                     if not execute:
                         payload["results"] = matrix(api, root)
+                        if producer is not None:
+                            payload["broker_packet"] = producer(_)
                     frame = encode(key, binding, payload)
                     assert os.write(outgoing, frame) == len(frame)
                     if execute:

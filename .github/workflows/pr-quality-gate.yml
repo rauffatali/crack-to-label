@@ -60,6 +60,8 @@ jobs:
         run: .venv/bin/python -m unittest discover -s tests/ci -v
       - name: Qualify test-only Linux native read-only containment
         run: .venv/bin/python -I -S -B "$GITHUB_WORKSPACE/tests/core/trainer/test_linux_native_containment_proof.py"
+      - name: Qualify test-only Linux parent output broker
+        run: .venv/bin/python -I -S -B "$GITHUB_WORKSPACE/tests/core/trainer/test_linux_output_broker_proof.py"
       - name: Run DatasetSplitPlan core and API regressions
         run: .venv/bin/python -m unittest tests.core.trainer.test_dataset_split_plan tests.backend.api.test_trainer_dataset_split_plan_api -v
       - name: Run managed checkpoint content identity core and API regressions

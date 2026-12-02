@@ -51,7 +51,30 @@ dependencies = [
 ]
 
 [tool.hatch.build.targets.wheel]
-packages = ["."]
+only-include = [
+    "assets", "collector", "core", "gui", "models", "scripts",
+    "docs/user-guide.md", "README.md", "main.py", "requirements.txt",
+    "run.bat", "run.sh", "uv.lock",
+]
+exclude = [
+    "/.crack_to_label_training/",
+    "**/.venv/",
+    "**/weights/",
+    "**/.env",
+    "**/.env.*",
+    "**/.git/",
+    "**/*.pem",
+    "**/*.key",
+    "**/*.pt",
+    "**/*.pth",
+    "**/*.safetensors",
+    "**/*.sqlite3",
+    "**/*.sqlite3-shm",
+    "**/*.sqlite3-wal",
+    "**/*.pml",
+    "**/*.etl",
+    "**/*.vhdx",
+]
 
 [[tool.uv.index]]
 name = "pytorch-cu126"

@@ -83,7 +83,7 @@ jobs:
       - name: Run retained provider publication and inert detection regressions
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_provider_dataset_publication tests.models.ultralytics.train.test_dataset_preparation tests.models.ultralytics.train.test_execution_adapter -v
       - name: Run passive TrainingRun read and exception safety regressions
-        run: .venv/bin/python -B -m unittest tests.core.storage.test_ownership tests.backend.api.test_trainer_training_run_read_api tests.backend.api.test_backend_exception_safety -v
+        run: .venv/bin/python -B -m unittest tests.core.storage.test_ownership tests.backend.api.test_trainer_training_run_read_api tests.backend.api.test_trainer_training_submissions.ApplicationAdmissionTests tests.backend.api.test_backend_exception_safety -v
       - name: Run managed Trainer storage adoption regressions
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_storage_adoption tests.backend.api.test_trainer_materialization_api -v
       - name: Run durable TrainingRun persistence regressions
@@ -104,6 +104,12 @@ jobs:
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_probe_worker -v
       - name: Run explicit TrainingRun supervisor regressions
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_supervisor -v
+      - name: Run default-off provider protocol, workspace and catalog regressions
+        run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_pin_diagnostics tests.core.trainer.test_training_linux_containment tests.core.trainer.test_provider_execution tests.core.trainer.test_training_workspace tests.models.ultralytics.train.test_execution_targets -v
+      - name: Run trusted-local training contract regressions
+        run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_trusted_local tests.core.trainer.test_training_gpu tests.core.trainer.test_training_capacity tests.core.trainer.test_training_run_finalization tests.core.trainer.test_training_staging_seal tests.models.ultralytics.train.test_worker_invocation_plan tests.core.trainer.test_training_platform_acceptance -v
+      - name: Qualify production Linux launcher, containment and broker
+        run: .venv/bin/python -B -m unittest tests.core.trainer.test_provider_native_integration -v
 
   frontend:
     name: Frontend Build
@@ -184,7 +190,7 @@ jobs:
       - name: Run retained provider publication and inert detection regressions
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_provider_dataset_publication tests.models.ultralytics.train.test_dataset_preparation tests.models.ultralytics.train.test_execution_adapter -v
       - name: Run passive TrainingRun read and exception safety regressions
-        run: .venv/Scripts/python.exe -B -m unittest tests.core.storage.test_ownership tests.backend.api.test_trainer_training_run_read_api tests.backend.api.test_backend_exception_safety -v
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.storage.test_ownership tests.backend.api.test_trainer_training_run_read_api tests.backend.api.test_trainer_training_submissions.ApplicationAdmissionTests tests.backend.api.test_backend_exception_safety -v
       - name: Run managed Trainer storage adoption regressions
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_storage_adoption tests.backend.api.test_trainer_materialization_api -v
       - name: Run durable TrainingRun persistence regressions
@@ -205,6 +211,12 @@ jobs:
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_probe_worker -v
       - name: Run explicit TrainingRun supervisor regressions
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_supervisor -v
+      - name: Run exact Windows sealed preparation methods
+        run: .venv/Scripts/python.exe -B -m unittest tests.models.ultralytics.train.test_execution_adapter.RequestTests.test_committed_request_preserves_sealed_intent_for_fake_only tests.models.ultralytics.train.test_dataset_preparation.PreparationTests.test_deterministic_classes_splits_png_pairs_and_empty_labels tests.models.ultralytics.train.test_dataset_preparation.PreparationTests.test_other_closed_detection_target_reuses_sealed_preparation -v
+      - name: Run default-off provider protocol, workspace and catalog regressions
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_pin_diagnostics tests.core.trainer.test_training_linux_containment tests.core.trainer.test_provider_execution tests.core.trainer.test_training_workspace tests.models.ultralytics.train.test_execution_targets -v
+      - name: Run trusted-local training contract regressions
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_trusted_local tests.core.trainer.test_training_gpu tests.core.trainer.test_training_capacity tests.core.trainer.test_training_run_finalization tests.core.trainer.test_training_staging_seal tests.models.ultralytics.train.test_worker_invocation_plan tests.core.trainer.test_training_platform_acceptance -v
 
   quality-gate:
     name: PR Quality Gate

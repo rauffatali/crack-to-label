@@ -7,6 +7,7 @@ import sqlite3
 import unittest
 from unittest.mock import patch
 import uuid
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -26,7 +27,7 @@ class ReadApiTests(StoreFixture, unittest.TestCase):
         app = FastAPI()
         app.include_router(router)
         install_local_security(app)
-        self.client = TestClient(app, base_url="http://127.0.0.1:7878")
+        self.client = TestClient(app, base_url="http://127.0.0.1:7878", client=("127.0.0.1", 45000))
         self.client.__enter__()
         self.addCleanup(self.client.__exit__, None, None, None)
         self.scope = self.project.scope_id
@@ -41,6 +42,61 @@ class ReadApiTests(StoreFixture, unittest.TestCase):
         plan = training_plan.training_plan_from_dict(header()["plan"])
         return [self.store._create(plan) for _ in range(count)]
 
+    def provider_running(self):
+        self.initialize(0)
+        plan = training_plan.training_plan_from_dict(header()["plan"])
+        run = self.store._create(plan, request_sha256="a" * 64)
+        identity = {**IDENTITY, "platform": self.project.to_dict()["platform"]}
+        worker = WORKER if identity["platform"] == "windows" else {
+            "platform": "linux", "pid": 17, "start_ticks": "123",
+            "boot_id": "11111111-1111-4111-8111-111111111111"}
+        for method, args in (
+            ("_claim_launch", {"nonce": NONCE, "controller_id": CONTROLLER}),
+            ("_register_runtime", {"nonce": NONCE, "controller_id": CONTROLLER, "runtime_identity": identity}),
+            ("_worker_ready", {"nonce": NONCE, "controller_id": CONTROLLER, "worker_identity": worker}),
+            ("_admit_worker", {"nonce": NONCE, "controller_id": CONTROLLER, "worker_identity": worker})):
+            run = getattr(self.store, method)(run.run_id, expected_revision=run.revision, **args)
+        return run
+
+    def test_provider_progress_and_success_through_passive_endpoints(self):
+        run = self.provider_running()
+        epochs = run.to_dict()["progress"]["total"]
+        credentials = dict(nonce=NONCE, controller_id=CONTROLLER,
+                           worker_identity=run.to_dict()["launch"]["worker_identity"])
+        run = self.store._progress(run.run_id, expected_revision=run.revision,
+                                   progress=domain.ProviderProgress(epochs, epochs), **credentials)
+        result = {"kind": domain.PROVIDER_KIND, "worker_protocol_version": 2,
+                  "completed_epochs": epochs, "request_sha256": "a" * 64, "output_sha256": "b" * 64}
+        run = self.store._observe_exit(run.run_id, expected_revision=run.revision,
+                                       exit_code=0, **credentials)
+        run = self.store._terminal(run.run_id, expected_revision=run.revision,
+                                   state="SUCCEEDED", result=result, error=None, **credentials)
+        before = self.inventory()
+        detail = self.get("/" + run.run_id).json()["run"]
+        self.assertEqual(detail["result"], result)
+        self.assertEqual(detail["progress"], run.to_dict()["progress"])
+        self.assertEqual(self.get().json()["items"], [detail])
+        events = self.get("/" + run.run_id + "/events").json()["items"]
+        self.assertEqual(events[-3]["payload"], {"progress": detail["progress"]})
+        self.assertEqual(events[-2]["kind"], "process_exit_observed")
+        self.assertEqual(events[-2]["payload"], {"process_exit": detail["process_exit"]})
+        self.assertEqual(detail["process_exit"]["exit_code"], 0)
+        self.assertEqual(events[-1]["payload"], {"state": "SUCCEEDED", "result": result, "error": None})
+        wire = str(detail) + str(events)
+        for secret in (NONCE, CONTROLLER, str(self.workspace), "executor_identity", "worker_identity"):
+            self.assertNotIn(secret, wire)
+        self.assertEqual(before, self.inventory())
+
+    def test_provider_failure_through_passive_endpoints(self):
+        run = self.provider_running()
+        run = self.store._terminal(run.run_id, expected_revision=run.revision, state="FAILED",
+                                   result=None, error={"code": "provider_quota_exceeded"}, nonce=NONCE,
+                                   controller_id=CONTROLLER, worker_identity=run.to_dict()["launch"]["worker_identity"])
+        detail = self.get("/" + run.run_id).json()["run"]
+        self.assertEqual(detail["error"], {"code": "provider_quota_exceeded"})
+        events = self.get("/" + run.run_id + "/events").json()["items"]
+        self.assertEqual(events[-1]["payload"]["error"], detail["error"])
+
     def test_empty_missing_and_noncreating(self):
         before = self.inventory()
         self.assertEqual(self.get().status_code, 404)
@@ -48,6 +104,61 @@ class ReadApiTests(StoreFixture, unittest.TestCase):
         self.initialize(0)
         self.assertEqual(self.get().json(), {"schema_version": 1, "project_scope": self.scope,
             "items": [], "has_more": False, "next_after_run_id": None})
+
+    def test_current_project_resolves_only_registered_storage(self):
+        current = "/api/trainer/current-project"
+        before = self.inventory()
+        with patch("gui.web.backend.api.trainer.get_session",
+                   return_value=SimpleNamespace(dataset_path=self.source)):
+            response = self.client.get(current)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"project_scope": self.scope})
+        self.assertEqual(self.inventory(), before)
+
+        with patch("gui.web.backend.api.trainer.get_session",
+                   return_value=SimpleNamespace(dataset_path=None)):
+            self.assertEqual(self.client.get(current).status_code, 400)
+        unregistered = self.workspace / "unregistered"
+        unregistered.mkdir()
+        with patch("gui.web.backend.api.trainer.get_session",
+                   return_value=SimpleNamespace(dataset_path=unregistered)):
+            self.assertEqual(self.client.get(current).status_code, 404)
+        self.assertEqual(self.inventory(), before)
+
+    def test_cancel_records_only_a_durable_request_and_rejects_a_stale_revision(self):
+        run = self.provider_running()
+        url = f"/api/trainer/runs/{run.run_id}/cancel"
+        payload = {"project_scope": self.scope, "expected_revision": run.revision}
+        with patch("gui.web.backend.api.trainer.get_session",
+                   return_value=SimpleNamespace(dataset_path=self.source)), patch.object(
+                       TrainingRunStore, "initialize", side_effect=AssertionError("unexpected initialization")):
+            response = self.client.post(url, json=payload)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["run"]["state"], "CANCEL_REQUESTED")
+            self.assertEqual(self.client.post(url, json=payload).status_code, 409)
+            self.assertEqual(self.client.post(url, json={**payload, "project_scope": "f" * 64}).status_code, 404)
+        observed = self.store.get(run.run_id)
+        self.assertEqual(observed.state, "CANCEL_REQUESTED")
+        self.assertEqual(observed.revision, run.revision + 1)
+        self.assertEqual(observed.to_dict()["launch"], run.to_dict()["launch"])
+        self.assertEqual(self.store.events(run.run_id)[-1].to_dict()["kind"], "cancel_requested")
+
+    def test_cancel_refuses_non_loopback_peer_before_project_resolution(self):
+        with TestClient(self.client.app, base_url="http://127.0.0.1:7878",
+                        client=("192.0.2.10", 45000)) as remote, patch(
+                            "gui.web.backend.api.trainer.get_session", side_effect=AssertionError("project")):
+            response = remote.post("/api/trainer/runs/" + "a" * 32 + "/cancel",
+                                   json={"project_scope": self.scope, "expected_revision": 1})
+        self.assertEqual(response.status_code, 403)
+
+    def test_cancel_missing_store_does_not_initialize_project_run_history(self):
+        before = self.inventory()
+        with patch("gui.web.backend.api.trainer.get_session",
+                   return_value=SimpleNamespace(dataset_path=self.source)):
+            response = self.client.post("/api/trainer/runs/" + uuid.uuid4().hex + "/cancel",
+                                        json={"project_scope": self.scope, "expected_revision": 1})
+        self.assertEqual(response.status_code, 404)
+        self.assertEqual(self.inventory(), before)
 
     def test_keyset_ties_limits_and_no_read_mutations(self):
         runs = self.initialize(3)
@@ -179,3 +290,36 @@ class ReadApiTests(StoreFixture, unittest.TestCase):
                                   ({"Sec-Fetch-Site": "cross-site"}, 403)):
                 self.assertEqual(self.client.get("/api/trainer/runs",
                     params={"project_scope": self.scope}, headers=headers).status_code, code)
+
+
+class ProviderReadSchemaTests(unittest.TestCase):
+    def test_strict_progress_results_and_kind_consistency(self):
+        import copy
+        from pydantic import ValidationError
+        from gui.web.backend.schemas import TrainerRunRecord, TrainerRunEvent
+        from tests.core.trainer.test_provider_execution import provider_header, result
+        from tests.core.trainer.test_training_run import STAMP
+        run = domain._initial(provider_header())
+        value = reads.project_run(run).model_dump()
+        bad = [dict(phase="ultralytics_train_v1", completed=c, total=t)
+               for c, t in ((True, 10), (-1, 10), (11, 10), (0, 0), (0, 501), (0, 1.0))]
+        bad.append(dict(phase="anything", completed=0, total=10))
+        bad.append(dict(phase="contract_probe", completed=0, total=1))
+        for progress in bad:
+            with self.subTest(progress=progress), self.assertRaises(ValidationError):
+                TrainerRunRecord.model_validate({**value, "progress": progress})
+        event = dict(run_id=run.run_id, sequence=6, timestamp=STAMP, kind="execution_terminal",
+                     payload=dict(state="SUCCEEDED", result=result(), error=None))
+        self.assertEqual(TrainerRunEvent.model_validate(event).payload.result.completed_epochs, 10)
+        for mutation in (dict(worker_protocol_version=True), dict(completed_epochs=0),
+                         dict(request_sha256="../private"), dict(passed=True), dict(kind="contract_probe")):
+            bad_event = copy.deepcopy(event)
+            bad_event["payload"]["result"].update(mutation)
+            with self.subTest(mutation=mutation), self.assertRaises(ValidationError):
+                TrainerRunEvent.model_validate(bad_event)
+        for state, error in (("SUCCEEDED", {"code": "provider_execution_failed"}),
+                             ("INTERRUPTED", {"code": "provider_execution_failed"}),
+                             ("FAILED", {"code": "private stack trace"})):
+            payload = dict(state=state, result=None, error=error)
+            with self.subTest(payload=payload), self.assertRaises(ValidationError):
+                TrainerRunEvent.model_validate({**event, "payload": payload})

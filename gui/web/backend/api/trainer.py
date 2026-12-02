@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Query, Response
+from fastapi import APIRouter, Header, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 
@@ -121,11 +121,20 @@ def _project_training_root(project_scope):
         raise MaterializationError("snapshot_not_found", "Trainer project history was not found.")
     app = ApplicationStorage.open(root_override=root)
     if project_scope is None:
-        session = get_session()
-        source = storage_paths.canonical_directory(session.dataset_path)
-        project_scope = storage_paths.project_scope_id(
-            storage_paths.canonical_path_text(str(source), storage_paths.platform_name()), storage_paths.platform_name())
+        project_scope = _current_project_scope()
     return resolve_training_root(project=app.open_project(project_scope))
+
+
+def _dataset_scope(dataset):
+    if dataset is None:
+        raise MaterializationError("no_dataset", "No dataset loaded.")
+    source = storage_paths.canonical_directory(dataset)
+    platform = storage_paths.platform_name()
+    return storage_paths.project_scope_id(storage_paths.canonical_path_text(str(source), platform), platform)
+
+
+def _current_project_scope():
+    return _dataset_scope(get_session().dataset_path)
 
 
 def _raise_storage_error(exc):
@@ -204,8 +213,9 @@ def get_materialized_snapshot(snapshot_id: str, project_scope: str | None = Quer
         _raise_materialization_error(exc)
 
 
-def _target(image_id: int):
-    session = get_session()
+def _target(image_id: int, session=None):
+    if session is None:
+        session = get_session()
     if not session.is_loaded():
         raise HTTPException(status_code=400, detail="No dataset loaded.")
     if image_id < 0 or image_id >= len(session.images):
@@ -217,6 +227,23 @@ def _service_for(session) -> AppOutputLifecycle:
     if session.dataset_path is None:
         raise HTTPException(status_code=400, detail="No dataset loaded.")
     return AppOutputLifecycle(session.dataset_path, list(session.labels or []))
+
+
+def _lifecycle_target(image_id, project_scope):
+    if project_scope is None:
+        session, path = _target(image_id)
+        return _service_for(session), path
+    session = get_session()
+    try:
+        with session._lock:
+            if _dataset_scope(session.dataset_path) != project_scope:
+                raise HTTPException(404, detail={"code": "project_not_found"})
+            _, path = _target(image_id, session)
+            return _service_for(session), path
+    except MaterializationError as exc:
+        _raise_materialization_error(exc)
+    except StorageError as exc:
+        _raise_storage_error(exc)
 
 
 def _response(status) -> TrainerLifecycleResponse:
@@ -346,10 +373,11 @@ def get_image_lifecycle(image_id: int) -> TrainerLifecycleResponse:
 def adopt_image_output(
     image_id: int,
     body: TrainerAdoptionRequest,
+    project_scope: Annotated[str | None, Query()] = None,
 ) -> TrainerLifecycleResponse:
-    session, rel_path = _target(image_id)
     try:
-        status = _service_for(session).adopt(
+        lifecycle, rel_path = _lifecycle_target(image_id, project_scope)
+        status = lifecycle.adopt(
             rel_path,
             expected_raw_identity=body.expected_raw_identity,
         )
@@ -362,10 +390,11 @@ def adopt_image_output(
 def approve_image_output(
     image_id: int,
     body: TrainerApprovalRequest,
+    project_scope: Annotated[str | None, Query()] = None,
 ) -> TrainerLifecycleResponse:
-    session, rel_path = _target(image_id)
     try:
-        status = _service_for(session).approve(
+        lifecycle, rel_path = _lifecycle_target(image_id, project_scope)
+        status = lifecycle.approve(
             rel_path,
             expected_raw_identity=body.expected_raw_identity,
             state=body.state,
@@ -392,8 +421,94 @@ def revoke_image_approval(
     except (RawOutputValidationError, LifecycleError) as exc:
         _raise_lifecycle_error(exc)
 
-from ..services.training_run_reads import read_runs
-from ..schemas import TrainerRunListResponse, TrainerRunDetailResponse, TrainerRunEventsResponse
+from ..services.training_run_reads import project_run, read_artifacts, read_runs, validate as validate_run_read
+from ..schemas import (TrainerProjectScopeResponse, TrainerRunCancelRequest, TrainerRunDetailResponse,
+                       TrainerRunEventsResponse, TrainerRunListResponse, TrainerStartRequest)
+from ..services.training_submissions import SubmissionError, capabilities
+
+
+def _trainer_local_peer(request):
+    if request.client is None or request.client.host not in ("127.0.0.1", "::1"):
+        raise HTTPException(403, detail={"code": "local_request_required"})
+
+
+def _trainer_scope():
+    try:
+        return _current_project_scope()
+    except MaterializationError as exc:
+        _raise_materialization_error(exc)
+    except StorageError as exc:
+        _raise_storage_error(exc)
+
+
+def _submission_control(request, token, scope):
+    _trainer_local_peer(request)
+    owner = getattr(request.app.state, "training_submissions", None)
+    if owner is None or not owner.validate_token(scope, token):
+        raise HTTPException(403, detail={"code": "trainer_control_token_required"})
+    return owner
+
+
+@router.get("/capabilities")
+def get_training_capabilities(request: Request, response: Response, checkpoint_reference: str | None = Query(
+        None, pattern=r"^managed:[0-9a-f]{32}\.(pt|pth)$")):
+    _trainer_local_peer(request)
+    scope = _trainer_scope()
+    owner = getattr(request.app.state, "training_submissions", None)
+    if owner is None:
+        raise HTTPException(503, detail={"code": "trainer_unavailable"})
+    response.headers["Cache-Control"] = "no-store"
+    return {"project_scope": scope, "control_token": owner.token(scope), **capabilities(checkpoint_reference)}
+
+
+@router.post("/submissions", status_code=202)
+def submit_training(body: TrainerStartRequest, request: Request, x_trainer_control: str = Header(default="")):
+    from core.trainer.training_run import TrainingRunError
+
+    owner = _submission_control(request, x_trainer_control, body.project_scope)
+    if _trainer_scope() != body.project_scope:
+        raise HTTPException(404, detail={"code": "project_not_found"})
+    try:
+        project = ApplicationStorage.open(root_override=storage_paths.resolve_application_root()).open_project(
+            body.project_scope)
+        return owner.submit(project, body)
+    except StorageError as exc:
+        _raise_storage_error(exc)
+    except (SubmissionError, TrainingRunError) as exc:
+        raise HTTPException(409, detail={"code": exc.code}) from exc
+
+
+@router.get("/submissions/{submission_id}")
+@router.post("/submissions/{submission_id}/cancel")
+def get_training_submission(submission_id: str, request: Request, response: Response, project_scope: str = Query(...),
+                            x_trainer_control: str = Header(default="")):
+    from core.trainer.training_run import TrainingRunError
+
+    validate_run_read(project_scope, submission_id)
+    owner = _submission_control(request, x_trainer_control, project_scope)
+    if request.method == "POST" and _trainer_scope() != project_scope:
+        raise HTTPException(404, detail={"code": "project_not_found"})
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return owner.get(project_scope, submission_id, cancel=request.method == "POST")
+    except (SubmissionError, TrainingRunError) as exc:
+        raise HTTPException(404 if exc.code == "submission_not_found" else 409, detail={"code": exc.code}) from exc
+
+
+@router.get("/current-project", response_model=TrainerProjectScopeResponse)
+def get_current_training_project(response: Response):
+    try:
+        scope = _current_project_scope()
+        root = storage_paths.resolve_application_root()
+        if storage_paths.inspect_path(root) is None:
+            raise MaterializationError("snapshot_not_found", "Trainer project history was not found.")
+        project = ApplicationStorage.open(root_override=root).open_project(scope)
+    except StorageError as exc:
+        _raise_storage_error(exc)
+    except MaterializationError as exc:
+        _raise_materialization_error(exc)
+    response.headers["Cache-Control"] = "no-store"
+    return {"project_scope": project.scope_id}
 
 
 @router.get("/runs", response_model=TrainerRunListResponse)
@@ -405,6 +520,44 @@ def list_training_runs(project_scope: str = Query(...), after_run_id: str | None
 @router.get("/runs/{run_id}", response_model=TrainerRunDetailResponse)
 def get_training_run(run_id: str, project_scope: str = Query(...)):
     return read_runs(project_scope, run_id=run_id)
+
+
+@router.get("/runs/{run_id}/artifacts")
+def get_training_artifacts(run_id: str, project_scope: str = Query(...)):
+    return read_artifacts(project_scope, run_id)
+
+
+@router.post("/runs/{run_id}/cancel", response_model=TrainerRunDetailResponse)
+def request_training_run_cancellation(run_id: str, body: TrainerRunCancelRequest, request: Request):
+    from core.trainer import training_run as domain
+    from core.trainer.training_run_store import TrainingRunStore
+    from core.trainer.training_supervisor import TrainingRunSupervisor
+
+    _trainer_local_peer(request)
+    scope = body.project_scope
+    validate_run_read(scope, run_id)
+    try:
+        if _current_project_scope() != scope:
+            raise HTTPException(404, detail={"code": "run_not_found"})
+        project = ApplicationStorage.open(root_override=storage_paths.resolve_application_root()).open_project(scope)
+        store = TrainingRunStore.open(project=project, writable=True)
+        run = store.get(run_id)
+        if run.to_dict()["execution_kind"] != domain.PROVIDER_KIND:
+            raise HTTPException(404, detail={"code": "run_not_found"})
+        if run.state not in ("CREATED", "STARTING", "RUNNING", "CANCEL_REQUESTED"):
+            raise HTTPException(409, detail={"code": "run_not_cancellable"})
+        cancelled = TrainingRunSupervisor(store).cancel(run_id, expected_revision=body.expected_revision)
+    except MaterializationError as exc:
+        _raise_materialization_error(exc)
+    except StorageError as exc:
+        _raise_storage_error(exc)
+    except domain.TrainingRunError as exc:
+        if exc.code in ("run_not_found", "run_store_not_found"):
+            raise HTTPException(404, detail={"code": "run_not_found"}) from exc
+        if exc.code == "run_store_unavailable":
+            raise HTTPException(503, detail={"code": "run_storage_unavailable"}) from exc
+        raise HTTPException(409, detail={"code": "run_control_conflict"}) from exc
+    return {"project_scope": scope, "run": project_run(cancelled)}
 
 
 @router.get("/runs/{run_id}/events", response_model=TrainerRunEventsResponse)

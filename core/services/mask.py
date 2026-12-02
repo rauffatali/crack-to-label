@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import colorsys
 import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageTk
-from scipy.ndimage import label, find_objects
+from PIL import Image, ImageDraw, ImageFont
+
+if TYPE_CHECKING:
+    from PIL import ImageTk
 
 Point = Tuple[int, int]
 Polygon = List[Point]
@@ -546,7 +548,11 @@ def prepare_mask_overlay(
     Returns None on failure.
     """
     overlay = mask_to_overlay_rgba(mask, display_size, color_map=color_map)
-    return ImageTk.PhotoImage(overlay) if overlay else None
+    if overlay is None:
+        return None
+    from PIL import ImageTk
+
+    return ImageTk.PhotoImage(overlay)
 
 
 def polygons_to_overlay_mask_image(
@@ -740,6 +746,8 @@ def mask_to_boxes(mask, split_connected_components=False, connectivity=8, min_co
     boxes = []
     
     if split_connected_components:
+        from scipy.ndimage import label, find_objects
+
         if connectivity in (4, 12):
             structure = np.array([[0, 1, 0],
                                   [1, 1, 1],

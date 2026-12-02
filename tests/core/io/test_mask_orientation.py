@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -15,6 +16,7 @@ from core.io.data_loader import load_image_and_mask_pil
 from core.io.data_loader import load_image_payload
 from core.io.image import apply_exif_orientation
 from core.services.mask import load_and_binarize_mask
+from core.services.mask import collapse_mask_channels
 from core.services.mask import mask_to_boxes, polygons_from_mask
 from core.io.export import export_mask_from_polygons
 from core.services.mask_orientation import (
@@ -23,6 +25,24 @@ from core.services.mask_orientation import (
     resolve_mask_orientation,
     score_orientation_candidates,
 )
+
+
+class MaskDependencyBoundaryTests(unittest.TestCase):
+    def test_headless_mask_helpers_do_not_initialize_image_tk(self):
+        self.assertFalse("PIL.ImageTk" in sys.modules)
+        mask = np.zeros((8, 10), dtype=np.uint8)
+        self.assertEqual(mask_to_boxes(mask, split_connected_components=False), [])
+        self.assertFalse("PIL.ImageTk" in sys.modules)
+
+    def test_mask_helpers_and_empty_boxes_do_not_initialize_scipy(self):
+        self.assertFalse(any(name == "scipy" or name.startswith("scipy.") for name in sys.modules))
+        mask = np.zeros((8, 10), dtype=np.uint8)
+        mask[1:3, 2:4] = 1
+        mask[5:7, 7:9] = 1
+        rgb_mask = np.repeat(mask[..., None], 3, axis=2)
+        self.assertTrue(np.array_equal(collapse_mask_channels(rgb_mask), mask))
+        self.assertEqual(mask_to_boxes(np.zeros_like(mask), split_connected_components=False), [])
+        self.assertFalse(any(name == "scipy" or name.startswith("scipy.") for name in sys.modules))
 
 
 def _raw_pair(size=(120, 80), orientation=3):

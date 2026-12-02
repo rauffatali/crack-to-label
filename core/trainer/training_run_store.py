@@ -275,7 +275,7 @@ def _load(connection, run_id, marker):
         d._fail("run_not_found")
     try:
         h, projection = _decode_blob(row[1], 2097152), _decode_blob(row[3], 16384)
-        d._fields(h, d.HEADER_FIELDS)
+        d._fields(h, d.header_fields(h))
         d._fields(projection, d.PROJECTION_FIELDS)
         run = d.training_run_from_dict({**h, **projection})
         if h["run_id"] != run_id or row[0] != run_id or row[2] != d._header_hash(h):
@@ -333,7 +333,7 @@ def _append_event(connection, event, previous):
 
 def _parts(run):
     value = run.to_dict()
-    return ({name: value[name] for name in d.HEADER_FIELDS},
+    return ({name: value[name] for name in d.header_fields(value)},
             {name: value[name] for name in d.PROJECTION_FIELDS})
 
 
@@ -536,7 +536,7 @@ class TrainingRunStore:
                           {"process_exit": {"exit_code": exit_code}}, nonce=nonce,
                           controller_id=controller_id, worker_identity=worker_identity)
 
-    def _create(self, plan, *, request_sha256=None):
+    def _create(self, plan, *, request_sha256=None, evaluation=None):
         if not self._writable:
             d._fail("run_store_read_only")
         owner = p._decode_marker(self._marker)
@@ -548,6 +548,8 @@ class TrainingRunStore:
         if request_sha256 is not None:
             h["execution_kind"] = d.PROVIDER_KIND
             h["executor_identity"] = d.provider_executor(request_sha256)
+        if evaluation is not None:
+            h["evaluation"] = evaluation
         run = d._initial(h)
         _, projection = _parts(run)
         with self._session(write=True) as connection:

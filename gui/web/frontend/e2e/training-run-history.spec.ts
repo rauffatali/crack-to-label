@@ -14,7 +14,6 @@ async function openTrainingHistory(page: Page) {
 test('training history polls a registered project and reloads its recorded outcome', async ({ page }) => {
   await installMockBackend(page)
   const scope = 'a'.repeat(64)
-  const output = 'b'.repeat(64)
   let completed = false
   await page.route('**/api/trainer/current-project', route =>
     route.fulfill({ json: { project_scope: scope } }))
@@ -29,7 +28,7 @@ test('training history polls a registered project and reloads its recorded outco
         revision: completed ? 8 : 5,
         created_at: '2026-12-02T09:00:00Z',
         progress: { completed: completed ? 2 : 1, total: 2 },
-        result: completed ? { kind: 'ultralytics_train_v1', output_sha256: output } : null,
+        result: completed ? { kind: 'ultralytics_train_v1', output_sha256: 'b'.repeat(64) } : null,
         error: null,
       }],
       next_after_run_id: null,
@@ -40,10 +39,10 @@ test('training history polls a registered project and reloads its recorded outco
   await expect(page.getByText('1 / 2 epochs')).toBeVisible()
   completed = true
   await expect(page.getByRole('cell', { name: 'Succeeded', exact: true })).toBeVisible()
-  await expect(page.getByText(output)).toBeVisible()
+  await expect(page.getByRole('button', { name: 'View verified results' })).toBeVisible()
   await page.getByRole('link', { name: 'Back to project' }).click()
   await page.getByRole('button', { name: 'Training runs' }).click()
-  await expect(page.getByText(output)).toBeVisible()
+  await expect(page.getByRole('button', { name: 'View verified results' })).toBeVisible()
 })
 
 test('cancellation sends the displayed revision and waits for a durable terminal state', async ({ page }) => {
@@ -127,4 +126,51 @@ test('start materializes the selected split and submits project-bound intent', a
   await page.getByLabel('validation.png').selectOption('validation')
   await page.getByRole('button', { name: 'Start training' }).click()
   await expect(page.getByText('Submission finished')).toBeVisible()
+})
+
+test('verified results show persisted curves and submit the selected checkpoint for evaluation', async ({ page }, testInfo) => {
+  await installMockBackend(page)
+  const scope = 'a'.repeat(64)
+  const runId = '1'.repeat(32)
+  const digest = '2'.repeat(64)
+  const run = { run_id: runId, execution_kind: 'ultralytics_train_v1', state: 'SUCCEEDED',
+    revision: 8, created_at: '2026-12-03T08:00:00Z', progress: { completed: 3, total: 3 },
+    result: { kind: 'ultralytics_train_v1', output_sha256: digest }, error: null }
+  await page.route('**/api/trainer/current-project', route => route.fulfill({ json: { project_scope: scope } }))
+  await page.route('**/api/trainer/runs?**', route => route.fulfill({ json: { items: [run], next_after_run_id: null } }))
+  await page.route(url => url.pathname === '/api/trainer/capabilities', route => route.fulfill({ json: {
+    project_scope: scope, control_token: 'f'.repeat(64), framework_available: true, profiles: { 'trusted-local-v1': ['cpu'] },
+    devices: [{ id: 'cpu', label: 'CPU' }], models: [], checkpoint_assets: [],
+  } }))
+  const best = { role: 'best', epoch: 1, bytes: 6400000, sha256: 'd'.repeat(64) }
+  const last = { role: 'last', epoch: 3, bytes: 6400000, sha256: 'e'.repeat(64) }
+  const key = 'metrics/mAP50-95(B)'
+  const epochs = [{ epoch: 1, [key]: .35 }, { epoch: 2, [key]: null }, { epoch: 3, [key]: .18 }]
+  await page.route(`**/api/trainer/runs/${runId}/results?**`, route => route.fulfill({ json: {
+    kind: 'training', run_id: runId, elapsed_seconds: 30, output_sha256: digest, verification: 'verified',
+    artifacts: [best, last], final: epochs[2], best: epochs[0], epochs, checkpoints: { best, last },
+    provenance: { plan_id: 'c'.repeat(64), snapshot_id: '9'.repeat(64),
+      split_plan: { train_member_ids: ['train'], validation_member_ids: ['val'] },
+      model_identity: { model_family: 'yolov8', model_scale: 'n', architecture_head: 'detect' },
+      training_config: { epochs: 3, batch_size: 2, training_seed: 7 }, execution_profile: 'trusted-local-v1', device: 'cpu' },
+  } }))
+  await page.route('**/api/trainer/evaluations', route => {
+    expect(route.request().headers()['x-trainer-control']).toBe('f'.repeat(64))
+    expect(route.request().postDataJSON()).toMatchObject({
+      project_scope: scope, source_run_id: runId, checkpoint_role: 'last', dataset: 'training_validation',
+      device: 'cpu', profile: 'trusted-local-v1', settings: { confidence_ppm: 2000, precision: 'fp32' },
+    })
+    return route.fulfill({ status: 202, json: { status: 'finished', run_id: null, error: null } })
+  })
+  await openTrainingHistory(page)
+  await page.getByRole('button', { name: 'View verified results' }).click()
+  await expect(page.getByText('Stored artifacts verified')).toBeVisible()
+  await expect(page.getByRole('img', { name: /mAP50-95/ })).toBeVisible()
+  await page.getByText('Epoch values', { exact: true }).click()
+  await expect(page.getByRole('cell', { name: 'Unavailable' })).toBeVisible()
+  await page.getByLabel('Checkpoint', { exact: true }).selectOption('last')
+  await page.getByLabel('Confidence (0–1)').fill('0.002')
+  await page.getByRole('button', { name: 'Start evaluation' }).click()
+  await expect(page.getByText('Evaluation finished')).toBeVisible()
+  await page.screenshot({ path: testInfo.outputPath('verified-results.png'), fullPage: true })
 })

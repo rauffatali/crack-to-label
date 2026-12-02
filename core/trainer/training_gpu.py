@@ -181,6 +181,7 @@ def selected_uuid():
 
 
 def validate_request(value, plan):
+    from .training_workspace import RETAINED_POLICY_VERSIONS
     """Validate locked profile settings as part of the canonical request digest."""
     from models.ultralytics.train.model_support import resolve_model_target
 
@@ -202,7 +203,7 @@ def validate_request(value, plan):
                                   "checkpoint_input": target.resource_name}
             or value["recipe"] != plan.training_config.to_dict()
             or value.get("recipe_profile") not in ((SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE) if trusted else (SMOKE_RECIPE,))
-            or value.get("artifact_policy", {}).get("schema_version") != 3):
+            or value.get("artifact_policy", {}).get("schema_version") not in RETAINED_POLICY_VERSIONS):
         d._fail("provider_preflight_failed")
     if (plan.training_config.batch_size > MAX_BATCH
             or plan.training_config.epochs > (TRUSTED_RESEARCH_EPOCHS if research else MAX_EPOCHS)):
@@ -213,11 +214,14 @@ def preflight(value):
     """Reject untrusted weights and unavailable devices before allocating a worker."""
     name = value["model"]["resource_name"]
     checkpoint = value["plan"]["checkpoint_identity"]
+    from .evaluation import checkpoint_binding
+    size, digest = checkpoint_binding(value)
     if (not matches(name, checkpoint["byte_count"], checkpoint["sha256"])
-            or [name, checkpoint["byte_count"], checkpoint["sha256"]] not in value["files"]):
+            or [name, size, digest] not in value["files"]):
         d._fail("provider_preflight_failed")
     minimum_total, minimum_free = model_memory_requirements(
-        name, value["recipe"]["batch_size"], value.get("recipe_profile") == TRUSTED_RESEARCH_RECIPE)
+        name, (value.get("evaluation", {}).get("settings") or value["recipe"])["batch_size"],
+        "evaluation" in value or value.get("recipe_profile") == TRUSTED_RESEARCH_RECIPE)
     sample(value["accelerator"]["device_uuid"], minimum_free=minimum_free, minimum_total=minimum_total)
 
 

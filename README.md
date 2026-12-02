@@ -115,9 +115,11 @@ and supporting longer research runs are follow-up work. Checkpoint
 provisioning is explicit.
 
 **Cancel run** records a request for the owning supervisor. Reopen the same
-project to read the durable terminal state. Use **Verify artifact digests** to
-check the published checkpoint, metrics, and summary against the recorded
-output commitment.
+project to read the durable terminal state. Use **View verified results** to
+inspect checkpoint roles, metrics, epoch curves and artifact digests. Evaluate
+best or last on the frozen validation split after a successful training run.
+Results support JSON and CSV export, and comparable evaluations can be compared
+in the Trainer. See [Trainer results and evaluation](docs/user-guide.md#trainer-results-and-evaluation).
 Submission receipts are bounded and held in memory. Durable runs and verified
 results remain readable on reopening. Interrupted runs and staging with
 uncertain ownership require manual intervention.

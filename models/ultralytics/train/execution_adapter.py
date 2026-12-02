@@ -76,18 +76,41 @@ def validate_execution_request(request, *, project):
         if (dataset is None or publication.digest(dataset.manifest) != value["manifest_sha256"]
                 or json.loads(dataset.manifest)["provenance"]["plan"] != value["plan"]):
             run._fail("provider_preflight_failed")
-        identity = plan.to_dict()["checkpoint_identity"]
-        if (type(checkpoint) is not bytes or len(checkpoint) != identity["byte_count"]
-                or hashlib.sha256(checkpoint).hexdigest() != identity["sha256"]
+        from core.trainer.evaluation import checkpoint_binding
+        size, digest = checkpoint_binding(value)
+        if (type(checkpoint) is not bytes or len(checkpoint) != size
+                or hashlib.sha256(checkpoint).hexdigest() != digest
                 or tuple(sorted(inputs.items())) != tuple(sorted(dataset.assets))):
             run._fail("provider_preflight_failed")
+        if "evaluation" in value:
+            _validate_evaluation_source(project, value)
         return target
     except (publication.PublicationError, ValueError, KeyError, TypeError, AttributeError):
         run._fail("provider_preflight_failed")
 
 
+def _software_identity():
+    from importlib.metadata import PackageNotFoundError, version
+    from pathlib import Path
+    import sys
+    import tomllib
+
+    manifest = Path(__file__).resolve().parents[3] / "pyproject.toml"
+    if manifest.is_file():
+        with manifest.open("rb") as stream:
+            application_version = tomllib.load(stream)["project"]["version"]
+    else:
+        try:
+            application_version = version("crack-to-label")
+        except PackageNotFoundError:
+            application_version = None
+    return {"application_version": application_version,
+            "python_version": ".".join(str(item) for item in sys.version_info[:3]),
+            "ultralytics_version": "8.4.2", "torch_version": "2.8.0+cu126"}
+
+
 def create_trusted_local_request(plan, *, project, publication_id, checkpoint, recipe_profile,
-                                 device_uuid=None):
+                                 device_uuid=None, scientific_results=False):
     """Build explicit, bounded execution intent from committed application data.
 
     The caller supplies immutable checkpoint bytes, not a path or a command.
@@ -96,18 +119,18 @@ def create_trusted_local_request(plan, *, project, publication_id, checkpoint, r
     """
     return _create_pinned_request(plan, project=project, publication_id=publication_id,
                                   checkpoint=checkpoint, recipe_profile=recipe_profile,
-                                  trusted_local=True, device_uuid=device_uuid)
+                                  trusted_local=True, device_uuid=device_uuid, scientific_results=scientific_results)
 
 
-def create_strict_cpu_request(plan, *, project, publication_id, checkpoint, recipe_profile):
+def create_strict_cpu_request(plan, *, project, publication_id, checkpoint, recipe_profile, scientific_results=False):
     """Construct a strict CPU request with the application's trusted checkpoint pins."""
     return _create_pinned_request(plan, project=project, publication_id=publication_id,
                                   checkpoint=checkpoint, recipe_profile=recipe_profile,
-                                  trusted_local=False)
+                                  trusted_local=False, scientific_results=scientific_results)
 
 
 def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_profile,
-                           trusted_local, device_uuid=None):
+                           trusted_local, device_uuid=None, scientific_results=False, evaluation=None):
     import hashlib
     from core.trainer import training_run as run, training_workspace as workspace
     from core.trainer import training_capacity as capacity, training_trusted_local as trusted
@@ -120,10 +143,11 @@ def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_
         target = resolve_model_target(plan.model_identity)
         wire = plan.to_dict()
         identity = wire["checkpoint_identity"]
-        if (type(checkpoint) is not bytes
-                or len(checkpoint) != identity["byte_count"]
-                or hashlib.sha256(checkpoint).hexdigest() != identity["sha256"]
-                or not matches(target.resource_name, identity["byte_count"], identity["sha256"])):
+        if not matches(target.resource_name, identity["byte_count"], identity["sha256"]):
+            run._fail("provider_preflight_failed")
+        size = identity["byte_count"] if evaluation is None else evaluation["checkpoint_bytes"]
+        digest = identity["sha256"] if evaluation is None else evaluation["checkpoint_sha256"]
+        if type(checkpoint) is not bytes or len(checkpoint) != size or hashlib.sha256(checkpoint).hexdigest() != digest:
             run._fail("provider_preflight_failed")
         dataset = publication.read_publication(project.provider_dataset_destination(), publication_id)
         if dataset is None or json.loads(dataset.manifest)["provenance"]["plan"] != wire:
@@ -132,6 +156,10 @@ def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_
         inputs = tuple(sorted((*dataset.assets, (target.resource_name, checkpoint))))
         envelope = capacity.production_envelope(target.resource_name)
         roles = capacity.PRODUCTION_ROLE_CEILINGS | {"checkpoint": envelope.checkpoint}
+        if scientific_results:
+            roles = capacity.scientific_roles(envelope.checkpoint)
+        if evaluation is not None:
+            roles = {role: roles[role] for role in ("metrics", "summary")}
         value = {
             "schema_version": 3 if trusted_local else 1, "kind": run.PROVIDER_KIND,
             "plan": wire, "publication_id": publication_id, "manifest_sha256": manifest_sha256,
@@ -139,15 +167,20 @@ def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_
             "recipe": wire["training_config"], "recipe_profile": recipe_profile,
             "files": [[name, len(data), hashlib.sha256(data).hexdigest()] for name, data in inputs],
             "artifact_policy": {
-                "schema_version": 3, "roles": roles, "aggregate_bytes": sum(roles.values()),
-                "max_artifacts": len(roles), "required_roles": sorted(roles),
-                "checkpoint_selection": "opaque_bytes",
+                "schema_version": 4 if scientific_results else 3, "roles": roles, "aggregate_bytes": sum(roles.values()),
+                "max_artifacts": len(roles), "required_roles": ["metrics", "summary"] if scientific_results else sorted(roles),
+                "checkpoint_selection": "none" if evaluation is not None else
+                "framework_roles" if scientific_results else "opaque_bytes",
                 "binding": {"plan_digest": wire["plan_digest"], "publication_id": publication_id,
-                            "manifest_sha256": manifest_sha256, "checkpoint_sha256": identity["sha256"]},
+                            "manifest_sha256": manifest_sha256, "checkpoint_sha256": digest},
             },
             "producer_staging": {"schema_version": 1, "capacity_bytes": envelope.staging,
                                  "inode_limit": capacity.PRODUCTION_STAGING_INODES},
         }
+        if scientific_results:
+            value["software"] = _software_identity()
+        if evaluation is not None:
+            value["evaluation"] = evaluation
         if trusted_local:
             value["execution_profile"] = trusted.PROFILE
         if device_uuid is not None:
@@ -160,3 +193,61 @@ def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_
         if isinstance(error, run.TrainingRunError):
             raise
         run._fail("provider_preflight_failed")
+
+def _validate_evaluation_source(project, value):
+    from core.trainer import training_run as run
+    from core.trainer.training_run_store import TrainingRunStore
+    from core.trainer.training_output_broker import PUBLISHED_NAMES
+    from core.trainer.training_verified_output import open_verified_output
+
+    intent = value["evaluation"]
+    store = TrainingRunStore.open(project=project)
+    source = store.get(intent["source_run_id"]).to_dict()
+    if ("evaluation" in source or source["plan"] != value["plan"] or source["state"] != "SUCCEEDED"
+            or source["result"]["output_sha256"] != intent["source_output_sha256"]):
+        run._fail("provider_preflight_failed")
+    with open_verified_output(store, source) as verified:
+        execution = verified.execution(source)
+        name = PUBLISHED_NAMES[intent["checkpoint_role"]]
+        if (execution is None or execution["artifact_policy"]["schema_version"] != 4
+                or execution["publication_id"] != value["publication_id"]
+                or execution["manifest_sha256"] != value["manifest_sha256"]
+                or verified.rows.get(f"artifacts/{name}") != (intent["checkpoint_bytes"], intent["checkpoint_sha256"])):
+            run._fail("provider_preflight_failed")
+
+
+def create_evaluation_request(*, project, source_run_id, role, dataset, settings, profile, device):
+    from core.trainer import evaluation, training_run as run
+    from core.trainer.training_run_store import TrainingRunStore
+    from core.trainer.training_output_broker import PUBLISHED_NAMES
+    from core.trainer.training_verified_output import open_verified_output
+    from core.trainer.training_trusted_local import PROFILE as TRUSTED, is_trusted_local
+    from core.trainer.training_capacity import production_envelope
+    from .model_support import resolve_model_target
+
+    evaluation.validate_settings(settings)
+    if role not in ("best", "last") or dataset != "training_validation":
+        run._fail("provider_preflight_failed")
+    store = TrainingRunStore.open(project=project)
+    source = store.get(source_run_id).to_dict()
+    if "evaluation" in source:
+        run._fail("provider_preflight_failed")
+    plan = plans.training_plan_from_dict(source["plan"])
+    target = resolve_model_target(plan.model_identity)
+    trusted = profile == TRUSTED
+    with open_verified_output(store, source) as output:
+        execution = output.execution(source)
+        if (execution is None or execution.get("artifact_policy", {}).get("schema_version") != 4
+                or trusted != is_trusted_local(execution) or (not trusted and device != "cpu")):
+            run._fail("provider_preflight_failed")
+        filename = PUBLISHED_NAMES[role]
+        checkpoint = output.read("artifacts", filename, limit=production_envelope(target.resource_name).checkpoint)
+        size, digest = output.rows[f"artifacts/{filename}"]
+    intent = {"schema_version": 1, "source_run_id": source_run_id,
+              "source_output_sha256": source["result"]["output_sha256"], "checkpoint_role": role,
+              "checkpoint_sha256": digest, "checkpoint_bytes": size, "dataset": dataset, "settings": settings}
+    evaluation.validate_intent(intent)
+    return plan, _create_pinned_request(plan, project=project, publication_id=execution["publication_id"],
+                                        checkpoint=checkpoint, recipe_profile=execution["recipe_profile"],
+                                        trusted_local=trusted, device_uuid=None if device == "cpu" else device,
+                                        scientific_results=True, evaluation=intent)

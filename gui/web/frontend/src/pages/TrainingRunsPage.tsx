@@ -4,6 +4,7 @@ import { Link } from 'react-router-dom'
 import { api, type TrainerRun } from '../api/client'
 import { useStore } from '../store'
 import TrainingStartForm from './TrainingStartForm'
+import TrainerRunResults from './TrainerRunResults'
 
 const stateLabel: Record<TrainerRun['state'], string> = {
   CREATED: 'Created',
@@ -16,14 +17,14 @@ const stateLabel: Record<TrainerRun['state'], string> = {
   INTERRUPTED: 'Interrupted',
 }
 
-function RunHistory({ submittedRun }: { submittedRun: string | null }) {
+function RunHistory({ submittedRun, follow }: { submittedRun: string | null; follow: (id: string) => void }) {
   const [cursors, setCursors] = useState<(string | null)[]>([null])
   const [page, setPage] = useState<Awaited<ReturnType<typeof api.getTrainerRuns>> | null>(null)
   const [error, setError] = useState('')
   const [projectScope, setProjectScope] = useState<string | null>(null)
   const [cancelPending, setCancelPending] = useState<string | null>(null)
   const [cancelMessage, setCancelMessage] = useState('')
-  const [artifacts, setArtifacts] = useState<{ id: string; items: Awaited<ReturnType<typeof api.getTrainerArtifacts>> } | null>(null)
+  const [selected, setSelected] = useState<TrainerRun | null>(null)
   const cursor = cursors[cursors.length - 1]
 
   useEffect(() => {
@@ -84,19 +85,11 @@ function RunHistory({ submittedRun }: { submittedRun: string | null }) {
   }
 
   const next = page?.next_after_run_id
-  async function verifyArtifacts(runId: string) {
-    if (projectScope === null) return
-    try {
-      setArtifacts({ id: runId, items: await api.getTrainerArtifacts(projectScope, runId) })
-    } catch {
-      setCancelMessage('The recorded artifacts could not be verified.')
-    }
-  }
   return (
     <>
       {error && <p role="status" className="text-amber-300">{error}</p>}
       {cancelMessage && <p role="status" className="text-amber-300">{cancelMessage}</p>}
-      {!page && !error && <p role="status">Loading training history…</p>}
+      {!page && !error && <p role="status">Loading training historyâ€¦</p>}
       {page && page.items.length === 0 && <p>No recorded runs for this project.</p>}
       {page && page.items.length > 0 && (
         <div className="overflow-x-auto">
@@ -113,7 +106,7 @@ function RunHistory({ submittedRun }: { submittedRun: string | null }) {
               {page.items.map((run) => (
                 <tr key={run.run_id} className="border-t border-gray-700 align-top">
                   <th scope="row" className="p-3 font-normal">
-                    <div>{run.execution_kind === 'contract_probe' ? 'Contract probe' : 'Ultralytics training'}</div>
+                    <div>{run.evaluation_source_run_id ? 'Checkpoint evaluation' : run.execution_kind === 'contract_probe' ? 'Contract probe' : 'Ultralytics training'}</div>
                     <div className="text-gray-400">{new Date(run.created_at).toLocaleString()}</div>
                     <code className="text-xs text-gray-400">{run.run_id}</code>
                   </th>
@@ -123,26 +116,22 @@ function RunHistory({ submittedRun }: { submittedRun: string | null }) {
                      (run.state === 'CREATED' || run.state === 'STARTING' || run.state === 'RUNNING') && (
                       <button type="button" className="btn-secondary mt-2"
                         disabled={cancelPending !== null} onClick={() => { void cancel(run) }}>
-                        {cancelPending === run.run_id ? 'Requesting cancellation…' : 'Cancel run'}
+                        {cancelPending === run.run_id ? 'Requesting cancellationâ€¦' : 'Cancel run'}
                       </button>
                     )}
                   </td>
                   <td className="p-3">
                     {run.progress.completed} / {run.progress.total}
-                    {run.execution_kind === 'ultralytics_train_v1' ? ' epochs' : ''}
+                    {run.execution_kind === 'ultralytics_train_v1' && !run.evaluation_source_run_id ? ' epochs' : ''}
                   </td>
                   <td className="p-3">
                     {run.result?.kind === 'ultralytics_train_v1' && (
                       <>
-                        <div>Output SHA-256</div>
-                        <code className="break-all text-xs text-gray-400">{run.result.output_sha256}</code>
-                        <div><button type="button" className="btn-secondary mt-2"
-                          onClick={() => { void verifyArtifacts(run.run_id) }}>Verify artifact digests</button></div>
-                        {artifacts?.id === run.run_id && <ul className="mt-2 text-xs">
-                          {artifacts.items.map(item => <li key={item.role}>
-                            {item.role} · {item.bytes.toLocaleString()} bytes <code className="break-all">{item.sha256}</code>
-                          </li>)}
-                        </ul>}
+                        <button type="button" className="btn-secondary"
+                          aria-expanded={selected?.run_id === run.run_id}
+                          onClick={() => setSelected(selected?.run_id === run.run_id ? null : run)}>
+                          {selected?.run_id === run.run_id ? 'Hide results' : 'View verified results'}
+                        </button>
                       </>
                     )}
                     {run.error && <code className="break-all text-xs text-amber-300">{run.error.code}</code>}
@@ -153,6 +142,8 @@ function RunHistory({ submittedRun }: { submittedRun: string | null }) {
           </table>
         </div>
       )}
+      {selected && projectScope && <TrainerRunResults key={selected.run_id}
+        run={selected} scope={projectScope} peers={page?.items ?? []} follow={follow} />}
       {(cursors.length > 1 || next) && (
         <nav aria-label="Training runs pages" className="mt-4 flex gap-3">
           <button type="button" className="btn-secondary" disabled={cursors.length === 1} onClick={() => {
@@ -188,5 +179,5 @@ export default function TrainingRunsPage() {
 
 function ProjectTraining() {
   const [submittedRun, setSubmittedRun] = useState<string | null>(null)
-  return <><TrainingStartForm onRun={setSubmittedRun} /><RunHistory submittedRun={submittedRun} /></>
+  return <><TrainingStartForm onRun={setSubmittedRun} /><RunHistory submittedRun={submittedRun} follow={setSubmittedRun} /></>
 }

@@ -234,7 +234,9 @@ class Protocol:
 
 def _retained_output(execution):
     policy = execution.get("artifact_policy")
-    return type(policy) is dict and type(policy.get("schema_version")) is int and policy["schema_version"] == 3
+    from .training_workspace import RETAINED_POLICY_VERSIONS
+    return (type(policy) is dict and type(policy.get("schema_version")) is int
+            and policy["schema_version"] in RETAINED_POLICY_VERSIONS)
 
 
 @dataclass(frozen=True, slots=True, repr=False)

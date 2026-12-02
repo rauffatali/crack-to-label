@@ -22,6 +22,11 @@ PRODUCTION_PROFILES = {
 }
 
 
+def scientific_roles(checkpoint_limit):
+    return {"summary": PRODUCTION_ROLE_CEILINGS["summary"], "metrics": PRODUCTION_ROLE_CEILINGS["metrics"],
+            "best": checkpoint_limit, "last": checkpoint_limit}
+
+
 @dataclass(frozen=True, slots=True)
 class ProductionTiming:
     startup: int = 10
@@ -129,16 +134,17 @@ def production_budget(request):
     execution = request.to_dict()
     policy = execution.get("artifact_policy", {})
     staging = execution.get("producer_staging")
-    if policy.get("schema_version") != 3 or staging is None:
+    if policy.get("schema_version") not in w.RETAINED_POLICY_VERSIONS or staging is None:
         d._fail("provider_preflight_failed")
     plan = d._plan.training_plan_from_dict(execution["plan"])
     target = resolve_model_target(plan.model_identity)
     profile = PRODUCTION_PROFILES.get(target.resource_name)
     if profile is None:
         d._fail("executor_unavailable")
+    required_roles = sorted(PRODUCTION_ROLE_CEILINGS) if policy["schema_version"] == 3 else ["metrics", "summary"]
     if (execution["model"] != {"resource_name": target.resource_name, "checkpoint_input": target.resource_name}
             or execution["recipe"] != plan.training_config.to_dict()
-            or policy["required_roles"] != sorted(PRODUCTION_ROLE_CEILINGS)
+            or policy["required_roles"] != required_roles
             or any(limit == 0 for limit in policy["roles"].values())):
         d._fail("provider_preflight_failed")
 
@@ -150,7 +156,8 @@ def production_budget(request):
     if staging["capacity_bytes"] != staging_bytes or staging["inode_limit"] != staging_inodes:
         d._fail("provider_quota_exceeded")
     allocated = lambda size: ((size + 4095) // 4096) * 4096
-    checkpoint_load = 2 * allocated(execution["plan"]["checkpoint_identity"]["byte_count"])
+    from .evaluation import checkpoint_binding
+    checkpoint_load = 2 * allocated(checkpoint_binding(execution)[0])
     process_memory = envelope.memory
     if "accelerator" in execution:
         from .training_gpu import HOST_MEMORY
@@ -162,7 +169,7 @@ def production_budget(request):
         process_memory, checkpoint_load)
     if (budget.peak_bytes > (envelope.combined if staging_bytes in EXTENDED_STAGING else w.MAX_BYTES)
             or budget.input_bytes + budget.retained_bytes > w.MAX_BYTES
-            or policy["roles"]["checkpoint"] > envelope.checkpoint
+            or any(policy["roles"].get(role, 0) > envelope.checkpoint for role in ("checkpoint", "best", "last"))
             or checkpoint_load + budget.adapter_buffer_bytes > process_memory // 4):
         d._fail("provider_quota_exceeded")
     return budget
@@ -227,10 +234,20 @@ def _production_limits(value, envelope):
     d._fields(value, ("schema_version", "roles", "aggregate_bytes", "staging_bytes",
                       "staging_inodes", "metadata_bytes"))
     d._integer(value["schema_version"], 1, 1)
-    d._fields(value["roles"], tuple(PRODUCTION_ROLE_CEILINGS))
-    for role, ceiling in (PRODUCTION_ROLE_CEILINGS | {"checkpoint": envelope.checkpoint}).items():
+    reported_roles = value["roles"]
+    if type(reported_roles) is not dict:
+        d._fail("provider_preflight_failed")
+    if reported_roles.keys() == {"summary", "metrics"}:
+        roles = {role: PRODUCTION_ROLE_CEILINGS[role] for role in reported_roles}
+    elif "checkpoint" in reported_roles:
+        roles = PRODUCTION_ROLE_CEILINGS | {"checkpoint": envelope.checkpoint}
+    else:
+        roles = scientific_roles(envelope.checkpoint)
+    d._fields(reported_roles, tuple(roles))
+    for role, ceiling in roles.items():
         d._integer(value["roles"][role], 1, ceiling)
-    d._integer(value["aggregate_bytes"], 1, sum(value["roles"].values()))
+    aggregate = sum(value["roles"].values())
+    d._integer(value["aggregate_bytes"], aggregate, aggregate)
     if (value["staging_bytes"], value["staging_inodes"], value["metadata_bytes"]) != (
             envelope.staging, PRODUCTION_STAGING_INODES, METADATA_BYTES):
         d._fail("provider_quota_exceeded")
@@ -331,7 +348,9 @@ class CapacityGrant:
             d._fail("run_conflict")
         value, limits = request.to_dict(), record["limits"]
         policy = value["artifact_policy"]
-        if (policy["schema_version"] != (3 if production else 2) or policy["roles"] != limits["roles"]
+        from .training_workspace import RETAINED_POLICY_VERSIONS
+        versions = RETAINED_POLICY_VERSIONS if production else (2,)
+        if (policy["schema_version"] not in versions or policy["roles"] != limits["roles"]
                 or policy["aggregate_bytes"] != limits["aggregate_bytes"]
                 or value["producer_staging"]["capacity_bytes"] != limits["staging_bytes"]
                 or value["producer_staging"]["inode_limit"] != limits["staging_inodes"]):

@@ -168,7 +168,8 @@ def _open_marker(directory_handle, name, flags, *, delete=False, _artifact=False
 
 def _publish(directory_handle, pending, target, identity):
     """Publish within the captured source directory without reopening its pathname."""
-    artifact = target in ("checkpoint.pt", "metrics.jsonl", "summary.json")
+    from .training_workspace import ARTIFACT_ROLES, SCIENTIFIC_CHECKPOINT_ROLES
+    artifact = any(target == name for _, name, _ in (*ARTIFACT_ROLES, *SCIENTIFIC_CHECKPOINT_ROLES))
     if not artifact:
         _marker_name(pending)
         if pending == "owner.json" or target != "owner.json":

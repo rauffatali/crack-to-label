@@ -897,6 +897,13 @@ print(json.dumps({"changed_common_parameter_tensors": len(changed),
         with checkpoint.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         self.assertEqual(digest, hashlib.sha256(STAGED_BLOCK * STAGED_BLOCKS).hexdigest())
+        from gui.web.backend.services import training_run_reads
+        with patch.object(training_run_reads, "_store", return_value=self.store):
+            historical = training_run_reads.read_results(self.project_storage.scope_id, observed.run_id)
+        self.assertEqual(historical["kind"], "historical_training")
+        self.assertEqual(historical["output_sha256"], observed.to_dict()["result"]["output_sha256"])
+        self.assertEqual({artifact["role"] for artifact in historical["artifacts"]}, {"checkpoint", "summary", "metrics"})
+        self.assertIn(digest, training_run_reads.export_results(historical))
         launch = observed.to_dict()["launch"]
         print("PRODUCTION_STAGED_CHECKPOINT " + json.dumps({
             "worker": launch["worker_identity"], "exit_code": launch["process_exit"]["exit_code"],

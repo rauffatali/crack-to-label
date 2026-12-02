@@ -603,3 +603,72 @@ Before delivering an exported dataset:
 8. Save current edits, then run `Sync export`.
 9. Review Analytics quality checks and export-readiness warnings.
 10. Preserve the source dataset and keep a copy of the generated `output/` directory and metadata.
+
+## Trainer results and evaluation
+
+Open **Training runs** in a registered project and choose **View verified results**
+on a successful run. The same Trainer is available in the web and Electron apps.
+The detailed results and exports are generated from the stored, verified run.
+
+### Training evidence
+
+Best and last are separate roles. The frozen Ultralytics 8.4.2 detector ranks
+checkpoints by box mAP at IoU 0.50 through 0.95. Instance segmentation ranks by
+the sum of box and mask mAP over the same IoUs. The framework replaces the
+best file on a fitness tie. The Trainer observes which epochs wrote the files
+before Ultralytics strips the epoch from the saved model. A missing role is shown
+as unavailable. Equal file digests still represent two roles.
+
+The final row is the last observed training epoch. The best row is the
+observation for the recorded best-checkpoint epoch. Learning rates and loss
+components retain the framework's units and names. Precision, recall and mAP
+are fractions. Box and mask metrics are identified by (B) and (M).
+Missing, malformed or non-finite scalar observations are unavailable. Duplicate
+headers, duplicate or out-of-order epochs and malformed row structure invalidate
+publication. CSV missing values are empty fields. Plots leave gaps in the series
+where a value is unavailable.
+
+Historical records remain readable. Their original commitment and single
+checkpoint inventory are preserved. Historical artifacts are ineligible for
+checkpoint evaluation through this workflow.
+
+### Checkpoint evaluation
+
+Choose a verified best or last checkpoint, the frozen validation split, and an
+available device. This is a separate validator execution against the exact
+validation membership and annotation bytes used by the training plan. This
+selection can inform comparison within that run. It is not an untouched test
+dataset and does not support a claim about independent held-out performance.
+
+Evaluation uses the source run's execution profile, with an explicit eligible CPU
+or CUDA device in that profile. The settings record the image size, batch size,
+confidence prefilter, NMS IoU, maximum detections, seed and FP32 precision.
+The validator computes box and mask metrics separately and exports aggregate and
+per-class values where available. Its default confidence prefilter is 0.001,
+NMS IoU is 0.7, and maximum detections is 300. Ultralytics reports precision and
+recall from its interpolated operating point. mAP50 is average precision at
+IoU 0.50 and mAP50-95 averages over IoU 0.50 through 0.95 in increments of
+0.05. GPU execution can vary across runs.
+
+Compare best and last when their dataset, evaluation settings, execution profile
+and device agree. JSON export includes the plan and run identities, exact split,
+checkpoint digest, software and execution settings and verified artifact
+inventory. CSV exports the scalar observations with run and output digests.
+
+### Storage and execution
+
+Per-role checkpoint limits remain 64 MiB for ordinary profiles, 96 MiB for
+YOLOv8 large and 160 MiB for extra-large. Admission charges both retained roles
+against the existing combined storage ceiling, in addition to the immutable
+input copy and the existing staging budget. Strict Linux applies hard staging
+quotas. Trusted-local staging is sampled during execution and checked after
+process cessation. The existing per-project limit of four retained workspaces
+counts training and evaluation. Neither profile automatically falls back to
+the other.
+
+The application handles checkpoints as opaque bytes. A native worker loads
+the verified selected checkpoint after authentication and admission. The
+parent confirms native exit, checks staged outputs, independently hashes
+retained files, and publishes the terminal result only after sealing its
+artifact commitment. Evaluation does not change the source run or the active
+annotation model.

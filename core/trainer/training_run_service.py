@@ -22,7 +22,7 @@ def create_training_run(plan, *, store):
     return store._create(fresh)
 
 
-def create_provider_training_run(plan, *, store, request_sha256):
+def create_provider_training_run(plan, *, store, request_sha256, evaluation=None):
     """Admit a sealed plan with an immutable private request commitment."""
     if type(store) is not TrainingRunStore or not store._writable:
         domain._fail("run_store_read_only")
@@ -34,4 +34,4 @@ def create_provider_training_run(plan, *, store, request_sha256):
     fresh = training_plan_builder.revalidate_training_plan(plan, root=root.parent.parent)
     if fresh.to_dict() != plan.to_dict():
         domain._fail("plan_revalidation_failed")
-    return store._create(fresh, request_sha256=request_sha256)
+    return store._create(fresh, request_sha256=request_sha256, evaluation=evaluation)

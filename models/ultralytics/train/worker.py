@@ -78,8 +78,9 @@ def _invocation(value, request_sha256):
         files = {name: (size, digest) for name, size, digest in value["files"]}
         if not {target.resource_name, "data.yaml", "train.txt", "validation.txt"} <= files.keys():
             training_run._fail("provider_preflight_failed")
-        checkpoint = plan.checkpoint_identity
-        if files[target.resource_name] != (checkpoint.byte_count, checkpoint.sha256):
+        from core.trainer.evaluation import checkpoint_binding
+        checkpoint = checkpoint_binding(value)
+        if files[target.resource_name] != checkpoint:
             training_run._fail("provider_preflight_failed")
         config = plan.training_config
         return InvocationPlan(
@@ -89,7 +90,7 @@ def _invocation(value, request_sha256):
                                 ("seed", config.training_seed)),
             request_sha256=request_sha256, plan_digest=plan.plan_digest,
             publication_id=value["publication_id"], manifest_sha256=value["manifest_sha256"],
-            checkpoint_sha256=checkpoint.sha256,
+            checkpoint_sha256=checkpoint[1],
             input_files=tuple(tuple(row) for row in value["files"]))
     except (ValueError, TypeError, KeyError, AttributeError):
         training_run._fail("provider_preflight_failed")
@@ -258,13 +259,16 @@ def execute(request, progress, cancelled, output, *, _framework=None):
         training_run._fail("provider_preflight_failed")
     inputs = Path(request["workspace"]["path"]) / "inputs"
     checkpoint = inputs / plan.checkpoint_input
-    expected_bytes = request["execution"]["plan"]["checkpoint_identity"]["byte_count"]
+    from core.trainer.evaluation import checkpoint_binding
+    execution = request["execution"]
+    evaluation = execution.get("evaluation")
+    expected_bytes, _ = checkpoint_binding(execution)
     pinned_official = matches(plan.model_resource, expected_bytes, plan.checkpoint_sha256)
-    if trusted and not pinned_official:
+    if trusted and not pinned_official and evaluation is None:
         training_run._fail("provider_preflight_failed")
     verified_checkpoint = None
     with checkpoint.open("rb") as stream:
-        if pinned_official:
+        if pinned_official or evaluation is not None:
             if expected_bytes > production_envelope(plan.model_resource).checkpoint:
                 training_run._fail("provider_preflight_failed")
             verified_checkpoint = stream.read(expected_bytes + 1)
@@ -301,11 +305,19 @@ def execute(request, progress, cancelled, output, *, _framework=None):
             training_run._fail("provider_preflight_failed")
         model.model.yaml = normalized
         initial_backbone = model.model.get_parameter("model.0.conv.weight").detach().clone()
+    if evaluation is not None:
+        from .evaluation_worker import execute_evaluation
+        execute_evaluation(model, execution=execution, inputs=inputs, stage_root=stage_root, torch=torch,
+                           accelerator=accelerator, cancelled=cancelled)
+        progress(1)
+        return {"completed_epochs": 1, "request_sha256": plan.request_sha256}
     model.add_callback("on_train_batch_end", lambda _trainer: cancelled())
     completed = 0
     steps = 0
     staging_sample = 0
     serialized_bytes = 0
+    scientific = request["execution"]["artifact_policy"]["schema_version"] == 4
+    checkpoint_epochs = {"best": None, "last": None}
 
     def optimizer_step(_optimizer, _args, _kwargs):
         nonlocal steps
@@ -334,6 +346,10 @@ def execute(request, progress, cancelled, output, *, _framework=None):
             sampled = (stat.f_blocks - stat.f_bfree) * stat.f_frsize
         staging_sample = max(staging_sample, sampled)
         serialized_bytes = max(serialized_bytes, trainer.last.stat().st_size)
+        if scientific:
+            checkpoint_epochs["last"] = trainer.epoch + 1
+            if trainer.best_fitness == trainer.fitness:
+                checkpoint_epochs["best"] = trainer.epoch + 1
 
     def finished_epoch(trainer):
         nonlocal completed
@@ -366,6 +382,18 @@ def execute(request, progress, cancelled, output, *, _framework=None):
     if completed != request["epochs"] or steps == 0:
         training_run._fail("provider_output_invalid")
     stage = stage_root / "framework"
+    if scientific:
+        from core.trainer.training_run import _canonical
+        for role in checkpoint_epochs:
+            if not (stage / "weights" / (role + ".pt")).is_file():
+                checkpoint_epochs[role] = None
+        with (stage / "training-result.json").open("xb") as stream:
+            stream.write(_canonical({
+                "checkpoint_epochs": checkpoint_epochs,
+                "duration_ms": round((time.monotonic() - began) * 1000),
+                "optimizer_steps": steps,
+                "settings": {key: str(value) for key, value in settings.items()},
+            }))
     if sys.platform == "win32":
         import psutil
         peak_rss = psutil.Process().memory_info().peak_wset // 1024

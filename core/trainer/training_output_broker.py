@@ -15,7 +15,8 @@ from core.trainer import training_workspace as w
 JOURNAL = ".broker.jsonl"
 METADATA_RESERVATION = 65536
 TRANSFER_BLOCK = 65536
-ROLES = {role: (name, limit) for role, name, limit in (*w.ARTIFACT_ROLES, *w.SCIENTIFIC_CHECKPOINT_ROLES)}
+ROLES = {role: (name, limit) for role, name, limit in w.ARTIFACT_ROLES}
+PUBLISHED_NAMES = {role: name for role, name, _ in (*w.ARTIFACT_ROLES, *w.SCIENTIFIC_CHECKPOINT_ROLES)}
 
 
 def _verify_file(directory, name, size, digest, *, identity=None):
@@ -294,7 +295,7 @@ class OutputBroker:
                 if (self.pending is not None or type(value["role"]) is not str
                         or value["role"] not in self._limits["roles"] or value["role"] in self.outputs):
                     d._fail("provider_output_invalid")
-                name = ROLES[value["role"]][0]
+                name = PUBLISHED_NAMES[value["role"]]
                 maximum = self._limits["roles"].get(value["role"], 0)
                 if policy is not None:
                     if value["role"] not in policy["roles"]:

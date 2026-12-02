@@ -197,7 +197,8 @@ def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_
 def _validate_evaluation_source(project, value):
     from core.trainer import training_run as run
     from core.trainer.training_run_store import TrainingRunStore
-    from core.trainer.training_verified_output import ROLE_FILES, open_verified_output
+    from core.trainer.training_output_broker import PUBLISHED_NAMES
+    from core.trainer.training_verified_output import open_verified_output
 
     intent = value["evaluation"]
     store = TrainingRunStore.open(project=project)
@@ -207,7 +208,7 @@ def _validate_evaluation_source(project, value):
         run._fail("provider_preflight_failed")
     with open_verified_output(store, source) as verified:
         execution = verified.execution(source)
-        name = ROLE_FILES[intent["checkpoint_role"]]
+        name = PUBLISHED_NAMES[intent["checkpoint_role"]]
         if (execution is None or execution["artifact_policy"]["schema_version"] != 4
                 or execution["publication_id"] != value["publication_id"]
                 or execution["manifest_sha256"] != value["manifest_sha256"]
@@ -218,7 +219,8 @@ def _validate_evaluation_source(project, value):
 def create_evaluation_request(*, project, source_run_id, role, dataset, settings, profile, device):
     from core.trainer import evaluation, training_run as run
     from core.trainer.training_run_store import TrainingRunStore
-    from core.trainer.training_verified_output import ROLE_FILES, open_verified_output
+    from core.trainer.training_output_broker import PUBLISHED_NAMES
+    from core.trainer.training_verified_output import open_verified_output
     from core.trainer.training_trusted_local import PROFILE as TRUSTED, is_trusted_local
     from core.trainer.training_capacity import production_envelope
     from .model_support import resolve_model_target
@@ -238,7 +240,7 @@ def create_evaluation_request(*, project, source_run_id, role, dataset, settings
         if (execution is None or execution.get("artifact_policy", {}).get("schema_version") != 4
                 or trusted != is_trusted_local(execution) or (not trusted and device != "cpu")):
             run._fail("provider_preflight_failed")
-        filename = ROLE_FILES[role]
+        filename = PUBLISHED_NAMES[role]
         checkpoint = output.read("artifacts", filename, limit=production_envelope(target.resource_name).checkpoint)
         size, digest = output.rows[f"artifacts/{filename}"]
     intent = {"schema_version": 1, "source_run_id": source_run_id,

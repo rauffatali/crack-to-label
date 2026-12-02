@@ -4,11 +4,7 @@ from contextlib import contextmanager
 import hashlib
 
 from . import training_run as domain, training_runtime as native, training_workspace as workspace
-from .training_output_broker import JOURNAL, METADATA_RESERVATION
-
-
-ROLE_FILES = {role: filename for role, filename, _ in
-              (*workspace.ARTIFACT_ROLES, *workspace.SCIENTIFIC_CHECKPOINT_ROLES)}
+from .training_output_broker import JOURNAL, METADATA_RESERVATION, PUBLISHED_NAMES
 
 
 class VerifiedRunOutput:
@@ -18,7 +14,7 @@ class VerifiedRunOutput:
 
     def artifacts(self):
         items = []
-        for role, filename in ROLE_FILES.items():
+        for role, filename in PUBLISHED_NAMES.items():
             entry = self.rows.get(f"artifacts/{filename}")
             if entry is not None:
                 size, sha = entry

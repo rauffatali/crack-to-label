@@ -25,6 +25,7 @@ from models.ultralytics.train import dataset_preparation, execution_adapter, mod
 from models.ultralytics.train.checkpoint_catalog import CATALOG_VERSION, CHECKPOINTS, MAX_CHECKPOINT_BYTES, RELEASE_URL, matches
 from core.trainer.provider_dataset_publication import MAX_BYTES, RESEARCH_BYTES, RESEARCH_IMAGES
 
+from ..schemas import TrainerEvaluationRequest
 from .custom_model_uploads import managed_weights_root, resolve_managed_checkpoint_reference
 
 STRICT = "strict-linux-cpu-v1"
@@ -72,7 +73,7 @@ def capabilities(reference=None):
     eligible_cuda = []
     for uuid, total, free in gpu.discover_devices() if windows or wsl else ():
         qualified = native and total >= gpu.MIN_TOTAL_MIB and free >= gpu.MIN_FREE_MIB
-        devices.append({"id": uuid, "label": f"CUDA · {total} MiB · {uuid}",
+        devices.append({"id": uuid, "label": f"CUDA Â· {total} MiB Â· {uuid}",
                         "total_mib": total, "free_mib": free, "eligible": qualified})
         if qualified:
             eligible_cuda.append(uuid)
@@ -164,7 +165,7 @@ def _plan_and_request(project, body):
     publication_id = prepare(plan, destination=project.provider_dataset_destination(),
                              reuse=True, research=research).publication_id
     options = {"project": project, "publication_id": publication_id,
-               "checkpoint": data, "recipe_profile": recipe}
+               "checkpoint": data, "recipe_profile": recipe, "scientific_results": True}
     if body.profile == STRICT:
         return plan, execution_adapter.create_strict_cpu_request(plan, **options)
     return plan, execution_adapter.create_trusted_local_request(
@@ -246,13 +247,25 @@ class TrainingSubmissions:
         code = None
         store = None
         try:
-            plan, request = _plan_and_request(project, job.body)
+            if isinstance(job.body, TrainerEvaluationRequest):
+                body = job.body
+                if body.device not in capabilities()["profiles"].get(body.profile, ()):
+                    raise SubmissionError("host_profile_unavailable")
+                plan, request = execution_adapter.create_evaluation_request(
+                    project=project, source_run_id=body.source_run_id, role=body.checkpoint_role,
+                    dataset=body.dataset, settings=body.settings.model_dump(), profile=body.profile, device=body.device)
+            else:
+                plan, request = _plan_and_request(project, job.body)
             with self._lock:
                 if job.cancel.is_set() or self._closed:
                     status = "cancelled"
                     return
             store = TrainingRunStore.initialize(project=project)
-            run = create_provider_training_run(plan, store=store, request_sha256=request.sha256)
+            evaluation = request.to_dict().get("evaluation")
+            if evaluation is None:
+                run = create_provider_training_run(plan, store=store, request_sha256=request.sha256)
+            else:
+                run = create_provider_training_run(plan, store=store, request_sha256=request.sha256, evaluation=evaluation)
             controller = TrainingRunSupervisor(store)
             with self._lock:
                 job.run_id = run.run_id

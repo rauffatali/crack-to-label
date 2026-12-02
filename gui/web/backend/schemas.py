@@ -908,6 +908,7 @@ class TrainerRunRecord(_RunReadModel):
     result: RunResult | None
     error: RunError | None
     process_exit: TrainerRunExit | None
+    evaluation_source_run_id: RunId | None = None
 
     @model_validator(mode="after")
     def coherent_execution(self):
@@ -954,6 +955,27 @@ class TrainerStartRequest(_RunReadModel):
     epochs: int = Field(ge=1, le=20)
     batch_size: int = Field(ge=1, le=4)
     training_seed: int = Field(ge=0, le=2147483647)
+
+
+class TrainerEvaluationSettings(_RunReadModel):
+    image_size: int = Field(default=160, ge=96, le=320, multiple_of=32)
+    batch_size: int = Field(default=2, ge=1, le=2)
+    confidence_ppm: int = Field(default=1000, ge=1, le=1000000)
+    iou_ppm: int = Field(default=700000, ge=1, le=1000000)
+    max_detections: int = Field(default=300, ge=1, le=300)
+    seed: int = Field(default=0, ge=0, le=4294967295)
+    precision: Literal["fp32"] = "fp32"
+
+
+class TrainerEvaluationRequest(_RunReadModel):
+    project_scope: RunScope
+    submission_id: RunId
+    source_run_id: RunId
+    checkpoint_role: Literal["best", "last"]
+    dataset: Literal["training_validation"]
+    profile: Literal["strict-linux-cpu-v1", "trusted-local-v1"]
+    device: str = Field(pattern=r"^(cpu|GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$")
+    settings: TrainerEvaluationSettings = Field(default_factory=TrainerEvaluationSettings)
 
 
 class TrainerRunListResponse(_RunReadModel):

@@ -357,6 +357,14 @@ class TrainingRun:
         return self.to_dict()["revision"]
 
 
+def header_fields(value):
+    return HEADER_FIELDS + (("evaluation",) if "evaluation" in value else ())
+
+
+def provider_total(value):
+    return 1 if "evaluation" in value else value["plan"]["training_config"]["epochs"]
+
+
 def _validate_run(value):
     _guard(value)
     if type(value) is not dict:
@@ -364,7 +372,7 @@ def _validate_run(value):
     _integer(value.get("schema_version"), 0, 2 ** 63 - 1)
     if value["schema_version"] != 1:
         _fail("unsupported_training_run_schema")
-    _fields(value, HEADER_FIELDS + PROJECTION_FIELDS)
+    _fields(value, header_fields(value) + PROJECTION_FIELDS)
     for field in ("run_id", "store_id"):
         _uuid(value[field])
     _sha(value["scope_id"])
@@ -374,6 +382,11 @@ def _validate_run(value):
     except _plan.TrainingPlanError as exc:
         _fail("plan_binding_mismatch" if exc.code == "training_plan_digest_mismatch" else "invalid_training_run")
     provider = value["execution_kind"] == PROVIDER_KIND
+    if "evaluation" in value:
+        from .evaluation import validate_intent
+        validate_intent(value["evaluation"])
+        if not provider or value["evaluation"]["source_run_id"] == value["run_id"]:
+            _fail()
     expected_executor = (provider_executor(value["executor_identity"].get("request_sha256"))
                          if provider and type(value["executor_identity"]) is dict else _EXECUTOR)
     _fields(value["executor_identity"], expected_executor)
@@ -404,7 +417,7 @@ def _validate_run(value):
     _outcome(state, value["result"], value["error"])
     if value["progress"]["phase"] != value["execution_kind"]:
         _fail()
-    if provider and value["progress"]["total"] != value["plan"]["training_config"]["epochs"]:
+    if provider and value["progress"]["total"] != provider_total(value):
         _fail()
     if state == "SUCCEEDED":
         if value["result"]["kind"] != value["execution_kind"]:
@@ -566,7 +579,7 @@ def _projection_hash(projection, header_hash, event_hash):
 
 
 def _initial(header):
-    progress = (ProviderProgress(0, header["plan"]["training_config"]["epochs"]).to_dict()
+    progress = (ProviderProgress(0, provider_total(header)).to_dict()
                 if header["execution_kind"] == PROVIDER_KIND else TrainingRunProgress(completed=0).to_dict())
     return training_run_from_dict({**header, "state": "CREATED", "revision": 1, "last_event_sequence": 1,
         "updated_at": header["created_at"], "started_at": None, "finished_at": None, "launch": None,

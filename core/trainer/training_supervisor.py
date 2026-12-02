@@ -211,7 +211,8 @@ class TrainingRunSupervisor:
                 d._fail("provider_preflight_failed")
             execution = owner.request.to_dict()
             if (owner.request.sha256 != run.to_dict()["executor_identity"]["request_sha256"]
-                    or execution["plan"] != run.to_dict()["plan"]):
+                    or execution["plan"] != run.to_dict()["plan"]
+                    or execution.get("evaluation") != run.to_dict().get("evaluation")):
                 d._fail("provider_preflight_failed")
             from .training_trusted_local import is_trusted_local, preflight as trusted_preflight
             trusted = is_trusted_local(execution)
@@ -280,7 +281,7 @@ class TrainingRunSupervisor:
                         runtime_seconds=owner.timing.namespace))
             bootstrap = protocol.ProviderBootstrap.create(**binding, request={**stage,
                 "binding": binding, "request_sha256": owner.request.sha256,
-                "epochs": run.to_dict()["plan"]["training_config"]["epochs"],
+                "epochs": d.provider_total(run.to_dict()),
                 "duration_seconds": owner.timing.training if writable else 60,
                 "workspace": owner.workspace.descriptor(),
                 "execution": owner.request.to_dict()})
@@ -415,14 +416,25 @@ class TrainingRunSupervisor:
         limits = capacity.to_dict()["limits"]["roles"]
         from .training_trusted_local import TrustedStage
         from .training_workspace import _names
+        execution = request.to_dict()
+        task = None
+        if execution["artifact_policy"]["schema_version"] == 4:
+            from models.ultralytics.train.model_support import resolve_model_target
+            task = resolve_model_target(plans.training_plan_from_dict(execution["plan"]).model_identity).task
         with namespace.retained_directory() as directory:
             if not {"framework"} <= _names(directory) <= {"framework", "private"}:
                 d._fail("provider_output_invalid")
-            with directory.child("framework") as framework, open_staged_output(
-                    framework, epochs=result["completed_epochs"], role_limits=limits,
-                    trusted_local=type(namespace) is TrustedStage) as output:
+            with directory.child("framework") as framework, ExitStack() as staged:
+                if "evaluation" in execution:
+                    from models.ultralytics.train.evaluation_output import staged_evaluation
+                    output = staged_evaluation(framework, execution=execution, limits=limits, task=task)
+                else:
+                    output = staged.enter_context(open_staged_output(
+                        framework, epochs=result["completed_epochs"], role_limits=limits,
+                        trusted_local=type(namespace) is TrustedStage, task=task))
                 with OutputBroker(workspace, request, run, admission, capacity=capacity) as broker:
-                    broker._ingest_retained("checkpoint", output.checkpoint_fd, check=check_transfer)
+                    for checkpoint in output.checkpoints:
+                        broker._ingest_retained(checkpoint.role, checkpoint.fd, check=check_transfer)
                     for role, content in (("metrics", output.metrics), ("summary", output.summary)):
                         digest = hashlib.sha256(content).hexdigest()
                         for operation, value in (

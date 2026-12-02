@@ -160,7 +160,7 @@ class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
 @unittest.skipUnless(os.environ.get("CTL_QUALIFY_REAL_TRAINING") == "1", "explicit native application qualification")
 class ApplicationNativeAcceptance(ApplicationFixture, unittest.TestCase):
     def exercise(self, *, profile="trusted-local-v1", cuda=False, cancel=False, research=False,
-                 model="yolov8n.pt", images=8):
+                 model="yolov8n.pt", images=8, check_evaluation_lifecycle=False):
         if sys.platform == "win32":
             from core.trainer import training_launch_windows as native
         else:
@@ -268,6 +268,11 @@ class ApplicationNativeAcceptance(ApplicationFixture, unittest.TestCase):
         self.assertEqual(verified.status_code, 200, verified.text)
         self.assertEqual(verified.json()["output_sha256"], run["result"]["output_sha256"])
         artifacts = store._root / "work" / run["run_id"] / "artifacts"
+        roles = {item["role"]: item for item in verified.json()["items"]}
+        for role in ("best", "last"):
+            raw = (artifacts / (role + ".pt")).read_bytes()
+            self.assertEqual(roles[role]["bytes"], len(raw))
+            self.assertEqual(roles[role]["sha256"], hashlib.sha256(raw).hexdigest())
         metrics = [json.loads(line) for line in (artifacts / "metrics.jsonl").read_text().splitlines()]
         self.assertEqual(len(metrics), body["epochs"])
         self.assertIn("metrics/mAP50(B)", metrics[-1])
@@ -280,7 +285,7 @@ print(n)
 """
         verify_settings = self.workspace / "verify-settings"
         verify_settings.mkdir()
-        probe = subprocess.run([sys.executable, "-B", "-c", compare, str(checkpoint), str(artifacts / "checkpoint.pt")],
+        probe = subprocess.run([sys.executable, "-B", "-c", compare, str(checkpoint), str(artifacts / "best.pt")],
                                cwd=self.workspace, capture_output=True, text=True, timeout=60, check=True,
                                env={**os.environ, "YOLO_CONFIG_DIR": str(verify_settings), "YOLO_OFFLINE": "true",
                                     "YOLO_AUTOINSTALL": "false"})
@@ -296,6 +301,99 @@ print(n)
                                 "training": measured,
                                 "artifacts": verified.json()["items"]}, flush=True)
 
+        training_result = reopened.get(detail + "/results", params={"project_scope": self.scope})
+        self.assertEqual(training_result.status_code, 200, training_result.text)
+        self.assertEqual(training_result.json()["checkpoints"]["best"]["sha256"], roles["best"]["sha256"])
+        self.assertEqual(training_result.json()["checkpoints"]["last"]["sha256"], roles["last"]["sha256"])
+        self.assertEqual(training_result.json()["final"], metrics[-1])
+
+        evaluation = {"submission_id": uuid.uuid4().hex, "project_scope": self.scope, "source_run_id": run["run_id"],
+                      "checkpoint_role": "best", "dataset": "training_validation", "profile": profile, "device": device,
+                      "settings": {"image_size": 96}}
+        response = self.client.post("/api/trainer/evaluations", json=evaluation, headers=headers)
+        self.assertEqual(response.status_code, 202, response.text)
+        for job in self.poll(evaluation, headers):
+            if job["status"] in ("failed", "cancelled", "finished"):
+                self.assertEqual(job["status"], "finished",
+                                 (job, [child.diagnostic.decode(errors="replace") for child in children]))
+                break
+        evaluated = TrainingRunStore.open(project=self.project_storage).get(job["run_id"]).to_dict()
+        self.assertEqual(evaluated["state"], "SUCCEEDED")
+        self.assertEqual(evaluated["launch"]["process_exit"]["exit_code"], 0)
+        self.assertEqual(evaluated["evaluation"]["checkpoint_sha256"], roles["best"]["sha256"])
+        result_url = f"/api/trainer/runs/{evaluated['run_id']}/results"
+        exported = reopened.get(result_url, params={"project_scope": self.scope})
+        self.assertEqual(exported.status_code, 200, exported.text)
+        evidence = exported.json()
+        self.assertEqual(evidence["kind"], "evaluation")
+        count = len(run["plan"]["split_plan"]["validation_member_ids"])
+        self.assertEqual(evidence["metrics"]["images"], count)
+        self.assertEqual(evidence["metrics"]["instances"], count)
+        self.assertIsNotNone(evidence["metrics"]["box"])
+        self.assertEqual(evidence["metrics"]["mask"] is not None, model.endswith("-seg.pt"))
+        csv = reopened.get(result_url, params={"project_scope": self.scope, "format": "csv"})
+        self.assertEqual(csv.status_code, 200, csv.text)
+        self.assertIn(evidence["output_sha256"], csv.text)
+        print("APP_EVALUATED", {"run_id": evaluated["run_id"], "exit_code": 0, "metrics": evidence["metrics"],
+                               "artifacts": evidence["artifacts"]}, flush=True)
+
+        if check_evaluation_lifecycle:
+            self._cancel_evaluation(evaluation, headers, during_publication=False)
+            self._cancel_evaluation(evaluation, headers, during_publication=True)
+            checkpoint_path = artifacts / "best.pt"
+            with checkpoint_path.open("r+b") as checkpoint_stream:
+                head = checkpoint_stream.read(1)
+                checkpoint_stream.seek(0)
+                checkpoint_stream.write(bytes([head[0] ^ 1]))
+            response = reopened.get(detail + "/results", params={"project_scope": self.scope})
+            self.assertEqual(response.status_code, 409, response.text)
+            self.assertNotIn(str(self.workspace), response.text)
+
+    def _cancel_evaluation(self, request, headers, *, during_publication):
+        from core.trainer.training_supervisor import TrainingRunSupervisor
+
+        intent = {**request, "submission_id": uuid.uuid4().hex, "checkpoint_role": "last"}
+        pause = threading.Event()
+        resume = threading.Event()
+        publish = TrainingRunSupervisor._publish_retained
+
+        def gated(supervisor, owner, run, admission, result):
+            pause.set()
+            if not resume.wait(30):
+                raise TimeoutError("qualification publication barrier timed out")
+            return publish(supervisor, owner, run, admission, result)
+
+        gate = patch.object(TrainingRunSupervisor, "_publish_retained", gated) if during_publication else nullcontext()
+        with gate:
+            response = self.client.post("/api/trainer/evaluations", json=intent, headers=headers)
+            self.assertEqual(response.status_code, 202, response.text)
+            cancelled = False
+            try:
+                for job in self.poll(intent, headers):
+                    if job["status"] in ("failed", "cancelled", "finished"):
+                        self.assertEqual(job["status"], "cancelled", job)
+                        break
+                    if not job["run_id"] or cancelled or (during_publication and not pause.is_set()):
+                        continue
+                    detail = f"/api/trainer/runs/{job['run_id']}"
+                    current = self.client.get(detail, params={"project_scope": self.scope}).json()["run"]
+                    if current["state"] == "RUNNING":
+                        response = self.client.post(detail + "/cancel", json={"project_scope": self.scope,
+                                                    "expected_revision": current["revision"]})
+                        if response.status_code == 200:
+                            cancelled = True
+                            resume.set()
+            finally:
+                resume.set()
+        self.assertTrue(cancelled)
+        run = TrainingRunStore.open(project=self.project_storage).get(job["run_id"]).to_dict()
+        self.assertEqual(run["state"], "CANCELLED")
+        self.assertIsNone(run["result"])
+        self.assertEqual(self.client.get(detail + "/results", params={"project_scope": self.scope}).status_code, 404)
+        self.assertEqual(self.client.get(detail + "/artifacts", params={"project_scope": self.scope}).status_code, 404)
+        print("APP_EVALUATION_CANCELLED", {"publication": during_publication,
+                                          "exit": run["launch"]["process_exit"]}, flush=True)
+
     @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
     def test_windows_cpu_research(self):
         self.exercise(research=True)
@@ -306,7 +404,7 @@ print(n)
 
     @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
     def test_windows_cpu_yolov8n_segmentation(self):
-        self.exercise(model="yolov8n-seg.pt")
+        self.exercise(model="yolov8n-seg.pt", check_evaluation_lifecycle=True)
 
     @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
     def test_windows_cpu_cancellation(self):
@@ -331,3 +429,11 @@ print(n)
     @unittest.skipUnless(sys.platform == "linux", "strict Linux CPU")
     def test_linux_strict_cpu(self):
         self.exercise(profile="strict-linux-cpu-v1")
+
+    @unittest.skipUnless(sys.platform == "linux", "strict Linux CPU")
+    def test_linux_strict_cpu_segmentation(self):
+        self.exercise(profile="strict-linux-cpu-v1", model="yolov8n-seg.pt")
+
+    @unittest.skipUnless(sys.platform == "linux", "strict Linux CPU")
+    def test_linux_strict_cpu_small(self):
+        self.exercise(profile="strict-linux-cpu-v1", model="yolo11s.pt")

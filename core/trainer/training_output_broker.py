@@ -15,7 +15,7 @@ from core.trainer import training_workspace as w
 JOURNAL = ".broker.jsonl"
 METADATA_RESERVATION = 65536
 TRANSFER_BLOCK = 65536
-ROLES = {role: (name, limit) for role, name, limit in w.ARTIFACT_ROLES}
+ROLES = {role: (name, limit) for role, name, limit in (*w.ARTIFACT_ROLES, *w.SCIENTIFIC_CHECKPOINT_ROLES)}
 
 
 def _verify_file(directory, name, size, digest, *, identity=None):
@@ -80,10 +80,11 @@ class OutputBroker:
         self.workspace, self.runtime = workspace, runtime
         self.admission = admission_revision
         self.worker = wire["launch"]["worker_identity"]
+        from .evaluation import checkpoint_binding
         self.binding = {**runtime._binding, "admission_revision": admission_revision,
             "request_sha256": request.sha256, "plan_sha256": wire["plan"]["plan_digest"],
             "publication_sha256": execution["manifest_sha256"],
-            "checkpoint_sha256": wire["plan"]["checkpoint_identity"]["sha256"],
+            "checkpoint_sha256": checkpoint_binding(execution)[1],
             "workspace_identity": workspace._directory.identity}
         if record is not None:
             self.binding["capacity"] = record
@@ -291,7 +292,7 @@ class OutputBroker:
             if operation == "begin":
                 d._fields(value, ("role", "byte_count", "sha256"))
                 if (self.pending is not None or type(value["role"]) is not str
-                        or value["role"] not in ROLES or value["role"] in self.outputs):
+                        or value["role"] not in self._limits["roles"] or value["role"] in self.outputs):
                     d._fail("provider_output_invalid")
                 name = ROLES[value["role"]][0]
                 maximum = self._limits["roles"].get(value["role"], 0)
@@ -417,12 +418,13 @@ def requires_intervention(directory, run):
                 return True
             wire, payload = run.to_dict(), first["payload"]
             binding, execution = payload["binding"], payload["execution"]
+            from .evaluation import checkpoint_binding
             expected = {"store_id": wire["store_id"], "scope_id": wire["scope_id"],
                 "run_id": wire["run_id"], "launch_nonce": wire["launch"]["nonce"],
                 "controller_id": wire["launch"]["controller_id"],
                 "request_sha256": wire["executor_identity"]["request_sha256"],
                 "plan_sha256": wire["plan"]["plan_digest"],
-                "checkpoint_sha256": wire["plan"]["checkpoint_identity"]["sha256"],
+                "checkpoint_sha256": checkpoint_binding(execution)[1],
                 "publication_sha256": execution["manifest_sha256"], "workspace_identity": directory.identity}
             if "capacity" in binding:
                 from .training_capacity import PRODUCTION_PROFILES, validate_record
@@ -438,9 +440,10 @@ def requires_intervention(directory, run):
                 resource = execution["model"]["resource_name"]
                 from .training_trusted_local import capacity_context
                 profile = capacity_context(execution, PRODUCTION_PROFILES.get(resource))
-                schema = 2 if record["context"] == "controlled_synthetic_v1" else 3
-                if (record["binding"] != expected_capacity or policy.get("schema_version") != schema
-                        or schema == 3 and record["context"] != profile
+                synthetic = record["context"] == "controlled_synthetic_v1"
+                versions = (2,) if synthetic else w.RETAINED_POLICY_VERSIONS
+                if (record["binding"] != expected_capacity or policy.get("schema_version") not in versions
+                        or not synthetic and record["context"] != profile
                         or policy.get("roles") != limits["roles"]
                         or policy.get("aggregate_bytes") != limits["aggregate_bytes"]
                         or stage.get("capacity_bytes") != limits["staging_bytes"]
@@ -450,6 +453,7 @@ def requires_intervention(directory, run):
             if (set(binding) != {*expected, "admission_revision"}
                     or any(binding[key] != val for key, val in expected.items())
                     or execution["plan"] != wire["plan"]
+                    or execution.get("evaluation") != wire.get("evaluation")
                     or hashlib.sha256(d._canonical(execution)).hexdigest() != expected["request_sha256"]):
                 return True
             d._integer(binding["admission_revision"], 1, wire["revision"])

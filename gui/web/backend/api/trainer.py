@@ -423,7 +423,7 @@ def revoke_image_approval(
 
 from ..services.training_run_reads import project_run, read_artifacts, read_runs, validate as validate_run_read
 from ..schemas import (TrainerProjectScopeResponse, TrainerRunCancelRequest, TrainerRunDetailResponse,
-                       TrainerRunEventsResponse, TrainerRunListResponse, TrainerStartRequest)
+                       TrainerEvaluationRequest, TrainerRunEventsResponse, TrainerRunListResponse, TrainerStartRequest)
 from ..services.training_submissions import SubmissionError, capabilities
 
 
@@ -461,8 +461,18 @@ def get_training_capabilities(request: Request, response: Response, checkpoint_r
     return {"project_scope": scope, "control_token": owner.token(scope), **capabilities(checkpoint_reference)}
 
 
+@router.post("/evaluations", status_code=202)
+def submit_evaluation(body: TrainerEvaluationRequest, request: Request,
+                      x_trainer_control: str = Header(default="")):
+    return _submit_provider_job(body, request, x_trainer_control)
+
+
 @router.post("/submissions", status_code=202)
 def submit_training(body: TrainerStartRequest, request: Request, x_trainer_control: str = Header(default="")):
+    return _submit_provider_job(body, request, x_trainer_control)
+
+
+def _submit_provider_job(body, request, x_trainer_control):
     from core.trainer.training_run import TrainingRunError
 
     owner = _submission_control(request, x_trainer_control, body.project_scope)
@@ -525,6 +535,22 @@ def get_training_run(run_id: str, project_scope: str = Query(...)):
 @router.get("/runs/{run_id}/artifacts")
 def get_training_artifacts(run_id: str, project_scope: str = Query(...)):
     return read_artifacts(project_scope, run_id)
+
+
+@router.get("/runs/{run_id}/results")
+def get_training_results(run_id: str, request: Request, response: Response, project_scope: str = Query(...),
+                         format: Literal["json", "csv"] = Query("json")):
+    from ..services.training_run_reads import export_results, read_results
+
+    _trainer_local_peer(request)
+    value = read_results(project_scope, run_id)
+    response.headers["Cache-Control"] = "no-store"
+    if format == "csv":
+        return Response(export_results(value), media_type="text/csv", headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'attachment; filename="trainer-{run_id}.csv"',
+        })
+    return value
 
 
 @router.post("/runs/{run_id}/cancel", response_model=TrainerRunDetailResponse)

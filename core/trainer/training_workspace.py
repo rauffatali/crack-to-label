@@ -25,6 +25,8 @@ _TOKEN = object()
 ARTIFACT_ROLES = (("summary", "summary.json", 16384),
                   ("metrics", "metrics.jsonl", 65536),
                   ("checkpoint", "checkpoint.pt", 524288))
+SCIENTIFIC_CHECKPOINT_ROLES = (("best", "best.pt", 160 << 20), ("last", "last.pt", 160 << 20))
+RETAINED_POLICY_VERSIONS = (3, 4)
 MAX_ARTIFACT_BYTES = sum(limit for _, _, limit in ARTIFACT_ROLES)
 
 
@@ -50,7 +52,7 @@ class ArtifactPolicy:
         value = d._decode(self.encoded, limit=4096, depth=6)
         d._fields(value, ("schema_version", "roles", "aggregate_bytes", "max_artifacts",
                           "required_roles", "checkpoint_selection", "binding"))
-        d._integer(value["schema_version"], 1, 3)
+        d._integer(value["schema_version"], 1, 4)
         limits = {role: limit for role, _, limit in ARTIFACT_ROLES}
         if value["schema_version"] == 2:
             from .training_capacity import ROLE_CEILINGS
@@ -58,6 +60,11 @@ class ArtifactPolicy:
         elif value["schema_version"] == 3:
             from .training_capacity import PRODUCTION_ROLE_CEILINGS
             limits = PRODUCTION_ROLE_CEILINGS | {"checkpoint": 160 << 20}
+        elif value["schema_version"] == 4:
+            from .training_capacity import scientific_roles
+            limits = scientific_roles(160 << 20)
+            if value["checkpoint_selection"] == "none":
+                limits = {role: limits[role] for role in ("metrics", "summary")}
         roles = value["roles"]
         if (type(roles) is not dict or not roles or any(type(role) is not str for role in roles)
                 or not roles.keys() <= limits.keys()):
@@ -73,6 +80,10 @@ class ArtifactPolicy:
                 or required != sorted(set(required)) or not set(required) <= roles.keys()):
             d._fail("provider_preflight_failed")
         selection = "opaque_bytes" if "checkpoint" in roles else "none"
+        if value["schema_version"] == 4:
+            if roles.keys() != limits.keys() or required != ["metrics", "summary"]:
+                d._fail("provider_preflight_failed")
+            selection = "framework_roles" if "best" in roles else "none"
         if type(value["checkpoint_selection"]) is not str or value["checkpoint_selection"] != selection:
             d._fail("provider_preflight_failed")
         binding = value["binding"]
@@ -84,10 +95,11 @@ class ArtifactPolicy:
         return value
 
     def validate_binding(self, execution):
+        from .evaluation import checkpoint_binding
         expected = {"plan_digest": execution["plan"]["plan_digest"],
                     "publication_id": execution["publication_id"],
                     "manifest_sha256": execution["manifest_sha256"],
-                    "checkpoint_sha256": execution["plan"]["checkpoint_identity"]["sha256"]}
+                    "checkpoint_sha256": checkpoint_binding(execution)[1]}
         if self.to_dict()["binding"] != expected:
             d._fail("provider_preflight_failed")
 
@@ -115,6 +127,19 @@ class ExecutionRequest:
             fields += ("accelerator",)
         if type(value) is dict and "execution_profile" in value:
             fields += ("execution_profile",)
+        if type(value) is dict and "software" in value:
+            fields += ("software",)
+            software = value["software"]
+            d._fields(software, ("application_version", "python_version", "ultralytics_version", "torch_version"))
+            for key, version in software.items():
+                if key == "application_version" and version is None:
+                    continue
+                if type(version) is not str or re.fullmatch(r"[0-9][0-9A-Za-z.+-]{0,39}", version) is None:
+                    d._fail("provider_preflight_failed")
+        if type(value) is dict and "evaluation" in value:
+            from .evaluation import validate_intent
+            fields += ("evaluation",)
+            validate_intent(value["evaluation"])
         d._fields(value, fields)
         schema = 3 if "execution_profile" in value else 2 if "accelerator" in value else 1
         d._integer(value["schema_version"], schema, schema)
@@ -145,16 +170,22 @@ class ExecutionRequest:
         if "artifact_policy" in value:
             policy = ArtifactPolicy.from_dict(value["artifact_policy"])
             policy.validate_binding(value)
-            if value["artifact_policy"]["schema_version"] == 3 and "producer_staging" not in value:
+            if ("evaluation" in value) != (value["artifact_policy"]["schema_version"] == 4
+                                          and value["artifact_policy"]["checkpoint_selection"] == "none"):
                 d._fail("provider_preflight_failed")
+            if value["artifact_policy"]["schema_version"] in RETAINED_POLICY_VERSIONS and "producer_staging" not in value:
+                d._fail("provider_preflight_failed")
+        if "evaluation" in value and "artifact_policy" not in value:
+            d._fail("provider_preflight_failed")
         if "producer_staging" in value:
             from .training_producer_staging import StagingIntent
             intent = StagingIntent.from_dict(value["producer_staging"])
             combined = MAX_BYTES
-            if value.get("artifact_policy", {}).get("schema_version") == 3:
+            if value.get("artifact_policy", {}).get("schema_version") in RETAINED_POLICY_VERSIONS:
                 from .training_capacity import EXTENDED_STAGING, production_envelope
                 envelope = production_envelope(value["model"].get("resource_name"))
-                if value["artifact_policy"]["roles"].get("checkpoint", 0) > envelope.checkpoint:
+                roles = value["artifact_policy"]["roles"]
+                if any(roles.get(role, 0) > envelope.checkpoint for role in ("checkpoint", "best", "last")):
                     d._fail("provider_quota_exceeded")
                 if intent.capacity_bytes != envelope.staging:
                     d._fail("provider_quota_exceeded")
@@ -165,7 +196,7 @@ class ExecutionRequest:
                 d._fail("provider_quota_exceeded")
         if "recipe_profile" in value:
             from .training_capacity import RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE
-            if (value.get("artifact_policy", {}).get("schema_version") != 3
+            if (value.get("artifact_policy", {}).get("schema_version") not in RETAINED_POLICY_VERSIONS
                     or value["recipe_profile"] not in (SMOKE_RECIPE, RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE)
                     or (value["recipe_profile"] == TRUSTED_RESEARCH_RECIPE and schema != 3)):
                 d._fail("provider_preflight_failed")

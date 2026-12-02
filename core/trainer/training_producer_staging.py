@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import hashlib
 
 from core.trainer import training_run as d
+from .training_workspace import RETAINED_POLICY_VERSIONS
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,7 +40,7 @@ def prepare(request, admitted_sha256):
     if "producer_staging" not in execution:
         return
     StagingIntent.from_dict(execution["producer_staging"])
-    if execution.get("artifact_policy", {}).get("schema_version") == 3:
+    if execution.get("artifact_policy", {}).get("schema_version") in RETAINED_POLICY_VERSIONS:
         from .training_capacity import production_budget
         production_budget(request)
         return True
@@ -56,14 +57,14 @@ def receive(request, *, namespace_staging=False):
     if hashlib.sha256(d._canonical(execution)).hexdigest() != request["request_sha256"]:
         d._fail("provider_preflight_failed")
     policy = execution.get("artifact_policy")
-    if type(policy) is dict and policy.get("schema_version") == 3 and "producer_staging" not in execution:
+    if type(policy) is dict and policy.get("schema_version") in RETAINED_POLICY_VERSIONS and "producer_staging" not in execution:
         d._fail("provider_preflight_failed")
     if "producer_staging" not in execution:
         if namespace_staging:
             d._fail("provider_preflight_failed")
         return
     intent = StagingIntent.from_dict(execution["producer_staging"])
-    if namespace_staging and type(policy) is dict and policy.get("schema_version") == 3:
+    if namespace_staging and type(policy) is dict and policy.get("schema_version") in RETAINED_POLICY_VERSIONS:
         import os
         from .training_capacity import PRODUCTION_STAGING_INODES, production_envelope
         envelope = production_envelope(execution["model"]["resource_name"])

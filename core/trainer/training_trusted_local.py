@@ -26,6 +26,7 @@ def is_trusted_local(value):
 
 
 def validate_request(value, plan):
+    from .training_workspace import RETAINED_POLICY_VERSIONS
     from .training_capacity import (
         SMOKE_RECIPE, RESEARCH_RECIPE, PRODUCTION_STAGING_INODES, TRUSTED_RESEARCH_RECIPE,
         TRUSTED_RESEARCH_EPOCHS, TRUSTED_RESEARCH_BATCH,
@@ -36,7 +37,7 @@ def validate_request(value, plan):
 
     target = resolve_model_target(plan.model_identity)
     if (not is_trusted_local(value) or value["schema_version"] != 3
-            or value.get("artifact_policy", {}).get("schema_version") != 3
+            or value.get("artifact_policy", {}).get("schema_version") not in RETAINED_POLICY_VERSIONS
             or value.get("producer_staging", {}).get("inode_limit") != PRODUCTION_STAGING_INODES
             or value.get("recipe_profile") not in (SMOKE_RECIPE, RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE)
             or target.resource_name not in CHECKPOINTS
@@ -63,8 +64,10 @@ def preflight(request):
     budget = production_budget(request)
     name = value["model"]["resource_name"]
     identity = value["plan"]["checkpoint_identity"]
+    from .evaluation import checkpoint_binding
+    size, digest = checkpoint_binding(value)
     if (not matches(name, identity["byte_count"], identity["sha256"])
-            or [name, identity["byte_count"], identity["sha256"]] not in value["files"]):
+            or [name, size, digest] not in value["files"]):
         d._fail("provider_preflight_failed")
     if "accelerator" in value:
         gpu_preflight(value)

@@ -64,6 +64,7 @@ export interface TrainerRun {
   state: 'CREATED' | 'STARTING' | 'RUNNING' | 'CANCEL_REQUESTED' | 'SUCCEEDED' | 'FAILED' | 'CANCELLED' | 'INTERRUPTED';
   revision: number;
   created_at: string;
+  evaluation_source_run_id?: string | null;
   progress: { completed: number; total: number };
   result: { kind: 'contract_probe' } | { kind: 'ultralytics_train_v1'; output_sha256: string } | null;
   error: { code: string } | null;
@@ -183,6 +184,80 @@ async function getTrainerArtifacts(projectScope: string, runId: string) {
   return data.items;
 }
 
+export interface TrainerArtifact {
+  role: string;
+  bytes: number;
+  sha256: string;
+}
+
+export type TrainerMetricRow = Record<string, number | null>;
+export type TrainerScores = Record<'precision' | 'recall' | 'map50' | 'map50_95', number | null>;
+
+export interface TrainerEvaluationConfig {
+  image_size: number;
+  batch_size: number;
+  confidence_ppm: number;
+  iou_ppm: number;
+  max_detections: number;
+  seed: number;
+  precision: 'fp32';
+}
+
+interface TrainerEvaluationIntent {
+  source_run_id: string;
+  checkpoint_role: 'best' | 'last';
+  checkpoint_sha256: string;
+  dataset: 'training_validation';
+  settings: TrainerEvaluationConfig;
+}
+
+interface TrainerResultBase {
+  run_id: string;
+  elapsed_seconds: number | null;
+  output_sha256: string;
+  verification: 'verified';
+  artifacts: TrainerArtifact[];
+  provenance: {
+    plan_id: string;
+    snapshot_id: string;
+    split_plan: { train_member_ids: string[]; validation_member_ids: string[] };
+    model_identity: { model_family: string; model_scale: string; architecture_head: string };
+    training_config: { epochs: number; batch_size: number; training_seed: number };
+    execution_profile?: string;
+    device?: string;
+    publication_id?: string;
+  };
+}
+
+export type TrainerResults = TrainerResultBase & (
+  {kind: 'historical_training'} |
+  {kind: 'training'; epochs: TrainerMetricRow[]; final: TrainerMetricRow; best: TrainerMetricRow | null;
+   training_duration_ms?: number | null; optimizer_steps?: number | null;
+   checkpoints: Record<'best' | 'last', (TrainerArtifact & {epoch: number | null}) | null>} |
+  {kind: 'evaluation'; evaluation: TrainerEvaluationIntent; metrics: {
+    images: number; instances: number; duration_ms: number; box: TrainerScores | null; mask: TrainerScores | null;
+    classes: {class_id: number; instances: number; box: TrainerScores | null; mask: TrainerScores | null}[];
+  }});
+
+async function getTrainerResults(projectScope: string, runId: string, signal?: AbortSignal) {
+  const { data } = await http.get<TrainerResults>(`/trainer/runs/${runId}/results`,
+    { params: { project_scope: projectScope }, signal });
+  return data;
+}
+
+async function getTrainerResultCsv(projectScope: string, runId: string) {
+  const { data } = await http.get<Blob>(`/trainer/runs/${runId}/results`,
+    { params: { project_scope: projectScope, format: 'csv' }, responseType: 'blob' });
+  return data;
+}
+
+async function submitTrainerEvaluation(capabilities: TrainerCapabilities, values: object) {
+  const { data } = await http.post<TrainerSubmission>('/trainer/evaluations', {
+    ...values, project_scope: capabilities.project_scope,
+  }, { headers: { 'X-Trainer-Control': capabilities.control_token } });
+  return data;
+}
+
 export function isStaleAIPredictionError(error: unknown): boolean {
   const err = error as { response?: { status?: number; data?: { detail?: unknown } } };
   if (err?.response?.status !== 409) return false;
@@ -268,7 +343,7 @@ http.interceptors.response.use(
   },
 );
 
-// ─── Dataset ─────────────────────────────────────────────────────────────────
+// â”€â”€â”€ Dataset â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 async function loadDataset(
   path: string,
@@ -383,7 +458,7 @@ async function getDatasetAnalytics(
   return data;
 }
 
-// ─── Images ──────────────────────────────────────────────────────────────────
+// â”€â”€â”€ Images â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 async function listImages(): Promise<ImageInfo[]> {
   const { data } = await http.get<ImageInfo[]>('/images');
@@ -418,7 +493,7 @@ async function deleteImage(id: number): Promise<{ success: boolean; message?: st
   return data;
 }
 
-// ─── Annotations ─────────────────────────────────────────────────────────────
+// â”€â”€â”€ Annotations â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 async function getAnnotations(id: number, cacheKey?: string | number): Promise<AnnotationData> {
   const { data } = await http.get<AnnotationData>(withCacheKey(`/images/${id}/annotations`, cacheKey));
@@ -466,7 +541,7 @@ async function getReviewIndex(): Promise<ReviewIndexResponse> {
   return data;
 }
 
-// ─── AI ──────────────────────────────────────────────────────────────────────
+// â”€â”€â”€ AI â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 async function getAICategories(backendFilter = 'all'): Promise<AICategory[]> {
   const { data } = await http.get<AICategory[]>('/ai/categories', {
@@ -537,7 +612,7 @@ async function predict(
   return data;
 }
 
-// ─── Settings ────────────────────────────────────────────────────────────────
+// â”€â”€â”€ Settings â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 async function getSettings(): Promise<Settings> {
   const { data } = await http.get<Settings>('/settings');
@@ -554,7 +629,7 @@ async function getSettingsSchema(): Promise<SettingsSchemaResponse> {
   return data;
 }
 
-// ─── Export ──────────────────────────────────────────────────────────────────
+// â”€â”€â”€ Export â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 async function syncExport(formats: string[], saveSeverityAnnotations = false): Promise<ExportSyncResponse> {
   const { data } = await http.post<ExportSyncResponse>('/export/sync', {
@@ -578,14 +653,14 @@ async function cancelExport(jobId: string): Promise<void> {
   await http.post(`/export/cancel/${jobId}`, {});
 }
 
-// ─── Health ──────────────────────────────────────────────────────────────────
+// â”€â”€â”€ Health â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 async function health(): Promise<HealthResponse> {
   const { data } = await http.get<HealthResponse>('/health', { timeout: 3_000 });
   return data;
 }
 
-// ─── Collector ──────────────────────────────────────────────────────────────
+// â”€â”€â”€ Collector â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 async function getCollectorApiKeyStatus(
   provider: CollectorProvider = 'google',
@@ -670,7 +745,7 @@ async function testCollectorShot(payload: CollectorTestRequest): Promise<Blob> {
   }
 }
 
-// ─── Exported API object ─────────────────────────────────────────────────────
+// â”€â”€â”€ Exported API object â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 export const api = {
   getTrainerProject,
@@ -686,6 +761,9 @@ export const api = {
   submitTrainerRun,
   getTrainerSubmission,
   getTrainerArtifacts,
+  getTrainerResults,
+  getTrainerResultCsv,
+  submitTrainerEvaluation,
   // Dataset
   loadDataset,
   validateDataset,

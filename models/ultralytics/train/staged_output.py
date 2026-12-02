@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import io
 import math
 import os
+import re
 
 from core.trainer import training_run as d
 from core.trainer import training_runtime as runtime
@@ -13,27 +14,55 @@ from core.trainer import training_workspace as w
 
 
 @dataclass(frozen=True, slots=True)
+class StagedCheckpoint:
+    role: str
+    name: str
+    fd: int
+
+
+@dataclass(frozen=True, slots=True)
 class StagedOutput:
-    checkpoint_name: str
-    checkpoint_fd: int
-    checkpoint_bytes: int
+    checkpoints: tuple[StagedCheckpoint, ...]
     metrics: bytes
     summary: bytes
 
+    @property
+    def checkpoint_name(self):
+        return self.checkpoints[0].name
 
-def _metrics(raw, epochs, limit):
+    @property
+    def checkpoint_fd(self):
+        return self.checkpoints[0].fd
+
+
+METRIC_FIELD = re.compile(
+    r"time|(?:train|val)/[A-Za-z0-9_]+_loss|lr/pg[0-9]+|metrics/(?:precision|recall|mAP50(?:-95)?)\([BM]\)"
+)
+
+
+def _metric_value(value):
+    try:
+        number = float(value)
+    except ValueError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _metrics(raw, epochs, limit, *, scientific=False):
     rows = csv.reader(io.StringIO(raw.decode("utf-8"), newline=""), strict=True)
     fields = [field.strip() for field in next(rows, [])]
     if (not fields or fields[0] != "epoch" or len(fields) < 2 or len(fields) > 64
             or any(not field or len(field) > 100 for field in fields) or len(set(fields)) != len(fields)):
+        d._fail("provider_output_invalid")
+    if scientific and any(not METRIC_FIELD.fullmatch(field) for field in fields[1:]):
         d._fail("provider_output_invalid")
     encoded = bytearray()
     completed = 0
     for expected, row in enumerate(rows, 1):
         if expected > epochs or len(row) != len(fields):
             d._fail("provider_output_invalid")
-        values = [float(value) for value in row]
-        if values[0] != expected or not all(math.isfinite(value) for value in values):
+        values = [float(row[0]), *(_metric_value(value) for value in row[1:])]
+        if values[0] != expected or (not scientific and any(value is None for value in values)):
             d._fail("provider_output_invalid")
         record = d._canonical(dict(zip(fields, [expected, *values[1:]]))) + b"\n"
         if len(encoded) + len(record) > limit:
@@ -46,7 +75,7 @@ def _metrics(raw, epochs, limit):
 
 
 @contextmanager
-def open_staged_output(directory, *, epochs, role_limits, trusted_local=False):
+def open_staged_output(directory, *, epochs, role_limits, trusted_local=False, task=None):
     """Inspect fixed leaves after writer revocation, keeping the chosen file pinned.
 
     The caller owns quiescence and capacity admission. This function only reads.
@@ -54,12 +83,18 @@ def open_staged_output(directory, *, epochs, role_limits, trusted_local=False):
     if type(directory) is not runtime._Directory or (directory.fd is None and not trusted_local):
         d._fail("provider_preflight_failed")
     d._integer(epochs, 1, 500)
-    d._fields(role_limits, ("checkpoint", "metrics", "summary"))
+    scientific = task is not None
+    roles = ("best", "last") if scientific else ("checkpoint",)
+    d._fields(role_limits, (*roles, "metrics", "summary"))
+    if scientific and task not in ("detect", "segment"):
+        d._fail("provider_output_invalid")
     for limit in role_limits.values():
         d._integer(limit, 1, w.MAX_BYTES)
     with ExitStack() as stack:
         try:
             allowed = {"args.yaml", "results.csv", "weights"}
+            if scientific and "training-result.json" in w._names(directory):
+                allowed.add("training-result.json")
             if w._names(directory) != allowed:
                 d._fail("provider_output_invalid")
             # Validate generated configuration as an ordinary bounded file without parsing it.
@@ -71,7 +106,7 @@ def open_staged_output(directory, *, epochs, role_limits, trusted_local=False):
             if int(weights.identity["device"]) != device:
                 d._fail("provider_output_invalid")
             names = w._names(weights)
-            if "last.pt" not in names or not names <= {"last.pt", "best.pt"}:
+            if (not scientific and "last.pt" not in names) or not names <= {"last.pt", "best.pt"}:
                 d._fail("provider_output_invalid")
             selected = "best.pt" if "best.pt" in names else "last.pt"
             observed = {}
@@ -80,21 +115,27 @@ def open_staged_output(directory, *, epochs, role_limits, trusted_local=False):
                 info = os.fstat(fd)
                 if info.st_dev != device:
                     d._fail("provider_output_invalid")
-                if not 0 < info.st_size <= role_limits["checkpoint"]:
+                role = name.removesuffix(".pt") if scientific else "checkpoint"
+                if not 0 < info.st_size <= role_limits[role]:
                     d._fail("provider_quota_exceeded")
                 observed[name] = (fd, info)
             metrics = _metrics(w._read(directory, "results.csv", role_limits["metrics"]),
-                               epochs, role_limits["metrics"])
-            summary = d._canonical({"schema_version": 1, "completed_epochs": epochs,
-                                    "checkpoint_selection": selected}) + b"\n"
+                               epochs, role_limits["metrics"], scientific=scientific)
+            if scientific:
+                summary = _summary(directory, allowed, names, epochs, task)
+                checkpoints = tuple(StagedCheckpoint(name.removesuffix(".pt"), name, observed[name][0])
+                                    for name in sorted(names))
+            else:
+                summary = {"schema_version": 1, "completed_epochs": epochs, "checkpoint_selection": selected}
+                checkpoints = (StagedCheckpoint("checkpoint", selected, observed[selected][0]),)
+            summary = d._canonical(summary) + b"\n"
             if len(summary) > role_limits["summary"]:
                 d._fail("provider_quota_exceeded")
         except (OSError, UnicodeError, csv.Error, ValueError) as error:
             if isinstance(error, d.TrainingRunError):
                 raise
             d._fail("provider_output_invalid")
-        checkpoint, info = observed[selected]
-        yield StagedOutput(selected, checkpoint, info.st_size, metrics, summary)
+        yield StagedOutput(checkpoints, metrics, summary)
         for name, (fd, before) in observed.items():
             after = weights.same_file(name, fd)
             if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
@@ -102,3 +143,37 @@ def open_staged_output(directory, *, epochs, role_limits, trusted_local=False):
                 d._fail("provider_output_invalid")
         if w._names(weights) != names or w._names(directory) != allowed:
             d._fail("provider_output_invalid")
+
+def _summary(directory, allowed, names, epochs, task):
+    observations = {"best": None, "last": None}
+    duration = optimizer_steps = None
+    settings = None
+    if "training-result.json" in allowed:
+        metadata = d._decode(w._read(directory, "training-result.json", 2048))
+        d._fields(metadata, ("checkpoint_epochs", "duration_ms", "optimizer_steps", "settings"))
+        duration, optimizer_steps = metadata["duration_ms"], metadata["optimizer_steps"]
+        d._integer(duration, 0, 86400000)
+        d._integer(optimizer_steps, 1, 10000000)
+        settings = metadata["settings"]
+        expected = {"imgsz", "optimizer", "nbs", "warmup_epochs", "close_mosaic"}
+        if type(settings) is not dict or set(settings) not in (expected, expected | {"lr0", "warmup_bias_lr"}):
+            d._fail("provider_output_invalid")
+        for key, value in settings.items():
+            if type(value) is not str or (key == "optimizer" and value not in ("SGD", "AdamW")
+                    or key != "optimizer" and re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,10})?", value) is None):
+                d._fail("provider_output_invalid")
+        observations = metadata["checkpoint_epochs"]
+        d._fields(observations, ("best", "last"))
+        for role, epoch in observations.items():
+            if epoch is not None:
+                d._integer(epoch, 1, epochs)
+                if role + ".pt" not in names:
+                    d._fail("provider_output_invalid")
+    if observations["best"] is not None and observations["last"] is not None:
+        if observations["best"] > observations["last"]:
+            d._fail("provider_output_invalid")
+    return {"schema_version": 2, "completed_epochs": epochs, "checkpoint_epochs": observations,
+            "duration_ms": duration, "optimizer_steps": optimizer_steps, "effective_settings": settings,
+            "checkpoint_selection": {"framework": "ultralytics", "framework_version": "8.4.2",
+                                     "fitness": ["box_map50_95", "mask_map50_95"] if task == "segment"
+                                     else ["box_map50_95"], "ties": "latest"}}

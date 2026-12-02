@@ -109,7 +109,7 @@ jobs:
       - name: Run trusted-local training contract regressions
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_trusted_local tests.core.trainer.test_training_gpu tests.core.trainer.test_training_capacity tests.core.trainer.test_training_run_finalization tests.core.trainer.test_training_staging_seal tests.models.ultralytics.train.test_worker_invocation_plan tests.core.trainer.test_training_platform_acceptance -v
       - name: Qualify production Linux launcher, containment and broker
-        run: .venv/bin/python -B -m unittest tests.core.trainer.test_provider_native_integration -v
+        run: bash .github/ci/qualify_linux_native.sh
 
   frontend:
     name: Frontend Build

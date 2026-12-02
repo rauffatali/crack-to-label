@@ -13,7 +13,8 @@ import threading
 from core.trainer import checkpoint_identity, dataset_split_plan, geometry_policy, task_identity, adapter_identity
 from core.trainer import training_capacity as capacity, training_gpu as gpu, training_run as domain
 from core.trainer import training_plan_builder
-from core.trainer.training_linux_containment import ContainmentUnavailable, probe
+from core.trainer.training_linux_containment import ContainmentUnavailable
+from core.trainer.training_namespace_owner import probe_writable_startup
 from core.trainer.training_process import availability as native_availability
 from core.trainer.training_provider_worker import _framework_site
 from core.trainer.training_run_service import create_provider_training_run
@@ -61,9 +62,9 @@ def capabilities(reference=None):
         wsl = False
     native = (linux or windows) and native_availability().native_identity_available
     strict = False
-    if linux and native:
+    if linux and native and framework:
         try:
-            probe()
+            probe_writable_startup()
             strict = True
         except (ContainmentUnavailable, OSError):
             pass

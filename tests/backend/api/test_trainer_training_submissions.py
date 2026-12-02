@@ -74,6 +74,23 @@ class ApplicationFixture(SnapshotFixture):
 
 
 class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
+    def test_strict_profile_requires_writable_startup(self):
+        for allowed in (False, True):
+            with self.subTest(allowed=allowed), \
+                    patch.object(training_submissions.sys, "platform", "linux"), \
+                    patch.object(training_submissions, "_framework_site", return_value=object()), \
+                    patch.object(training_submissions, "native_availability",
+                                 return_value=SimpleNamespace(native_identity_available=True)), \
+                    patch.object(training_submissions.gpu, "discover_devices", return_value=()), \
+                    patch.object(training_submissions, "probe_writable_startup",
+                                 side_effect=None if allowed else training_submissions.ContainmentUnavailable("UID_MAP")):
+                capability = training_submissions.capabilities()
+            self.assertEqual(capability["profiles"][training_submissions.STRICT], ["cpu"] if allowed else [])
+            self.assertEqual(capability["profiles"][training_submissions.TRUSTED], [])
+            self.assertEqual(capability["profile_reasons"][training_submissions.STRICT],
+                             None if allowed else "host_profile_unavailable")
+
+
     def test_rejects_remote_origin_project_and_unverified_checkpoint(self):
         body = self.proposal(self.images)
         path = "/api/trainer/submissions"

@@ -30,6 +30,53 @@ STAGED_BLOCK = bytes(range(256)) * 256
 STAGED_BLOCKS = 256
 
 
+class WritableStartupProbeTests(unittest.TestCase):
+    def test_child_checks_actual_mount_and_closes_it(self):
+        from core.trainer import training_namespace_owner as native
+
+        with patch.object(native, "_create_detached_mount", return_value=42) as create, \
+                patch.object(native, "_attach_staging") as attach, \
+                patch.object(native.os, "close") as close:
+            native._probe_writable_startup_child()
+        create.assert_called_once_with()
+        attach.assert_called_once_with(42)
+        close.assert_called_once_with(42)
+
+    def test_child_closes_mount_on_attachment_denial(self):
+        from core.trainer import training_namespace_owner as native
+
+        with patch.object(native, "_create_detached_mount", return_value=42), \
+                patch.object(native, "_attach_staging", side_effect=PermissionError(errno.EPERM, "denied")), \
+                patch.object(native.os, "close") as close, self.assertRaises(PermissionError):
+            native._probe_writable_startup_child()
+        close.assert_called_once_with(42)
+
+    def test_parent_requires_successful_bounded_probe(self):
+        from core.trainer import training_namespace_owner as native
+        from core.trainer import training_linux_containment as policy
+
+        for outcome in (subprocess.CompletedProcess([], 0), subprocess.CompletedProcess([], 1),
+                        subprocess.TimeoutExpired("probe", 3), PermissionError(errno.EPERM, "denied")):
+            with self.subTest(outcome=type(outcome).__name__), \
+                    patch.object(policy, "probe"), \
+                    patch.object(executor, "_worker_command", return_value=["python", "-I", "-S", "-B", "-u", "worker"]), \
+                    patch.object(subprocess, "run") as run:
+                if isinstance(outcome, Exception):
+                    run.side_effect = outcome
+                else:
+                    run.return_value = outcome
+                if isinstance(outcome, subprocess.CompletedProcess) and outcome.returncode == 0:
+                    native.probe_writable_startup()
+                else:
+                    with self.assertRaises(policy.ContainmentUnavailable):
+                        native.probe_writable_startup()
+                args, options = run.call_args
+                self.assertEqual(args[0][:6], ["python", "-I", "-S", "-B", "-u", "-c"])
+                self.assertEqual(options, {"cwd": "/", "env": {}, "stdin": subprocess.DEVNULL,
+                                           "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+                                           "timeout": 3, "check": False})
+
+
 class NamespaceStartupDiagnosticTests(unittest.TestCase):
     def test_mount_failure_reports_only_stage_class_and_errno(self):
         from core.trainer import training_namespace_owner as native

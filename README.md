@@ -72,6 +72,22 @@ workload, installed dependencies and live resources.
 CUDA requires an explicit device UUID and passes model- and batch-specific
 memory checks. Profile selection does not fall back automatically.
 
+Strict Linux CPU also requires the host to permit unprivileged user, mount
+and PID namespaces, UID/GID mapping, and private tmpfs allocation and attachment.
+A Landlock ABI probe alone cannot establish these prerequisites. The application
+checks writable startup in a bounded disposable process and leaves the strict
+profile unavailable if the check fails. Ubuntu AppArmor policy may allow
+namespace creation but deny mapping or mounting. Use an administrator-approved
+qualification environment with the required permissions; do not disable host
+security controls or run the Trainer as root. The full native CI qualification
+must still execute successfully; a failed prerequisite is not a passing test.
+
+Hosted Linux CI uses a temporary exact-path AppArmor userns permission for
+a disposable copy of the qualification interpreter, following Canonical's
+application-specific policy guidance. The global restriction remains enabled.
+This CI-only permission is removed at step exit; the Trainer's Landlock,
+seccomp, namespace, quota and process ownership checks remain mandatory.
+
 Trusted-local execution is not an operating-system sandbox: ordinary user
 permissions remain in force. Native process ownership, resource admission,
 sampled staging limits, cancellation, and independently verified artifact

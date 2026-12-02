@@ -194,6 +194,42 @@ def _namespace_identity(names=("user", "mnt", "pid_for_children")):
     return tuple(os.readlink(f"/proc/self/ns/{name}") for name in names)
 
 
+def _probe_writable_startup_child():
+    """Exercise the real allocation and attachment in a disposable process."""
+    mount = _create_detached_mount()
+    try:
+        _attach_staging(mount)
+    finally:
+        os.close(mount)
+
+
+def probe_writable_startup():
+    """Check writable host prerequisites without confining the application.
+
+    This is availability evidence only; the owned launcher still verifies every
+    handoff and repeats all admission checks. No alternative profile is selected.
+    """
+    import subprocess
+    from .training_linux_containment import ContainmentUnavailable, probe
+    from .training_executor import _worker_command
+
+    probe()
+    root = str(Path(__file__).resolve(strict=True).parents[2])
+    entry = (f"import sys; sys.path.insert(0, {root!r}); "
+             "from core.trainer.training_namespace_owner import _probe_writable_startup_child; "
+             "_probe_writable_startup_child()")
+    try:
+        result = subprocess.run(
+            _worker_command()[:-1] + ["-c", entry], cwd="/", env={},
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=3, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise ContainmentUnavailable("writable namespace startup unavailable") from error
+    if result.returncode != 0:
+        raise ContainmentUnavailable("writable namespace startup unavailable")
+
+
 def enter_provider(parent):
     """Verify the outside parent and drop namespace powers before accepting input."""
     import fcntl

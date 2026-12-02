@@ -14,6 +14,7 @@ from core.trainer import training_runtime as native
 MAX_WORKSPACES = 4
 MAX_BYTES = 512 * 1024 * 1024
 MAX_FILES = 256
+RESEARCH_INPUT_FILES = 196
 MAX_OBJECTS = 288
 MAX_DEPTH = 4
 DIRECTORIES = ("inputs", "config", "cache", "logs", "artifacts")
@@ -135,7 +136,10 @@ class ExecutionRequest:
             names.append(name)
             total += len(data)
             rows.append([name, len(data), hashlib.sha256(data).hexdigest()])
-        if (len(names) > MAX_FILES // 2 or total > MAX_BYTES // 2 or len(set(names)) != len(names)
+        from .training_capacity import RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE
+        research = value.get("recipe_profile") in (RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE)
+        input_limit = RESEARCH_INPUT_FILES if research else MAX_FILES // 2
+        if (len(names) > input_limit or total > MAX_BYTES // 2 or len(set(names)) != len(names)
                 or rows != sorted(rows) or value["files"] != rows):
             d._fail("provider_preflight_failed")
         if "artifact_policy" in value:
@@ -295,7 +299,7 @@ class Workspace:
 
 
 @contextmanager
-def provision(runtime, *, request_sha256, inputs):
+def provision(runtime, *, request_sha256, inputs, research=False):
     """Reserve one finite charged slot; interrupted workspaces are never reclaimed."""
     if type(runtime) is not native.VerifiedRuntime or runtime.execution_kind != d.PROVIDER_KIND:
         d._fail("runtime_conflict")
@@ -312,7 +316,8 @@ def provision(runtime, *, request_sha256, inputs):
             d._fail("provider_preflight_failed")
         names.append(name)
         used += len(value)
-    if len(set(names)) != len(names) or len(names) > MAX_FILES // 2 or used > MAX_BYTES // 2:
+    input_limit = RESEARCH_INPUT_FILES if research else MAX_FILES // 2
+    if len(set(names)) != len(names) or len(names) > input_limit or used > MAX_BYTES // 2:
         d._fail("provider_quota_exceeded")
     with ExitStack() as stack, native._guard_errors():
         root = runtime._directories[0]

@@ -32,14 +32,14 @@ def validate_request(value, plan):
     )
     from .training_gpu import validate_request as validate_gpu
     from models.ultralytics.train.model_support import resolve_model_target
-    from models.ultralytics.train.worker import _OFFICIAL_YOLOV8N_CHECKPOINTS
+    from models.ultralytics.train.checkpoint_catalog import CHECKPOINTS
 
     target = resolve_model_target(plan.model_identity)
     if (not is_trusted_local(value) or value["schema_version"] != 3
             or value.get("artifact_policy", {}).get("schema_version") != 3
             or value.get("producer_staging", {}).get("inode_limit") != PRODUCTION_STAGING_INODES
             or value.get("recipe_profile") not in (SMOKE_RECIPE, RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE)
-            or target.resource_name not in _OFFICIAL_YOLOV8N_CHECKPOINTS
+            or target.resource_name not in CHECKPOINTS
             or value["model"] != {"resource_name": target.resource_name,
                                   "checkpoint_input": target.resource_name}
             or value["recipe"] != plan.training_config.to_dict()):
@@ -55,7 +55,7 @@ def validate_request(value, plan):
 def preflight(request):
     from .training_capacity import production_budget
     from .training_gpu import preflight as gpu_preflight
-    from models.ultralytics.train.worker import _OFFICIAL_YOLOV8N_CHECKPOINTS
+    from models.ultralytics.train.checkpoint_catalog import matches
 
     value = request.to_dict()
     if not is_trusted_local(value):
@@ -63,7 +63,7 @@ def preflight(request):
     budget = production_budget(request)
     name = value["model"]["resource_name"]
     identity = value["plan"]["checkpoint_identity"]
-    if (_OFFICIAL_YOLOV8N_CHECKPOINTS.get(name) != identity["sha256"]
+    if (not matches(name, identity["byte_count"], identity["sha256"])
             or [name, identity["byte_count"], identity["sha256"]] not in value["files"]):
         d._fail("provider_preflight_failed")
     if "accelerator" in value:

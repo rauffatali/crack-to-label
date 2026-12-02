@@ -11,12 +11,13 @@ from . import model_support
 from core.trainer.model_identity import training_model_identity_from_dict
 
 
-def _capture(destination, snapshot):
+def _capture(destination, snapshot, *, research=False):
     """Keep every consumed byte bound to its descriptor and retained directory."""
     publication.validate_destination(destination)
     descriptors = snapshot.manifest.files
-    if (len(descriptors) > publication.MAX_FILES or
-            sum(item.byte_size for item in descriptors) > publication.MAX_BYTES):
+    limit = publication.RESEARCH_BYTES if research else publication.MAX_BYTES
+    files = publication.RESEARCH_FILES if research else publication.MAX_FILES
+    if len(descriptors) > files or sum(item.byte_size for item in descriptors) > limit:
         publication._fail("publication_too_large")
     captured = {}
     with ExitStack() as pins:
@@ -26,9 +27,9 @@ def _capture(destination, snapshot):
         directory = root
         for component in ("snapshots", "v1", snapshot.manifest.snapshot_id):
             directory = pins.enter_context(directory.child(component))
-        encoded_manifest = publication.read_file(directory, "manifest.json",
-                                                 limit=publication.MAX_METADATA_BYTES)
-        if encoded_manifest != publication.canonical(snapshot.manifest.to_dict()):
+        expected_manifest = publication.canonical(snapshot.manifest.to_dict())
+        encoded_manifest = publication.read_file(directory, "manifest.json", limit=len(expected_manifest))
+        if encoded_manifest != expected_manifest:
             publication._fail("snapshot_changed")
         members = pins.enter_context(directory.child("m"))
         for descriptor in descriptors:
@@ -38,11 +39,13 @@ def _capture(destination, snapshot):
             elif (len(parts) == 3 and parts[0] == "m" and
                   publication._SHA.fullmatch(parts[1]) and
                   parts[2] in {"image.bin", "annotation.json"}):
-                target = pins.enter_context(members.child(parts[1]))
-                leaf = parts[2]
+                with members.child(parts[1]) as child:
+                    encoded = publication.read_file(child, parts[2], limit=limit)
+                target = None
             else:
                 publication._fail("unsafe_snapshot")
-            encoded = publication.read_file(target, leaf)
+            if target is not None:
+                encoded = publication.read_file(target, leaf, limit=limit)
             if (len(encoded) != descriptor.byte_size or
                     publication.digest(encoded) != descriptor.sha256):
                 publication._fail("snapshot_changed")
@@ -66,13 +69,13 @@ def _target(wire, head="detect"):
 
 
 @publication._errors
-def prepare_detection_dataset(plan, *, destination, reuse=False):
-    return _prepare_dataset(plan, destination=destination, head="detect", reuse=reuse)
+def prepare_detection_dataset(plan, *, destination, reuse=False, research=False):
+    return _prepare_dataset(plan, destination=destination, head="detect", reuse=reuse, research=research)
 
 
 @publication._errors
-def prepare_segmentation_dataset(plan, *, destination, reuse=False):
-    return _prepare_dataset(plan, destination=destination, head="instance_segment", reuse=reuse)
+def prepare_segmentation_dataset(plan, *, destination, reuse=False, research=False):
+    return _prepare_dataset(plan, destination=destination, head="instance_segment", reuse=reuse, research=research)
 
 
 def serialize_labels(plan, annotation, mapping):
@@ -125,14 +128,14 @@ def serialize_labels(plan, annotation, mapping):
     return ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
 
 
-def _prepare_dataset(plan, *, destination, head, reuse):
+def _prepare_dataset(plan, *, destination, head, reuse, research):
     """Validate all inputs and derive all bytes before reserving any destination."""
     project = publication.validate_destination(destination)
     fresh = builder.revalidate_training_plan(plan, root=destination._root)
     wire = fresh.to_dict()
     _target(wire, head)
     snapshot = snapshots.load_materialized_snapshot(destination._root, wire["snapshot_id"])
-    captured = _capture(destination, snapshot)
+    captured = _capture(destination, snapshot, research=True) if research else _capture(destination, snapshot)
     classes = sorted(snapshot.spec.class_map, key=lambda item: item.class_id)
     if (not classes or [item.class_id for item in classes] != list(range(len(classes)))
             or len({item.label for item in classes}) != len(classes)):
@@ -140,8 +143,8 @@ def _prepare_dataset(plan, *, destination, head, reuse):
     mapping = {item.label: item.class_id for item in classes}
     assets = []
     for member in snapshot.manifest.members:
-        image_bytes = captured[member.image_path]
-        annotation = snapshots.decode_json(captured[member.annotation_path])
+        image_bytes = captured.pop(member.image_path)
+        annotation = snapshots.decode_json(captured.pop(member.annotation_path))
         snapshots.validate_annotation(annotation, snapshot.spec, member, image_bytes)
         assets.extend(((member.stable_image_id + ".png", image_bytes),
                        (member.stable_image_id + ".txt", serialize_labels(fresh, annotation, mapping))))
@@ -163,11 +166,11 @@ def _prepare_dataset(plan, *, destination, head, reuse):
     if builder.revalidate_training_plan(plan, root=destination._root).to_dict() != wire:
         publication._fail("snapshot_changed")
     try:
-        return publication.publish(destination, publication_id, provenance=provenance, assets=assets)
+        return publication.publish(destination, publication_id, provenance=provenance, assets=assets, research=research)
     except publication.PublicationError as error:
         if not reuse or error.code != "publication_conflict":
             raise
-        committed = publication.read_publication(destination, publication_id)
+        committed = publication.read_publication(destination, publication_id, expected_assets=assets)
         if (committed is None or committed.assets != assets
                 or json.loads(committed.manifest)["provenance"] != provenance):
             raise

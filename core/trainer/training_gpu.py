@@ -14,7 +14,7 @@ import subprocess
 import time
 import uuid as identifiers
 
-from models.ultralytics.train.worker import _OFFICIAL_YOLOV8N_CHECKPOINTS
+from models.ultralytics.train.checkpoint_catalog import CHECKPOINTS, matches
 
 from . import training_run as d
 from .training_capacity import SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE, TRUSTED_RESEARCH_EPOCHS
@@ -196,7 +196,8 @@ def validate_request(value, plan):
             or type(uuid) is not str or _UUID.fullmatch(uuid) is None):
         d._fail("provider_preflight_failed")
     target = resolve_model_target(plan.model_identity)
-    if (target.resource_name not in _OFFICIAL_YOLOV8N_CHECKPOINTS
+    if (target.resource_name not in CHECKPOINTS
+            or (not trusted and target.resource_name not in ("yolov8n.pt", "yolov8n-seg.pt"))
             or value["model"] != {"resource_name": target.resource_name,
                                   "checkpoint_input": target.resource_name}
             or value["recipe"] != plan.training_config.to_dict()
@@ -212,20 +213,30 @@ def preflight(value):
     """Reject untrusted weights and unavailable devices before allocating a worker."""
     name = value["model"]["resource_name"]
     checkpoint = value["plan"]["checkpoint_identity"]
-    if (_OFFICIAL_YOLOV8N_CHECKPOINTS.get(name) != checkpoint["sha256"]
+    if (not matches(name, checkpoint["byte_count"], checkpoint["sha256"])
             or [name, checkpoint["byte_count"], checkpoint["sha256"]] not in value["files"]):
         d._fail("provider_preflight_failed")
-    sample(value["accelerator"]["device_uuid"], minimum_free=MIN_FREE_MIB)
+    minimum_total, minimum_free = model_memory_requirements(
+        name, value["recipe"]["batch_size"], value.get("recipe_profile") == TRUSTED_RESEARCH_RECIPE)
+    sample(value["accelerator"]["device_uuid"], minimum_free=minimum_free, minimum_total=minimum_total)
 
 
-def sample(uuid, *, minimum_free):
+def model_memory_requirements(name, batch, research):
+    """Conservative admission estimates within the configured allocator fraction."""
+    mib = 1 << 20
+    checkpoint_mib = (CHECKPOINTS[name].byte_count + mib - 1) // mib
+    working_mib = 1536 + 12 * checkpoint_mib + 96 * batch + (256 if research else 0)
+    return max(MIN_TOTAL_MIB, (working_mib * 8 + 2) // 3), max(MIN_FREE_MIB, working_mib + 512)
+
+
+def sample(uuid, *, minimum_free, minimum_total=MIN_TOTAL_MIB):
     if type(uuid) is not str or _UUID.fullmatch(uuid) is None:
         d._fail("provider_preflight_failed")
     try:
         (observed, total, free), = _query_devices("--id=" + uuid)
     except (OSError, subprocess.SubprocessError, ValueError):
         d._fail("executor_unavailable")
-    if observed != uuid or not 0 <= free <= total or total < MIN_TOTAL_MIB:
+    if observed != uuid or not 0 <= free <= total or total < minimum_total:
         d._fail("executor_unavailable")
     if free < minimum_free:
         d._fail("provider_quota_exceeded")

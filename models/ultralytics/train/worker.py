@@ -3,14 +3,7 @@
 from contextlib import contextmanager
 from dataclasses import dataclass
 from io import BytesIO
-from types import MappingProxyType
-
-
-_OFFICIAL_YOLOV8N_CHECKPOINTS = MappingProxyType({
-    "yolov8n.pt": "f59b3d833e2ff32e194b5bb8e08d211dc7c5bdf144b90d2c8412c47ccfc83b36",
-    "yolov8n-seg.pt": "a7cd8f929e1903d78a12a48efecab430209f18dc46cb96c3599a5980c63c423c",
-})
-_TRUSTED_CHECKPOINT_READ_LIMIT = 8 * 1024 * 1024
+from .checkpoint_catalog import CHECKPOINTS, matches
 
 
 def _load_trusted_initial_model(framework, tasks, checkpoint, task, data):
@@ -213,16 +206,15 @@ def _sealed_dataset_scan(cancelled):
 
 
 def _official_legacy_definition(plan, identity, definition, blueprint):
-    """Translate the two pinned YOLOv8n release definitions into the current schema."""
-    if (_OFFICIAL_YOLOV8N_CHECKPOINTS.get(plan.model_resource) != plan.checkpoint_sha256
-            or identity["model_family"] != "yolov8" or identity["model_scale"] != "n"
-            or type(definition) is not dict or blueprint.get("scale") != "n"
+    """Translate a pinned legacy YOLOv8 definition only when its topology matches."""
+    asset = CHECKPOINTS.get(plan.model_resource)
+    scale = identity["model_scale"]
+    if (asset is None or asset.sha256 != plan.checkpoint_sha256
+            or identity["model_family"] != "yolov8"
+            or type(definition) is not dict or blueprint.get("scale") != scale
             or blueprint.get("end2end") is not None or blueprint.get("reg_max") is not None):
         return None
-
-    depth, width, max_channels = blueprint["scales"]["n"]
-    if max_channels != 1024:
-        return None
+    depth, width, max_channels = blueprint["scales"][scale]
     legacy_head = []
     for source, repeats, module, args in blueprint["head"]:
         if module == "nn.Upsample" and args == [None, 2, "nearest"]:
@@ -231,6 +223,8 @@ def _official_legacy_definition(plan, identity, definition, blueprint):
     expected = {"nc": blueprint["nc"], "ch": 3, "depth_multiple": depth,
                 "width_multiple": width, "backbone": blueprint["backbone"], "head": legacy_head}
     stored = {key: value for key, value in definition.items() if key != "yaml_file"}
+    if max_channels != 1024 or "max_channels" in stored:
+        expected["max_channels"] = max_channels
     return dict(blueprint) if stored == expected else None
 
 
@@ -249,7 +243,9 @@ def execute(request, progress, cancelled, output, *, _framework=None):
     from pathlib import Path
     import sys
     import time
-    from core.trainer.training_capacity import PRODUCTION_PROFILES, RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE
+    from core.trainer.training_capacity import (
+        PRODUCTION_PROFILES, RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE, production_envelope,
+    )
     from core.trainer.training_namespace_owner import STAGING_PATH
     from core.trainer.training_trusted_local import is_trusted_local
     trusted = is_trusted_local(request["execution"])
@@ -262,14 +258,14 @@ def execute(request, progress, cancelled, output, *, _framework=None):
         training_run._fail("provider_preflight_failed")
     inputs = Path(request["workspace"]["path"]) / "inputs"
     checkpoint = inputs / plan.checkpoint_input
-    pinned_official = _OFFICIAL_YOLOV8N_CHECKPOINTS.get(plan.model_resource) == plan.checkpoint_sha256
+    expected_bytes = request["execution"]["plan"]["checkpoint_identity"]["byte_count"]
+    pinned_official = matches(plan.model_resource, expected_bytes, plan.checkpoint_sha256)
     if trusted and not pinned_official:
         training_run._fail("provider_preflight_failed")
     verified_checkpoint = None
     with checkpoint.open("rb") as stream:
         if pinned_official:
-            expected_bytes = request["execution"]["plan"]["checkpoint_identity"]["byte_count"]
-            if expected_bytes > _TRUSTED_CHECKPOINT_READ_LIMIT:
+            if expected_bytes > production_envelope(plan.model_resource).checkpoint:
                 training_run._fail("provider_preflight_failed")
             verified_checkpoint = stream.read(expected_bytes + 1)
             if (len(verified_checkpoint) != expected_bytes
@@ -293,8 +289,13 @@ def execute(request, progress, cancelled, output, *, _framework=None):
     if model.task != plan.task or type(model.model) is not expected_type:
         training_run._fail("provider_preflight_failed")
     initial_backbone = None
-    if (definition.get("scale") != identity["model_scale"]
-            or any(definition.get(key) != blueprint.get(key) for key in architecture_fields)):
+    observed_scale = definition.get("scale")
+    modern_pinned = pinned_official and identity["model_family"] in ("yolo11", "yolo26")
+    topology_matches = all(definition.get(key) == blueprint.get(key) for key in architecture_fields)
+    if modern_pinned and observed_scale in (None, "") and topology_matches:
+        model.model.yaml = {**definition, "scale": identity["model_scale"]}
+        initial_backbone = model.model.get_parameter("model.0.conv.weight").detach().clone()
+    elif observed_scale != identity["model_scale"] or not topology_matches:
         normalized = _official_legacy_definition(plan, identity, definition, blueprint)
         if normalized is None:
             training_run._fail("provider_preflight_failed")

@@ -262,8 +262,10 @@ class TrainingRunSupervisor:
                    "run_id": run.run_id, "launch_nonce": owner.nonce, "controller_id": owner.controller}
         if provider:
             validate_execution_request(owner.request, project=self._store._project)
+            from .training_capacity import RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE
+            research = execution.get("recipe_profile") in (RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE)
             owner.workspace = owner.stack.enter_context(workspace.provision(owner.capability,
-                request_sha256=owner.request.sha256, inputs=owner.request.inputs))
+                request_sha256=owner.request.sha256, inputs=owner.request.inputs, research=research))
             stage = {}
             if writable:
                 owner.timing = production_timing(owner.request.to_dict())

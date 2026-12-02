@@ -27,8 +27,12 @@ _LEAF = re.compile(r"[a-z0-9][a-z0-9_.-]{0,100}\Z")
 # Entire reservations are charged before payload writes, including failed and
 # committed reservations. This is application accounting, not a filesystem quota.
 MAX_BYTES = 16 * 1024 * 1024
+RESEARCH_BYTES = 48 * 1024 * 1024
+RESEARCH_IMAGES = 96
+RESEARCH_FILES = 2 * RESEARCH_IMAGES + 3
 MAX_RESERVATIONS = 4
-MAX_TOTAL_BYTES = MAX_RESERVATIONS * MAX_BYTES + 1  # one coordination byte
+MAX_TOTAL_BYTES = MAX_RESERVATIONS * MAX_BYTES + 1
+RESEARCH_TOTAL_BYTES = MAX_RESERVATIONS * RESEARCH_BYTES + 1
 MAX_FILES = 128
 MAX_METADATA_BYTES = 64 * 1024
 
@@ -148,7 +152,7 @@ def read_file(directory, name, *, limit=MAX_BYTES):
 
 
 def _write(directory, name, encoded, owned):
-    if type(encoded) is not bytes or len(encoded) > MAX_BYTES:
+    if type(encoded) is not bytes or len(encoded) > RESEARCH_BYTES:
         _fail("publication_too_large")
     with directory.file(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL) as fd:
         owned[name] = _state(os.fstat(fd))[:2]
@@ -175,8 +179,9 @@ def _record(directory, publication_id, scope_id):
             "schema_version", "scope_id", "publication_id", "charge", "files"}
             or value["schema_version"] != 1 or value["scope_id"] != scope_id
             or value["publication_id"] != publication_id
-            or type(value["charge"]) is not int or value["charge"] != MAX_BYTES
-            or type(value["files"]) is not list or len(value["files"]) > MAX_FILES + 3
+            or type(value["charge"]) is not int or value["charge"] not in (MAX_BYTES, RESEARCH_BYTES)
+            or type(value["files"]) is not list
+            or len(value["files"]) > (RESEARCH_FILES if value["charge"] == RESEARCH_BYTES else MAX_FILES) + 3
             or len(set(value["files"])) != len(value["files"])):
         _fail("budget_unknown")
     for name in value["files"]:
@@ -194,7 +199,7 @@ def _record(directory, publication_id, scope_id):
             size += os.fstat(fd).st_size
     if size > value["charge"]:
         _fail("budget_unknown")
-    return size
+    return size, value["charge"]
 
 
 def _account(parent, scope_id):
@@ -207,16 +212,20 @@ def _account(parent, scope_id):
     ids = sorted(entries - {".storage.lock"})
     if len(ids) > MAX_RESERVATIONS:
         _fail("budget_unknown")
-    used, committed = 1, 0
+    used, charged, committed = 1, 1, 0
+    expanded = False
     for publication_id in ids:
         _id(publication_id)
         with parent.child(publication_id) as directory:
-            used += _record(directory, publication_id, scope_id)
+            size, charge = _record(directory, publication_id, scope_id)
+            used += size
+            charged += charge
+            expanded |= charge == RESEARCH_BYTES
             committed += "owner.json" in _entries(directory)
     return {"reservations": len(ids), "committed_markers": committed,
             "uncommitted": len(ids) - committed, "observed_bytes": used,
-            "charged_bytes": 1 + len(ids) * MAX_BYTES,
-            "reservation_limit": MAX_RESERVATIONS, "byte_limit": MAX_TOTAL_BYTES}
+            "charged_bytes": charged, "reservation_limit": MAX_RESERVATIONS,
+            "byte_limit": RESEARCH_TOTAL_BYTES if expanded else MAX_TOTAL_BYTES}
 
 
 @_errors
@@ -241,11 +250,12 @@ class PublishedDataset:
 
 
 @_errors
-def publish(destination, publication_id, *, provenance, assets):
+def publish(destination, publication_id, *, provenance, assets, research=False):
     """Publish bounded immutable bytes. Repeated IDs always conflict."""
     project = validate_destination(destination)
     _id(publication_id)
-    if type(assets) is not tuple or not 1 <= len(assets) <= MAX_FILES:
+    charge, file_limit = (RESEARCH_BYTES, RESEARCH_FILES) if research else (MAX_BYTES, MAX_FILES)
+    if type(assets) is not tuple or not 1 <= len(assets) <= file_limit:
         _fail("invalid_assets")
     names = []
     total = 0
@@ -259,7 +269,7 @@ def publish(destination, publication_id, *, provenance, assets):
             _fail("invalid_assets")
         names.append(name)
         total += len(encoded)
-    if len(set(names)) != len(names) or total > MAX_BYTES:
+    if len(set(names)) != len(names) or total > charge:
         _fail("invalid_assets")
     metadata = canonical({"schema_version": 1, "provider": "ultralytics",
         "scope_id": project.scope_id, "publication_id": publication_id,
@@ -270,10 +280,10 @@ def publish(destination, publication_id, *, provenance, assets):
     marker = canonical({"schema_version": 1, "scope_id": project.scope_id,
         "publication_id": publication_id, "manifest_sha256": digest(metadata)})
     reservation = canonical({"schema_version": 1, "scope_id": project.scope_id,
-        "publication_id": publication_id, "charge": MAX_BYTES,
+        "publication_id": publication_id, "charge": charge,
         "files": sorted([*names, "manifest.json", "owner.json", pending])})
     if (len(metadata) > MAX_METADATA_BYTES or len(reservation) > MAX_METADATA_BYTES
-            or total + len(metadata) + len(marker) + len(reservation) > MAX_BYTES):
+            or total + len(metadata) + len(marker) + len(reservation) > charge):
         _fail("publication_too_large")
     with _namespace(destination, create=True) as parent:
         # The shared native lock serializes admission and durable charging across
@@ -285,7 +295,8 @@ def publish(destination, publication_id, *, provenance, assets):
                     if publication_id in _entries(parent):
                         _fail("publication_conflict")
                     if (budget["reservations"] >= MAX_RESERVATIONS
-                            or budget["charged_bytes"] + MAX_BYTES > MAX_TOTAL_BYTES):
+                            or budget["charged_bytes"] + charge >
+                            (RESEARCH_TOTAL_BYTES if research else budget["byte_limit"])):
                         _fail("publication_capacity")
                     stage = pins.enter_context(parent.child(publication_id, create=True))
                     owned = {}
@@ -299,7 +310,7 @@ def publish(destination, publication_id, *, provenance, assets):
                         _write(stage, name, encoded, owned)
                     _write(stage, "manifest.json", metadata, owned)
                     for name, encoded in assets:
-                        if read_file(stage, name) != encoded:
+                        if read_file(stage, name, limit=len(encoded)) != encoded:
                             _fail("publication_changed")
                     if read_file(stage, "manifest.json", limit=MAX_METADATA_BYTES) != metadata:
                         _fail("publication_changed")
@@ -324,11 +335,11 @@ def publish(destination, publication_id, *, provenance, assets):
             if error.code == "runtime_conflict":
                 _fail("publication_conflict")
             raise
-    return read_publication(destination, publication_id)
+    return read_publication(destination, publication_id, expected_assets=assets)
 
 
 @_errors
-def read_publication(destination, publication_id):
+def read_publication(destination, publication_id, *, expected_assets=None):
     """Incomplete reservations are absent; committed corruption is an error."""
     project = validate_destination(destination)
     _id(publication_id)
@@ -338,7 +349,7 @@ def read_publication(destination, publication_id):
                 return None
             marker_bytes = read_file(directory, "owner.json", limit=8192)
             marker = json.loads(marker_bytes)
-            _record(directory, publication_id, project.scope_id)
+            _, charge = _record(directory, publication_id, project.scope_id)
             metadata = read_file(directory, "manifest.json", limit=MAX_METADATA_BYTES)
             if marker != {"schema_version": 1, "scope_id": project.scope_id,
                           "publication_id": publication_id, "manifest_sha256": digest(metadata)}:
@@ -349,19 +360,26 @@ def read_publication(destination, publication_id):
                 _fail("publication_corrupt")
             assets = []
             total = 0
-            if not 1 <= len(manifest["files"]) <= MAX_FILES:
+            expected = dict(expected_assets) if expected_assets is not None else None
+            if not 1 <= len(manifest["files"]) <= (RESEARCH_FILES if charge == RESEARCH_BYTES else MAX_FILES):
                 _fail("publication_corrupt")
             for item in manifest["files"]:
                 name = item["name"]
                 if type(name) is not str or not _LEAF.fullmatch(name):
                     _fail("publication_corrupt")
-                data = read_file(directory, name)
+                data = read_file(directory, name, limit=charge)
                 total += len(data)
-                if total > MAX_BYTES or len(data) != item["size"] or digest(data) != item["sha256"]:
+                if total > charge or len(data) != item["size"] or digest(data) != item["sha256"]:
                     _fail("publication_corrupt")
+                if expected is not None:
+                    original = expected.get(name)
+                    if original != data:
+                        _fail("publication_changed")
+                    data = original
                 assets.append((name, data))
             if (_entries(directory) != {"owner.json", "manifest.json", "reservation.json", *(n for n, _ in assets)}
-                    or len({n for n, _ in assets}) != len(assets)):
+                    or len({n for n, _ in assets}) != len(assets)
+                    or expected is not None and len(expected) != len(assets)):
                 _fail("publication_corrupt")
             return PublishedDataset(publication_id, metadata, tuple(assets))
     except FileNotFoundError:

@@ -108,6 +108,7 @@ class ProductionBudget:
     stream_buffer_bytes: int
     adapter_buffer_bytes: int
     process_memory_bytes: int
+    checkpoint_load_bytes: int
 
     @property
     def peak_bytes(self):
@@ -149,14 +150,20 @@ def production_budget(request):
     if staging["capacity_bytes"] != staging_bytes or staging["inode_limit"] != staging_inodes:
         d._fail("provider_quota_exceeded")
     allocated = lambda size: ((size + 4095) // 4096) * 4096
+    checkpoint_load = 2 * allocated(execution["plan"]["checkpoint_identity"]["byte_count"])
+    process_memory = envelope.memory
+    if "accelerator" in execution:
+        from .training_gpu import HOST_MEMORY
+        process_memory = HOST_MEMORY
     budget = ProductionBudget(
         profile, staging_bytes, staging_inodes,
         sum(allocated(limit) for limit in policy["roles"].values()) + METADATA_BYTES,
         sum(allocated(row[1]) for row in execution["files"]), 64 * 1024, _adapter_bytes(policy["roles"]),
-        envelope.memory)
+        process_memory, checkpoint_load)
     if (budget.peak_bytes > (envelope.combined if staging_bytes in EXTENDED_STAGING else w.MAX_BYTES)
             or budget.input_bytes + budget.retained_bytes > w.MAX_BYTES
-            or policy["roles"]["checkpoint"] > envelope.checkpoint):
+            or policy["roles"]["checkpoint"] > envelope.checkpoint
+            or checkpoint_load + budget.adapter_buffer_bytes > process_memory // 4):
         d._fail("provider_quota_exceeded")
     return budget
 

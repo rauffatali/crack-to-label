@@ -69,12 +69,13 @@ def validate_execution_request(request, *, project):
         if (model != {"resource_name": target.resource_name, "checkpoint_input": target.resource_name}
                 or value["recipe"] != plan.to_dict()["training_config"]):
             run._fail("provider_preflight_failed")
-        dataset = publication.read_publication(project.provider_dataset_destination(), value["publication_id"])
+        inputs = dict(request.inputs)
+        checkpoint = inputs.pop(target.resource_name, None)
+        dataset = publication.read_publication(project.provider_dataset_destination(), value["publication_id"],
+                                               expected_assets=tuple(inputs.items()))
         if (dataset is None or publication.digest(dataset.manifest) != value["manifest_sha256"]
                 or json.loads(dataset.manifest)["provenance"]["plan"] != value["plan"]):
             run._fail("provider_preflight_failed")
-        inputs = dict(request.inputs)
-        checkpoint = inputs.pop(target.resource_name, None)
         identity = plan.to_dict()["checkpoint_identity"]
         if (type(checkpoint) is not bytes or len(checkpoint) != identity["byte_count"]
                 or hashlib.sha256(checkpoint).hexdigest() != identity["sha256"]
@@ -112,18 +113,17 @@ def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_
     from core.trainer import training_capacity as capacity, training_trusted_local as trusted
     from core.trainer.training_gpu import TRUSTED_PROFILE
     from .model_support import resolve_model_target
-    from .worker import _OFFICIAL_YOLOV8N_CHECKPOINTS
+    from .checkpoint_catalog import matches
 
     try:
         plans.validate_training_plan_value(plan)
         target = resolve_model_target(plan.model_identity)
         wire = plan.to_dict()
         identity = wire["checkpoint_identity"]
-        pin = _OFFICIAL_YOLOV8N_CHECKPOINTS.get(target.resource_name)
-        if (pin is None or type(checkpoint) is not bytes
+        if (type(checkpoint) is not bytes
                 or len(checkpoint) != identity["byte_count"]
                 or hashlib.sha256(checkpoint).hexdigest() != identity["sha256"]
-                or identity["sha256"] != pin):
+                or not matches(target.resource_name, identity["byte_count"], identity["sha256"])):
             run._fail("provider_preflight_failed")
         dataset = publication.read_publication(project.provider_dataset_destination(), publication_id)
         if dataset is None or json.loads(dataset.manifest)["provenance"]["plan"] != wire:

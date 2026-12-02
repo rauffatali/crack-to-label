@@ -1,8 +1,9 @@
 """Creation-owned Linux namespace helper and detached staging custody."""
 
 import array
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ctypes
+from enum import IntEnum
 import errno
 from functools import partial
 import hashlib
@@ -38,6 +39,79 @@ _TERMINATION_GRACE = PRODUCTION_TIMING.cleanup
 _STARTUP_TIMEOUT = 10
 _LAUNCH_BYTES = 8192
 _EXIT_STATUS = struct.Struct("!i")
+_STARTUP_ERROR = struct.Struct("!cBBH")
+_STARTUP_CLASSES = (TimeoutError, PermissionError, OSError, d.TrainingRunError,
+                    EOFError, ValueError, RuntimeError, Exception)
+
+
+class _Stage(IntEnum):
+    HELPER_SPAWN = 1
+    PARENT_IDENTITY = 2
+    NAMESPACE_INIT = 3
+    UID_MAP = 4
+    SETGROUPS = 5
+    GID_MAP = 6
+    TMPFS_OPEN = 7
+    TMPFS_CONFIG = 8
+    TMPFS_CREATE = 9
+    MOUNT_DESCRIPTOR = 10
+    PID1_HANDSHAKE = 11
+    MOUNT_HANDOFF = 12
+    MOUNT_VALIDATION = 13
+    STAGING_TARGET = 14
+    MOUNT_PROPAGATION = 15
+    STAGING_ATTACH = 16
+    PROVIDER_SPAWN = 17
+    PROVIDER_HANDOFF = 18
+    WORKER_READY = 19
+    WORKER_ADMISSION = 20
+
+
+@contextmanager
+def _startup_phase(stage):
+    try:
+        yield
+    except Exception as error:
+        if not hasattr(error, "namespace_startup"):
+            kind = next(cls for cls in _STARTUP_CLASSES if isinstance(error, cls))
+            number = getattr(error, "errno", None)
+            if type(number) is not int or not 0 < number <= 4095:
+                number = None
+            error.namespace_startup = (stage.name, kind.__name__, number)
+        raise
+
+
+def _startup_error_packet(error):
+    stage, kind, number = error.namespace_startup
+    kinds = tuple(cls.__name__ for cls in _STARTUP_CLASSES)
+    return _STARTUP_ERROR.pack(b"E", _Stage[stage], kinds.index(kind), number or 0)
+
+
+def _raise_startup_error(data, *, mount):
+    try:
+        tag, stage, kind, number = _STARTUP_ERROR.unpack(data)
+        stage, kind = _Stage(stage), _STARTUP_CLASSES[kind]
+    except (struct.error, ValueError, IndexError):
+        d._fail("ownership_unverified")
+    first, last = ((_Stage.PARENT_IDENTITY, _Stage.MOUNT_HANDOFF) if mount else
+                   (_Stage.STAGING_TARGET, _Stage.PROVIDER_HANDOFF))
+    if tag != b"E" or not first <= stage <= last or number > 4095:
+        d._fail("ownership_unverified")
+    # Keep the existing distinction between failed mount allocation and failed handoff.
+    error = (OSError(number or errno.EIO, "namespace helper mount allocation")
+             if mount and _Stage.NAMESPACE_INIT <= stage <= _Stage.MOUNT_DESCRIPTOR
+             and issubclass(kind, OSError) else d.TrainingRunError("ownership_unverified"))
+    error.namespace_startup = (stage.name, kind.__name__, number or None)
+    raise error
+
+
+def _send_startup_error(channel, error):
+    try:
+        channel.setblocking(False)
+        channel.send(_startup_error_packet(error))
+    except OSError:
+        # The peer may already have closed its channel.
+        pass
 
 
 def _reserve_executor_slot():
@@ -173,22 +247,30 @@ def _create_detached_mount(staging_bytes=PRODUCTION_STAGING_BYTES):
     if sys.platform != "linux" or os.uname().machine != "x86_64" or uid == 0:
         d._fail("executor_unavailable")
     namespaces = ("user", "mnt")
-    before = _namespace_identity(namespaces)
-    os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNS | os.CLONE_NEWPID)
-    for key, value in (("uid_map", f"0 {uid} 1\n"), ("setgroups", "deny\n"), ("gid_map", f"0 {gid} 1\n")):
-        with open(f"/proc/self/{key}", "w", encoding="ascii") as stream:
-            stream.write(value)
-    if any(old == new for old, new in zip(before, _namespace_identity(namespaces), strict=True)):
-        d._fail("ownership_unverified")
+    with _startup_phase(_Stage.NAMESPACE_INIT):
+        before = _namespace_identity(namespaces)
+        os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNS | os.CLONE_NEWPID)
+    for stage, key, value in ((_Stage.UID_MAP, "uid_map", f"0 {uid} 1\n"),
+                              (_Stage.SETGROUPS, "setgroups", "deny\n"), (_Stage.GID_MAP, "gid_map", f"0 {gid} 1\n")):
+        with _startup_phase(stage):
+            with open(f"/proc/self/{key}", "w", encoding="ascii") as stream:
+                stream.write(value)
+    with _startup_phase(_Stage.NAMESPACE_INIT):
+        if any(old == new for old, new in zip(before, _namespace_identity(namespaces), strict=True)):
+            d._fail("ownership_unverified")
     api = ctypes.CDLL(None, use_errno=True)
     api.syscall.restype = ctypes.c_long
-    config = _checked(api.syscall(430, b"tmpfs", 1), "fsopen")
+    with _startup_phase(_Stage.TMPFS_OPEN):
+        config = _checked(api.syscall(430, b"tmpfs", 1), "fsopen")
     try:
-        for key, value in ((b"size", str(staging_bytes).encode("ascii")),
-                           (b"nr_inodes", str(PRODUCTION_STAGING_INODES).encode("ascii")), (b"mode", b"0700")):
-            _checked(api.syscall(431, config, 1, key, value, 0), "fsconfig option")
-        _checked(api.syscall(431, config, 6, None, None, 0), "fsconfig create")
-        return _checked(api.syscall(432, config, 1, _MOUNT_FLAGS), "fsmount")
+        with _startup_phase(_Stage.TMPFS_CONFIG):
+            for key, value in ((b"size", str(staging_bytes).encode("ascii")),
+                               (b"nr_inodes", str(PRODUCTION_STAGING_INODES).encode("ascii")), (b"mode", b"0700")):
+                _checked(api.syscall(431, config, 1, key, value, 0), "fsconfig option")
+        with _startup_phase(_Stage.TMPFS_CREATE):
+            _checked(api.syscall(431, config, 6, None, None, 0), "fsconfig create")
+        with _startup_phase(_Stage.MOUNT_DESCRIPTOR):
+            return _checked(api.syscall(432, config, 1, _MOUNT_FLAGS), "fsmount")
     finally:
         os.close(config)
 
@@ -197,10 +279,13 @@ def _attach_staging(mount):
     api = ctypes.CDLL(None, use_errno=True)
     api.syscall.restype = ctypes.c_long
     target = os.fsencode(STAGING_PATH)
-    target_fd = os.open(STAGING_PATH, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    with _startup_phase(_Stage.STAGING_TARGET):
+        target_fd = os.open(STAGING_PATH, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     try:
         # A writable canonical path is needed by framework path normalization.
-        _checked(api.mount(None, b"/", None, ctypes.c_ulong(_MS_PRIVATE_RECURSIVE), None), "private mount propagation")
+        with _startup_phase(_Stage.MOUNT_PROPAGATION):
+            _checked(api.mount(None, b"/", None, ctypes.c_ulong(_MS_PRIVATE_RECURSIVE), None),
+                     "private mount propagation")
         _checked(api.syscall(429, mount, b"", target_fd, b"", _MOVE_MOUNT_EMPTY_PATHS), "attach private staging")
         expected, attached = os.fstat(mount), os.stat(target, follow_symlinks=False)
         if (expected.st_dev, expected.st_ino) != (attached.st_dev, attached.st_ino):
@@ -269,10 +354,15 @@ def _helper_main():
         return 2
     if len(sys.argv) != 7 or sys.argv[1:4] != ["linux", "3", "4"]:
         return 2
-    _linux_parent(int(sys.argv[4]), sys.argv[5], sys.argv[6])
     with socket.socket(fileno=3) as channel:
         channel.settimeout(_STARTUP_TIMEOUT)
         if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_SEQPACKET:
+            return 2
+        try:
+            with _startup_phase(_Stage.PARENT_IDENTITY):
+                _linux_parent(int(sys.argv[4]), sys.argv[5], sys.argv[6])
+        except Exception as error:
+            _send_startup_error(channel, error)
             return 2
         with socket.socket(fileno=os.dup(4)) as slot:
             if slot.family != socket.AF_UNIX or slot.type != socket.SOCK_DGRAM or slot.getsockname() != _SLOT_ADDRESS:
@@ -286,17 +376,31 @@ def _helper_main():
                 or staging_bytes not in (PRODUCTION_STAGING_BYTES, *EXTENDED_STAGING)):
             return 2
         try:
-            mount = _create_detached_mount(staging_bytes)
-        except OSError as error:
-            channel.send(b"E" + struct.pack("=i", error.errno or errno.EIO))
+            with _startup_phase(_Stage.NAMESPACE_INIT):
+                mount = _create_detached_mount(staging_bytes)
+        except Exception as error:
+            _send_startup_error(channel, error)
             return 2
         try:
-            with _hold_namespace_init(channel, mount, runtime_seconds) as init:
-                rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [mount, init]))]
-                if channel.sendmsg([challenge], rights) != len(challenge):
+            with ExitStack() as owned:
+                try:
+                    with _startup_phase(_Stage.PID1_HANDSHAKE):
+                        init = owned.enter_context(_hold_namespace_init(channel, mount, runtime_seconds))
+                    with _startup_phase(_Stage.MOUNT_HANDOFF):
+                        rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [mount, init]))]
+                        if channel.sendmsg([challenge], rights) != len(challenge):
+                            d._fail("ownership_unverified")
+                except Exception as error:
+                    _send_startup_error(channel, error)
                     return 2
                 channel.settimeout(runtime_seconds)
-                return _serve_provider(channel, challenge, mount, runtime_seconds)
+                try:
+                    return _serve_provider(channel, challenge, mount, runtime_seconds)
+                except Exception as error:
+                    if not hasattr(error, "namespace_startup"):
+                        raise
+                    _send_startup_error(channel, error)
+                    return 2
         finally:
             os.close(mount)
 
@@ -357,11 +461,14 @@ def _serve_provider(channel, challenge, mount, runtime_seconds):
                     or not os.path.samefile(command[0], sys.executable)
                     or not all(stat.S_ISFIFO(os.fstat(fd).st_mode) for fd in fds)):
                 d._fail("ownership_unverified")
-            _attach_staging(mount)
-            process = _atomic_spawn(command, *fds, _identity(os.getpid()), namespace_mount_fd=mount)
-        rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [process.pidfd]))]
-        if channel.sendmsg([challenge + b"P"], rights) != _HANDOFF_BYTES + 1:
-            d._fail("ownership_unverified")
+            with _startup_phase(_Stage.STAGING_ATTACH):
+                _attach_staging(mount)
+            with _startup_phase(_Stage.PROVIDER_SPAWN):
+                process = _atomic_spawn(command, *fds, _identity(os.getpid()), namespace_mount_fd=mount)
+        with _startup_phase(_Stage.PROVIDER_HANDOFF):
+            rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [process.pidfd]))]
+            if channel.sendmsg([challenge + b"P"], rights) != _HANDOFF_BYTES + 1:
+                d._fail("ownership_unverified")
         readable, _, _ = select.select([process.pidfd, channel], [], [], runtime_seconds)
         if process.pidfd not in readable:
             _stop_provider(process)
@@ -379,31 +486,36 @@ def _serve_provider(channel, challenge, mount, runtime_seconds):
 
 
 def _receive_mount(channel, expected, challenge, staging_bytes=PRODUCTION_STAGING_BYTES):
-    import fcntl
-
-    with _packet(channel, _HANDOFF_BYTES + 1) as (data, fds, credentials):
-        if credentials == [expected] and not fds and len(data) == 5 and data[:1] == b"E":
-            raise OSError(struct.unpack("=i", data[1:])[0], "namespace helper mount allocation")
+    with _startup_phase(_Stage.MOUNT_HANDOFF), _packet(channel, _HANDOFF_BYTES + 1) as (data, fds, credentials):
+        if credentials == [expected] and not fds and data[:1] == b"E":
+            _raise_startup_error(data, mount=True)
         if credentials != [expected] or len(fds) != 2 or data != challenge:
             d._fail("ownership_unverified")
-        fd, init = fds
-        info, quota = os.fstat(fd), os.fstatvfs(fd)
-        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != expected[1]
-                or stat.S_IMODE(info.st_mode) != 0o700
-                or not fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_PATH or os.get_inheritable(fd)
-                or quota.f_frsize * quota.f_blocks != staging_bytes
-                or quota.f_files != PRODUCTION_STAGING_INODES
-                or quota.f_flag & _MOUNT_FLAGS != _MOUNT_FLAGS):
-            d._fail("ownership_unverified")
-        from .training_producer_staging import _DisposableResource
+        with _startup_phase(_Stage.MOUNT_VALIDATION):
+            return _validate_mount(fds, expected, staging_bytes)
 
-        if (os.get_inheritable(init) or os.readlink(f"/proc/self/fd/{init}") != "anon_inode:[pidfd]"
-                or _DisposableResource._terminal(init, 0)
-                or _DisposableResource._parent_and_namespace_pid(_DisposableResource._pidfd_pid(init))
-                   != (expected[0], 1)):
-            d._fail("ownership_unverified")
-        fds.clear()
-        return fd, init
+
+def _validate_mount(fds, expected, staging_bytes):
+    import fcntl
+
+    fd, init = fds
+    info, quota = os.fstat(fd), os.fstatvfs(fd)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != expected[1]
+            or stat.S_IMODE(info.st_mode) != 0o700
+            or not fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_PATH or os.get_inheritable(fd)
+            or quota.f_frsize * quota.f_blocks != staging_bytes
+            or quota.f_files != PRODUCTION_STAGING_INODES
+            or quota.f_flag & _MOUNT_FLAGS != _MOUNT_FLAGS):
+        d._fail("ownership_unverified")
+    from .training_producer_staging import _DisposableResource
+
+    if (os.get_inheritable(init) or os.readlink(f"/proc/self/fd/{init}") != "anon_inode:[pidfd]"
+            or _DisposableResource._terminal(init, 0)
+            or _DisposableResource._parent_and_namespace_pid(_DisposableResource._pidfd_pid(init))
+               != (expected[0], 1)):
+        d._fail("ownership_unverified")
+    fds.clear()
+    return fd, init
 
 
 class _ProviderProcess:
@@ -475,7 +587,7 @@ class _NamespaceMount:
                 self._capacity_check()
             parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             self._channel = parent
-            with child, open(os.devnull, "wb", buffering=0) as diagnostic:
+            with _startup_phase(_Stage.HELPER_SPAWN), child, open(os.devnull, "wb", buffering=0) as diagnostic:
                 parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
                 self.process = launch._atomic_spawn(command, child.fileno(), self._slot.fileno(), diagnostic.fileno(),
                                                     identity._identity(os.getpid()))
@@ -493,8 +605,10 @@ class _NamespaceMount:
             if not identity._alive(self._pidfd) or _namespace_identity() != before:
                 d._fail("ownership_unverified")
             return self
-        except BaseException:
+        except BaseException as error:
             self.close(require_zero=False)
+            if self.process is not None:
+                error.namespace_helper_exit = self.process.returncode
             raise
 
     def launch_provider(self, command, descriptors, deadline):
@@ -513,7 +627,9 @@ class _NamespaceMount:
         if channel.sendmsg([packet], rights) != len(packet):
             d._fail("ownership_unverified")
         channel.settimeout(max(.001, deadline - time.monotonic()))
-        with _packet(channel, _HANDOFF_BYTES + 1) as (data, fds, credentials):
+        with _startup_phase(_Stage.PROVIDER_HANDOFF), _packet(channel, _HANDOFF_BYTES + 1) as (data, fds, credentials):
+            if credentials == [self._credentials] and not fds and data[:1] == b"E":
+                _raise_startup_error(data, mount=False)
             if credentials != [self._credentials] or data != self._challenge + b"P" or len(fds) != 1:
                 d._fail("ownership_unverified")
             fd, = fds

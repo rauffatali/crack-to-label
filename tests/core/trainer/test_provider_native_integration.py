@@ -1,5 +1,6 @@
 """Real supervisor/pidfd/bootstrap/broker tests with a bounded synthetic provider."""
 
+import errno
 import hashlib
 import json
 import os
@@ -27,6 +28,81 @@ ROOT = Path(__file__).resolve().parents[3]
 CHECKPOINT = b"opaque checkpoint golden\x00\xff\n"
 STAGED_BLOCK = bytes(range(256)) * 256
 STAGED_BLOCKS = 256
+
+
+class NamespaceStartupDiagnosticTests(unittest.TestCase):
+    def test_mount_failure_reports_only_stage_class_and_errno(self):
+        from core.trainer import training_namespace_owner as native
+
+        error = PermissionError(errno.EPERM, "private diagnostic must not cross IPC")
+        with self.assertRaises(PermissionError), native._startup_phase(native._Stage.NAMESPACE_INIT):
+            raise error
+        encoded = native._startup_error_packet(error)
+        self.assertNotIn(b"private", encoded)
+        self.assertEqual(len(encoded), 5)
+        with self.assertRaises(OSError) as received:
+            native._raise_startup_error(encoded, mount=True)
+        observed = received.exception
+        self.assertEqual(observed.errno, errno.EPERM)
+        self.assertEqual(observed.namespace_startup, ("NAMESPACE_INIT", "PermissionError", errno.EPERM))
+
+    def test_invalid_diagnostic_enums_fail_closed(self):
+        from core.trainer import training_namespace_owner as native
+
+        for packet in (b"E\xff\x00\x00\x01", b"E\x01\xff\x00\x01"):
+            with self.subTest(packet=packet), self.assertRaises(domain.TrainingRunError) as error:
+                native._raise_startup_error(packet, mount=True)
+            self.assertEqual(error.exception.code, "ownership_unverified")
+
+    def test_mount_diagnostic_requires_expected_credentials_and_no_descriptors(self):
+        from contextlib import nullcontext
+        from core.trainer import training_namespace_owner as native
+
+        sender = (1, 2, 3)
+        packet = native._STARTUP_ERROR.pack(b"E", native._Stage.NAMESPACE_INIT, 1, errno.EPERM)
+        for credentials, descriptors in (([], []), ([sender], [9])):
+            with self.subTest(credentials=credentials, descriptors=descriptors), \
+                    patch.object(native, "_packet", return_value=nullcontext((packet, descriptors, credentials))), \
+                    self.assertRaises(domain.TrainingRunError) as error:
+                native._receive_mount(None, sender, b"x" * 32)
+            self.assertEqual(error.exception.namespace_startup, ("MOUNT_HANDOFF", "TrainingRunError", None))
+
+
+def _namespace_runner_evidence():
+    def observed(path):
+        try:
+            with open(path, "r", encoding="ascii") as stream:
+                value = stream.read(16).strip()
+            return int(value) if value.isdecimal() else None
+        except (OSError, ValueError):
+            return None
+
+    probe = """
+import os
+try:
+    os.unshare(os.CLONE_NEWUSER | os.CLONE_NEWNS | os.CLONE_NEWPID)
+except OSError as error:
+    print(type(error).__name__, error.errno)
+except AttributeError:
+    print("AttributeError")
+else:
+    print("ok")
+"""
+    try:
+        result = subprocess.run([sys.executable, "-I", "-S", "-B", "-c", probe],
+                                capture_output=True, text=True, timeout=3)
+        outcome = result.stdout.split()
+        valid = (outcome in (["ok"], ["AttributeError"]) or
+                 len(outcome) == 2 and outcome[0] in ("PermissionError", "OSError") and outcome[1].isdigit())
+        namespace_probe = {"exit": result.returncode, "outcome": outcome if valid else None}
+    except (OSError, subprocess.TimeoutExpired):
+        namespace_probe = {"outcome": None}
+    return {"kernel": os.uname().release, "glibc": os.confstr("CS_GNU_LIBC_VERSION"),
+            "python": sys.version.split()[0], "non_root": os.geteuid() != 0,
+            "unprivileged_userns_clone": observed("/proc/sys/kernel/unprivileged_userns_clone"),
+            "max_user_namespaces": observed("/proc/sys/user/max_user_namespaces"),
+            "apparmor_restrict_unprivileged_userns": observed("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
+            "namespace_probe": namespace_probe}
 
 
 def write_worker(path, *, mode, sentinel, queue_name=None):
@@ -738,8 +814,26 @@ print(json.dumps({"changed_common_parameter_tensors": len(changed),
         before = tuple(os.readlink(f"/proc/self/ns/{name}") for name in ("user", "mnt", "pid_for_children"))
         sentinel = self.sentinel.read_bytes()
         self.production_request()
-        with patch.object(executor, "_command_for_runtime", return_value=self.command("writable-stage")):
+        abort = self.controller._abort
+
+        def record_startup(owner, error):
+            startup = getattr(error, "namespace_startup", None)
+            result = abort(owner, error)
+            if startup is not None:
+                helper = getattr(owner.namespace, "process", None)
+                child = getattr(owner.capability, "child", None)
+                print("WRITABLE_PROVIDER_STARTUP", json.dumps({
+                    "stage": startup[0], "exception_class": startup[1], "errno": startup[2],
+                    "helper_exit": getattr(error, "namespace_helper_exit", getattr(helper, "returncode", None)),
+                    "worker_exit": getattr(child, "exit_code", None),
+                }, sort_keys=True), flush=True)
+            return result
+
+        with patch.object(executor, "_command_for_runtime", return_value=self.command("writable-stage")), \
+                patch.object(self.controller, "_abort", side_effect=record_startup):
             result = self.start()
+        if result.state != "SUCCEEDED":
+            print("WRITABLE_PROVIDER_RUNNER", json.dumps(_namespace_runner_evidence(), sort_keys=True), flush=True)
         self.assertEqual(result.state, "SUCCEEDED")
         observed = stores.TrainingRunStore.open(project=self.project_storage).get(result.run_id)
         self.assertEqual(observed, result)

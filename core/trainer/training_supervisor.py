@@ -1,6 +1,6 @@
 """Explicit caller-thread supervision of the fixed inert contract probe."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 import hashlib
 import os
@@ -288,21 +288,28 @@ class TrainingRunSupervisor:
             bootstrap = protocol.Bootstrap.create(**binding)
         self._current(owner)
         startup = owner.timing.startup if writable else executor.READY_SECONDS
-        owner.child = executor._spawn_verified(runtime=owner.capability, bootstrap=bootstrap,
-                                               deadline=time.monotonic() + startup)
-        run = self._current(owner)
-        worker = owner.child.identity.copy()
-        run, _ = _mutate(self._store, run, "_worker_ready", "worker_ready",
-                         {"worker_identity": worker}, worker_identity=worker, **claim)
-        run = self._current(owner)
-        run, admission = _mutate(self._store, run, "_admit_worker", "worker_admitted", {},
-                                  worker_identity=worker, **claim)
-        self._current(owner)
-        if provider and not writable:
-            from .training_output_broker import OutputBroker
-            owner.broker = owner.stack.enter_context(OutputBroker(owner.workspace, owner.request, run, admission))
-        owner.child._admit(admission_revision=admission,
-                           deadline=time.monotonic() + executor.RESULT_SECONDS)
+        ready_phase = admission_phase = nullcontext()
+        if writable and not trusted:
+            from .training_namespace_owner import _Stage, _startup_phase
+            ready_phase = _startup_phase(_Stage.WORKER_READY)
+            admission_phase = _startup_phase(_Stage.WORKER_ADMISSION)
+        with ready_phase:
+            owner.child = executor._spawn_verified(runtime=owner.capability, bootstrap=bootstrap,
+                                                   deadline=time.monotonic() + startup)
+        with admission_phase:
+            run = self._current(owner)
+            worker = owner.child.identity.copy()
+            run, _ = _mutate(self._store, run, "_worker_ready", "worker_ready",
+                             {"worker_identity": worker}, worker_identity=worker, **claim)
+            run = self._current(owner)
+            run, admission = _mutate(self._store, run, "_admit_worker", "worker_admitted", {},
+                                      worker_identity=worker, **claim)
+            self._current(owner)
+            if provider and not writable:
+                from .training_output_broker import OutputBroker
+                owner.broker = owner.stack.enter_context(OutputBroker(owner.workspace, owner.request, run, admission))
+            owner.child._admit(admission_revision=admission,
+                               deadline=time.monotonic() + executor.RESULT_SECONDS)
         self._current(owner)
         if provider:
             return self._provider_result(owner, admission=admission)

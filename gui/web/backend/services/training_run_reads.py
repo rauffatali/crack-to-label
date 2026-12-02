@@ -1,5 +1,7 @@
 """Noncreating adapters over the existing persisted TrainingRun authority."""
 
+import hashlib
+
 from fastapi import HTTPException
 from core.storage import ApplicationStorage, StorageError
 from core.storage import paths
@@ -88,3 +90,34 @@ def read_runs(scope, *, run_id=None, cursor=None, limit="100", sequence="0", eve
                 "next_after_sequence": items[-1].sequence if len(rows) > size else None}
     except (StorageError, domain.TrainingRunError) as exc:
         _error(exc)
+
+
+def read_artifacts(scope, run_id):
+    from core.trainer import training_runtime as native, training_workspace as workspace
+
+    validate(scope, run_id)
+    try:
+        store = _store(scope)
+        run = store.get(run_id).to_dict()
+        if run["state"] != "SUCCEEDED" or run["execution_kind"] != domain.PROVIDER_KIND:
+            raise HTTPException(404, detail={"code": "artifacts_not_found"})
+        with native._pin(store._root) as root, root.child("work") as work, work.child(run_id) as directory:
+            owner = domain._decode(workspace._read(directory, "owner.json", 8192))
+            owner_expected = {"run_id": run_id, "scope_id": scope, "store_id": run["store_id"],
+                              "launch_nonce": run["launch"]["nonce"],
+                              "controller_id": run["launch"]["controller_id"], "identity": directory.identity,
+                              "request_sha256": run["executor_identity"]["request_sha256"]}
+            if any(owner.get(key) != value for key, value in owner_expected.items()):
+                domain._fail("ownership_unverified")
+            rows = workspace.inventory(directory)
+            digest = hashlib.sha256(domain._canonical([list(row) for row in rows])).hexdigest()
+            if digest != run["result"]["output_sha256"]:
+                domain._fail("provider_output_invalid")
+            roles = {f"artifacts/{name}": role for role, name, _ in workspace.ARTIFACT_ROLES}
+            return {"output_sha256": digest, "items": [
+                {"role": roles[name], "bytes": size, "sha256": sha} for name, size, sha in rows if name in roles
+            ]}
+    except (StorageError, domain.TrainingRunError) as exc:
+        _error(exc)
+    except OSError as exc:
+        raise HTTPException(409, detail={"code": "run_storage_conflict"}) from exc

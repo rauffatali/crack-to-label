@@ -3,6 +3,7 @@
 import ctypes as c
 from ctypes import wintypes as w
 import math
+import os
 from pathlib import Path
 import secrets
 import subprocess
@@ -305,8 +306,11 @@ def _identity(handle):
 
 
 class _Child:
-    def __init__(self, process, job, pipe, errors):
+    def __init__(self, process, job, pipe, errors, *, trusted=False):
         self.process, self.job, self.pipe, self.errors = process, job, pipe, errors
+        self.trusted = trusted
+        self.worker_handle = None
+        self.diagnostic = bytearray()
         self.identity = _identity(process)
         self.error_bytes = 0
         self.exit_code = None
@@ -326,14 +330,22 @@ class _Child:
             if (not member.value or _identity(observed) != claim
                     or k.WaitForSingleObject(observed, 0) != 258 or not self.alive()):
                 d._fail("ownership_unverified")
+            if self.trusted:
+                if self.worker_handle is not None:
+                    d._fail("ownership_unverified")
+                self.worker_handle, observed = observed, None
         finally:
-            _checked(k.CloseHandle(observed))
+            if observed is not None:
+                _checked(k.CloseHandle(observed))
 
     def _stderr(self):
         while self.errors.available():
-            self.error_bytes += len(self.errors.read(min(4096, self.errors.available()), time.monotonic() + 1))
+            chunk = self.errors.read(min(4096, self.errors.available()), time.monotonic() + 1)
+            self.error_bytes += len(chunk)
             if self.error_bytes > 16384:
                 raise RuntimeError("probe stderr budget")
+            if getattr(self, "trusted", False):
+                self.diagnostic.extend(chunk)
 
     def read(self, size, deadline):
         while True:
@@ -363,6 +375,12 @@ class _Child:
         value = w.DWORD()
         _checked(_api().GetExitCodeProcess(self.process, c.byref(value)))
         self.exit_code = value.value
+        if self.trusted and self.worker_handle is not None:
+            _wait_job_empty(self.job, deadline)
+            if _api().WaitForSingleObject(self.worker_handle, 0) != 0:
+                d._fail("ownership_unverified")
+            _checked(_api().GetExitCodeProcess(self.worker_handle, c.byref(value)))
+            self.exit_code = value.value
         self._stderr()
         return self.exit_code
 
@@ -377,8 +395,11 @@ class _Child:
                 raise RuntimeError("cancellation_requires_intervention")
         _wait_job_empty(self.job, deadline)
         value = w.DWORD()
-        _checked(k.GetExitCodeProcess(self.process, c.byref(value)))
+        _checked(k.GetExitCodeProcess(self.worker_handle or self.process, c.byref(value)))
         self.exit_code = value.value
+        self._stderr()
+        if self.worker_handle is not None:
+            _checked(k.CloseHandle(self.worker_handle)); self.worker_handle = None
         self.pipe.close(); self.errors.close()
         _checked(k.CloseHandle(self.process)); self.process = None
         _checked(k.CloseHandle(self.job)); self.job = None
@@ -403,9 +424,9 @@ def _is_preallocation_deadline(error, runtime, deadline, creation_token):
 
 
 def _create(command, deadline, *, runtime, _creation_token=None):
-    from core.trainer.training_executor import _worker_command, _authorize_creation
+    from core.trainer.training_executor import _command_for_runtime, _authorize_creation
     _authorize_creation(runtime)
-    if command != _worker_command():
+    if command != _command_for_runtime(runtime):
         raise TypeError("fixed worker required")
     try:
         _milliseconds(deadline)
@@ -422,8 +443,25 @@ def _create(command, deadline, *, runtime, _creation_token=None):
         _checked(k.GetHandleInformation(job, c.byref(flags)))
         if flags.value & 1:
             d._fail("ownership_unverified")
+        trusted = getattr(runtime, "_trusted_stage", None)
         limits = _JobLimit(); limits.basic.flags = 0x2000
+        if trusted is not None:
+            from .training_capacity import production_timing
+            from .training_gpu import HOST_MEMORY
+            execution = trusted.request.to_dict()
+            limits.basic.flags |= 0x200 | 0x8 | 0x4
+            limits.basic.active = 8
+            limits.basic.job_time = production_timing(execution).cpu * 10_000_000
+            limits.job_memory = HOST_MEMORY if "accelerator" in execution else trusted.budget.process_memory_bytes
         _checked(k.SetInformationJobObject(job, 9, c.byref(limits), c.sizeof(limits)))
+        if trusted is not None:
+            observed_limits = _JobLimit()
+            _checked(k.QueryInformationJobObject(job, 9, c.byref(observed_limits), c.sizeof(observed_limits), None))
+            if ((observed_limits.basic.flags & limits.basic.flags) != limits.basic.flags
+                    or observed_limits.basic.active != limits.basic.active
+                    or observed_limits.basic.job_time != limits.basic.job_time
+                    or observed_limits.job_memory != limits.job_memory):
+                d._fail("ownership_unverified")
         pipe, endpoint = _pipe_pair(); handles.append(endpoint)
         errors, error_endpoint = _pipe_pair(synchronous_client=True); handles.append(error_endpoint)
         security = _Security(c.sizeof(_Security), None, True)
@@ -443,9 +481,16 @@ def _create(command, deadline, *, runtime, _creation_token=None):
         startup.startup.flags = 0x100
         startup.startup.stdin = null; startup.startup.stdout = null; startup.startup.stderr = error_endpoint
         startup.attributes = c.cast(attrs, w.LPVOID)
-        args = command + ["windows", str(endpoint)]
+        args = command + ["windows-trusted" if trusted is not None else "windows", str(endpoint)]
         commandline = c.create_unicode_buffer(subprocess.list2cmdline(args))
         environment = c.create_unicode_buffer("\0\0")
+        if trusted is not None:
+            from .training_trusted_local import windows_system_environment
+            values = {**windows_system_environment(),
+                      "TEMP": str(trusted.path), "TMP": str(trusted.path), "USERPROFILE": str(trusted.path),
+                      "APPDATA": str(trusted.path), "LOCALAPPDATA": str(trusted.path),
+                      "CUDA_VISIBLE_DEVICES": execution.get("accelerator", {}).get("device_uuid", "-1")}
+            environment = c.create_unicode_buffer("\0".join(f"{key}={value}" for key, value in sorted(values.items(), key=lambda pair: pair[0].lower())) + "\0\0")
         _checked(k.CreateProcessW(command[0], commandline, None, None, True,
             0x80000 | 0x400 | 0x08000000, environment, str(Path(command[0]).parent),
             c.byref(startup), c.byref(info)))
@@ -454,7 +499,8 @@ def _create(command, deadline, *, runtime, _creation_token=None):
         _checked(k.IsProcessInJob(info.process, job, c.byref(member)))
         if not member.value:
             d._fail("ownership_unverified")
-        child = _Child(info.process, job, pipe, errors)
+        child = (_Child(info.process, job, pipe, errors, trusted=True) if trusted is not None
+                 else _Child(info.process, job, pipe, errors))
         runtime.native = child
         transferred = True
         return child

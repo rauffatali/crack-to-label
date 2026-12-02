@@ -126,6 +126,17 @@ def _changed():
 
 
 def identify_managed_checkpoint(reference: str, *, resolve_reference: Callable[[str], Path]):
+    return _read_managed_checkpoint(reference, resolve_reference=resolve_reference)[0]
+
+
+def read_managed_checkpoint(reference: str, *, resolve_reference: Callable[[str], Path], limit: int):
+    """Capture the same bounded bytes that were used to create the identity."""
+    if type(limit) is not int or limit <= 0:
+        _invalid()
+    return _read_managed_checkpoint(reference, resolve_reference=resolve_reference, limit=limit)
+
+
+def _read_managed_checkpoint(reference, *, resolve_reference, limit=None):
     """Verify detectable changes through a final handle sample after path validation.
 
     The resolver must reject aliases. Subsequent mutations are future state.
@@ -146,7 +157,10 @@ def identify_managed_checkpoint(reference: str, *, resolve_reference: Callable[[
             before = os.fstat(stream.fileno())
             if not stat.S_ISREG(before.st_mode) or _binding_state(before) != _binding_state(before_path):
                 _changed()
+            if limit is not None and before.st_size > limit:
+                raise CheckpointIdentityError("checkpoint_too_large", "The managed checkpoint exceeds the Trainer limit.")
             digest = hashlib.sha256()
+            chunks = [] if limit is not None else None
             byte_count = 0
             while True:
                 chunk = stream.read(CHUNK_BYTES)
@@ -156,6 +170,8 @@ def identify_managed_checkpoint(reference: str, *, resolve_reference: Callable[[
                 if byte_count > before.st_size:
                     _changed()
                 digest.update(chunk)
+                if chunks is not None:
+                    chunks.append(chunk)
             after = os.fstat(stream.fileno())
             if _state(before) != _state(after) or byte_count != before.st_size:
                 _changed()
@@ -177,6 +193,7 @@ def identify_managed_checkpoint(reference: str, *, resolve_reference: Callable[[
                                       "The managed checkpoint cannot be read safely.") from exc
     raw_sha = digest.hexdigest()
     content_digest = hashlib.sha256(canonical_json(_descriptor(byte_count, raw_sha))).hexdigest()
-    return ManagedCheckpointContentIdentity(CHECKPOINT_IDENTITY_SCHEMA_VERSION,
+    identity = ManagedCheckpointContentIdentity(CHECKPOINT_IDENTITY_SCHEMA_VERSION,
                                             CHECKPOINT_ARTIFACT_KIND, byte_count, raw_sha,
                                             content_digest, content_digest)
+    return identity, b"".join(chunks) if chunks is not None else None

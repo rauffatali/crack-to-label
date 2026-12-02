@@ -133,9 +133,14 @@ def _marker_name(name):
     d._uuid(name[7:-8])
 
 
-def _open_marker(directory_handle, name, flags, *, delete=False):
-    """Open a trusted marker leaf through the retained directory capability."""
-    _marker_name(name)
+def _open_marker(directory_handle, name, flags, *, delete=False, _artifact=False):
+    """Open a fixed marker or broker pending leaf through the retained directory."""
+    if _artifact:
+        import re
+        if not re.fullmatch(r"\.broker-[1-9][0-9]{0,5}", name):
+            d._fail("unsafe_path")
+    else:
+        _marker_name(name)
     c, w, n, Status = _native_files()
     import msvcrt
     class Unicode(c.Structure):
@@ -163,12 +168,14 @@ def _open_marker(directory_handle, name, flags, *, delete=False):
 
 def _publish(directory_handle, pending, target, identity):
     """Publish within the captured source directory without reopening its pathname."""
-    _marker_name(pending)
-    if pending == "owner.json" or target != "owner.json":
-        d._fail("unsafe_path")
+    artifact = target in ("checkpoint.pt", "metrics.jsonl", "summary.json")
+    if not artifact:
+        _marker_name(pending)
+        if pending == "owner.json" or target != "owner.json":
+            d._fail("unsafe_path")
     c, w, n, Status = _native_files()
     import msvcrt
-    fd = _open_marker(directory_handle, pending, os.O_RDONLY, delete=True)
+    fd = _open_marker(directory_handle, pending, os.O_RDONLY, delete=True, _artifact=artifact)
     try:
         info = os.fstat(fd)
         if info.st_nlink != 1 or (info.st_dev, info.st_ino) != identity:

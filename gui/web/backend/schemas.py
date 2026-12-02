@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 import math
 
 # ---------------------------------------------------------------------------
@@ -849,11 +849,41 @@ class TrainerRunResult(_RunReadModel):
     worker_protocol_version: Literal[1]
 
 
+class TrainerProviderProgress(_RunReadModel):
+    phase: Literal["ultralytics_train_v1"]
+    completed: Annotated[int, Field(ge=0, le=500)]
+    total: Annotated[int, Field(ge=1, le=500)]
+
+    @model_validator(mode="after")
+    def bounded_epochs(self):
+        from core.trainer.training_run import _provider_progress
+        _provider_progress(self.model_dump())
+        return self
+
+
+class TrainerProviderResult(_RunReadModel):
+    kind: Literal["ultralytics_train_v1"]
+    worker_protocol_version: Annotated[int, Field(ge=2, le=2)]
+    completed_epochs: Annotated[int, Field(ge=1, le=500)]
+    request_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    output_sha256: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+
+
 class TrainerRunError(_RunReadModel):
     code: Literal["plan_revalidation_failed", "executor_unavailable", "runtime_missing",
                   "runtime_conflict", "worker_start_failed", "worker_start_timeout",
                   "worker_protocol_mismatch", "worker_exit_nonzero", "worker_terminal_missing",
                   "worker_lost", "ownership_unverified", "cancellation_requires_intervention"]
+
+
+class TrainerProviderError(_RunReadModel):
+    code: Literal["provider_preflight_failed", "provider_execution_failed",
+                  "provider_output_invalid", "provider_quota_exceeded"]
+
+
+RunProgress = Annotated[TrainerRunProgress | TrainerProviderProgress, Field(discriminator="phase")]
+RunResult = Annotated[TrainerRunResult | TrainerProviderResult, Field(discriminator="kind")]
+RunError = TrainerRunError | TrainerProviderError
 
 
 class TrainerRunExit(_RunReadModel):
@@ -864,7 +894,7 @@ class TrainerRunExit(_RunReadModel):
 class TrainerRunRecord(_RunReadModel):
     run_id: RunId
     plan_id: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
-    execution_kind: Literal["contract_probe"]
+    execution_kind: Literal["contract_probe", "ultralytics_train_v1"]
     state: Literal["CREATED", "STARTING", "RUNNING", "CANCEL_REQUESTED",
                    "SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"]
     revision: Annotated[int, Field(ge=1, le=65535)]
@@ -874,10 +904,56 @@ class TrainerRunRecord(_RunReadModel):
     started_at: RunTime | None
     finished_at: RunTime | None
     cancel_requested_at: RunTime | None
-    progress: TrainerRunProgress
-    result: TrainerRunResult | None
-    error: TrainerRunError | None
+    progress: RunProgress
+    result: RunResult | None
+    error: RunError | None
     process_exit: TrainerRunExit | None
+
+    @model_validator(mode="after")
+    def coherent_execution(self):
+        from core.trainer import training_run as domain
+        domain._outcome(self.state, self.result.model_dump() if self.result else None,
+                        self.error.model_dump() if self.error else None)
+        if self.progress.phase != self.execution_kind:
+            raise ValueError("Progress kind differs from execution kind.")
+        if self.execution_kind == "contract_probe" and type(self.error) is TrainerProviderError:
+            raise ValueError("Provider failure cannot describe a probe.")
+        if self.state == "SUCCEEDED":
+            if (self.result.kind != self.execution_kind
+                    or self.progress.completed != self.progress.total
+                    or (type(self.result) is TrainerProviderResult
+                        and self.result.completed_epochs != self.progress.total)):
+                raise ValueError("Success requires complete matching execution evidence.")
+        return self
+
+
+class TrainerProjectScopeResponse(_RunReadModel):
+    project_scope: RunScope
+
+
+class TrainerRunCancelRequest(_RunReadModel):
+    project_scope: RunScope
+    expected_revision: Annotated[int, Field(ge=1, le=65535)]
+
+
+class TrainerStartSplitRequest(TrainerExplicitSplitPolicy):
+    train_member_ids: List[StableImageId] = Field(min_length=1, max_length=95)
+    validation_member_ids: List[StableImageId] = Field(min_length=1, max_length=95)
+
+
+class TrainerStartRequest(_RunReadModel):
+    project_scope: RunScope
+    submission_id: RunId
+    snapshot_id: StableImageId
+    split: TrainerStartSplitRequest
+    model: str = Field(min_length=1, max_length=64)
+    profile: Literal["strict-linux-cpu-v1", "trusted-local-v1"]
+    workload: Literal["smoke", "research"]
+    device: str = Field(pattern=r"^(cpu|GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$")
+    checkpoint_reference: str = Field(pattern=r"^managed:[0-9a-f]{32}\.(pt|pth)$")
+    epochs: int = Field(ge=1, le=20)
+    batch_size: int = Field(ge=1, le=4)
+    training_seed: int = Field(ge=0, le=2147483647)
 
 
 class TrainerRunListResponse(_RunReadModel):
@@ -899,13 +975,20 @@ class _RunEmptyPayload(_RunReadModel):
 
 
 class _RunProgressPayload(_RunReadModel):
-    progress: TrainerRunProgress
+    progress: RunProgress
 
 
 class _RunTerminalPayload(_RunReadModel):
     state: Literal["SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"]
-    result: TrainerRunResult | None
-    error: TrainerRunError | None
+    result: RunResult | None
+    error: RunError | None
+
+    @model_validator(mode="after")
+    def coherent_outcome(self):
+        from core.trainer.training_run import _outcome
+        _outcome(self.state, self.result.model_dump() if self.result else None,
+                 self.error.model_dump() if self.error else None)
+        return self
 
 
 class _RunExitPayload(_RunReadModel):

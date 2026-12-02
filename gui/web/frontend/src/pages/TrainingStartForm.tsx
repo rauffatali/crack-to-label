@@ -1,0 +1,237 @@
+import { useEffect, useState, type FormEvent } from 'react'
+import { api, type TrainerCapabilities, type TrainerSubmission } from '../api/client'
+import TrainingApprovalPanel from './TrainingApprovalPanel'
+
+const labelProfile = (profile: string) => profile === 'strict-linux-cpu-v1' ? 'Strict Linux CPU' : 'Trusted local'
+const active = (job: TrainerSubmission | null) =>
+  job !== null && ['preparing', 'cancel_requested', 'running'].includes(job.status)
+
+export default function TrainingStartForm({ onRun }: { onRun: (runId: string) => void }) {
+  const [cap, setCap] = useState<TrainerCapabilities | null>(null)
+  const [images, setImages] = useState<Awaited<ReturnType<typeof api.getTrainerApprovedImages>> | null>(null)
+  const [split, setSplit] = useState<Record<string, 'train' | 'validation' | ''>>({})
+  const [profile, setProfile] = useState('')
+  const [device, setDevice] = useState('')
+  const [model, setModel] = useState('')
+  const [reference, setReference] = useState('')
+  const [verifiedReference, setVerifiedReference] = useState('')
+  const [workload, setWorkload] = useState('smoke')
+  const [epochs, setEpochs] = useState(1)
+  const [batch, setBatch] = useState(2)
+  const [seed, setSeed] = useState(7)
+  const [job, setJob] = useState<TrainerSubmission | null>(null)
+  const [working, setWorking] = useState(false)
+  const [message, setMessage] = useState('')
+
+  async function refresh() {
+    try {
+      const candidate = /^managed:[0-9a-f]{32}\.(pt|pth)$/.test(reference) ? reference : undefined
+      const [capabilities, approved] = await Promise.all([
+        api.getTrainerCapabilities(candidate), api.getTrainerApprovedImages(),
+      ])
+      setCap(capabilities)
+      setVerifiedReference(capabilities.checkpoint_model ? candidate ?? '' : '')
+      setSplit(previous => Object.fromEntries(approved.items
+        .filter(item => previous[item.stable_image_id])
+        .map(item => [item.stable_image_id, previous[item.stable_image_id]])))
+      setImages(approved)
+      setMessage('')
+    } catch {
+      setMessage('Trainer capabilities or approved images are unavailable.')
+    }
+  }
+
+  useEffect(() => { void refresh() }, [])
+
+  useEffect(() => {
+    if (!cap || !job || !active(job)) return
+    let stopped = false
+    const timer = setTimeout(async () => {
+      try {
+        const fresh = await api.getTrainerSubmission(cap, job.submission_id)
+        if (stopped) return
+        setJob(fresh)
+        if (fresh.run_id) onRun(fresh.run_id)
+      } catch {
+        if (!stopped) {
+          setMessage('Submission status is unavailable. Check run history before submitting again.')
+          setJob({ ...job })
+        }
+      }
+    }, 1500)
+    return () => { stopped = true; clearTimeout(timer) }
+  }, [cap, job, onRun])
+
+  const train = Object.keys(split).filter(id => split[id] === 'train')
+  const validation = Object.keys(split).filter(id => split[id] === 'validation')
+  const options = cap?.profiles[profile] ?? []
+  const limits = cap?.limits
+  const maxEpochs = (workload === 'smoke' ? limits?.smoke_epochs : profile === 'strict-linux-cpu-v1'
+    ? limits?.strict_research_epochs : limits?.trusted_research_epochs) ?? 1
+  const maxBatch = (workload === 'smoke' ? limits?.smoke_batch : profile === 'strict-linux-cpu-v1'
+    ? limits?.strict_research_batch : device === 'cpu' ? limits?.cpu_research_batch : limits?.cuda_research_batch) ?? 2
+  const maxImages = (workload === 'research' ? limits?.research_max_images : limits?.max_images) ?? 62
+  const requirements = cap?.models.find(item => item.resource === model)?.gpu_requirements?.[workload]?.[batch - 1]
+  const selectedDevice = cap?.devices.find(item => item.id === device)
+  const insufficientGpu = device !== 'cpu' && requirements && selectedDevice &&
+    ((selectedDevice.total_mib ?? 0) < requirements[0] || (selectedDevice.free_mib ?? 0) < requirements[1])
+  const reason = active(job) ? 'A submission is active.'
+    : !cap?.framework_available ? 'The pinned Trainer framework is unavailable.'
+    : !options.includes(device) ? 'Choose an available execution profile and device.'
+    : insufficientGpu ? `This workload needs ${requirements[0]} MiB CUDA capacity and ${requirements[1]} MiB free.`
+    : !model || cap.checkpoint_model !== model || reference !== verifiedReference
+      ? 'Select a model and verify its official checkpoint.'
+    : !train.length || !validation.length ? 'Assign approved images to both sets.'
+    : train.length + validation.length > maxImages ? `Select at most ${maxImages} images for this workload.`
+    : epochs < 1 || epochs > maxEpochs || batch < 1 || batch > maxBatch ? 'Use values within the workload limits.'
+    : ''
+
+  async function selectCheckpoint(file: File) {
+    if (!cap || !model) return
+    setWorking(true)
+    setReference('')
+    setVerifiedReference('')
+    setCap({ ...cap, checkpoint_model: null })
+    try {
+      const asset = cap.checkpoint_assets.find(item => item.model === model)
+      if (!asset || file.size !== asset.bytes) throw new Error('Unexpected checkpoint size.')
+      if (file.size <= 8 * 1024 * 1024) {
+        const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', await file.arrayBuffer())),
+          byte => byte.toString(16).padStart(2, '0')).join('')
+        if (digest !== asset.sha256) throw new Error('This file does not match the official Trainer checkpoint.')
+      }
+      const uploaded = await api.uploadCustomWeights(file)
+      if (!uploaded.path) throw new Error('The managed checkpoint could not be saved.')
+      setReference(uploaded.path)
+      const refreshed = await api.getTrainerCapabilities(uploaded.path)
+      setCap(refreshed)
+      setVerifiedReference(refreshed.checkpoint_model === model ? uploaded.path : '')
+      setMessage(refreshed.checkpoint_model === model ? 'Official checkpoint verified.' : 'Checkpoint verification failed.')
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'The checkpoint could not be provisioned.')
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  async function start(event: FormEvent) {
+    event.preventDefault()
+    if (!cap || !images || working || reason) return
+    setWorking(true)
+    setMessage('')
+    const id = crypto.randomUUID().replace(/-/g, '')
+    try {
+      const snapshot = await api.prepareTrainerSnapshot(images.inventory_token, [...train, ...validation])
+      const values = { submission_id: id, snapshot_id: snapshot, model, profile, workload, device,
+        checkpoint_reference: reference, epochs, batch_size: batch, training_seed: seed,
+        split: { kind: 'explicit', policy_version: 1, train_member_ids: train, validation_member_ids: validation } }
+      const receipt = await api.submitTrainerRun(cap, values).catch(async error => {
+        try { return await api.getTrainerSubmission(cap, id) } catch { throw error }
+      })
+      setJob(receipt)
+    } catch {
+      setMessage('Training submission could not be confirmed. Refresh the approved images and check run history.')
+    } finally {
+      setWorking(false)
+    }
+  }
+
+  async function cancelSubmission() {
+    if (!cap || !job) return
+    try {
+      setJob(await api.getTrainerSubmission(cap, job.submission_id, true))
+    } catch {
+      setMessage('Preparation has advanced. Use the cancellation control on the run.')
+    }
+  }
+
+  return (
+    <details className="rounded border border-gray-700 p-4">
+      <summary className="cursor-pointer font-semibold">Start training</summary>
+      <form className="mt-4 space-y-4" onSubmit={event => { void start(event) }}>
+        <div className="grid gap-3 md:grid-cols-3">
+          <label>Execution profile
+            <select className="input mt-1 block w-full" aria-label="Execution profile" value={profile} onChange={event => {
+              setProfile(event.target.value); setDevice('')
+            }}>
+              <option value="">Select a profile</option>
+              {Object.entries(cap?.profiles ?? {}).map(([name, devices]) =>
+                <option key={name} value={name} disabled={!devices.length}>
+                  {labelProfile(name)}{!devices.length ? ' · unavailable on this host' : ''}
+                </option>)}
+            </select>
+          </label>
+          <label>Device
+            <select className="input mt-1 block w-full" aria-label="Device" value={device}
+              onChange={event => setDevice(event.target.value)}>
+              <option value="">Select a device</option>
+              {cap?.devices.map(item => <option key={item.id} value={item.id} disabled={!options.includes(item.id)}>
+                {item.label}{!options.includes(item.id) ? ' · unavailable' : ''}
+              </option>)}
+            </select>
+          </label>
+          <label>Model and task
+            <select className="input mt-1 block w-full" aria-label="Model and task" value={model}
+              onChange={event => setModel(event.target.value)}>
+              <option value="">Select a model</option>
+              {cap?.models.map(item => <option key={item.resource} value={item.resource} disabled={!item.checkpoint_supported}>
+                {item.resource} · {item.resource.includes('-seg') ? 'Segmentation' : 'Detection'}
+                {!item.checkpoint_supported ? ' · trusted checkpoint unavailable' : ''}
+              </option>)}
+            </select>
+          </label>
+          <label>Official checkpoint
+            <input key={model} className="mt-1 block w-full text-sm" type="file" accept=".pt" disabled={!model || working}
+              onChange={event => { const file = event.target.files?.[0]; if (file) void selectCheckpoint(file) }} />
+          </label>
+          <label>Managed checkpoint reference
+            <input className="input mt-1 block w-full" value={reference} onChange={event => setReference(event.target.value)} />
+          </label>
+          <label>Workload
+            <select className="input mt-1 block w-full" value={workload} onChange={event => setWorkload(event.target.value)}>
+              <option value="smoke">Smoke qualification</option>
+              <option value="research">Bounded research</option>
+            </select>
+          </label>
+          <div className="grid grid-cols-3 gap-2">
+            <label>Epochs<input className="input block w-full" type="number" min="1" max={maxEpochs} value={epochs}
+              onChange={event => setEpochs(event.target.valueAsNumber)} /></label>
+            <label>Batch<input className="input block w-full" type="number" min="1" max={maxBatch} value={batch}
+              onChange={event => setBatch(event.target.valueAsNumber)} /></label>
+            <label>Seed<input className="input block w-full" type="number" min="0" max="2147483647" value={seed}
+              onChange={event => setSeed(event.target.valueAsNumber)} /></label>
+          </div>
+        </div>
+        {cap && <TrainingApprovalPanel scope={cap.project_scope} onApproval={refresh} />}
+        <fieldset className="max-h-52 overflow-y-auto rounded border border-gray-700 px-2">
+          <legend>Approved dataset split</legend>
+          {!images?.items.length && <p className="p-2 text-sm">No approved images are available.</p>}
+          {images && images.matched_count > images.items.length &&
+            <p className="p-2 text-sm">Showing {images.items.length} of {images.matched_count} approved images.</p>}
+          {images?.items.map(item => <label key={item.stable_image_id} className="flex items-center justify-between gap-3 p-2">
+            <span className="break-all text-sm">{item.normalized_rel_path}</span>
+            <select className="input" aria-label={item.normalized_rel_path} value={split[item.stable_image_id] ?? ''}
+              onChange={event => setSplit({ ...split, [item.stable_image_id]: event.target.value as '' | 'train' | 'validation' })}>
+              <option value="">Exclude</option><option value="train">Training</option>
+              <option value="validation">Validation</option>
+            </select>
+          </label>)}
+        </fieldset>
+        <div className="flex flex-wrap gap-3">
+          <button type="submit" className="btn-primary" disabled={working || Boolean(reason)}>Start training</button>
+          <button type="button" className="btn-secondary" disabled={working || active(job)} onClick={() => { void refresh() }}>
+            Refresh
+          </button>
+          {job?.status === 'preparing' && <button type="button" className="btn-secondary"
+            onClick={() => { void cancelSubmission() }}>Cancel preparation</button>}
+        </div>
+        {profile === 'trusted-local-v1' && <p className="text-sm text-gray-400">
+          Training uses the application account. Storage and GPU usage are sampled.
+        </p>}
+        {reason && <p className="text-sm text-gray-400">{reason}</p>}
+        {job && <p role="status">Submission {job.status.replace(/_/g, ' ')}{job.error ? ` · ${job.error}` : ''}</p>}
+        {message && <p role="status">{message}</p>}
+      </form>
+    </details>
+  )
+}

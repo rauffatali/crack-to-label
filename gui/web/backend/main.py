@@ -10,6 +10,7 @@ Or directly:
 
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 import logging
 import sys
 import uuid
@@ -25,8 +26,11 @@ if str(PROJECT_ROOT) not in sys.path:
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
 
 from gui.web.backend.local_security import install_local_security
+from gui.web.backend.services.training_submissions import TrainingSubmissions
+from core.trainer.training_run import TrainingRunError
 
 from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     ai,
@@ -55,6 +59,19 @@ BACKEND_INSTANCE_ID = uuid.uuid4().hex
 # FastAPI application
 # ---------------------------------------------------------------------------
 
+@asynccontextmanager
+async def _lifespan(application):
+    submissions = TrainingSubmissions()
+    application.state.training_submissions = submissions
+    try:
+        yield
+    finally:
+        try:
+            await run_in_threadpool(submissions.close)
+        except TrainingRunError:
+            logger.exception("Trainer shutdown requires intervention")
+
+
 app = FastAPI(
     title="Crack-to-Label Web API",
     description=(
@@ -66,6 +83,7 @@ app = FastAPI(
     docs_url="/api/docs",
     redoc_url="/api/redoc",
     openapi_url="/api/openapi.json",
+    lifespan=_lifespan,
 )
 
 # ---------------------------------------------------------------------------

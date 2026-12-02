@@ -135,6 +135,16 @@ def _worker_command():
     return [str(executable), "-I", "-S", "-B", "-u", str(worker)]
 
 
+def _command_for_runtime(runtime):
+    from core.trainer.training_runtime import VerifiedRuntime
+    if type(runtime) is VerifiedRuntime and runtime.execution_kind == d.PROVIDER_KIND:
+        worker = Path(__file__).with_name("training_provider_worker.py").resolve(strict=True)
+        executable = (Path(sys.executable) if runtime._namespace_mount is not None or runtime._trusted_stage is not None
+                      else Path(sys.executable).resolve(strict=True))
+        return [str(executable), "-I", "-S", "-B", "-u", str(worker)]
+    return _worker_command()
+
+
 def _spawn(*, runtime, bootstrap, deadline):
     """Create in a positively owned disposable fixture only."""
     if type(runtime) is not _FixtureCapability:
@@ -150,11 +160,28 @@ def _spawn_verified(*, runtime, bootstrap, deadline):
 
 
 def _launch(runtime, bootstrap, deadline, *, verified):
-    if type(bootstrap) is not p.Bootstrap:
+    if type(bootstrap) not in (p.Bootstrap, p.ProviderBootstrap):
         raise TypeError("Bootstrap required")
-    p.Bootstrap.decode(bootstrap._encoded)
+    type(bootstrap).decode(bootstrap._encoded)
+    if type(bootstrap) is p.ProviderBootstrap:
+        from .training_trusted_local import is_trusted_local, TrustedStage
+        trusted = is_trusted_local(bootstrap.request()["execution"])
+        stage = getattr(runtime, "_trusted_stage", None)
+        if trusted:
+            if (not verified or type(stage) is not TrustedStage or sys.platform not in ("linux", "win32")
+                    or stage.descriptor() != bootstrap.request()["trusted_stage"]
+                    or stage.request.sha256 != bootstrap.request()["request_sha256"]):
+                d._fail("executor_unavailable")
+        else:
+            if stage is not None or sys.platform != "linux":
+                d._fail("executor_unavailable")
+            from .training_linux_containment import probe, ContainmentUnavailable
+            try:
+                probe()
+            except ContainmentUnavailable:
+                d._fail("executor_unavailable")
     deadline = min(_deadline(deadline), time.monotonic() + READY_SECONDS)
-    command = _worker_command()
+    command = _command_for_runtime(runtime)
     if verified:
         runtime._consume(bootstrap)
         runtime._creation_boundary = _CreationBoundary(runtime, deadline)
@@ -200,10 +227,12 @@ class OwnedChild:
         if token is not _TOKEN:
             raise TypeError("native creation required")
         self._native = native
-        self._protocol = p.Protocol(bootstrap)
-        self._decoder = p.FrameDecoder()
+        self._provider = type(bootstrap) is p.ProviderBootstrap
+        self._protocol = p.ProviderProtocol(bootstrap) if self._provider else p.Protocol(bootstrap)
+        self._decoder = p.FrameDecoder(provider=self._provider)
         self._queue = []
-        self._hard = time.monotonic() + LIFETIME_SECONDS
+        self._hard = time.monotonic() + (bootstrap.request()["duration_seconds"] + ADMISSION_SECONDS + READY_SECONDS
+                                         if self._provider else LIFETIME_SECONDS)
         self._phase_deadline = min(self._hard, time.monotonic() + ADMISSION_SECONDS)
         self._closed = False
         self._thread = threading.get_ident()
@@ -219,10 +248,17 @@ class OwnedChild:
         return _deadline(min(_deadline(deadline), self._hard, self._phase_deadline))
 
     @_cleanup_on_failure
-    def receive(self, *, deadline, expected):
+    def receive(self, *, deadline, expected, poll=None):
         deadline = self._limit(deadline)
         while not self._queue:
-            chunk = self._native.read(4096, deadline)
+            if poll is not None:
+                poll()
+            try:
+                chunk = self._native.read(4096, min(deadline, time.monotonic() + .1) if poll is not None else deadline)
+            except TimeoutError:
+                if poll is None or time.monotonic() >= deadline:
+                    raise
+                continue
             if not chunk:
                 self._decoder.eof()
                 self._protocol.eof()
@@ -230,12 +266,12 @@ class OwnedChild:
             self._queue.extend(self._decoder.feed(chunk))
         value = self._queue.pop(0)
         payload = self._protocol.accept(p.WORKER, d._canonical(value))
-        if value["kind"] != expected:
+        if value["kind"] not in ((expected,) if type(expected) is str else expected):
             d._fail("worker_protocol_mismatch")
         if expected == "ready":
             self._native.verify_worker(payload["worker_identity"])
             self.identity = payload["worker_identity"].copy()
-        return payload
+        return payload if type(expected) is str else value
 
     def _send(self, kind, payload, deadline):
         self._native.write(self._protocol.encode(p.CONTROLLER, kind, payload), self._limit(deadline))
@@ -243,7 +279,8 @@ class OwnedChild:
     @_cleanup_on_failure
     def _admit(self, *, admission_revision, deadline):
         self._send("admit", {"admission_revision": admission_revision}, deadline)
-        self._phase_deadline = min(self._hard, time.monotonic() + RESULT_SECONDS)
+        seconds = self._protocol.request["duration_seconds"] if self._provider else RESULT_SECONDS
+        self._phase_deadline = min(self._hard, time.monotonic() + seconds)
         return self.receive(deadline=deadline, expected="admitted_ack")
 
     @_cleanup_on_failure
@@ -253,13 +290,54 @@ class OwnedChild:
         self._finish(deadline)
         return result
 
-    def _finish(self, deadline):
+    @_cleanup_on_failure
+    def _provider_result(self, *, deadline, observe, output=None, retained=False):
+        if (not self._provider or type(retained) is not bool or retained != self._protocol.retained_output
+                or retained and output is not None):
+            d._fail("worker_protocol_mismatch")
+        terminal = "staged_result" if retained else "result"
+        expected = ("progress", "heartbeat", terminal, "failed") + (() if retained else ("output",))
+        while True:
+            message = self.receive(deadline=deadline, expected=expected,
+                                   poll=lambda: observe("poll", {}))
+            if message["kind"] == "output":
+                if output is None:
+                    d._fail("provider_output_invalid")
+                self._send("output_ack", output(message["payload"]), deadline)
+                continue
+            observe(message["kind"], message["payload"])
+            if message["kind"] == "failed":
+                d._fail(message["payload"]["code"])
+            if message["kind"] == terminal:
+                self._finish(deadline, poll=lambda: observe("poll", {}))
+                return message["payload"]
+
+    def _finish(self, deadline, poll=None):
         deadline = self._limit(deadline)
-        if self._queue or self._native.read(4096, deadline):
+        if self._queue:
+            d._fail("worker_protocol_mismatch")
+        while True:
+            if poll is not None:
+                poll()
+            try:
+                trailing = self._native.read(4096, min(deadline, time.monotonic() + .1) if poll else deadline)
+                break
+            except TimeoutError:
+                if poll is None or time.monotonic() >= deadline:
+                    raise
+        if trailing:
             d._fail("worker_protocol_mismatch")
         self._decoder.eof()
         self._protocol.eof()
-        self.exit_code = self._native.wait(deadline)
+        while True:
+            if poll is not None:
+                poll()
+            try:
+                self.exit_code = self._native.wait(min(deadline, time.monotonic() + .1) if poll else deadline)
+                break
+            except TimeoutError:
+                if poll is None or time.monotonic() >= deadline:
+                    raise
         if self.exit_code != 0:
             d._fail("worker_exit_nonzero")
 

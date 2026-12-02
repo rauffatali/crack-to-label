@@ -1,0 +1,333 @@
+"""HTTP admission and opt-in native training on disposable registered projects."""
+
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+import time
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+import uuid
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from PIL import Image, ImageDraw
+
+from core.trainer.training_run_store import TrainingRunStore
+from gui.web.backend.api import trainer
+from gui.web.backend.local_security import install_local_security
+from gui.web.backend.services import training_submissions
+from tests.core.trainer.test_materialization import SnapshotFixture
+
+
+class ApplicationFixture(SnapshotFixture):
+    def setUp(self):
+        super().setUp()
+        self.use_project_storage()
+        self.scope = self.project_storage.scope_id
+        self.weights = self.workspace / "managed"
+        self.weights.mkdir()
+        self.reference = "managed:" + "a" * 32 + ".pt"
+        self.enterContext(patch.object(trainer, "get_session", return_value=self.session))
+        self.enterContext(patch.object(training_submissions, "managed_weights_root", return_value=self.weights))
+        self.jobs = training_submissions.TrainingSubmissions()
+        self.addCleanup(self.jobs.close)
+        self.client = self.client_for(self.jobs)
+
+    def client_for(self, jobs, peer="127.0.0.1"):
+        app = FastAPI()
+        app.include_router(trainer.router)
+        install_local_security(app)
+        app.state.training_submissions = jobs
+        return self.enterContext(TestClient(app, base_url="http://127.0.0.1:7878", client=(peer, 45000)))
+
+    def proposal(self, members, *, device="cpu", profile="trusted-local-v1", epochs=1, research=False):
+        inventory = self.client.get("/api/trainer/inventory", params={"eligible": True, "page_size": 96}).json()
+        ids = [item["stable_image_id"] for item in inventory["items"] if item["normalized_rel_path"] in members]
+        self.assertEqual(len(ids), len(members))
+        spec = self.client.post("/api/trainer/snapshot-specifications",
+                                json={"inventory_token": inventory["inventory_token"], "stable_image_ids": ids})
+        self.assertEqual(spec.status_code, 200, spec.text)
+        snapshot = self.client.post("/api/trainer/snapshots", json={"spec": spec.json()})
+        self.assertIn(snapshot.status_code, (200, 201), snapshot.text)
+        return {"submission_id": uuid.uuid4().hex, "project_scope": self.scope,
+                "snapshot_id": snapshot.json()["snapshot_id"], "model": "yolov8n.pt", "profile": profile,
+                "workload": "research" if research else "smoke", "device": device,
+                "checkpoint_reference": self.reference, "epochs": epochs, "batch_size": 2, "training_seed": 7,
+                "split": {"kind": "explicit", "policy_version": 1, "train_member_ids": ids[:-2],
+                          "validation_member_ids": ids[-2:]}}
+
+    def poll(self, body, headers):
+        for _ in range(300):
+            response = self.client.get("/api/trainer/submissions/" + body["submission_id"],
+                                       params={"project_scope": self.scope}, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            yield response.json()
+            time.sleep(.6)
+        self.fail("Training exceeded the bounded qualification window")
+
+
+class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
+    def test_strict_profile_requires_writable_startup(self):
+        for allowed in (False, True):
+            with self.subTest(allowed=allowed), \
+                    patch.object(training_submissions.sys, "platform", "linux"), \
+                    patch.object(training_submissions, "_framework_site", return_value=object()), \
+                    patch.object(training_submissions, "native_availability",
+                                 return_value=SimpleNamespace(native_identity_available=True)), \
+                    patch.object(training_submissions.gpu, "discover_devices", return_value=()), \
+                    patch.object(training_submissions, "probe_writable_startup",
+                                 side_effect=None if allowed else training_submissions.ContainmentUnavailable("UID_MAP")):
+                capability = training_submissions.capabilities()
+            self.assertEqual(capability["profiles"][training_submissions.STRICT], ["cpu"] if allowed else [])
+            self.assertEqual(capability["profiles"][training_submissions.TRUSTED], [])
+            self.assertEqual(capability["profile_reasons"][training_submissions.STRICT],
+                             None if allowed else "host_profile_unavailable")
+
+
+    def test_rejects_remote_origin_project_and_unverified_checkpoint(self):
+        body = self.proposal(self.images)
+        path = "/api/trainer/submissions"
+        headers = {"X-Trainer-Control": self.jobs.token(self.scope)}
+        self.assertEqual(self.client.post(path, json=body).status_code, 403)
+        self.assertEqual(self.client.post(path, json=body, headers={**headers, "Origin": "https://example.org"}).status_code, 403)
+        foreign = "a" * 64
+        self.assertEqual(self.client.post(path, json={**body, "project_scope": foreign},
+                                         headers={"X-Trainer-Control": self.jobs.token(foreign)}).status_code, 404)
+        remote = self.client_for(self.jobs, peer="192.0.2.10")
+        self.assertEqual(remote.post(path, json=body, headers=headers).status_code, 403)
+        (self.weights / ("a" * 32 + ".pt")).write_bytes(b"untrusted fixture")
+        submitted = self.client.post(path, json=body, headers=headers)
+        self.assertEqual(submitted.status_code, 202, submitted.text)
+        for job in self.poll(body, headers):
+            if job["status"] == "failed":
+                self.assertEqual(job["error"], "untrusted_checkpoint")
+                self.assertIsNone(job["run_id"])
+                break
+
+    def test_missing_checkpoint_unsupported_model_and_ineligible_device_never_create_run(self):
+        body = self.proposal(self.images)
+        path = "/api/trainer/submissions"
+        headers = {"X-Trainer-Control": self.jobs.token(self.scope)}
+        for changes, expected in (({}, "checkpoint_not_found"),
+                                  ({"model": "yolo99x.pt"}, "trusted_checkpoint_unavailable"),
+                                  ({"device": "GPU-00000000-0000-0000-0000-000000000000"},
+                                   "host_profile_unavailable")):
+            candidate = {**body, **changes, "submission_id": uuid.uuid4().hex}
+            pin = training_submissions.CHECKPOINTS["yolov8n.pt"]
+            identity = SimpleNamespace(byte_count=pin.byte_count, sha256=pin.sha256)
+            checkpoint = (patch.object(training_submissions, "_checkpoint", return_value=(identity, b""))
+                          if "device" in changes else nullcontext())
+            with checkpoint, patch.object(training_submissions, "capabilities", return_value={"profiles": {}}):
+                self.assertEqual(self.client.post(path, json=candidate, headers=headers).status_code, 202)
+                for job in self.poll(candidate, headers):
+                    if job["status"] == "failed":
+                        self.assertEqual(job["error"], expected)
+                        self.assertIsNone(job["run_id"])
+                        break
+
+    def test_shutdown_during_preparation_does_not_initialize_a_run(self):
+        body = self.proposal(self.images)
+        entered, release = threading.Event(), threading.Event()
+
+        def prepare(*args):
+            entered.set()
+            self.assertTrue(release.wait(5))
+            return None, None
+
+        headers = {"X-Trainer-Control": self.jobs.token(self.scope)}
+        with patch.object(training_submissions, "_plan_and_request", side_effect=prepare), patch.object(
+                TrainingRunStore, "initialize", side_effect=AssertionError("run store initialization")):
+            self.assertEqual(self.client.post("/api/trainer/submissions", json=body, headers=headers).status_code, 202)
+            self.assertTrue(entered.wait(5))
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                shutting_down = executor.submit(self.jobs.close)
+                begin = time.monotonic()
+                while not self.jobs._closed and time.monotonic() - begin < 1:
+                    time.sleep(.01)
+                release.set()
+                shutting_down.result(timeout=5)
+        self.assertEqual(self.jobs.get(self.scope, body["submission_id"])["status"], "cancelled")
+        self.assertIsNone(self.jobs.get(self.scope, body["submission_id"])["run_id"])
+
+
+@unittest.skipUnless(os.environ.get("CTL_QUALIFY_REAL_TRAINING") == "1", "explicit native application qualification")
+class ApplicationNativeAcceptance(ApplicationFixture, unittest.TestCase):
+    def exercise(self, *, profile="trusted-local-v1", cuda=False, cancel=False, research=False,
+                 model="yolov8n.pt", images=8):
+        if sys.platform == "win32":
+            from core.trainer import training_launch_windows as native
+        else:
+            from core.trainer import training_launch_linux as native
+        native_create = native._Child
+        children = []
+
+        def capture(*args, **kwargs):
+            child = native_create(*args, **kwargs)
+            children.append(child)
+            return child
+
+        self.enterContext(patch.object(native, "_Child", side_effect=capture))
+        path = Path(os.environ["CTL_QUALIFICATION_WEIGHTS"]) / model
+        if model == "yolo11n.pt" and "CTL_APP_YOLO11_CHECKPOINT" in os.environ:
+            path = Path(os.environ["CTL_APP_YOLO11_CHECKPOINT"])
+        asset = path.read_bytes()
+        pin = training_submissions.CHECKPOINTS[model]
+        self.assertEqual((len(asset), hashlib.sha256(asset).hexdigest()), (pin.byte_count, pin.sha256))
+        checkpoint = self.weights / ("a" * 32 + ".pt")
+        checkpoint.write_bytes(asset)
+        members = []
+        annotations = []
+        for index in range(images):
+            name = f"images/app-{index}.png"
+            image = Image.new("RGB", (96, 96), (10 + index, 25, 30))
+            ImageDraw.Draw(image).rectangle((28, 28, 65, 67), fill=(230, 231, 232))
+            image.save(self.dataset / name)
+            self.write_annotation(name, "0 0.5 0.5 0.375 0.375\n")
+            if model.endswith("-seg.pt"):
+                metadata_root = self.annotation_path(name).parents[2]
+                polygon = metadata_root / "mask" / "yolo" / self.annotation_path(name).name
+                polygon.parent.mkdir(parents=True, exist_ok=True)
+                polygon.write_text("0 0.3125 0.3125 0.6875 0.3125 0.6875 0.6875 0.3125 0.6875\n",
+                                   encoding="ascii")
+                for kind, geometry in (
+                    ("bbox", {"bbox_xyxy": [30, 30, 66, 66]}),
+                    ("polygon", {"polygon": [[30, 30], [66, 30], [66, 66], [30, 66]]}),
+                ):
+                    annotations.append({"image_id": name, "annotation_format": kind, "canonical_label": "crack",
+                                        "instance_id": 1, "geometry": geometry, "needs_review": False,
+                                        "review_status": "reviewed",
+                                        "provenance": {"origin": "manual", "human_modified": True}})
+            self.session.images.append(name)
+            members.append(name)
+        if annotations:
+            (metadata_root / "METADATA.json").write_text(json.dumps({"annotations": annotations}), encoding="utf-8")
+        for name in members:
+            self.approve(name)
+        device = os.environ["CTL_QUALIFICATION_CUDA_UUID"] if cuda else "cpu"
+        body = self.proposal(members, device=device, profile=profile, epochs=4 if research else 2 if cancel else 1,
+                             research=research)
+        body["model"] = model
+        cap = self.client.get("/api/trainer/capabilities", params={"checkpoint_reference": self.reference})
+        self.assertEqual(cap.status_code, 200, cap.text)
+        self.assertEqual(cap.json()["checkpoint_model"], model)
+        self.assertIn(device, cap.json()["profiles"][profile])
+        headers = {"X-Trainer-Control": cap.json()["control_token"]}
+        response = self.client.post("/api/trainer/submissions", json=body, headers=headers)
+        self.assertEqual(response.status_code, 202, response.text)
+        self.assertEqual(self.client.post("/api/trainer/submissions", json=body, headers=headers).status_code, 202)
+        competing = self.client.post("/api/trainer/submissions", json={**body, "submission_id": uuid.uuid4().hex},
+                                     headers=headers)
+        self.assertEqual(competing.status_code, 409, competing.text)
+        states = set()
+        requested = False
+        for job in self.poll(body, headers):
+            if job["run_id"]:
+                detail = f"/api/trainer/runs/{job['run_id']}"
+                result = self.client.get(detail, params={"project_scope": self.scope})
+                self.assertEqual(result.status_code, 200, result.text)
+                current = result.json()["run"]
+                states.add(current["state"])
+                if cancel and not requested and current["state"] == "RUNNING":
+                    with ThreadPoolExecutor(max_workers=2) as traffic:
+                        history = traffic.submit(self.client.get, "/api/trainer/runs",
+                                                 params={"project_scope": self.scope})
+                        outcome = self.client.post(detail + "/cancel", json={"project_scope": self.scope,
+                                                   "expected_revision": current["revision"]})
+                        self.assertEqual(history.result(timeout=10).status_code, 200)
+                    self.assertIn(outcome.status_code, (200, 409), outcome.text)
+                    requested = outcome.status_code == 200
+            if job["status"] in ("failed", "cancelled", "finished"):
+                self.assertIn(job["status"], ("finished", "cancelled"), job)
+                break
+        store = TrainingRunStore.open(project=self.project_storage)
+        run = store.get(job["run_id"]).to_dict()
+        reopened = self.client_for(training_submissions.TrainingSubmissions())
+        self.assertEqual(reopened.get(detail, params={"project_scope": self.scope}).json()["run"]["state"], run["state"])
+        self.assertIn("RUNNING", states)
+        verified = reopened.get(detail + "/artifacts", params={"project_scope": self.scope})
+        self.assertIsNotNone(run["launch"]["process_exit"], run)
+        if cancel:
+            self.assertTrue(requested)
+            self.assertEqual(run["state"], "CANCELLED")
+            self.assertEqual(verified.status_code, 404)
+            self.assertTrue(children[0].closed)
+            if sys.platform == "win32":
+                self.assertIsNone(children[0].job)
+                self.assertIsNone(children[0].worker_handle)
+            print("APP_CANCELLATION", states, run["launch"]["process_exit"], flush=True)
+            return
+        self.assertEqual(run["state"], "SUCCEEDED", run)
+        self.assertEqual(run["launch"]["process_exit"]["exit_code"], 0)
+        self.assertEqual(verified.status_code, 200, verified.text)
+        self.assertEqual(verified.json()["output_sha256"], run["result"]["output_sha256"])
+        artifacts = store._root / "work" / run["run_id"] / "artifacts"
+        metrics = [json.loads(line) for line in (artifacts / "metrics.jsonl").read_text().splitlines()]
+        self.assertEqual(len(metrics), body["epochs"])
+        self.assertIn("metrics/mAP50(B)", metrics[-1])
+        compare = """import sys, torch
+first, after = (dict(torch.load(p, map_location='cpu', weights_only=False)['model'].named_parameters()) for p in sys.argv[1:])
+n = sum(not torch.equal(value, after[key]) for key, value in first.items()
+        if key in after and value.shape == after[key].shape)
+assert n > 0
+print(n)
+"""
+        verify_settings = self.workspace / "verify-settings"
+        verify_settings.mkdir()
+        probe = subprocess.run([sys.executable, "-B", "-c", compare, str(checkpoint), str(artifacts / "checkpoint.pt")],
+                               cwd=self.workspace, capture_output=True, text=True, timeout=60, check=True,
+                               env={**os.environ, "YOLO_CONFIG_DIR": str(verify_settings), "YOLO_OFFLINE": "true",
+                                    "YOLO_AUTOINSTALL": "false"})
+        telemetry = next(line for line in children[0].diagnostic.decode().splitlines()
+                         if line.startswith("training-evidence "))
+        measured = json.loads(telemetry.removeprefix("training-evidence "))
+        self.assertGreater(measured["optimizer_steps"], 0)
+        if cuda:
+            self.assertEqual(measured["device_uuid"], device)
+            self.assertGreater(measured["cuda_peak_allocated_bytes"], 0)
+        print("APP_SUCCEEDED", {"states": sorted(states), "epochs": len(metrics),
+                                "changed_tensors": int(probe.stdout.splitlines()[-1]), "metrics": metrics[-1],
+                                "training": measured,
+                                "artifacts": verified.json()["items"]}, flush=True)
+
+    @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
+    def test_windows_cpu_research(self):
+        self.exercise(research=True)
+
+    @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
+    def test_windows_cpu_yolo11n_research_dataset(self):
+        self.exercise(research=True, model="yolo11n.pt", images=72)
+
+    @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
+    def test_windows_cpu_yolov8n_segmentation(self):
+        self.exercise(model="yolov8n-seg.pt")
+
+    @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
+    def test_windows_cpu_cancellation(self):
+        self.exercise(cancel=True)
+
+    @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
+    def test_windows_cpu_cancellation_repeat(self):
+        self.exercise(cancel=True, research=True)
+
+    @unittest.skipUnless(sys.platform == "win32", "native Windows CUDA")
+    def test_windows_cuda(self):
+        self.exercise(cuda=True)
+
+    @unittest.skipUnless(sys.platform == "linux", "WSL CUDA")
+    def test_linux_cuda(self):
+        self.exercise(cuda=True)
+
+    @unittest.skipUnless(sys.platform == "linux", "WSL CUDA")
+    def test_linux_cuda_yolo11n(self):
+        self.exercise(cuda=True, model="yolo11n.pt")
+
+    @unittest.skipUnless(sys.platform == "linux", "strict Linux CPU")
+    def test_linux_strict_cpu(self):
+        self.exercise(profile="strict-linux-cpu-v1")

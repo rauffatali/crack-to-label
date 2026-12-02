@@ -58,6 +58,131 @@ const http = axios.create({
   headers: { 'Content-Type': 'application/json' },
 });
 
+export interface TrainerRun {
+  run_id: string;
+  execution_kind: 'contract_probe' | 'ultralytics_train_v1';
+  state: 'CREATED' | 'STARTING' | 'RUNNING' | 'CANCEL_REQUESTED' | 'SUCCEEDED' | 'FAILED' | 'CANCELLED' | 'INTERRUPTED';
+  revision: number;
+  created_at: string;
+  progress: { completed: number; total: number };
+  result: { kind: 'contract_probe' } | { kind: 'ultralytics_train_v1'; output_sha256: string } | null;
+  error: { code: string } | null;
+}
+
+async function getTrainerProject(signal: AbortSignal) {
+  const { data } = await http.get<{ project_scope: string }>('/trainer/current-project', { signal });
+  return data.project_scope;
+}
+
+async function getTrainerRuns(projectScope: string, after: string | null, signal: AbortSignal) {
+  const { data } = await http.get<{ items: TrainerRun[]; next_after_run_id: string | null }>('/trainer/runs', {
+    signal,
+    params: { project_scope: projectScope, after_run_id: after, limit: 25 },
+  });
+  return data;
+}
+
+async function getTrainerRun(projectScope: string, runId: string, signal: AbortSignal) {
+  const { data } = await http.get<{ run: TrainerRun }>(`/trainer/runs/${runId}`, {
+    signal, params: { project_scope: projectScope },
+  });
+  return data.run;
+}
+
+async function cancelTrainerRun(projectScope: string, run: TrainerRun) {
+  const { data } = await http.post<{ run: TrainerRun }>(`/trainer/runs/${run.run_id}/cancel`, {
+    project_scope: projectScope, expected_revision: run.revision,
+  });
+  return data.run;
+}
+
+export interface TrainerCapabilities {
+  project_scope: string;
+  control_token: string;
+  host: string;
+  framework_available: boolean;
+  profiles: Record<string, string[]>;
+  profile_reasons: Record<string, string | null>;
+  devices: { id: string; label: string; total_mib?: number; free_mib?: number }[];
+  models: { resource: string; checkpoint_supported: boolean; gpu_requirements?: Record<string, [number, number][]> }[];
+  checkpoint_model: string | null;
+  checkpoint_error: string | null;
+  checkpoint_assets: { model: string; bytes: number; sha256: string }[];
+  limits: { smoke_epochs: number; smoke_batch: number; strict_research_epochs: number;
+    strict_research_batch: number; trusted_research_epochs: number; cpu_research_batch: number;
+    cuda_research_batch: number; max_images: number; research_max_images?: number };
+}
+
+export interface TrainerSubmission {
+  submission_id: string;
+  status: 'preparing' | 'running' | 'cancel_requested' | 'finished' | 'failed' | 'cancelled';
+  run_id: string | null;
+  error: string | null;
+}
+
+async function getTrainerCapabilities(reference?: string) {
+  const { data } = await http.get<TrainerCapabilities>('/trainer/capabilities', {
+    params: { checkpoint_reference: reference },
+  });
+  return data;
+}
+
+async function getTrainerApprovedImages() {
+  const { data } = await http.get<{ inventory_token: string; matched_count: number;
+    items: { stable_image_id: string; normalized_rel_path: string }[] }>('/trainer/inventory', {
+    params: { eligible: true, page_size: 96 },
+  });
+  return data;
+}
+
+async function getTrainerApprovalCandidates() {
+  const { data } = await http.get<{ items: { image_id: number; stable_image_id: string; normalized_rel_path: string;
+    current_raw_identity: string | null; state: string; annotation_mode: 'empty' | 'nonempty' | 'unknown' }[] }>(
+    '/trainer/inventory', { params: { eligible: false, page_size: 25 } });
+  return data.items;
+}
+
+async function adoptTrainerOutput(scope: string, image: number, identity: string) {
+  await http.post(`/trainer/images/${image}/adoption`, { expected_raw_identity: identity },
+    { params: { project_scope: scope } });
+}
+
+async function approveTrainerOutput(scope: string, image: number, identity: string, empty: boolean) {
+  await http.put(`/trainer/images/${image}/approval`, {
+    expected_raw_identity: identity, state: empty ? 'confirmed_empty' : 'approved_for_training',
+  }, { params: { project_scope: scope } });
+}
+
+async function prepareTrainerSnapshot(inventoryToken: string, members: string[]) {
+  const { data: spec } = await http.post('/trainer/snapshot-specifications', {
+    inventory_token: inventoryToken, stable_image_ids: members,
+  });
+  const { data } = await http.post<{ snapshot_id: string }>('/trainer/snapshots', { spec });
+  return data.snapshot_id;
+}
+
+async function submitTrainerRun(capabilities: TrainerCapabilities, values: object) {
+  const { data } = await http.post<TrainerSubmission>('/trainer/submissions', {
+    ...values, project_scope: capabilities.project_scope,
+  }, { headers: { 'X-Trainer-Control': capabilities.control_token } });
+  return data;
+}
+
+async function getTrainerSubmission(capabilities: TrainerCapabilities, id: string, cancel = false) {
+  const { data } = await http.request<TrainerSubmission>({
+    method: cancel ? 'POST' : 'GET', url: `/trainer/submissions/${id}${cancel ? '/cancel' : ''}`,
+    params: { project_scope: capabilities.project_scope },
+    headers: { 'X-Trainer-Control': capabilities.control_token },
+  });
+  return data;
+}
+
+async function getTrainerArtifacts(projectScope: string, runId: string) {
+  const { data } = await http.get<{ items: { role: string; bytes: number; sha256: string }[] }>(
+    `/trainer/runs/${runId}/artifacts`, { params: { project_scope: projectScope } });
+  return data.items;
+}
+
 export function isStaleAIPredictionError(error: unknown): boolean {
   const err = error as { response?: { status?: number; data?: { detail?: unknown } } };
   if (err?.response?.status !== 409) return false;
@@ -548,6 +673,19 @@ async function testCollectorShot(payload: CollectorTestRequest): Promise<Blob> {
 // ─── Exported API object ─────────────────────────────────────────────────────
 
 export const api = {
+  getTrainerProject,
+  getTrainerRuns,
+  getTrainerRun,
+  cancelTrainerRun,
+  getTrainerCapabilities,
+  getTrainerApprovedImages,
+  getTrainerApprovalCandidates,
+  adoptTrainerOutput,
+  approveTrainerOutput,
+  prepareTrainerSnapshot,
+  submitTrainerRun,
+  getTrainerSubmission,
+  getTrainerArtifacts,
   // Dataset
   loadDataset,
   validateDataset,

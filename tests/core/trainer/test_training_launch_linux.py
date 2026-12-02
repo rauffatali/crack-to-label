@@ -158,13 +158,31 @@ class LibcCompatibilityTests(unittest.TestCase):
 
 
 class AtomicOwnershipTests(unittest.TestCase):
+    def test_pipe_close_failure_never_reuses_retired_descriptor_numbers(self):
+        process = mock.Mock(pid=123)
+        process.wait.return_value = 0
+        with mock.patch.object(native.identity, "_identity", return_value={}), \
+                mock.patch.object(native.identity, "_alive", return_value=False) as alive, \
+                mock.patch.object(native.signal, "SIGKILL", 9, create=True), \
+                mock.patch.object(native.os, "close", side_effect=[OSError(errno.EIO, "close"), None, None, None]) as close:
+            child = native._Child(process, 110, 111, 112, 113)
+            for operation in (child.close, child.alive, child.close):
+                with self.assertRaisesRegex(RuntimeError, "cancellation_requires_intervention"):
+                    operation()
+            self.assertFalse(child.closed)
+        self.assertEqual(alive.call_args_list, [mock.call(110), mock.call(110)])
+        self.assertEqual(close.call_args_list, [mock.call(fd) for fd in (111, 112, 113, 110)])
+
     def test_reaped_reused_pid_never_becomes_signaling_authority(self):
         self._simulate_reuse(fail_creation=False)
 
     def test_failure_cleanup_never_signals_the_unrelated_reference(self):
         self._simulate_reuse(fail_creation=True)
 
-    def _simulate_reuse(self, *, fail_creation):
+    def test_failed_parent_pipe_handoff_retires_each_descriptor_once(self):
+        self._simulate_reuse(fail_creation=True, fail_close=True)
+
+    def _simulate_reuse(self, *, fail_creation, fail_close=False):
         created_pidfd, unrelated_pidfd=901,990
         process=mock.Mock(pid=123,pidfd=created_pidfd)
         process.wait.return_value=0
@@ -179,17 +197,26 @@ class AtomicOwnershipTests(unittest.TestCase):
                 stack.enter_context(mock.patch.object(native.identity,'_identity',return_value=fake_identity))
                 alive=stack.enter_context(mock.patch.object(native.identity,'_alive',return_value=fail_creation))
                 stack.enter_context(mock.patch.object(native.os,'pipe2',create=True,side_effect=lambda flags:next(pipes)))
-                stack.enter_context(mock.patch.object(native.os,'close'))
+                closed=stack.enter_context(mock.patch.object(native.os,'close'))
                 lookup=stack.enter_context(mock.patch.object(native.os,'pidfd_open',create=True,return_value=unrelated_pidfd))
                 stack.enter_context(mock.patch('subprocess.Popen',return_value=process))
                 stack.enter_context(mock.patch.object(native,'_atomic_spawn',create=True,return_value=process))
                 signal_owned=stack.enter_context(mock.patch.object(native.signal,'pidfd_send_signal',create=True))
                 if fail_creation:
-                    stack.enter_context(mock.patch.object(native,'_Child',side_effect=OSError('post-create failure')))
-                    with self.assertRaises(OSError):
+                    if fail_close:
+                        closed.side_effect = [OSError(errno.EIO, "close")] + [None] * 7
+                    else:
+                        stack.enter_context(mock.patch.object(native,'_Child',side_effect=OSError('post-create failure')))
+                    error_type = RuntimeError if fail_close else OSError
+                    with self.assertRaises(error_type) as caught:
                         native._create(e._worker_command(),time.monotonic()+10,runtime=cap)
                     self.assertEqual(signal_owned.call_args.args[0],created_pidfd)
                     lookup.assert_not_called()
+                    if fail_close:
+                        self.assertEqual(str(caught.exception), "cancellation_requires_intervention")
+                        closed.assert_has_calls([mock.call(fd) for fd in (100, 101, 102, 103, 104, 105, created_pidfd)])
+                        self.assertEqual(closed.call_count, 7)
+                        process.wait.assert_called_once_with(timeout=1)
                     return
                 child=None
                 try:

@@ -60,6 +60,73 @@ Notes:
 - On Apple Silicon macOS, SAM 3 runs through `sam3-mac` on CPU because its empty prompt tensors are not reliable on PyTorch MPS. RF-DETR and Ultralytics models can use MPS. Torchvision R-CNN and Detectron2 use CPU instead of MPS.
 - A Detectron2 runner exists but is not listed by default in the model picker.
 
+## Local Trainer
+
+The Trainer uses request-bound supervision. Choose strict Linux CPU execution
+or explicitly select `trusted-local-v1` for Windows CPU or Windows/WSL CUDA.
+The catalogue pins 30 official Ultralytics release assets by name, byte count and
+SHA-256. It covers YOLOv8, YOLO11 and YOLO26 in nano, small, medium, large and
+extra-large variants for detection and segmentation. Representative platform
+runs qualify specific combinations. Eligibility also depends on the selected
+workload, installed dependencies and live resources.
+CUDA requires an explicit device UUID and passes model- and batch-specific
+memory checks. Profile selection does not fall back automatically.
+
+Strict Linux CPU also requires the host to permit unprivileged user, mount
+and PID namespaces, UID/GID mapping, and private tmpfs allocation and attachment.
+A Landlock ABI probe alone cannot establish these prerequisites. The application
+checks writable startup in a bounded disposable process and leaves the strict
+profile unavailable if the check fails. Ubuntu AppArmor policy may allow
+namespace creation but deny mapping or mounting. Use an administrator-approved
+qualification environment with the required permissions; do not disable host
+security controls or run the Trainer as root. The full native CI qualification
+must still execute successfully; a failed prerequisite is not a passing test.
+
+Hosted Linux CI uses a temporary exact-path AppArmor userns permission for
+a disposable copy of the qualification interpreter, following Canonical's
+application-specific policy guidance. The global restriction remains enabled.
+This CI-only permission is removed at step exit; the Trainer's Landlock,
+seccomp, namespace, quota and process ownership checks remain mandatory.
+
+Trusted-local execution is not an operating-system sandbox: ordinary user
+permissions remain in force. Native process ownership, resource admission,
+sampled staging limits, cancellation, and independently verified artifact
+publication do not guarantee isolation from hostile code, a hard disk quota,
+a whole-device VRAM ceiling, or exclusive ownership of unrelated applications.
+Interrupted scratch directories may require manual intervention.
+
+Open a registered project and choose **Training runs** in the web or Electron
+annotator. Under **Start training**, choose an available profile, device and
+model. Select its pinned official checkpoint file or enter its managed
+reference and select **Refresh**. The application verifies the checkpoint's
+size and digest against the release pins. Review annotations in the annotator,
+then use **Review dataset approvals** to adopt and approve the reviewed
+outputs. Assign approved images to both
+training and validation, set the workload options, and select **Start training**.
+The backend seals the selection and runs training in the background.
+
+Smoke admission allows at most 62 images and a 16 MiB publication, with up to
+three epochs and batch size two. Research admission allows up to 96 images
+and a 48 MiB publication, including metadata. The trusted-local research
+preset allows up to 20 epochs, batch size four on CPU or two on CUDA, and a
+600-second training deadline. Strict Linux CPU research retains its
+240-second, three-epoch, batch-two envelope. Streaming larger datasets
+and supporting longer research runs are follow-up work. Checkpoint
+provisioning is explicit.
+
+**Cancel run** records a request for the owning supervisor. Reopen the same
+project to read the durable terminal state. Use **Verify artifact digests** to
+check the published checkpoint, metrics, and summary against the recorded
+output commitment.
+Submission receipts are bounded and held in memory. Durable runs and verified
+results remain readable on reopening. Interrupted runs and staging with
+uncertain ownership require manual intervention.
+
+The YOLOv8n smoke tests exercise the production training and publication
+pipeline on tiny fixtures. They measure execution and artifact integrity.
+Use a representative dataset and a separate evaluation protocol to measure
+model quality.
+
 ## Requirements
 
 - Python 3.12.x is required for the desktop app and the Python backend. The

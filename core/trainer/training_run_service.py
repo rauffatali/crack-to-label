@@ -20,3 +20,18 @@ def create_training_run(plan, *, store):
     except plan_owner.TrainingPlanError:
         domain._fail("plan_revalidation_failed")
     return store._create(fresh)
+
+
+def create_provider_training_run(plan, *, store, request_sha256):
+    """Admit a sealed plan with an immutable private request commitment."""
+    if type(store) is not TrainingRunStore or not store._writable:
+        domain._fail("run_store_read_only")
+    domain._sha(request_sha256)
+    plan_owner.validate_training_plan_value(plan)
+    from core.trainer import training_run_paths
+    root = training_run_paths._root(store._project)
+    training_run_paths._verify(store._project, root, store._marker)
+    fresh = training_plan_builder.revalidate_training_plan(plan, root=root.parent.parent)
+    if fresh.to_dict() != plan.to_dict():
+        domain._fail("plan_revalidation_failed")
+    return store._create(fresh, request_sha256=request_sha256)

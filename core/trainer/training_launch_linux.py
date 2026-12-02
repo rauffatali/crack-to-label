@@ -10,6 +10,7 @@ import time
 
 from core.trainer import training_run as d
 from core.trainer import training_process_linux as identity
+from core.trainer.training_capacity import PRODUCTION_TIMING
 
 
 def _wait_fd(fd, event, deadline):
@@ -22,16 +23,32 @@ def _wait_fd(fd, event, deadline):
         raise TimeoutError("probe I/O deadline")
 
 
+def _close_owned_fds(fds):
+    failure = None
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError as error:
+            failure = failure or error
+    if failure is not None:
+        raise RuntimeError("cancellation_requires_intervention") from failure
+
+
 class _Child:
-    def __init__(self, process, pidfd, incoming, outgoing, errors):
+    def __init__(self, process, pidfd, incoming, outgoing, errors, *, provider=False, scope=None):
         self.process, self.pidfd = process, pidfd
         self.incoming, self.outgoing, self.errors = incoming, outgoing, errors
         self.identity = identity._identity(process.pid)
         self.error_bytes = 0
         self.closed = False
+        self._retired = False
         self.exit_code = None
+        self.provider = provider
+        self.scope = scope
+        self.diagnostic = bytearray()
 
     def _stderr(self):
+        self._require_descriptors()
         while True:
             try:
                 chunk = os.read(self.errors, 4096)
@@ -42,10 +59,25 @@ class _Child:
             self.error_bytes += len(chunk)
             if self.error_bytes > 16384:
                 raise RuntimeError("probe stderr budget")
+            if self.provider:
+                self.diagnostic.extend(chunk)
 
     def verify_worker(self, claim):
         if claim != self.identity or not self.alive():
             d._fail("ownership_unverified")
+        if self.scope is not None:
+            self.scope.verify(self.process.pid)
+        elif self.provider:
+            with open(f"/proc/{self.process.pid}/status", "rb") as stream:
+                encoded = stream.read(65537)
+            if len(encoded) > 65536:
+                d._fail("ownership_unverified")
+            status = dict(row.split(b":", 1) for row in encoded.splitlines() if b":" in row)
+            if (status.get(b"NoNewPrivs", b"").strip() != b"1"
+                    or status.get(b"Seccomp", b"").strip() != b"2"
+                    or status.get(b"Threads", b"").strip() != b"1"
+                    or any(int(status.get(name, b"1"), 16) for name in (b"CapEff", b"CapPrm", b"CapAmb"))):
+                d._fail("ownership_unverified")
 
     def read(self, size, deadline):
         while True:
@@ -76,7 +108,12 @@ class _Child:
             except BlockingIOError:
                 _wait_fd(self.outgoing, select.POLLOUT, deadline)
 
+    def _require_descriptors(self):
+        if self._retired:
+            raise RuntimeError("cancellation_requires_intervention")
+
     def alive(self):
+        self._require_descriptors()
         return identity._alive(self.pidfd)
 
     def wait(self, deadline):
@@ -89,12 +126,16 @@ class _Child:
                     raise
         # An exited, unreaped direct child cannot have its PID recycled.
         self.exit_code = self.process.wait(timeout=max(.001, deadline - time.monotonic()))
+        if self.scope is not None and self.exit_code == 0:
+            self.scope.verify_empty()
         self._stderr()
         return self.exit_code
 
     def close(self):
         if self.closed:
             return
+        self._require_descriptors()
+        grace = PRODUCTION_TIMING.cancellation_grace if self.provider else 1
         for sig in (signal.SIGTERM, signal.SIGKILL):
             if not self.alive():
                 break
@@ -103,23 +144,21 @@ class _Child:
             except ProcessLookupError:
                 pass
             try:
-                self.wait(time.monotonic() + 1)
+                self.wait(time.monotonic() + grace)
             except (TimeoutError, RuntimeError):
                 pass
         if self.alive():
             raise RuntimeError("cancellation_requires_intervention")
+        if self.scope is not None:
+            self.exit_code = self.process.wait(timeout=grace)
+            self.scope.stop_and_verify()
         try:
-            self.exit_code = self.process.wait(timeout=1)
+            self.exit_code = self.process.wait(timeout=grace)
         finally:
-            failures = []
-            for fd in (self.incoming, self.outgoing, self.errors, self.pidfd):
-                try:
-                    os.close(fd)
-                except OSError as error:
-                    failures.append(error)
-            self.closed = not failures
-            if failures:
-                raise RuntimeError("cancellation_requires_intervention")
+            # Linux can release an fd even when close reports an error.
+            self._retired = True
+            _close_owned_fds((self.incoming, self.outgoing, self.errors, self.pidfd))
+            self.closed = True
 
 
 class _FileActions(c.Structure):
@@ -200,8 +239,12 @@ class _PidfdProcess:
             _wait_fd(self.pidfd, select.POLLIN, deadline)
 
 
-def _atomic_spawn(command, incoming, outgoing, errors, parent):
+def _atomic_spawn(command, incoming, outgoing, errors, parent, *, staging=None, namespace_mount_fd=None, trusted=False):
     """glibc performs CLONE_PIDFD and exec entirely in native code."""
+    from .training_producer_staging import launch_channels
+    channels = launch_channels(incoming, outgoing, errors, staging=staging)
+    if namespace_mount_fd is not None:
+        channels += ((namespace_mount_fd, 5),)
     import fcntl
     libc = _spawn_api()
     actions = _FileActions()
@@ -211,15 +254,16 @@ def _atomic_spawn(command, incoming, outgoing, errors, parent):
     failure = None
     try:
         # Sources above all destinations make the child dup actions collision-free.
-        for source in (incoming, outgoing, errors):
+        for source, _ in channels:
             duplicated.append(fcntl.fcntl(source, fcntl.F_DUPFD_CLOEXEC, 10))
-        for source, target in zip(duplicated, (3, 4, 2), strict=True):
+        for source, (_, target) in zip(duplicated, channels, strict=True):
             _spawn_checked(libc.posix_spawn_file_actions_adddup2(c.byref(actions), source, target))
         for target, flags in ((0, os.O_RDONLY), (1, os.O_WRONLY)):
             _spawn_checked(libc.posix_spawn_file_actions_addopen(c.byref(actions), target, b"/dev/null", flags, 0))
-        _spawn_checked(libc.posix_spawn_file_actions_addclosefrom_np(c.byref(actions), 5))
+        _spawn_checked(libc.posix_spawn_file_actions_addclosefrom_np(c.byref(actions), 6 if namespace_mount_fd is not None else 5))
         _spawn_checked(libc.posix_spawn_file_actions_addchdir_np(c.byref(actions), b"/"))
-        args = command + ["linux", "3", "4", str(parent["pid"]), parent["boot_id"], parent["start_ticks"]]
+        platform = "linux-staged" if namespace_mount_fd is not None else "linux-trusted" if trusted else "linux"
+        args = command + [platform, "3", "4", str(parent["pid"]), parent["boot_id"], parent["start_ticks"]]
         argv = (c.c_char_p * (len(args) + 1))(*(os.fsencode(arg) for arg in args), None)
         environment = (c.c_char_p * 1)(None)
         _spawn_checked(libc.pidfd_spawn(c.byref(result), os.fsencode(command[0]), c.byref(actions), None, argv, environment))
@@ -274,8 +318,8 @@ def _create(command, deadline, *, runtime, _creation_token=None):
     _authorize_creation(runtime)
     if sys.platform != "linux" or not identity._supported():
         d._fail("executor_unavailable")
-    from core.trainer.training_executor import _worker_command
-    if command != _worker_command():
+    from core.trainer.training_executor import _command_for_runtime
+    if command != _command_for_runtime(runtime):
         raise TypeError("fixed worker required")
     if time.monotonic() >= deadline:
         raise _PreallocationDeadline(_PREALLOCATION_TOKEN, runtime, deadline, _creation_token)
@@ -288,11 +332,24 @@ def _create(command, deadline, *, runtime, _creation_token=None):
         for _ in range(3):
             fds.extend(os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK))
         read_in, write_in, read_out, write_out, read_err, write_err = fds
-        process = _atomic_spawn(command, read_in, write_out, write_err, parent)
+        namespace = getattr(runtime, "_namespace_mount", None)
+        trusted = getattr(runtime, "_trusted_stage", None)
+        scope = None
+        process = (_atomic_spawn(command, read_in, write_out, write_err, parent, trusted=True)
+                   if trusted is not None else _atomic_spawn(command, read_in, write_out, write_err, parent) if namespace is None
+                   else namespace.launch_provider(command, (read_in, write_out, write_err), deadline))
         pidfd = process.pidfd
+        if trusted is not None:
+            from .training_gpu import WorkerScope
+            scope = WorkerScope()
+            scope.attach(process.pid)
         for fd in (read_in, write_out, write_err):
-            os.close(fd); fds.remove(fd)
-        child = _Child(process, pidfd, read_out, write_in, read_err)
+            fds.remove(fd)
+            _close_owned_fds((fd,))
+        options = {"provider": getattr(runtime, "execution_kind", None) == d.PROVIDER_KIND}
+        if scope is not None:
+            options["scope"] = scope
+        child = _Child(process, pidfd, read_out, write_in, read_err, **options)
         runtime.native = child
         return child
     except BaseException:
@@ -306,10 +363,11 @@ def _create(command, deadline, *, runtime, _creation_token=None):
                 except ProcessLookupError:
                     pass
             process.wait(timeout=1)
+            if scope is not None:
+                scope.stop_and_verify()
         raise
     finally:
         if child is None:
-            for fd in fds:
-                os.close(fd)
             if pidfd is not None:
-                os.close(pidfd)
+                fds.append(pidfd)
+            _close_owned_fds(fds)

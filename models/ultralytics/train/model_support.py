@@ -17,6 +17,25 @@ ULTRALYTICS_ARCHITECTURE_HEADS = ("detect", "instance_segment")
 _TASKS = {"detect": "object_detection", "instance_segment": "instance_segmentation"}
 _ADAPTERS = {"detect": ("ultralytics-yolo-detection", 1),
              "instance_segment": ("ultralytics-yolo-segmentation", 1)}
+
+
+class UltralyticsTarget(tuple):
+    __slots__ = ()
+
+    def __new__(cls, model_identity, resource_name, task):
+        return tuple.__new__(cls, (model_identity, resource_name, task))
+
+    model_identity = property(lambda self: self[0])
+    resource_name = property(lambda self: self[1])
+    task = property(lambda self: self[2])
+
+
+def resolve_model_target(model_identity):
+    """Resolve a semantic identity without discovering or loading any asset."""
+    model = validate_ultralytics_model_identity(model_identity)
+    suffix = "-seg" if model.architecture_head == "instance_segment" else ""
+    return UltralyticsTarget(model, model.model_family + model.model_scale + suffix + ".pt",
+                             "segment" if suffix else "detect")
 _MESSAGES = {
     "invalid_ultralytics_model_binding": "The Ultralytics model binding is invalid.",
     "unrecognized_ultralytics_model_target": "The Ultralytics semantic model target is unrecognized.",

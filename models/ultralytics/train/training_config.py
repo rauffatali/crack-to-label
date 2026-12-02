@@ -4,6 +4,9 @@ Epochs are an upper budget, batch size a requested sample count, and the seed
 training RNG intent. No defaults or framework recipe are implied. This value
 owns no model/task compatibility, split, conversion, resources, runtime
 capability or training readiness. Schema revisions own field meanings/bounds.
+The current CPU execution policies disable framework early stopping and require
+all budgeted epochs for a successful publication. An interrupted or otherwise
+incomplete run does not publish as successful.
 
 NO STANDALONE DIGEST JUSTIFIED: future TrainingPlan binds the whole canonical
 value. This transient contract has no persistence or implementation provenance.

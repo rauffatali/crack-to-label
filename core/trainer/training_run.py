@@ -31,6 +31,35 @@ _DECIMAL = re.compile(r"(?:0|[1-9][0-9]{0,38})\Z")
 _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z\Z")
 _EXECUTOR = {"executor_kind": "local-process", "executor_contract_version": 1, "worker_protocol_version": 1}
 _RESULT = {"kind": "contract_probe", "passed": True, "worker_protocol_version": 1}
+PROVIDER_KIND = "ultralytics_train_v1"
+PROVIDER_FAILURES = frozenset(("provider_preflight_failed", "provider_execution_failed",
+                               "provider_output_invalid", "provider_quota_exceeded"))
+_CODES = _CODES | PROVIDER_FAILURES
+
+
+def provider_executor(request_sha256):
+    _sha(request_sha256)
+    return {"executor_kind": "local-process", "executor_contract_version": 2,
+            "worker_protocol_version": 2, "request_sha256": request_sha256}
+
+
+def _provider_progress(value):
+    _fields(value, ("phase", "completed", "total"))
+    if value["phase"] != PROVIDER_KIND:
+        _fail()
+    _integer(value["total"], 1, 500)
+    _integer(value["completed"], 0, value["total"])
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderProgress:
+    completed: int
+    total: int
+
+    def to_dict(self):
+        value = {"phase": PROVIDER_KIND, "completed": self.completed, "total": self.total}
+        _provider_progress(value)
+        return value
 _EVENT_FIELDS = ("schema_version", "run_id", "sequence", "timestamp", "kind", "payload")
 _PAYLOADS = {
     "created": ("header_sha256",), "launch_claimed": ("nonce", "controller_id"),
@@ -222,6 +251,8 @@ def _exit(value, platform=None):
 
 
 def _progress(value):
+    if type(value) is dict and value.get("phase") == PROVIDER_KIND:
+        return _provider_progress(value)
     _fields(value, ("phase", "completed", "total"))
     if value["phase"] != "contract_probe":
         _fail()
@@ -231,6 +262,16 @@ def _progress(value):
 
 def _outcome(state, result, error):
     if state == "SUCCEEDED":
+        if type(result) is dict and result.get("kind") == PROVIDER_KIND:
+            _fields(result, ("kind", "worker_protocol_version", "completed_epochs",
+                             "request_sha256", "output_sha256"))
+            _integer(result["worker_protocol_version"], 2, 2)
+            _integer(result["completed_epochs"], 1, 500)
+            _sha(result["request_sha256"])
+            _sha(result["output_sha256"])
+            if error is not None:
+                _fail()
+            return
         _fields(result, _RESULT)
         if result["kind"] != "contract_probe" or result["passed"] is not True:
             _fail()
@@ -239,7 +280,7 @@ def _outcome(state, result, error):
             _fail()
     elif state in ("FAILED", "INTERRUPTED"):
         _fields(error, ("code",))
-        allowed = FAILURE_CODES if state == "FAILED" else INTERRUPTION_CODES
+        allowed = FAILURE_CODES | PROVIDER_FAILURES if state == "FAILED" else INTERRUPTION_CODES
         if type(error["code"]) is not str or error["code"] not in allowed or result is not None:
             _fail()
     elif result is not None or error is not None:
@@ -332,11 +373,14 @@ def _validate_run(value):
         _plan.training_plan_from_dict(value["plan"])
     except _plan.TrainingPlanError as exc:
         _fail("plan_binding_mismatch" if exc.code == "training_plan_digest_mismatch" else "invalid_training_run")
-    _fields(value["executor_identity"], _EXECUTOR)
-    if value["executor_identity"] != _EXECUTOR or any(
-            type(value["executor_identity"][key]) is not type(expected) for key, expected in _EXECUTOR.items()):
+    provider = value["execution_kind"] == PROVIDER_KIND
+    expected_executor = (provider_executor(value["executor_identity"].get("request_sha256"))
+                         if provider and type(value["executor_identity"]) is dict else _EXECUTOR)
+    _fields(value["executor_identity"], expected_executor)
+    if value["executor_identity"] != expected_executor or any(
+            type(value["executor_identity"][key]) is not type(expected) for key, expected in expected_executor.items()):
         _fail("executor_mismatch")
-    if value["execution_kind"] != "contract_probe":
+    if value["execution_kind"] not in ("contract_probe", PROVIDER_KIND):
         _fail("unsupported_execution_kind")
     state = value["state"]
     if type(state) is not str or state not in STATES:
@@ -358,6 +402,18 @@ def _validate_run(value):
         _fail()
     _progress(value["progress"])
     _outcome(state, value["result"], value["error"])
+    if value["progress"]["phase"] != value["execution_kind"]:
+        _fail()
+    if provider and value["progress"]["total"] != value["plan"]["training_config"]["epochs"]:
+        _fail()
+    if state == "SUCCEEDED":
+        if value["result"]["kind"] != value["execution_kind"]:
+            _fail()
+        if provider and (value["result"]["request_sha256"] != expected_executor["request_sha256"]
+                         or value["result"]["completed_epochs"] != value["progress"]["total"]):
+            _fail()
+    if not provider and value["error"] is not None and value["error"]["code"] in PROVIDER_FAILURES:
+        _fail()
     launch = value["launch"]
     if launch is not None:
         _fields(launch, ("nonce", "controller_id", "claimed_at", "runtime_identity", "worker_identity",
@@ -390,6 +446,11 @@ def _validate_run(value):
             _exit(launch["process_exit"], launch["worker_identity"]["platform"])
             if not launch["ready_at"] <= launch["process_exit"]["observed_at"] <= value["updated_at"]:
                 _fail()
+        if provider and state == "SUCCEEDED":
+            observed = launch["process_exit"]
+            if (launch["admitted_at"] is None or observed is None or observed["exit_code"] != 0
+                    or not launch["admitted_at"] <= observed["observed_at"] <= value["finished_at"]):
+                _fail()
     elif value["started_at"] is not None or state not in ("CREATED", "CANCELLED"):
         _fail()
     if state == "CREATED" and (launch is not None or value["cancel_requested_at"] is not None):
@@ -406,7 +467,7 @@ def _validate_run(value):
         _fail()
     if value["progress"]["completed"] and value["started_at"] is None:
         _fail()
-    if state == "SUCCEEDED" and value["progress"]["completed"] != 1:
+    if state == "SUCCEEDED" and value["progress"]["completed"] != value["progress"]["total"]:
         _fail()
     if value["finished_at"] is not None:
         for field in ("started_at", "cancel_requested_at"):
@@ -505,9 +566,11 @@ def _projection_hash(projection, header_hash, event_hash):
 
 
 def _initial(header):
+    progress = (ProviderProgress(0, header["plan"]["training_config"]["epochs"]).to_dict()
+                if header["execution_kind"] == PROVIDER_KIND else TrainingRunProgress(completed=0).to_dict())
     return training_run_from_dict({**header, "state": "CREATED", "revision": 1, "last_event_sequence": 1,
         "updated_at": header["created_at"], "started_at": None, "finished_at": None, "launch": None,
-        "cancel_requested_at": None, "progress": TrainingRunProgress(completed=0).to_dict(),
+        "cancel_requested_at": None, "progress": progress,
         "result": None, "error": None})
 
 
@@ -559,6 +622,9 @@ def _reduce(run, kind, payload, timestamp):
         if state == "CREATED":
             value["finished_at"] = timestamp
     elif kind == "progress_updated":
+        if (payload["progress"]["phase"] != value["execution_kind"]
+                or payload["progress"]["total"] != value["progress"]["total"]):
+            _fail("run_conflict")
         if value["progress"] == payload["progress"]:
             return run
         if state != "RUNNING" or payload["progress"]["completed"] < value["progress"]["completed"]:
@@ -571,8 +637,12 @@ def _reduce(run, kind, payload, timestamp):
                 return run
             _fail("run_conflict")
         if target == "SUCCEEDED":
-            if state != "RUNNING" or value["progress"]["completed"] != 1:
+            if state != "RUNNING" or value["progress"]["completed"] != value["progress"]["total"]:
                 _fail("run_conflict")
+            if value["execution_kind"] == PROVIDER_KIND:
+                observed = launch["process_exit"]
+                if observed is None or observed["exit_code"] != 0 or observed["observed_at"] < launch["admitted_at"]:
+                    _fail("run_conflict")
         elif target == "CANCELLED":
             if state != "CANCEL_REQUESTED":
                 _fail("run_conflict")

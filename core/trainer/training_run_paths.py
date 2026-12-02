@@ -14,7 +14,7 @@ from core.trainer import training_run as domain
 _MARKER_FIELDS = ("schema_version", "database_schema_version", "store_id", "application_id",
                   "scope_id", "platform", "root_path", "directory_identity")
 _NAMES = frozenset((".storage.lock", "store.json", "runs.sqlite3", "runs.sqlite3-wal", "runs.sqlite3-shm",
-                    ".executor.lock", "data"))
+                    ".executor.lock", "data", "work"))
 _MUTEXES = {}
 _MUTEX_GUARD = threading.Lock()
 
@@ -108,7 +108,7 @@ def _verify(project, root, expected=None, *, coordinated=False):
         if names - _NAMES:
             domain._fail("store_binding_mismatch")
         for name in names:
-            if name == "data":
+            if name in ("data", "work"):
                 info = paths.inspect_path(root / name)
                 if info is None or not stat.S_ISDIR(info.st_mode):
                     domain._fail("unsafe_path")

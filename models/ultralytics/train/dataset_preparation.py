@@ -1,8 +1,4 @@
-"""Inert YOLOv8 Nano detection preparation from sealed PNG/box snapshots only.
-
-This format contract grants no framework execution support. Polygons, masks,
-other model targets, and oriented/non-PNG images remain explicitly unsupported.
-"""
+"""Deterministic YOLO labels from sealed, unrotated PNG vector annotations."""
 
 from contextlib import ExitStack
 import json
@@ -11,6 +7,8 @@ from core.trainer import geometry_policy
 from core.trainer import materialized_snapshot as snapshots
 from core.trainer import training_plan_builder as builder
 from core.trainer import provider_dataset_publication as publication
+from . import model_support
+from core.trainer.model_identity import training_model_identity_from_dict
 
 
 def _capture(destination, snapshot):
@@ -55,25 +53,84 @@ def _capture(destination, snapshot):
     return captured
 
 
-def _target(wire):
+def _target(wire, head="detect"):
     model = wire["model_identity"]
-    if (model["provider_id"] != "ultralytics" or
-            (model["model_family"], model["model_scale"], model["architecture_head"])
-            != ("yolov8", "n", "detect") or
-            wire["task_identity"]["task_kind"] != "object_detection" or
-            wire["adapter_identity"]["adapter_id"] != "ultralytics-yolo-detection" or
+    model_support.resolve_model_target(training_model_identity_from_dict(model))
+    segment = head == "instance_segment"
+    if (model["architecture_head"] != head or
+            wire["task_identity"]["task_kind"] != ("instance_segmentation" if segment else "object_detection") or
+            wire["adapter_identity"]["adapter_id"] != ("ultralytics-yolo-segmentation" if segment else "ultralytics-yolo-detection") or
             wire["adapter_identity"]["adapter_contract_version"] != 1 or
-            wire["geometry_policy"]["policy_kind"] != "detection_boxes_and_polygon_envelopes"):
+            wire["geometry_policy"]["policy_kind"] != ("instance_polygons_only" if segment else "detection_boxes_and_polygon_envelopes")):
         publication._fail("unsupported_preparation_target")
 
 
 @publication._errors
-def prepare_detection_dataset(plan, *, destination):
+def prepare_detection_dataset(plan, *, destination, reuse=False):
+    return _prepare_dataset(plan, destination=destination, head="detect", reuse=reuse)
+
+
+@publication._errors
+def prepare_segmentation_dataset(plan, *, destination, reuse=False):
+    return _prepare_dataset(plan, destination=destination, head="instance_segment", reuse=reuse)
+
+
+def serialize_labels(plan, annotation, mapping):
+    """Preserve each validated vector instance; never approximate masks or groups."""
+    image, semantics = annotation["image"], annotation["semantics"]
+    if (image["encoded_format"] != "PNG" or image["exif_orientation"] != 1
+            or semantics.get("coco_instance_groups") or set(semantics) - {"boxes", "polygons", "coco_instance_groups"}):
+        publication._fail("unsupported_preparation_geometry")
+    segment = plan.model_identity.architecture_head == "instance_segment"
+    boxes = semantics["boxes"]
+    if segment:
+        # A box paired to the same named polygon may repeat its exact envelope.
+        polygons = {item["instance_id"]: item for item in semantics["polygons"]}
+        paired = set()
+        for box in boxes:
+            identity = box["instance_id"]
+            polygon = polygons.get(identity)
+            if not identity or identity in paired or polygon is None or box["label"] != polygon["label"]:
+                publication._fail("unsupported_preparation_geometry")
+            points = polygon["geometry"]
+            if (not points or any(len(point) != 2 for point in points)
+                    or box["geometry"] != [min(p[0] for p in points), min(p[1] for p in points),
+                                          max(p[0] for p in points), max(p[1] for p in points)]):
+                publication._fail("unsupported_preparation_geometry")
+            paired.add(identity)
+        boxes = ()
+    items = tuple((item, "box_xyxy") for item in boxes) + tuple(
+        (item, "polygon_ring") for item in semantics["polygons"])
+    converted = geometry_policy.convert_training_geometry_collection(
+        plan.geometry_policy, source_geometries=tuple((kind, item["geometry"]) for item, kind in items),
+        coordinate_frame=annotation["coordinate_frame"], image_width=image["width"], image_height=image["height"])
+    lines, seen = [], set()
+    for (item, _), (_, coordinates, _) in zip(items, converted):
+        class_id = mapping[item["label"]]
+        if type(class_id) is not int or not 0 <= class_id < len(mapping):
+            publication._fail("invalid_class_mapping")
+        if item["instance_id"] in seen:
+            publication._fail("duplicate_instance")
+        seen.add(item["instance_id"])
+        width, height = image["width"], image["height"]
+        if segment:
+            numbers = [float(v / (width if k == 0 else height)) for point in coordinates for k, v in enumerate(point)]
+        else:
+            x1, y1, x2, y2 = coordinates
+            numbers = [float(v) for v in ((x1+x2)/(2*width), (y1+y2)/(2*height),
+                                         (x2-x1)/width, (y2-y1)/height)]
+        if not all(0 <= v <= 1 for v in numbers):
+            publication._fail("invalid_normalized_geometry")
+        lines.append(str(class_id) + " " + " ".join(format(v, ".17g") for v in numbers))
+    return ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+
+
+def _prepare_dataset(plan, *, destination, head, reuse):
     """Validate all inputs and derive all bytes before reserving any destination."""
     project = publication.validate_destination(destination)
     fresh = builder.revalidate_training_plan(plan, root=destination._root)
     wire = fresh.to_dict()
-    _target(wire)
+    _target(wire, head)
     snapshot = snapshots.load_materialized_snapshot(destination._root, wire["snapshot_id"])
     captured = _capture(destination, snapshot)
     classes = sorted(snapshot.spec.class_map, key=lambda item: item.class_id)
@@ -86,37 +143,8 @@ def prepare_detection_dataset(plan, *, destination):
         image_bytes = captured[member.image_path]
         annotation = snapshots.decode_json(captured[member.annotation_path])
         snapshots.validate_annotation(annotation, snapshot.spec, member, image_bytes)
-        image = annotation["image"]
-        semantics = annotation["semantics"]
-        if (image["encoded_format"] != "PNG" or image["exif_orientation"] != 1 or
-                semantics["polygons"] or semantics.get("coco_instance_groups")):
-            publication._fail("unsupported_preparation_geometry")
-        boxes = semantics["boxes"]
-        converted = geometry_policy.convert_training_geometry_collection(
-            fresh.geometry_policy, source_geometries=tuple(
-                ("box_xyxy", item["geometry"]) for item in boxes),
-            coordinate_frame=annotation["coordinate_frame"],
-            image_width=image["width"], image_height=image["height"])
-        lines = []
-        seen = set()
-        for item, (_, coordinates, _) in zip(boxes, converted):
-            class_id = mapping[item["label"]]
-            if item["instance_id"] in seen:
-                publication._fail("duplicate_instance")
-            seen.add(item["instance_id"])
-            x1, y1, x2, y2 = coordinates
-            width, height = image["width"], image["height"]
-            values = ((x1 + x2) / (2 * width), (y1 + y2) / (2 * height),
-                      (x2 - x1) / width, (y2 - y1) / height)
-            numbers = [float(value) for value in values]
-            if (not all(0 <= value <= 1 for value in numbers) or
-                    numbers[2] <= 0 or numbers[3] <= 0):
-                publication._fail("invalid_normalized_geometry")
-            # Seventeen significant digits round-trip binary64 without truncation.
-            lines.append(str(class_id) + " " + " ".join(format(v, ".17g") for v in numbers))
         assets.extend(((member.stable_image_id + ".png", image_bytes),
-                       (member.stable_image_id + ".txt",
-                        ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8"))))
+                       (member.stable_image_id + ".txt", serialize_labels(fresh, annotation, mapping))))
     split = wire["split_plan"]
     for name, key in (("train.txt", "train_member_ids"),
                       ("validation.txt", "validation_member_ids")):
@@ -126,7 +154,7 @@ def prepare_detection_dataset(plan, *, destination):
     assets.append(("data.yaml", publication.canonical({
         "train": "train.txt", "val": "validation.txt", "names": [c.label for c in classes]})))
     provenance = {"plan": wire, "class_order": [item.to_dict() for item in classes],
-                  "preparation_contract": "yolov8-n-detect-png-boxes-v1"}
+                  "preparation_contract": "ultralytics-png-vectors-v1"}
     assets = tuple(sorted(assets))
     publication_id = publication.digest(publication.canonical({
         "scope_id": project.scope_id, "provenance": provenance,
@@ -134,4 +162,13 @@ def prepare_detection_dataset(plan, *, destination):
     # Revalidation is deliberately before publication admission; no run is created.
     if builder.revalidate_training_plan(plan, root=destination._root).to_dict() != wire:
         publication._fail("snapshot_changed")
-    return publication.publish(destination, publication_id, provenance=provenance, assets=assets)
+    try:
+        return publication.publish(destination, publication_id, provenance=provenance, assets=assets)
+    except publication.PublicationError as error:
+        if not reuse or error.code != "publication_conflict":
+            raise
+        committed = publication.read_publication(destination, publication_id)
+        if (committed is None or committed.assets != assets
+                or json.loads(committed.manifest)["provenance"] != provenance):
+            raise
+        return committed

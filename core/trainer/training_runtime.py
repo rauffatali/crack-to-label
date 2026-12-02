@@ -47,13 +47,24 @@ def _identity(info):
 
 
 class _Directory:
-    def __init__(self, path, fd, identity, windows_handle=None):
+    def __init__(self, path, fd, identity, windows_handle=None, *, detached=False, parent=None, name=None):
         self.path, self.fd, self.identity = path, fd, identity
         self.windows_handle = windows_handle
         self.active = True
+        self._detached, self._parent, self._name = detached, parent, name
 
     def check(self):
-        if not self.active or p.paths.directory_identity(self.path) != self.identity:
+        if not self.active:
+            d._fail("unsafe_path")
+        if self._detached:
+            if _identity(os.fstat(self.fd)) != self.identity:
+                d._fail("unsafe_path")
+            if self._parent is not None:
+                self._parent.check()
+                named = os.stat(self._name, dir_fd=self._parent.fd, follow_symlinks=False)
+                if not stat.S_ISDIR(named.st_mode) or _identity(named) != self.identity:
+                    d._fail("unsafe_path")
+        elif p.paths.directory_identity(self.path) != self.identity:
             d._fail("unsafe_path")
 
     @contextmanager
@@ -153,8 +164,14 @@ def _pin(path, *, parent=None, name=None):
         if sys.platform == "win32":
             from .training_process_windows import _pin_directory
             components = [path] if parent is not None else list(reversed(path.parents)) + [path]
-            for component in components:
-                device, inode, handle = stack.enter_context(_pin_directory(component))
+            for ordinal, component in enumerate(components, 1):
+                try:
+                    device, inode, handle = stack.enter_context(_pin_directory(component))
+                except OSError as error:
+                    role = ("volume-root" if component == Path(path.anchor) else
+                            "target-directory" if component == path else "ancestor")
+                    error._ctl_pin_context = (ordinal, len(components), role)
+                    raise
             identity = {"platform": "windows", "device": str(device), "inode": str(inode)}
             fd = None
         elif sys.platform == "linux":
@@ -171,7 +188,9 @@ def _pin(path, *, parent=None, name=None):
             identity = _identity(os.fstat(fd))
         else:
             d._fail("executor_unavailable")
-        value = _Directory(path, fd, identity, handle if sys.platform == "win32" else None)
+        detached = parent is not None and parent._detached
+        value = _Directory(path, fd, identity, handle if sys.platform == "win32" else None,
+                           detached=detached, parent=parent if detached else None, name=name)
         try:
             value.check()
             yield value
@@ -424,8 +443,12 @@ class VerifiedRuntime:
         self._binding = {"store_id": value["store_id"], "scope_id": value["scope_id"],
                          "run_id": value["run_id"], "launch_nonce": value["launch"]["nonce"],
                          "controller_id": value["launch"]["controller_id"]}
+        self.execution_kind = value["execution_kind"]
+        self.request_sha256 = value["executor_identity"].get("request_sha256")
         self._active, self._used, self._pending = True, False, False
         self.child = self.native = None
+        self._namespace_mount = None
+        self._trusted_stage = None
 
     def _check(self):
         if not self._active:
@@ -445,10 +468,13 @@ class VerifiedRuntime:
         self._check()
         if self._used:
             d._fail("runtime_conflict")
-        from .training_executor_protocol import Bootstrap
-        if type(bootstrap) is not Bootstrap:
+        from .training_executor_protocol import Bootstrap, ProviderBootstrap
+        expected = ProviderBootstrap if self.execution_kind == d.PROVIDER_KIND else Bootstrap
+        if type(bootstrap) is not expected:
             raise TypeError("Bootstrap required")
-        wire = d._decode(Bootstrap.decode(bootstrap._encoded)._encoded)
+        wire = d._decode(expected.decode(bootstrap._encoded)._encoded)
+        if expected is ProviderBootstrap and wire["request"]["request_sha256"] != self.request_sha256:
+            d._fail("run_conflict")
         if any(wire.get(k) != v for k, v in self._binding.items()):
             d._fail("runtime_conflict")
         self._used = self._pending = True

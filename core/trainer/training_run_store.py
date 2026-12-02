@@ -385,12 +385,12 @@ class TrainingRunStore:
         return _context(project, root, marker, True, clock, uuid_factory)
 
     @classmethod
-    def open(cls, *, project):
-        if cls is not TrainingRunStore:
+    def open(cls, *, project, writable=False):
+        if cls is not TrainingRunStore or type(writable) is not bool:
             d._fail()
         root = p._root(project)
         marker = p._verify(project, root)
-        value = _context(project, root, marker, False)
+        value = _context(project, root, marker, writable)
         with value._session():
             pass
         return value
@@ -522,7 +522,7 @@ class TrainingRunStore:
                           controller_id=controller_id, worker_identity=worker_identity)
 
     def _progress(self, run_id, *, expected_revision, nonce, controller_id, worker_identity, progress):
-        if type(progress) is not d.TrainingRunProgress:
+        if type(progress) not in (d.TrainingRunProgress, d.ProviderProgress):
             d._fail()
         return self._fact(run_id, expected_revision, "progress_updated", {"progress": progress.to_dict()},
                           nonce=nonce, controller_id=controller_id, worker_identity=worker_identity)
@@ -536,7 +536,7 @@ class TrainingRunStore:
                           {"process_exit": {"exit_code": exit_code}}, nonce=nonce,
                           controller_id=controller_id, worker_identity=worker_identity)
 
-    def _create(self, plan):
+    def _create(self, plan, *, request_sha256=None):
         if not self._writable:
             d._fail("run_store_read_only")
         owner = p._decode_marker(self._marker)
@@ -545,6 +545,9 @@ class TrainingRunStore:
         h = {"schema_version": 1, "run_id": run_id, "store_id": owner["store_id"], "scope_id": owner["scope_id"],
              "created_at": timestamp, "plan": plan.to_dict(), "executor_identity": d.TrainingExecutorIdentity().to_dict(),
              "execution_kind": "contract_probe"}
+        if request_sha256 is not None:
+            h["execution_kind"] = d.PROVIDER_KIND
+            h["executor_identity"] = d.provider_executor(request_sha256)
         run = d._initial(h)
         _, projection = _parts(run)
         with self._session(write=True) as connection:

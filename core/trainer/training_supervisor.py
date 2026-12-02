@@ -2,6 +2,8 @@
 
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+import hashlib
+import os
 import sys
 import threading
 import time
@@ -9,6 +11,7 @@ import uuid
 
 from core.trainer import training_executor as executor
 from core.trainer import training_executor_protocol as protocol
+from core.trainer.training_capacity import PRODUCTION_TIMING, production_timing
 from core.trainer import training_plan as plans
 from core.trainer import training_plan_builder as builder
 from core.trainer import training_process as process
@@ -51,6 +54,8 @@ class _Owner:
         self.shutdown = threading.Event()
         self.running = True
         self.lease = self.capability = self.child = None
+        self.namespace = None
+        self.timing = PRODUCTION_TIMING
         self.nonce, self.controller = uuid.uuid4().hex, uuid.uuid4().hex
         self.run_id = None
         self.uncertain = False
@@ -198,8 +203,44 @@ class TrainingRunSupervisor:
     def _drive(self, owner, run):
         owner.run_id = run.run_id
         self._plan(run)
+        provider = run.to_dict()["execution_kind"] == d.PROVIDER_KIND
+        writable = trusted = False
+        if provider:
+            from core.trainer import training_workspace as workspace
+            if type(owner.request) is not workspace.ExecutionRequest:
+                d._fail("provider_preflight_failed")
+            execution = owner.request.to_dict()
+            if (owner.request.sha256 != run.to_dict()["executor_identity"]["request_sha256"]
+                    or execution["plan"] != run.to_dict()["plan"]):
+                d._fail("provider_preflight_failed")
+            from .training_trusted_local import is_trusted_local, preflight as trusted_preflight
+            trusted = is_trusted_local(execution)
+            if sys.platform != "linux" and not (trusted and sys.platform == "win32"):
+                d._fail("executor_unavailable")
+            if trusted:
+                trusted_preflight(owner.request)
+            if "accelerator" in execution:
+                from .training_gpu import driver_files, preflight, verify_device
+                if not trusted:
+                    preflight(execution)
+                    verify_device()
+                    driver_files()
+                owner.gpu = execution["accelerator"]
+            from .training_producer_staging import prepare
+            writable = prepare(owner.request, run.to_dict()["executor_identity"]["request_sha256"])
+            if "accelerator" in execution and not writable:
+                d._fail("executor_unavailable")
         if not self.availability().probe_available:
             d._fail("executor_unavailable")
+        if provider:
+            if not trusted:
+                from .training_linux_containment import probe, ContainmentUnavailable
+                try:
+                    probe()
+                except ContainmentUnavailable:
+                    d._fail("executor_unavailable")
+            from models.ultralytics.train.execution_adapter import validate_execution_request
+            validate_execution_request(owner.request, project=self._store._project)
         prepared = owner.stack.enter_context(runtime._prepare_lease(self._store))
         owner.lease = owner.stack.enter_context(prepared.acquire())
         run = self._read(run.run_id, run.revision)
@@ -217,12 +258,36 @@ class TrainingRunSupervisor:
         run = self._current(owner)
         owner.capability = owner.stack.enter_context(runtime._hold_runtime(
             self._store, run.run_id, nonce=owner.nonce, lease=owner.lease))
-        bootstrap = protocol.Bootstrap.create(store_id=run.to_dict()["store_id"],
-            scope_id=run.to_dict()["scope_id"], run_id=run.run_id,
-            launch_nonce=owner.nonce, controller_id=owner.controller)
+        binding = {"store_id": run.to_dict()["store_id"], "scope_id": run.to_dict()["scope_id"],
+                   "run_id": run.run_id, "launch_nonce": owner.nonce, "controller_id": owner.controller}
+        if provider:
+            validate_execution_request(owner.request, project=self._store._project)
+            owner.workspace = owner.stack.enter_context(workspace.provision(owner.capability,
+                request_sha256=owner.request.sha256, inputs=owner.request.inputs))
+            stage = {}
+            if writable:
+                owner.timing = production_timing(owner.request.to_dict())
+                if trusted:
+                    from .training_trusted_local import hold_stage
+                    owner.namespace = owner.stack.enter_context(hold_stage(owner, owner.request))
+                    stage["trusted_stage"] = owner.namespace.descriptor()
+                else:
+                    from .training_namespace_owner import hold_production_namespace
+                    owner.namespace = owner.stack.enter_context(hold_production_namespace(
+                        owner.request, run, owner.workspace, deadline=time.monotonic() + owner.timing.startup,
+                        runtime_seconds=owner.timing.namespace))
+            bootstrap = protocol.ProviderBootstrap.create(**binding, request={**stage,
+                "binding": binding, "request_sha256": owner.request.sha256,
+                "epochs": run.to_dict()["plan"]["training_config"]["epochs"],
+                "duration_seconds": owner.timing.training if writable else 60,
+                "workspace": owner.workspace.descriptor(),
+                "execution": owner.request.to_dict()})
+        else:
+            bootstrap = protocol.Bootstrap.create(**binding)
         self._current(owner)
+        startup = owner.timing.startup if writable else executor.READY_SECONDS
         owner.child = executor._spawn_verified(runtime=owner.capability, bootstrap=bootstrap,
-                                               deadline=time.monotonic() + executor.READY_SECONDS)
+                                               deadline=time.monotonic() + startup)
         run = self._current(owner)
         worker = owner.child.identity.copy()
         run, _ = _mutate(self._store, run, "_worker_ready", "worker_ready",
@@ -231,9 +296,14 @@ class TrainingRunSupervisor:
         run, admission = _mutate(self._store, run, "_admit_worker", "worker_admitted", {},
                                   worker_identity=worker, **claim)
         self._current(owner)
+        if provider and not writable:
+            from .training_output_broker import OutputBroker
+            owner.broker = owner.stack.enter_context(OutputBroker(owner.workspace, owner.request, run, admission))
         owner.child._admit(admission_revision=admission,
                            deadline=time.monotonic() + executor.RESULT_SECONDS)
         self._current(owner)
+        if provider:
+            return self._provider_result(owner, admission=admission)
         owner.child._result(deadline=time.monotonic() + executor.RESULT_SECONDS)
         exit_code = owner.stop()
         if exit_code != 0:
@@ -250,8 +320,119 @@ class TrainingRunSupervisor:
                          state="SUCCEEDED", result=result, **self._credentials(owner, run))
         return self._exit(owner, run, exit_code)
 
+    def _provider_result(self, owner, *, admission=None):
+        retained = getattr(owner, "namespace", None) is not None
+        timing = getattr(owner, "timing", PRODUCTION_TIMING)
+        heartbeat = time.monotonic() + timing.heartbeat
+        accelerator = getattr(owner, "gpu", None)
+        next_sample = time.monotonic() + 2
+        next_stage_sample = time.monotonic()
+        from .training_trusted_local import TrustedStage
+
+        def observe(kind, payload):
+            nonlocal heartbeat, next_sample, next_stage_sample
+            run = self._current(owner)
+            if type(owner.namespace) is TrustedStage and kind == "poll" and time.monotonic() >= next_stage_sample:
+                owner.namespace.sample()
+                next_stage_sample = time.monotonic() + .5
+            if accelerator is not None and kind == "poll" and time.monotonic() >= next_sample:
+                from .training_gpu import sample
+                sample(accelerator["device_uuid"], minimum_free=512)
+                next_sample = time.monotonic() + 2
+            if retained and kind == "poll" and time.monotonic() >= heartbeat:
+                raise TimeoutError("provider heartbeat deadline")
+            if kind in {"progress", "heartbeat"}:
+                heartbeat = time.monotonic() + timing.heartbeat
+            elif kind == "staged_result":
+                heartbeat = float("inf")  # Native exit is governed by the training deadline.
+            if kind == "progress":
+                progress = d.ProviderProgress(payload["completed"], payload["total"])
+                _mutate(self._store, run, "_progress", "progress_updated", {"progress": progress.to_dict()},
+                        progress=progress, **self._credentials(owner, run))
+        def output(payload):
+            self._current(owner)
+            return owner.broker.accept(payload)
+
+        seconds = timing.training if retained else 60
+        try:
+            result = owner.child._provider_result(deadline=time.monotonic() + seconds, observe=observe,
+                                                  output=None if retained else output, retained=retained)
+        except TimeoutError:
+            if retained:
+                d._fail("provider_execution_failed")
+            raise
+        exit_code = owner.stop()
+        if exit_code != 0:
+            d._fail("worker_exit_nonzero")
+        run = self._current(owner)
+        if retained:
+            run = self._exit(owner, run, exit_code)
+            result = self._publish_retained(owner, run, admission, result)
+            owner.namespace.close()
+            if self._current(owner) != run:
+                d._fail("run_conflict")
+            return _mutate(self._store, run, "_terminal", "execution_terminal",
+                           {"state": "SUCCEEDED", "result": result, "error": None},
+                           state="SUCCEEDED", result=result, **self._credentials(owner, run))[0]
+        owner.broker._current()
+        if (not owner.broker.sealed or result["request_sha256"] != owner.request.sha256
+                or result["output_sha256"] != owner.workspace.output_digest()):
+            d._fail("provider_output_invalid")
+        observed = self._exit(owner, run, exit_code)
+        run = self._current(owner)
+        if run != observed:
+            d._fail("run_conflict")
+        run, _ = _mutate(self._store, run, "_terminal", "execution_terminal",
+            {"state": "SUCCEEDED", "result": result, "error": None}, state="SUCCEEDED", result=result,
+            **self._credentials(owner, run))
+        return run
+
+    def _publish_retained(self, owner, run, admission, result):
+        from .training_capacity import authorize_retained_production
+        from .training_output_broker import OutputBroker
+        from models.ultralytics.train.staged_output import open_staged_output
+
+        namespace, request, workspace = owner.namespace, owner.request, owner.workspace
+        namespace.revoke()
+        deadline = time.monotonic() + owner.timing.transfer
+
+        def check_transfer():
+            if time.monotonic() >= deadline:
+                d._fail("cancellation_requires_intervention")
+            if self._current(owner) != run:
+                d._fail("run_conflict")
+
+        capacity = authorize_retained_production(namespace, request, run, workspace, admission)
+        limits = capacity.to_dict()["limits"]["roles"]
+        from .training_trusted_local import TrustedStage
+        from .training_workspace import _names
+        with namespace.retained_directory() as directory:
+            if not {"framework"} <= _names(directory) <= {"framework", "private"}:
+                d._fail("provider_output_invalid")
+            with directory.child("framework") as framework, open_staged_output(
+                    framework, epochs=result["completed_epochs"], role_limits=limits,
+                    trusted_local=type(namespace) is TrustedStage) as output:
+                with OutputBroker(workspace, request, run, admission, capacity=capacity) as broker:
+                    broker._ingest_retained("checkpoint", output.checkpoint_fd, check=check_transfer)
+                    for role, content in (("metrics", output.metrics), ("summary", output.summary)):
+                        digest = hashlib.sha256(content).hexdigest()
+                        for operation, value in (
+                            ("begin", {"role": role, "byte_count": len(content), "sha256": digest}),
+                            *(("chunk", {"hex": content[offset:offset + 4096].hex()})
+                              for offset in range(0, len(content), 4096)),
+                            ("commit", {}),
+                        ):
+                            check_transfer()
+                            broker.accept({"transaction": broker.sequence + 1, "operation": operation, "value": value})
+                    sealed = broker.accept({"transaction": broker.sequence + 1, "operation": "seal", "value": {}})
+                    broker._current()
+                    check_transfer()
+        return {**result, "kind": d.PROVIDER_KIND, "worker_protocol_version": 2,
+                "output_sha256": sealed["output_sha256"]}
+
     def _abort(self, owner, error):
         stopped, exit_code = True, None
+        cleanup_error = None
         try:
             exit_code = owner.stop()
         except BaseException:
@@ -266,16 +447,24 @@ class TrainingRunSupervisor:
             raise error
         if owner.shutdown.is_set() and current.state not in d.TERMINAL | {"CANCEL_REQUESTED"}:
             current, _ = _mutate(self._store, current, "request_cancel", "cancel_requested", {})
+        from .training_trusted_local import TrustedStage
+        if stopped and type(owner.namespace) is TrustedStage:
+            try:
+                owner.namespace.close(require_zero=False)
+            except (OSError, d.TrainingRunError) as exc:
+                cleanup_error = exc
         if current.state not in d.TERMINAL:
-            if not stopped:
+            if not stopped or cleanup_error is not None:
                 state, code = "INTERRUPTED", "cancellation_requires_intervention"
             elif current.state == "CANCEL_REQUESTED":
                 state, code = "CANCELLED", None
             elif isinstance(error, d.TrainingRunError):
                 code = error.code
-                if code not in d.FAILURE_CODES | d.INTERRUPTION_CODES:
+                failures = d.FAILURE_CODES | (d.PROVIDER_FAILURES if
+                    current.to_dict()["execution_kind"] == d.PROVIDER_KIND else frozenset())
+                if code not in failures | d.INTERRUPTION_CODES:
                     raise error
-                state = "FAILED" if code in d.FAILURE_CODES else "INTERRUPTED"
+                state = "FAILED" if code in failures else "INTERRUPTED"
             else:
                 state = "FAILED"
                 code = ("worker_start_timeout" if isinstance(error, TimeoutError)
@@ -292,28 +481,42 @@ class TrainingRunSupervisor:
                 current = self._current(owner, check_cancel=False)
                 if not stopped or current.state != "CANCEL_REQUESTED":
                     raise
+                state = "INTERRUPTED" if cleanup_error is not None else "CANCELLED"
+                outcome = {"code": "cancellation_requires_intervention"} if cleanup_error is not None else None
+                payload = {"state": state, "result": None, "error": outcome}
                 current, _ = _mutate(self._store, current, "_terminal", "execution_terminal",
-                    {"state": "CANCELLED", "result": None, "error": None}, state="CANCELLED",
-                    **self._credentials(owner, current))
+                    payload, **payload, **self._credentials(owner, current))
         if not stopped:
             d._fail("cancellation_requires_intervention")
-        return self._exit(owner, current, exit_code)
+        current = self._exit(owner, current, exit_code)
+        if cleanup_error is not None:
+            raise d.TrainingRunError("cancellation_requires_intervention") from cleanup_error
+        return current
 
     def _release(self, owner):
-        owner.stop()
+        try:
+            owner.stop()
+        except BaseException as error:
+            if owner.namespace is not None:
+                try:
+                    owner.namespace.close(require_zero=False)
+                except BaseException as cleanup:
+                    error.add_note("namespace cleanup: " + repr(cleanup))
+            raise
         owner.stack.close()
         with _RETAINED_LOCK:
             _RETAINED_OWNERS.pop(id(owner), None)
         with self._guard:
             self._owner = None
 
-    def start(self, run_id, *, expected_revision):
+    def start(self, run_id, *, expected_revision, request=None):
         with self._guard:
             if self._closed:
                 d._fail("executor_unavailable")
             if self._owner is not None:
                 d._fail("run_store_busy")
             owner = _Owner(self)
+            owner.request = request
             self._owner = owner
         with _RETAINED_LOCK:
             _RETAINED_OWNERS[id(owner)] = owner
@@ -346,7 +549,8 @@ class TrainingRunSupervisor:
         run = self._read(run_id, expected_revision)
         if run.state == "CREATED":
             return Reconciliation(run, "not_started")
-        if run.state in d.TERMINAL:
+        provider = run.to_dict()["execution_kind"] == d.PROVIDER_KIND
+        if run.state in d.TERMINAL and (not provider or run.to_dict()["launch"] is None):
             return Reconciliation(run, "terminal")
         try:
             with runtime._prepare_lease(self._store, create=False) as prepared:
@@ -354,6 +558,12 @@ class TrainingRunSupervisor:
                     run = self._read(run_id, expected_revision)
                     launch = run.to_dict()["launch"]
                     runtime._verify_runtime(self._store, run_id, nonce=launch["nonce"])
+                    if provider:
+                        from .training_workspace import broker_requires_intervention
+                        if broker_requires_intervention(self._store, run):
+                            return Reconciliation(run, "requires_intervention", "cancellation_requires_intervention", True)
+                        if run.state in d.TERMINAL:
+                            return Reconciliation(run, "terminal")
                     worker = launch["worker_identity"]
                     if worker is None:
                         return Reconciliation(run, "unverified", "ownership_unverified", True)

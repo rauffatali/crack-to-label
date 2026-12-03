@@ -22,10 +22,14 @@ def validate_intent(value):
               "checkpoint_sha256", "checkpoint_bytes", "dataset", "settings")
     if type(value) is not dict:
         domain._fail("provider_preflight_failed")
-    domain._integer(value.get("schema_version"), 1, 2)
-    if value["schema_version"] == 2:
+    domain._integer(value.get("schema_version"), 1, 3)
+    if value["schema_version"] >= 2:
         fields += ("selection", "pixel_mode", "max_image_pixels")
+    if value["schema_version"] == 3:
+        fields += ("model_version_id",)
     domain._fields(value, fields)
+    if value["schema_version"] == 3:
+        domain._sha(value["model_version_id"])
     domain._uuid(value["source_run_id"])
     domain._sha(value["source_output_sha256"])
     domain._sha(value["checkpoint_sha256"])

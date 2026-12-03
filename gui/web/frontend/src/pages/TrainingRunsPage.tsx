@@ -177,7 +177,10 @@ export default function TrainingRunsPage() {
       <div className="mx-auto max-w-6xl space-y-5">
         <header className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="text-2xl font-semibold">Training runs</h1>
-          <Link className="btn-secondary" to={datasetPath ? '/annotate' : '/'}>Back to project</Link>
+          <nav className="flex flex-wrap gap-2" aria-label="Project workspaces">
+            {datasetPath && <Link className="btn-secondary" to="/model-lake">Model Lake</Link>}
+            <Link className="btn-secondary" to={datasetPath ? '/annotate' : '/'}>Back to project</Link>
+          </nav>
         </header>
         {datasetPath ? <ProjectTraining key={datasetPath} /> : <p>Open a project to view its training history.</p>}
       </div>

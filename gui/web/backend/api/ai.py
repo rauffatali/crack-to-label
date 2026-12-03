@@ -626,11 +626,13 @@ def _load_model_thread(
         # Keep model params/tensors on the same device
         runner.ensure_model_device()
 
-        if not session.is_current_ai_attempt(attempt_id):
+        with session._lock:
+            current = session.ai_attempt_id == attempt_id
+            if current:
+                previous = session.set_ai_runner(runner, config)
+        if not current:
             _dispose_runner(runner)
             return
-        session.set_ai_loading(True, 0.95, "Finalising…")
-        previous = session.set_ai_runner(runner, config)
         if previous is not None and previous is not runner:
             previous_lock = session.prediction_lock_for(previous)
             with previous_lock:
@@ -1132,6 +1134,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         runner = session.ai_runner
         loading = session.ai_loading
         attempt_id = session.ai_attempt_id
+        cfg = dict(session.ai_active_config or session.ai_config or {})
 
     if runner is None:
         if loading:
@@ -1179,9 +1182,6 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
     simplify_factor: float = max(0.0, polygon_detail / 1000.0)
 
     # Read model id early so prompt restrictions can use it reliably.
-    model_lc = ""
-    with session._lock:
-        cfg = dict(session.ai_config or {})
     model_lc = str(cfg.get("model", "") or "").lower()
     if _PROMPT_OK and prompt_model_kind is not None:
         try:

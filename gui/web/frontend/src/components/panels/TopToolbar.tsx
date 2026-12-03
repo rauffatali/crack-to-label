@@ -192,6 +192,10 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
           Training runs
         </ToolBtn>
 
+        <ToolBtn label="Model Lake" onClick={() => navigate('/model-lake')}>
+          Model Lake
+        </ToolBtn>
+
         <span className="flex-1" />
 
         <span className="ml-1 mr-1 text-sm font-semibold text-gray-200 select-none">

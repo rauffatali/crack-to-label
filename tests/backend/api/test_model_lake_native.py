@@ -1,0 +1,185 @@
+"""Native Model Lake qualification using disposable Trainer projects."""
+
+import os
+import sys
+import time
+import unittest
+from unittest.mock import patch
+from types import SimpleNamespace
+import uuid
+
+from core.trainer.training_run_store import TrainingRunStore
+from gui.web.backend.api import ai, model_lake
+from gui.web.backend.session import SessionState
+from tests.backend.api import test_trainer_training_submissions as trainer_tests
+
+
+@unittest.skipUnless(os.environ.get("CTL_QUALIFY_REAL_TRAINING") == "1", "explicit native application qualification")
+class NativeModelLake(trainer_tests.ApplicationFixture, unittest.TestCase):
+    exercise = trainer_tests.ApplicationNativeAcceptance.exercise
+
+    def exercise_model_lake(self, model, profile, device):
+        self.exercise(model=model, profile=profile)
+        store = TrainingRunStore.open(project=self.project_storage)
+        records = [row.to_dict() for row in store.list_runs(limit=10)]
+        trained, = [row for row in records if "evaluation" not in row]
+        evaluated, = [row for row in records if "evaluation" in row]
+        app = self.client.app
+        app.include_router(model_lake.router)
+        app.include_router(ai.router)
+        session = SessionState(dataset_path=self.dataset, labels=["crack"], images=self.session.images,
+                               app_state=SimpleNamespace(dataset_path=self.dataset))
+        session.settings["ai"]["confidence"] = 0.001
+        self.enterContext(patch.object(model_lake, "get_session", return_value=session))
+        self.enterContext(patch.object(ai, "get_session", return_value=session))
+        capabilities = self.client.get("/api/trainer/capabilities").json()
+        headers = {"X-Trainer-Control": capabilities["control_token"]}
+        params = {"project_scope": self.scope}
+        root = "/api/model-lake"
+
+        def post(path, body, status=200):
+            response = self.client.post(root + path, json=body, params=params, headers=headers)
+            self.assertEqual(response.status_code, status, response.text)
+            return response.json()
+
+        def inventory():
+            response = self.client.get(root, params=params, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            return response.json()
+
+        baseline, candidate = [post("/versions", {"run_id": trained["run_id"], "role": role}, 201)["id"]
+                               for role in ("best", "last")]
+        self.assertIsNone(inventory()["active"])
+        self.assertNotEqual(baseline, candidate)
+        baseline_path, candidate_path = (f"/versions/{item}" for item in (baseline, candidate))
+        first = post(baseline_path + "/evidence", {"run_id": evaluated["run_id"], "revision": 2})
+        work = store._root / "work" / trained["run_id"]
+        work.rename(self.workspace / "disposable-training-unavailable")
+        evaluation = {"submission_id": uuid.uuid4().hex, "project_scope": self.scope,
+                      "source_run_id": trained["run_id"], "model_version_id": candidate,
+                      "checkpoint_role": "last", "dataset": "training_validation", "profile": profile,
+                      "device": "cpu", "settings": {"image_size": 96}}
+        response = self.client.post("/api/trainer/evaluations", json=evaluation, headers=headers)
+        self.assertEqual(response.status_code, 202, response.text)
+        for job in self.poll(evaluation, headers):
+            if job["status"] in ("failed", "cancelled", "finished"):
+                self.assertEqual(job["status"], "finished", job)
+                break
+        second = post(candidate_path + "/evidence", {"run_id": job["run_id"], "revision": 3})
+        post(baseline_path + "/baseline", {**first, "revision": 4, "replace": False, "reason": "Initial reference"})
+        post(baseline_path + "/select", {"revision": 5, "reason": "Initial annotation model"})
+        post("/policy", {"revision": 6, "rules": [
+            {"metric": "box.map50", "direction": "maximize", "minimum": 0.0, "required": True}]})
+        assessment = post(candidate_path + "/assessment", {**second, "revision": 7})
+        self.assertTrue(assessment["eligible"], assessment)
+
+        def loaded(path, version, revision, preview):
+            post(path, {"revision": revision, "device": device, "trust_acknowledged": True}, 202)
+            for _ in range(150):
+                runtime = inventory()["runtime"]
+                if not runtime["loading"]:
+                    break
+                time.sleep(0.2)
+            self.assertIsNone(runtime["error"], runtime)
+            self.assertEqual((runtime["version_id"], runtime["preview"]), (version, preview))
+            self.assertEqual(runtime["device"], device)
+            self.assertEqual(runtime["sha256"], next(item["sha256"] for item in inventory()["versions"]
+                                                     if item["id"] == version))
+            prediction = self.client.post("/api/ai/predict", json={"image_id": 0})
+            self.assertEqual(prediction.status_code, 200, prediction.text)
+            result = prediction.json()
+            self.assertTrue(result["boxes"])
+            self.assertEqual(set(result["labels"]), {"crack"})
+            self.assertEqual(bool(result["polygons"]), model.endswith("-seg.pt"))
+            print("MODEL_LAKE_PREDICTION", runtime, {key: len(value) for key, value in result.items()
+                                                   if isinstance(value, list)}, flush=True)
+            return result
+
+        post("/load", {"revision": 8, "device": device, "trust_acknowledged": False}, 422)
+        loaded("/load", baseline, 8, False)
+        loaded(candidate_path + "/preview", candidate, 8, True)
+        self.assertEqual(inventory()["active"], baseline)
+        loaded("/load", baseline, 8, False)
+        post(candidate_path + "/promote", {"revision": 8, "assessment_id": assessment["id"], "reason": "Policy passed"})
+        self.assertEqual(inventory()["runtime"]["version_id"], baseline)
+        loaded("/load", candidate, 9, False)
+        post("/rollback", {"revision": 9, "reason": "Restore previous annotation model"})
+        loaded("/load", baseline, 10, False)
+        self.assertEqual(inventory()["baseline"]["version_id"], baseline)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows CPU")
+    def test_windows_detection(self):
+        self.exercise_model_lake("yolov8n.pt", "trusted-local-v1", "cpu")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows CUDA")
+    def test_windows_segmentation_cuda(self):
+        self.exercise_model_lake("yolov8n-seg.pt", "trusted-local-v1", "cuda")
+
+    @unittest.skipUnless(sys.platform == "linux", "strict Linux CPU")
+    def test_linux_small_detection(self):
+        self.exercise_model_lake("yolo11s.pt", "strict-linux-cpu-v1", "cpu")
+
+    @unittest.skipUnless(sys.platform == "linux", "strict Linux CPU")
+    def test_linux_cross_run_independent_comparison(self):
+        from PIL import Image, ImageDraw
+
+        profile = "strict-linux-cpu-v1"
+        model = "yolo11s.pt"
+        self.exercise(model=model, profile=profile)
+        store = TrainingRunStore.open(project=self.project_storage)
+        first, = [run.to_dict() for run in store.list_runs(limit=10) if "evaluation" not in run.to_dict()]
+        headers = {"X-Trainer-Control": self.jobs.token(self.scope)}
+
+        def complete(endpoint, request):
+            result = self.client.post("/api/trainer/" + endpoint, json=request, headers=headers)
+            self.assertEqual(result.status_code, 202, result.text)
+            for job in self.poll(request, headers):
+                if job["status"] in ("failed", "cancelled", "finished"):
+                    self.assertEqual(job["status"], "finished", job)
+                    return job["run_id"]
+            self.fail("Native job did not finish")
+
+        other = self.proposal(self.session.images, profile=profile)
+        other["model"] = model
+        second = complete("submissions", other)
+        self.assertNotEqual(first["run_id"], second)
+        independent = []
+        for index in range(3):
+            name = f"images/model-lake-independent-{index}.png"
+            image = Image.new("RGB", (96, 96), (12 + index, 40, 100))
+            ImageDraw.Draw(image).rectangle((30, 30, 65, 65), fill=(195, 220, 247))
+            image.save(self.dataset / name)
+            self.write_annotation(name, "0 0.5 0.5 0.375 0.375\n")
+            self.session.images.append(name)
+            self.approve(name)
+            independent.append(name)
+        snapshot = self.proposal(independent, profile=profile)["snapshot_id"]
+        from core.trainer.model_lake import ModelLake
+        lake = ModelLake(self.project_storage)
+        evidence = []
+        for run_id in (first["run_id"], second):
+            version = lake.register(run_id, "best")["id"]
+            evaluated = complete("evaluations", {"submission_id": uuid.uuid4().hex,
+                "project_scope": self.scope, "source_run_id": run_id, "model_version_id": version,
+                "checkpoint_role": "best", "dataset": "independent_test", "snapshot_id": snapshot,
+                "device": "cpu", "profile": profile, "settings": {"image_size": 96}})
+            evidence.append((version, lake.attach(version, evaluated, revision=lake.snapshot()["revision"])))
+        (baseline, baseline_eval), (candidate, candidate_eval) = evidence
+        lake.set_baseline(baseline, baseline_eval, revision=4, replace=False, reason="Reference on the held-out snapshot")
+        lake.set_policy([{"metric": "box.map50", "direction": "maximize", "minimum": 0.0, "required": True}], revision=5)
+        assessment = lake.assess(candidate, candidate_eval, revision=6)
+        self.assertEqual(assessment["comparability"], {"classification": "strict", "differences": []})
+        outcome, = assessment["outcomes"]
+        self.assertIsNotNone(outcome["improvement"])
+        self.assertEqual(assessment["eligible"], outcome["candidate"] >= outcome["baseline"])
+        if assessment["eligible"]:
+            lake.promote(candidate, assessment["id"], revision=7, reason="Passed held-out no-regression policy")
+            self.assertEqual(lake.snapshot()["active"], candidate)
+        else:
+            from core.trainer.model_lake import ModelLakeError
+            with self.assertRaises(ModelLakeError) as error:
+                lake.promote(candidate, assessment["id"], revision=7, reason="Verify measured regression is blocked")
+            self.assertEqual(error.exception.code, "promotion_ineligible")
+            self.assertIsNone(lake.snapshot()["active"])
+        print("MODEL_LAKE_CROSS_RUN", {"baseline_run": first["run_id"], "candidate_run": second,
+              "snapshot": snapshot, "assessed": assessment}, flush=True)

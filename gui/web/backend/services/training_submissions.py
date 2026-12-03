@@ -254,7 +254,7 @@ class TrainingSubmissions:
                 plan, request = execution_adapter.create_evaluation_request(
                     project=project, source_run_id=body.source_run_id, role=body.checkpoint_role,
                     dataset=body.dataset, settings=body.settings.model_dump(), profile=body.profile,
-                    device=body.device, snapshot_id=body.snapshot_id)
+                    device=body.device, snapshot_id=body.snapshot_id, model_version_id=body.model_version_id)
             else:
                 plan, request = _plan_and_request(project, job.body)
             with self._lock:

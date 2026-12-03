@@ -141,6 +141,12 @@ def _open_marker(directory_handle, name, flags, *, delete=False, _artifact=False
             d._fail("unsafe_path")
     else:
         _marker_name(name)
+    return _open_relative_file(directory_handle, name, flags, delete=delete)
+
+
+def _open_relative_file(directory_handle, name, flags, *, delete=False):
+    from .training_runtime import _name
+    _name(name)
     c, w, n, Status = _native_files()
     import msvcrt
     class Unicode(c.Structure):
@@ -174,20 +180,27 @@ def _publish(directory_handle, pending, target, identity):
         _marker_name(pending)
         if pending == "owner.json" or target != "owner.json":
             d._fail("unsafe_path")
-    c, w, n, Status = _native_files()
-    import msvcrt
     fd = _open_marker(directory_handle, pending, os.O_RDONLY, delete=True, _artifact=artifact)
+    _rename_open_file(fd, target, identity)
+
+
+def _rename_open_file(fd, target, identity, *, replace=False):
     try:
+        from .training_runtime import _name
+        _name(target)
         info = os.fstat(fd)
         if info.st_nlink != 1 or (info.st_dev, info.st_ino) != identity:
             d._fail("unsafe_path")
+        c, w, n, Status = _native_files()
+        import msvcrt
+
         class Rename(c.Structure):
             _fields_ = [("replace", c.c_ubyte), ("root", w.HANDLE),
                         ("length", w.DWORD), ("name", w.WCHAR * (len(target) + 1))]
+
         value = Rename()
-        # Native NULL-root + simple leaf renames inside the source handle's parent.
-        # A non-NULL root forces a directory write-open conflicting with our pins.
-        value.replace, value.root = False, None
+        # A NULL root renames within the source handle's pinned parent.
+        value.replace, value.root = replace, None
         value.length, value.name = len(target.encode("utf-16-le")), target
         status = Status()
         result = n.NtSetInformationFile(msvcrt.get_osfhandle(fd), c.byref(status),

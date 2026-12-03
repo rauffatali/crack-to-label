@@ -312,7 +312,7 @@ wheels = [
 
 [[package]]
 name = "crack-to-label"
-version = "0.2.15.1"
+version = "0.2.16.dev0"
 source = { editable = "." }
 dependencies = [
     { name = "aiofiles" },

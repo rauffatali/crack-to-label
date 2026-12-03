@@ -227,7 +227,9 @@ class VersionedUpdateTests(unittest.TestCase):
         patch = versioned_update.parse_release_tag("v0.2.15.1")
         self.assertLess(versioned_update.parse_release_tag("v0.2.15").precedence, patch_dev.precedence)
         self.assertLess(patch_dev.precedence, patch.precedence)
-        self.assertLess(patch.precedence, versioned_update.parse_project_version("0.2.16.dev0").precedence)
+        lake_dev = versioned_update.parse_project_version("0.2.16.dev0")
+        self.assertLess(patch.precedence, lake_dev.precedence)
+        self.assertLess(lake_dev.precedence, versioned_update.parse_release_tag("v0.2.16").precedence)
         for invalid in ("v0.2.15.0", "v0.2.15.01", "v0.2.15.1.dev0", "v0.2.15.1.1"):
             with self.subTest(invalid=invalid), self.assertRaises(versioned_update.UpdateError):
                 versioned_update.parse_release_tag(invalid)

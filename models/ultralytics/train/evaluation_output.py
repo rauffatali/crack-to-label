@@ -79,7 +79,7 @@ def read_metrics(data, *, images, segmentation, expected_counts):
 
 
 def verify_extensions(metrics, evaluation, population, read_asset):
-    modern = evaluation["schema_version"] == 2
+    modern = evaluation["schema_version"] >= 2
     if modern != (metrics["schema_version"] == 2):
         domain._fail("provider_output_invalid")
     if modern:

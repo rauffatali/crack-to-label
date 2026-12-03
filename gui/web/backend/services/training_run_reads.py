@@ -183,12 +183,16 @@ def read_results(scope, run_id):
                 metrics.pop("pixel_rows", None)
                 for row, label in zip(metrics["classes"], population.labels, strict=True):
                     row["label"] = label
+                confidence = run["evaluation"]["settings"]["confidence_ppm"]
+                confusion = ({"match_iou_ppm": 450000, "confidence_ppm": 250000 if confidence == 1000 else confidence}
+                             if (metrics.get("charts") or {}).get("confusion_counts") is not None else None)
                 return {**value, "kind": "evaluation", "evaluation": run["evaluation"], "metrics": metrics,
                         "population": population.to_dict(), "pixel_metrics": pixels,
                         "algorithm": {"name": "ultralytics_validation", "version": run["evaluation"]["schema_version"],
                                       "split": run["evaluation"]["dataset"],
                                       "overlap_thresholds": [0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95],
-                                      "workers": 0, "deterministic": False, "precision": "fp32"}}
+                                      "workers": 0, "deterministic": False, "precision": "fp32",
+                                      "confusion_matrix": confusion}}
             epochs = run["result"]["completed_epochs"]
             if summary["schema_version"] != 2 or summary["completed_epochs"] != epochs:
                 domain._fail("provider_output_invalid")

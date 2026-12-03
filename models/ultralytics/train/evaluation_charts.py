@@ -58,7 +58,7 @@ def collect_charts(metrics, *, segmentation):
     return {"schema_version": 1, "curves": curves, "confusion_counts": confusion}
 
 
-def validate_charts(charts, *, segmentation, population):
+def validate_charts(charts, *, segmentation, population, max_detections):
     domain._fields(charts, ("schema_version", "curves", "confusion_counts"))
     domain._integer(charts["schema_version"], 1, 1)
     target_groups = ("box", "mask") if segmentation else ("box",)
@@ -95,3 +95,5 @@ def validate_charts(charts, *, segmentation, population):
     for class_id, expected_count in enumerate(population.evaluated_counts):
         if sum(row[class_id] for row in matrix) != expected_count:
             domain._fail("provider_output_invalid")
+    if matrix[-1][-1] != 0 or sum(sum(row) for row in matrix[:-1]) > len(population.members) * max_detections:
+        domain._fail("provider_output_invalid")

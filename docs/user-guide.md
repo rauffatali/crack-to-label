@@ -665,7 +665,10 @@ Prediction-dependent scores come from the admitted validator.
 
 The results include class-mean box and mask precision-recall and confidence
 curves from the validator. Confusion matrices show counts and normalization by
-true class. Matrices are available for up to 64 classes. Curves are unavailable
+true class. The pinned validator uses box matching at IoU 0.45 for this matrix.
+With the default 0.001 validation prefilter, the matrix uses confidence 0.25.
+Otherwise it uses the selected prefilter confidence. JSON records both matrix
+thresholds. Matrices are available for up to 64 classes. Curves are unavailable
 when the split has no targets. Training trends include available losses,
 learning rates and observed epoch durations.
 

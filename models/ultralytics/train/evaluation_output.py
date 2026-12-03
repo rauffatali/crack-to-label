@@ -65,7 +65,8 @@ def verify_extensions(metrics, evaluation, population, read_asset):
         domain._fail("provider_output_invalid")
     if modern:
         from .evaluation_charts import validate_charts
-        validate_charts(metrics["charts"], segmentation=evaluation["pixel_mode"] == "per_class", population=population)
+        validate_charts(metrics["charts"], segmentation=evaluation["pixel_mode"] == "per_class",
+                        population=population, max_detections=evaluation["settings"]["max_detections"])
     pixels = metrics.get("pixel_rows")
     if (pixels is not None) != (evaluation.get("pixel_mode") == "per_class"):
         domain._fail("provider_output_invalid")

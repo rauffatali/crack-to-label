@@ -59,19 +59,22 @@ class ScientificResultsTests(unittest.TestCase):
     def test_verified_curves_and_confusion_reject_unknown_or_unbounded_evidence(self):
         from models.ultralytics.train.evaluation_charts import CURVE_NAMES, validate_charts
 
-        population = SimpleNamespace(labels=("crack",), evaluated_counts=(1,))
+        population = SimpleNamespace(labels=("crack",), evaluated_counts=(1,), members=("member",))
         curves = {f"box_{name}": [[0, 0], [1, 0]] for name in CURVE_NAMES}
         good = {"schema_version": 1, "confusion_counts": [[0, 0], [1, 0]], "curves": curves}
-        validate_charts(good, segmentation=False, population=population)
+        validate_charts(good, segmentation=False, population=population, max_detections=2)
         key = "box_precision_recall"
         for modified in ({**good, "curves": {**curves, "unknown": [[0, 0], [1, 0]]}},
                          {**good, "curves": {**curves, key: [[index / 101, 0] for index in range(102)]}},
                          {**good, "curves": {**curves, key: [[0, 0], [.5, 1.1], [1, 0]]}},
-                         {**good, "confusion_counts": [[0, 0], [1000, 0]]}):
+                         {**good, "confusion_counts": [[0, 0], [1000, 0]]},
+                         {**good, "confusion_counts": [[0, 0], [1, 1]]},
+                         {**good, "confusion_counts": [[0, 3], [1, 0]]}):
             with self.assertRaises(training_run.TrainingRunError):
-                validate_charts(modified, segmentation=False, population=population)
+                validate_charts(modified, segmentation=False, population=population, max_detections=2)
         validate_charts({"schema_version": 1, "confusion_counts": [[0, 0], [0, 0]], "curves": {}},
-                        segmentation=False, population=SimpleNamespace(labels=("crack",), evaluated_counts=(0,)))
+                        segmentation=False, max_detections=2,
+                        population=SimpleNamespace(labels=("crack",), evaluated_counts=(0,), members=("member",)))
 
     def test_comparison_checks_scientific_values_and_discloses_environment(self):
         from copy import deepcopy
@@ -208,6 +211,32 @@ class ScientificResultsTests(unittest.TestCase):
         self.assertEqual(report["zero_prediction_count"], 2)
         with self.assertRaises(training_run.TrainingRunError):
             counts(truth, empty[:-1])
+
+    def test_native_prediction_union_keeps_overlapping_semantic_classes_separate(self):
+        import numpy as np
+        from models.ultralytics.train.pixel_evaluation import _predictions
+
+        class TensorFixture(np.ndarray):
+            def detach(self):
+                return self
+
+            def cpu(self):
+                return self
+
+            def numpy(self):
+                return np.asarray(self)
+
+        masks = np.array([[[1, 1, 0], [0, 0, 0]],
+                          [[0, 1, 1], [0, 0, 0]],
+                          [[0, 1, 0], [0, 1, 0]]], dtype=np.uint8).view(TensorFixture)
+        result = SimpleNamespace(orig_shape=(2, 3), masks=SimpleNamespace(data=masks),
+                                 boxes=SimpleNamespace(cls=np.array([0, 0, 1])))
+        union = _predictions(result, (2, 3), ("crack", "joint"), 3)
+        np.testing.assert_array_equal(union[0], [[True, True, True], [False, False, False]])
+        np.testing.assert_array_equal(union[1], [[False, True, False], [False, True, False]])
+        self.assertEqual(int((union[0] & union[1]).sum()), 1)
+        with self.assertRaises(training_run.TrainingRunError):
+            _predictions(result, (3, 2), ("crack", "joint"), 3)
 
     def test_evaluation_settings_enforce_bounded_integer_wire_contract(self):
         evaluation.validate_settings(evaluation.DEFAULT_SETTINGS)

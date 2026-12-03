@@ -39,6 +39,7 @@ from ..schemas import (
     AICategory,
     AIConfigRequest,
     AIModelInfo,
+    AIRuntimeIdentity,
     AIStatusResponse,
     HFAuthStatusResponse,
     HFAuthValidateRequest,
@@ -600,9 +601,10 @@ def _load_model_thread(
     """Load a model runner in a background thread and report progress to session."""
     runner = None
     try:
-        if not session.is_current_ai_attempt(attempt_id):
-            return
-        session.set_ai_loading(True, 0.05, "Initialising model runner…")
+        with session._lock:
+            if not session.is_current_ai_attempt(attempt_id):
+                return
+            session.set_ai_loading(True, 0.05, "Initialising model runner…")
 
         if not _REGISTRY_OK:
             raise RuntimeError("core.models.registry is not importable.")
@@ -617,20 +619,25 @@ def _load_model_thread(
         )
 
         setattr(runner, "hf_token", resolve_token(session).token)
-        if not session.is_current_ai_attempt(attempt_id):
+        with session._lock:
+            current = session.is_current_ai_attempt(attempt_id)
+            if current:
+                session.set_ai_loading(True, 0.20, "Loading model weights…")
+        if not current:
             _dispose_runner(runner)
             return
-        session.set_ai_loading(True, 0.20, "Loading model weights…")
         runner.load_weights(weights_source, custom_path)
 
         # Keep model params/tensors on the same device
         runner.ensure_model_device()
 
-        if not session.is_current_ai_attempt(attempt_id):
+        with session._lock:
+            current = session.ai_attempt_id == attempt_id
+            if current:
+                previous = session.set_ai_runner(runner, config)
+        if not current:
             _dispose_runner(runner)
             return
-        session.set_ai_loading(True, 0.95, "Finalising…")
-        previous = session.set_ai_runner(runner, config)
         if previous is not None and previous is not runner:
             previous_lock = session.prediction_lock_for(previous)
             with previous_lock:
@@ -970,57 +977,54 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
         "repository_id": getattr(_auth_descriptor_for_size(descriptor, body.size), "repository_id", None),
     }
 
-    # Abort any in-progress load and start fresh
-    if body.load_attempt_id and not session.is_current_ai_attempt(body.load_attempt_id):
-        raise HTTPException(status_code=409, detail="That model-load request is no longer active.")
-    with session._lock:
-        previous_config = session.ai_active_config
-        if previous_config is None and session.ai_runner is not None:
-            previous_config = session.ai_config
-    attempt_id = session.begin_ai_attempt(config)
-    token_resolution = resolve_token(session)
-    if (
-        bool(getattr(descriptor, "gated", False))
-        and body.weights != "custom"
-        and not _local_weights_complete(descriptor, body.size, weights_source, custom_path)
-        and not token_resolution.configured
-    ):
-        with session._lock:
-            session.ai_loading = False
-            session.ai_loading_progress = 0.0
-            session.ai_error_code = HFErrorCode.MISSING_TOKEN.value
-            session.ai_loading_message = "A Hugging Face access token is required for this model."
-        return SuccessResponse(
-            success=True,
-            message="Authentication is required before downloading this model.",
-            load_attempt_id=attempt_id,
-        )
-    with session._lock:
-        if session.ai_loading:
-            logger.info(
-                "New config request received – previous load will be superseded."
-            )
-        session.ai_loading = True
-        session.ai_loading_progress = 0.0
-        session.ai_loading_message = "Starting…"
-        session.ai_config = config
+    from ..services.annotation_loading import LOAD_SLOT
 
-    thread = threading.Thread(
-        target=_load_model_thread,
-        args=(
-            session,
-            descriptor,
-            weights_source,
-            custom_path,
-            config,
-            model_params,
-            attempt_id,
-            previous_config,
-        ),
-        daemon=True,
-        name=f"ai-loader-{body.model}-{body.size}",
-    )
-    thread.start()
+    if not LOAD_SLOT.acquire(blocking=False):
+        raise HTTPException(409, detail={"code": "annotation_load_busy"})
+    launched = False
+    attempt_id = None
+    try:
+        with session._lock:
+            if body.load_attempt_id and session.ai_attempt_id != body.load_attempt_id:
+                raise HTTPException(status_code=409, detail="That model-load request is no longer active.")
+            previous_config = session.ai_active_config
+            if previous_config is None and session.ai_runner is not None:
+                previous_config = session.ai_config
+            attempt_id = session.begin_ai_attempt(config)
+        token_resolution = resolve_token(session)
+        if (
+            bool(getattr(descriptor, "gated", False))
+            and body.weights != "custom"
+            and not _local_weights_complete(descriptor, body.size, weights_source, custom_path)
+            and not token_resolution.configured
+        ):
+            with session._lock:
+                if session.ai_attempt_id == attempt_id:
+                    session.ai_loading = False
+                    session.ai_loading_progress = 0.0
+                    session.ai_error_code = HFErrorCode.MISSING_TOKEN.value
+                    session.ai_loading_message = "A Hugging Face access token is required for this model."
+            return SuccessResponse(
+                success=True, message="Authentication is required before downloading this model.",
+                load_attempt_id=attempt_id,
+            )
+
+        def load():
+            try:
+                _load_model_thread(session, descriptor, weights_source, custom_path, config, model_params,
+                                   attempt_id, previous_config)
+            finally:
+                LOAD_SLOT.release()
+
+        threading.Thread(target=load, daemon=True, name=f"ai-loader-{body.model}-{body.size}").start()
+        launched = True
+    except Exception as error:
+        if attempt_id:
+            _set_safe_load_error(session, attempt_id, error, previous_config)
+        raise
+    finally:
+        if not launched:
+            LOAD_SLOT.release()
 
     return SuccessResponse(
         success=True,
@@ -1037,22 +1041,36 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
 # ---------------------------------------------------------------------------
 
 
-@router.get("/status", response_model=AIStatusResponse)
-def ai_status() -> AIStatusResponse:
-    """Return the current AI model loading / loaded state."""
-    session = _require_session()
+def _runtime_identity(config, generation, device=None):
+    if not config or not config.get("model"):
+        return None
+    return AIRuntimeIdentity(
+        model=config["model"], scale=config.get("size"), family=config.get("model_family"),
+        task=config.get("model_task"), version_id=config.get("model_version_id"),
+        checkpoint_sha256=config.get("checkpoint_sha256"), project_scope=config.get("model_lake_scope"),
+        preview=bool(config.get("model_lake_preview")), generation=generation,
+        device=str(device) if device is not None else None,
+    )
+
+
+def _status(session):
     with session._lock:
         loaded = session.ai_runner is not None
         loading = session.ai_loading
         progress = session.ai_loading_progress
         message = session.ai_loading_message
-        config = session.ai_config
         error_code = session.ai_error_code
         attempt_id = session.ai_attempt_id
+        config = session.ai_active_config
+        if not config and loaded and not loading and not error_code:
+            config = session.ai_config
+        loaded_model = (_runtime_identity(config, session.ai_loaded_generation,
+                                         getattr(session.ai_runner, "device", None)) if loaded else None)
+        requested = (session.ai_requested_config or session.ai_config) if loading or error_code else None
+        requested_model = _runtime_identity(requested, attempt_id, (requested or {}).get("requested_device"))
 
-    model_label: Optional[str] = None
-    if config:
-        model_label = f"{config.get('model', '')} ({config.get('size', '')})"
+    identity = loaded_model if loaded else requested_model
+    model_label = f"{identity.model} ({identity.scale})" if identity else None
 
     caps = {
         "prompt_family": "none",
@@ -1076,6 +1094,8 @@ def ai_status() -> AIStatusResponse:
         loaded=loaded,
         loading=loading,
         model=model_label if (loaded or loading) else None,
+        loaded_model=loaded_model,
+        requested_model=requested_model,
         progress=progress,
         message=message,
         prompt_family=str(caps.get("prompt_family", "none")),
@@ -1096,6 +1116,11 @@ def ai_status() -> AIStatusResponse:
             HFErrorCode.REPOSITORY_TERMS_REQUIRED.value,
         },
     )
+
+
+@router.get("/status", response_model=AIStatusResponse)
+def ai_status() -> AIStatusResponse:
+    return _status(_require_session())
 
 
 # ---------------------------------------------------------------------------
@@ -1132,6 +1157,10 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         runner = session.ai_runner
         loading = session.ai_loading
         attempt_id = session.ai_attempt_id
+        cfg = dict(session.ai_active_config or (session.ai_config if not loading else None) or {})
+        provenance = _runtime_identity(cfg, session.ai_loaded_generation, getattr(runner, "device", None))
+        dataset = session.dataset_path
+        images = session.images
 
     if runner is None:
         if loading:
@@ -1148,16 +1177,16 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         raise HTTPException(status_code=400, detail="No dataset loaded.")
 
     image_id = body.image_id
-    if image_id < 0 or image_id >= len(session.images):
+    if image_id < 0 or image_id >= len(images):
         raise HTTPException(
             status_code=404, detail=f"Image id {image_id} is out of range."
         )
 
-    rel_path = session.images[image_id]
+    rel_path = images[image_id]
 
     # Load image
     try:
-        payload = load_image_payload(str(session.dataset_path), rel_path)
+        payload = load_image_payload(str(dataset), rel_path)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
@@ -1179,9 +1208,6 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
     simplify_factor: float = max(0.0, polygon_detail / 1000.0)
 
     # Read model id early so prompt restrictions can use it reliably.
-    model_lc = ""
-    with session._lock:
-        cfg = dict(session.ai_config or {})
     model_lc = str(cfg.get("model", "") or "").lower()
     if _PROMPT_OK and prompt_model_kind is not None:
         try:
@@ -1576,7 +1602,10 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
 
     labels = box_labels + polygon_labels
 
+    if not session.is_current_runner(runner, attempt_id):
+        raise _stale_prediction_error("Prediction result is stale.")
     return PredictResponse(
+        provenance=provenance,
         boxes=boxes,
         labels=labels,
         scores=scores,
@@ -1610,55 +1639,9 @@ async def ws_ai_progress(websocket: WebSocket) -> None:
     await websocket.accept()
     try:
         while True:
-            session = get_session()
-            with session._lock:
-                loaded = session.ai_runner is not None
-                loading = session.ai_loading
-                progress = session.ai_loading_progress
-                message = session.ai_loading_message
-                config = session.ai_config
-
-            model_label: Optional[str] = None
-            if config:
-                model_label = f"{config.get('model', '')} ({config.get('size', '')})"
-
-            caps_ws = {
-                "prompt_family": "none",
-                "supports_prompt": False,
-                "supports_box_prompt": False,
-                "supports_text_prompt": False,
-                "supports_point_prompt": False,
-                "supports_mask_prompt": False,
-                "supports_interactive_prompt": False,
-            }
-            if config and _PROMPT_OK and prompt_capabilities is not None:
-                try:
-                    caps_ws = {
-                        **caps_ws,
-                        **dict(prompt_capabilities(config) or {}),
-                    }
-                except Exception:
-                    pass
-
-            await websocket.send_json(
-                {
-                    "loaded": loaded,
-                    "loading": loading,
-                    "progress": progress,
-                    "message": message,
-                    "model": model_label,
-                    "prompt_family": str(caps_ws.get("prompt_family", "none")),
-                    "supports_prompt": bool(caps_ws.get("supports_prompt", False)),
-                    "supports_box_prompt": bool(caps_ws.get("supports_box_prompt", False)),
-                    "supports_text_prompt": bool(caps_ws.get("supports_text_prompt", False)),
-                    "supports_point_prompt": bool(caps_ws.get("supports_point_prompt", False)),
-                    "supports_mask_prompt": bool(caps_ws.get("supports_mask_prompt", False)),
-                    "supports_interactive_prompt": bool(caps_ws.get("supports_interactive_prompt", False)),
-                }
-            )
-
-            if not loading:
-                # Loading finished (success or error): send one final frame then close
+            status = _status(get_session())
+            await websocket.send_json(status.model_dump(mode="json"))
+            if not status.loading:
                 break
 
             await asyncio.sleep(0.25)

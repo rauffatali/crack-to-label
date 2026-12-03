@@ -318,6 +318,11 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
           {aiStatus && (
             <div className="rounded-md border border-gray-700 bg-gray-900/60 px-3 py-2">
               <p className="text-[10px] uppercase tracking-wide text-gray-500 mb-1">Model load status</p>
+              {aiStatus.loaded_model && <div>Loaded model · {aiStatus.loaded_model.model}
+                {aiStatus.loaded_model.preview ? ' · preview' : ''}{aiStatus.loaded_model.device ? ` · ${aiStatus.loaded_model.device}` : ''}
+              </div>}
+              {aiStatus.requested_model && (aiStatus.loading || aiStatus.error_code) &&
+                <div>Requested model · {aiStatus.requested_model.model}</div>}
               {aiStatus.loading && (
                 <div
                   className="w-full h-2 bg-gray-800 rounded overflow-hidden mb-1.5"

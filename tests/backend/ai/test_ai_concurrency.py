@@ -306,5 +306,34 @@ class RunnerConcurrencyTests(unittest.TestCase):
             ai_api.resolve_token = original_token
 
 
+class SharedIdentityTests(unittest.TestCase):
+    def test_pending_replacement_does_not_name_the_existing_runner(self):
+        from unittest.mock import patch
+        state = SessionState()
+        state.begin_ai_attempt({"model": "YOLOv8", "size": "n"})
+        state.set_ai_runner(Runner(), state.ai_config)
+        state.begin_ai_attempt({"model": "YOLO11 Segmentation", "size": "s"})
+        with patch.object(ai_api, "get_session", return_value=state):
+            status = ai_api.ai_status()
+        self.assertTrue(status.loaded and status.loading)
+        self.assertEqual(status.model, "YOLOv8 (n)")
+        self.assertEqual(status.requested_model.model, "YOLO11 Segmentation")
+
+    def test_registered_resource_refusal_precedes_deserialization(self):
+        from unittest.mock import patch
+        from gui.web.backend.services import model_lake_inference as inference
+        from core.trainer.model_lake import ModelLakeError
+        size = 24 << 20
+        host, device = inference.registered_budget(size)
+        torch = SimpleNamespace(cuda=SimpleNamespace(is_available=lambda: True))
+        for available in ((host - 1, device), (host, device - 1)):
+            with (self.subTest(available=available), patch.dict("sys.modules", {"torch": torch}),
+                  patch.object(inference, "available_memory", return_value=available),
+                  patch.object(inference, "_frozen_checkpoint") as frozen):
+                with self.assertRaisesRegex(ModelLakeError, "annotation_insufficient_memory"):
+                    inference._runner(None, {"source": {"bytes": size}}, None, None, "cuda", {})
+                frozen.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

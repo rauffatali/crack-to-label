@@ -2,6 +2,9 @@
 
 from contextlib import contextmanager
 import hashlib
+import os
+
+from .training_run_paths import _file_state
 
 from . import training_run as domain, training_runtime as native, training_workspace as workspace
 from .training_output_broker import JOURNAL, METADATA_RESERVATION, PUBLISHED_NAMES
@@ -33,6 +36,41 @@ class VerifiedRunOutput:
         if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
             domain._fail("provider_output_invalid")
         return data
+
+    def copy_checkpoint(self, role, destination, pending):
+        """Transfer one verified framework role through pinned handles."""
+        if role not in ("best", "last"):
+            domain._fail("provider_output_invalid")
+        name = PUBLISHED_NAMES[role]
+        entry = self.rows.get(f"artifacts/{name}")
+        if entry is None:
+            domain._fail("provider_output_invalid")
+        size, sha = entry
+        if not 1 <= size <= 160 << 20:
+            domain._fail("provider_quota_exceeded")
+        with self.directory.child("artifacts") as artifacts:
+            with artifacts.file(name, os.O_RDONLY) as source:
+                before = os.fstat(source)
+                digest = hashlib.sha256()
+                remaining = size
+                with destination.file(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL) as target:
+                    while remaining:
+                        block = os.read(source, min(remaining, 1 << 20))
+                        if not block:
+                            domain._fail("provider_output_invalid")
+                        remaining -= len(block)
+                        digest.update(block)
+                        view = memoryview(block)
+                        while view:
+                            count = os.write(target, view)
+                            if not count:
+                                domain._fail("provider_output_invalid")
+                            view = view[count:]
+                    os.fsync(target)
+                if (before.st_size != size or os.read(source, 1)
+                        or _file_state(os.fstat(source)) != _file_state(before)
+                        or digest.hexdigest() != sha):
+                    domain._fail("provider_output_invalid")
 
     def execution(self, run):
         entry = self.rows.get("config/" + JOURNAL)

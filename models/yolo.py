@@ -103,6 +103,46 @@ class YOLOModelRunner(BaseModelRunner):
             self._model = YOLO(weight_path)
         self._names = getattr(self._model, "names", None)
 
+    def load_registered_weights(self, checkpoint, target, classes):
+        """Install an explicitly trusted Trainer checkpoint from an admitted stream."""
+        from ultralytics.nn.tasks import DetectionModel, SegmentationModel
+        from ultralytics.utils import ROOT, YAML
+        from core.trainer.model_lake import ModelLakeError
+
+        identity = target.model_identity
+        directory = {"yolov8": "v8", "yolo11": "11", "yolo26": "26"}[identity.model_family]
+        suffix = "-seg" if target.task == "segment" else ""
+        template = YAML.load(ROOT / "cfg" / "models" / directory / (identity.model_family + suffix + ".yaml"))
+        expected_type = SegmentationModel if target.task == "segment" else DetectionModel
+
+        class RegisteredYOLO(YOLO):
+            def _load(self, weights, task=None):
+                raw = torch.load(checkpoint, map_location="cpu", weights_only=False)
+                if type(raw) is not dict:
+                    raise ModelLakeError("annotation_checkpoint_incompatible")
+                model = raw.get("ema") or raw.get("model")
+                if type(model) is not expected_type:
+                    raise ModelLakeError("annotation_checkpoint_incompatible")
+                names = getattr(model, "names", None)
+                if type(names) is dict and set(names) == set(range(len(classes))):
+                    names = [names[index] for index in range(len(classes))]
+                if (names != classes or model.model[-1].nc != len(classes)
+                        or model.yaml.get("scale") != identity.model_scale
+                        or any(model.yaml.get(key) != template.get(key) for key in
+                               ("backbone", "head", "scales", "end2end", "reg_max"))):
+                    raise ModelLakeError("annotation_checkpoint_incompatible")
+                self.model = model.float().eval()
+                self.task = task
+                self.ckpt = None
+                self.ckpt_path = None
+                self.model_name = weights
+                self.overrides = {"task": self.task, "model": weights}
+                self.model.args = self.overrides.copy()
+                self.model.names = dict(enumerate(classes))
+
+        self._model = RegisteredYOLO(target.resource_name, task=target.task)
+        self._names = self._model.names
+
     def _predict_kwargs(self) -> dict:
         model_kwargs = dict(self.model_params or {})
         if "threshold" in model_kwargs and "conf" not in model_kwargs:

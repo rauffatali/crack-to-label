@@ -39,6 +39,7 @@ from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
     dataset,
     export,
     images,
+    model_lake,
     settings,
     trainer,
 )
@@ -107,6 +108,7 @@ app.include_router(settings.router)
 app.include_router(export.router)
 app.include_router(collector.router)
 app.include_router(trainer.router)
+app.include_router(model_lake.router)
 
 app.include_router(ai.ws_router)
 app.include_router(export.ws_router)

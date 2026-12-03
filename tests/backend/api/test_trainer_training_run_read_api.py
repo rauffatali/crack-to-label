@@ -112,14 +112,14 @@ class ReadApiTests(StoreFixture, unittest.TestCase):
         custody = verified.__enter__.return_value
         custody.artifacts.return_value = []
         custody.execution.return_value = {"artifact_policy": {"schema_version": 4},
-                                          "publication_id": "id", "manifest_sha256": "digest"}
+                                          "publication_id": "id", "manifest_sha256": "digest", "evaluation": intent}
         population = SimpleNamespace(members=("first", "second"), labels=("crack",), evaluated_counts=(2,),
                                      to_dict=lambda: {"evaluated_counts": [2]})
         store = SimpleNamespace(get=lambda run_id: SimpleNamespace(to_dict=lambda: run))
         with patch.object(reads, "_store", return_value=store), patch(
                 "core.trainer.training_verified_output.open_verified_output",
                 return_value=verified), patch(
-                "models.ultralytics.train.evaluation_population.read_population", return_value=population):
+                "core.trainer.training_scientific_results.read_population", return_value=population):
             for aggregate, status in ((scores, 200), (dict.fromkeys(scores, 1.0), 409)):
                 raw = domain._canonical(report | {"box": aggregate}) + b"\n"
                 for format in ("json", "csv"):

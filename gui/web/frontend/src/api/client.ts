@@ -17,6 +17,7 @@ import type {
   HFAuthValidation,
   AIConfig,
   AIStatus,
+  AIRuntimeIdentity,
   SAMPromptData,
   PredictResponse,
   Settings,
@@ -308,6 +309,120 @@ async function submitTrainerEvaluation(capabilities: TrainerCapabilities, values
     ...values, project_scope: capabilities.project_scope,
   }, { headers: { 'X-Trainer-Control': capabilities.control_token } });
   return data;
+}
+
+export interface LakeVersion {
+  id: string;
+  name: string;
+  status: 'candidate' | 'active' | 'superseded' | 'rejected';
+  created_at: string;
+  run_id: string;
+  role: 'best' | 'last';
+  bytes: number;
+  sha256: string;
+  task: string;
+  family: string;
+  scale: string;
+  compatibility_error: string | null;
+  evaluation_count: number;
+}
+
+export interface LakeRule {
+  metric: string;
+  direction: 'maximize' | 'minimize';
+  minimum: number;
+  required: boolean;
+}
+
+export interface LakeAssessment {
+  id: string;
+  candidate: string;
+  evaluation_id: string;
+  eligible: boolean;
+  comparability: { classification: string; differences: string[] };
+  outcomes: { rule: LakeRule; baseline: number | null; candidate: number | null;
+    improvement: number | null; outcome: string }[];
+}
+
+export interface LakeMetric {
+  id: string;
+  label: string;
+  unit: 'fraction' | 'count';
+  reduction: string;
+  policy_eligible: boolean;
+  direction: LakeRule['direction'] | null;
+  availability: 'available' | 'unavailable';
+}
+
+export interface LakeInventory {
+  scope: string;
+  revision: number;
+  active: string | null;
+  baseline: { version_id: string; evaluation_id: string } | null;
+  policy: { id: string; rules: LakeRule[] } | null;
+  assessment: LakeAssessment | null;
+  comparison?: (Pick<TrainerEvaluationIntent, 'dataset' | 'selection' | 'settings'> & { member_ids: string[]; source_run_id: string }) | null;
+  capacity: { artifact_bytes: number; pending_bytes: number; limit_bytes: number; max_versions: number;
+    registry_bytes: number; registry_bytes_remaining: number; max_registry_bytes: number; max_revisions: number;
+    revisions_remaining: number; orphan_artifact_bytes: number; max_evaluations_per_version: number };
+  runtime: { version_id: string | null; sha256: string | null; preview: boolean; loading: boolean;
+    requested_version: string | null; error: string | null; device: string | null;
+    loaded_model?: AIRuntimeIdentity | null; requested_model?: AIRuntimeIdentity | null; attempt_id?: string | null };
+  versions: LakeVersion[];
+}
+
+export interface LakeDetails {
+  id: string;
+  name: string;
+  description: string;
+  parent: string | null;
+  verification: string;
+  metric_catalog: { schema_version: number; metrics: LakeMetric[] };
+  source: { classes: string[]; plan: { split_plan: { validation_member_ids: string[] } }; run_id: string; role: 'best' | 'last';
+    epoch: number | null; execution_profile: string; software: unknown; metrics: TrainerMetricRow | null };
+  evaluations: Record<string, { result: Extract<TrainerResults, { kind: 'evaluation' }>;
+    observations: Record<string, number | null>; contributors?: Record<string, number> }>;
+  history: { revision: number; action: string; at: string; reason?: string }[];
+}
+
+function lakeConfig(capabilities: TrainerCapabilities, signal?: AbortSignal) {
+  return { headers: { 'X-Trainer-Control': capabilities.control_token }, signal,
+    params: { project_scope: capabilities.project_scope }, timeout: 120_000 };
+}
+
+async function getModelLake(capabilities: TrainerCapabilities, signal?: AbortSignal) {
+  return (await http.get<LakeInventory>('/model-lake', lakeConfig(capabilities, signal))).data;
+}
+
+async function getModelLakeDetails(capabilities: TrainerCapabilities, id: string, signal?: AbortSignal) {
+  return (await http.get<LakeDetails>(`/model-lake/versions/${id}`, lakeConfig(capabilities, signal))).data;
+}
+
+async function updateModelLake<T = unknown>(capabilities: TrainerCapabilities, path: string, values: object) {
+  return (await http.post<T>(`/model-lake${path}`, values, lakeConfig(capabilities))).data;
+}
+
+export function modelLakeError(error: unknown) {
+  const err = error as { response?: { data?: { detail?: { code?: string } } } };
+  const code = err.response?.data?.detail?.code;
+  const messages: Record<string, string> = {
+    stale_revision: 'The registry changed. Review the current selection before retrying.',
+    stale_assessment: 'Run a new assessment before promoting this version.',
+    registry_invalid: 'The Model Lake registry failed validation.',
+    evaluation_evidence_invalid: 'The retained evaluation failed scientific verification.',
+    registry_capacity: 'The registry has reached its metadata or revision limit.',
+    promotion_capacity: 'The registry has insufficient capacity for both assessment and promotion.',
+    evidence_capacity: 'This version has reached its attached evaluation limit.',
+    annotation_insufficient_memory: 'Available memory is below the admission threshold.',
+    annotation_load_busy: 'Another annotation model is loading.',
+    artifact_invalid: 'The registered checkpoint is missing or corrupted.',
+    artifact_capacity: 'This checkpoint would exceed the project storage limit.',
+    evaluation_checkpoint_mismatch: 'The evaluation is bound to a different checkpoint.',
+    annotation_checkpoint_incompatible: 'The checkpoint does not match the registered model or classes.',
+    annotation_device_unavailable: 'The selected inference device is unavailable.',
+    annotation_class_mapping_changed: 'The annotator labels no longer match the registered model.',
+  };
+  return code ? messages[code] ?? code.replace(/_/g, ' ') : 'The Model Lake request failed.';
 }
 
 export function isStaleAIPredictionError(error: unknown): boolean {
@@ -804,6 +919,9 @@ export const api = {
   getTrainerRuns,
   getTrainerRun,
   cancelTrainerRun,
+  getModelLake,
+  getModelLakeDetails,
+  updateModelLake,
   getTrainerCapabilities,
   getTrainerApprovedImages,
   getTrainerApprovalCandidates,

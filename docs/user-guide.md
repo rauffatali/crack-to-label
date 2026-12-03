@@ -726,3 +726,55 @@ parent confirms native exit, checks staged outputs, independently hashes
 retained files, and publishes the terminal result only after sealing its
 artifact commitment. Evaluation does not change the source run or the active
 annotation model.
+
+## Model Lake
+
+In **Training runs**, open a successful scientific result and choose
+**Register best** or **Register last**. Optional display details belong to the
+version. The run, role, output commitment and checkpoint bytes identify it.
+The two roles remain distinct when their SHA-256 values match. Model Lake
+retains one verified copy of shared bytes in project-owned application storage.
+Historical opaque checkpoints retain their original role in Trainer history.
+
+Open **Model Lake** from the annotator toolbar or Training runs. A new
+registration starts as a candidate. Attach a verified evaluation from Trainer,
+or evaluate the registered bytes using the existing supervised evaluator.
+A new evaluation still needs its approved dataset publication. The version,
+checkpoint, attached evaluation evidence and decision history remain
+inspectable when the originating training workspace is unavailable.
+
+Establish a scientific baseline by selecting a version and one of its verified
+evaluations. A baseline can be replaced explicitly. Select a baseline for
+annotation separately. Comparing models checks the exact images and annotations,
+class order, task, evaluation settings, measurement definitions and environment.
+Comparisons with a training overlap or a different scientific contract are
+ineligible. Environment differences are displayed and block promotion.
+Matching image IDs and sealed PNG digests detect overlap. Near duplicates,
+recropped images and related scenes require study-level controls. A comparison
+of validation splits retains its validation designation.
+
+A policy requires at least one required rule. Select the metric under verified
+observations and enter an improvement threshold in fraction units.
+Examples are `box.map50_95`, `mask.map50_95`, `pixel.micro.iou`,
+`pixel.macro.image_mean_dice` and `pixel.class.0.foreground_positive.mean_iou`.
+Required unavailable observations block promotion. Optional outcomes are
+recorded for review. A passing assessment enables the explicit **Promote**
+action. Changes to the registry expire that assessment.
+
+The annotation panel shows the scientific baseline, persistent active version
+and actual loaded version. Use **Load active model** or **Preview candidate**
+with explicit checkpoint trust acknowledgement. Restore active loads the
+persistent selection. Choose CPU or CUDA. This release's registered loader
+requires PyTorch 2.8.0+cu126 and Ultralytics 8.4.2 and checks the registered
+YOLOv8, YOLO11 or YOLO26 task, scale and class mapping. A failed load reports an
+error while retaining the prior runner when it is still available.
+Roll back to an eligible prior selection through the version details.
+
+Each project can retain up to 128 versions, 2 GiB of checkpoint bytes, eight
+evaluations per version and 512 registry revisions, subject to a 16 MiB
+registry limit. Individual checkpoints use the Trainer's model-specific limit
+up to 160 MiB. Registration reserves one transfer at a time per project.
+Interrupted staging files are recovered under the project lock. Any published
+bytes left without a version count toward capacity and can be reused by an
+identical retry. Automatic deletion and legacy MIIRAG migration are outside
+this workflow.

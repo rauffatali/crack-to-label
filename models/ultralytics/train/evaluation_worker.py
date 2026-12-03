@@ -39,7 +39,7 @@ def execute_evaluation(model, *, execution, inputs, stage_root, torch, accelerat
     images = None
     finished = 0
     intent = execution["evaluation"]
-    modern = intent["schema_version"] == 2
+    modern = intent["schema_version"] >= 2
     device = torch.device("cuda:0") if accelerator is not None else "cpu"
 
     def report_progress(completed):

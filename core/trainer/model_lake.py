@@ -1,0 +1,595 @@
+"""Independent, project-owned custody of verified Trainer model versions."""
+
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+import re
+import stat
+
+from core.storage import ProjectStorage, ownership, paths
+from . import training_run as domain, training_runtime as native
+from . import training_run_paths as run_paths, training_workspace as workspace
+from .checkpoint_identity import canonical_json, strict_json
+from .training_output_broker import PUBLISHED_NAMES
+from .training_run_store import TrainingRunStore
+from .training_verified_output import open_verified_output
+
+
+MAX_ARTIFACT_BYTES = 160 << 20
+MAX_PROJECT_BYTES = 2 << 30
+MAX_VERSIONS = 128
+MAX_EVENTS = 512
+MAX_REGISTRY_BYTES = 16 << 20
+REGISTRY = "registry.json"
+PENDING_REGISTRY = ".registry.pending"
+PENDING_CHECKPOINT = ".checkpoint.pending"
+_ARTIFACT = re.compile(r"[0-9a-f]{64}\.pt\Z")
+_ROLES = ("best", "last")
+
+
+class ModelLakeError(ValueError):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _fail(code):
+    raise ModelLakeError(code)
+
+
+def _digest(value):
+    return hashlib.sha256(canonical_json(value)).hexdigest()
+
+
+def _artifact_name(source):
+    digest = source["sha256"]
+    if type(digest) is not str or domain._SHA.fullmatch(digest) is None:
+        _fail("registry_invalid")
+    return digest + ".pt"
+
+
+def _file_operation(directory, action, source, target=None):
+    directory.check()
+    if directory.fd is None:
+        args = (directory.path / source,)
+        if target is not None:
+            args += (directory.path / target,)
+        action(*args)
+        return
+    if target is None:
+        action(source, dir_fd=directory.fd)
+    else:
+        action(source, target, src_dir_fd=directory.fd, dst_dir_fd=directory.fd)
+    os.fsync(directory.fd)
+
+
+def _publish_windows(directory, pending, target, info, *, replace=False):
+    from .training_process_windows import _open_relative_file, _rename_open_file
+    directory.check()
+    fd = _open_relative_file(directory.windows_handle, pending, os.O_RDONLY, delete=True)
+    _rename_open_file(fd, target, (info.st_dev, info.st_ino), replace=replace)
+
+
+def _remove_pending(directory, name):
+    if paths.inspect_path(directory.path / name) is not None:
+        with directory.file(name, os.O_RDONLY):
+            pass
+        _file_operation(directory, os.unlink, name)
+
+
+def _verify_fd(directory, name, fd, source):
+    before = directory.same_file(name, fd)
+    expected = source["bytes"]
+    if not 0 < expected <= MAX_ARTIFACT_BYTES or before.st_size != expected:
+        _fail("artifact_invalid")
+    digest = hashlib.sha256()
+    remaining = expected
+    while remaining:
+        block = os.read(fd, min(1 << 20, remaining))
+        if not block:
+            _fail("artifact_invalid")
+        remaining -= len(block)
+        digest.update(block)
+    after = directory.same_file(name, fd)
+    if (run_paths._file_state(before) != run_paths._file_state(after)
+            or os.read(fd, 1) or digest.hexdigest() != source["sha256"]):
+        _fail("artifact_invalid")
+    os.lseek(fd, 0, os.SEEK_SET)
+    return after
+
+
+def _inspect_artifact(directory, name, source):
+    try:
+        with directory.file(name, os.O_RDONLY) as fd:
+            return _verify_fd(directory, name, fd, source)
+    except (OSError, domain.TrainingRunError):
+        _fail("artifact_invalid")
+
+
+@contextmanager
+def capture_training(project, run_id, role):
+    from models.ultralytics.train.checkpoint_catalog import matches
+    from models.ultralytics.train.model_support import resolve_model_target
+    from .training_capacity import production_envelope
+    from .training_plan import training_plan_from_dict
+
+    store = TrainingRunStore.open(project=project)
+    run = store.get(run_id).to_dict()
+    if "evaluation" in run:
+        _fail("training_source_required")
+    with open_verified_output(store, run) as output:
+        execution = output.execution(run)
+        if execution is None or execution.get("artifact_policy", {}).get("schema_version") != 4:
+            _fail("historical_checkpoint_unsupported")
+        name = PUBLISHED_NAMES[role]
+        identity = output.rows.get("artifacts/" + name)
+        if identity is None:
+            _fail("checkpoint_role_unavailable")
+        size, digest = identity
+        plan = training_plan_from_dict(run["plan"])
+        target = resolve_model_target(plan.model_identity)
+        initial = plan.to_dict()["checkpoint_identity"]
+        if (not matches(target.resource_name, initial["byte_count"], initial["sha256"])
+                or execution["model"]["resource_name"] != target.resource_name
+                or not 1 <= size <= production_envelope(target.resource_name).checkpoint):
+            _fail("training_source_unverified")
+        config = json.loads(output.read("inputs", "data.yaml", limit=1 << 20))
+        labels = config.get("names")
+        if (type(labels) is not list or not 1 <= len(labels) <= 1000
+                or any(type(label) is not str or not 1 <= len(label) <= 256 for label in labels)
+                or len(set(labels)) != len(labels)):
+            _fail("training_source_unverified")
+        summary = domain._decode(output.read("artifacts", "summary.json", limit=16384))
+        from models.ultralytics.train.staged_output import read_epoch_metrics, validate_checkpoint_epochs
+
+        epochs = run["result"]["completed_epochs"]
+        by_role = {item["role"] for item in output.artifacts()}
+        if summary.get("schema_version") != 2 or summary.get("completed_epochs") != epochs:
+            _fail("training_source_unverified")
+        checkpoint_epochs = summary["checkpoint_epochs"]
+        validate_checkpoint_epochs(checkpoint_epochs, by_role.intersection(_ROLES), epochs)
+        metrics = read_epoch_metrics(output.read("artifacts", "metrics.jsonl", limit=524288), epochs)
+        checkpoint_epoch = checkpoint_epochs[role]
+        source = {
+            "run_id": run_id, "store_id": run["store_id"], "role": role, "sha256": digest, "bytes": size,
+            "output_sha256": run["result"]["output_sha256"],
+            "request_sha256": run["result"]["request_sha256"],
+            "publication_id": execution["publication_id"], "manifest_sha256": execution["manifest_sha256"],
+            "plan": run["plan"], "software": execution["software"], "classes": labels,
+            "platform": run["launch"]["worker_identity"]["platform"],
+            "execution_profile": execution.get("execution_profile") or "strict-linux-cpu-v1",
+            "device": execution.get("accelerator", {}).get("device_uuid", "cpu"),
+            "recipe_profile": execution["recipe_profile"],
+            "train_images": {member: digest for member in plan.to_dict()["split_plan"]["train_member_ids"]
+                             for name, _, digest in execution["files"] if name == member + ".png"},
+            "epoch": checkpoint_epoch, "metrics": metrics[checkpoint_epoch - 1] if checkpoint_epoch else None,
+            "effective_settings": summary.get("effective_settings"),
+        }
+        if len(source["train_images"]) != len(plan.to_dict()["split_plan"]["train_member_ids"]):
+            _fail("training_source_unverified")
+        yield source, lambda directory, pending: output.copy_checkpoint(role, directory, pending)
+
+
+class ModelLake:
+    def __init__(self, project):
+        if type(project) is not ProjectStorage:
+            _fail("project_required")
+        self.project = project
+        self.root = project.root / "model-lake-v1"
+
+    @contextmanager
+    def _locked(self, *, create=False):
+        self.project.trainer_root  # Revalidate the application and project markers.
+        with native._pin(self.project.root) as project:
+            if workspace._read(project, "project.json", 8192) != self.project.to_json().encode("utf-8"):
+                _fail("project_binding_mismatch")
+            if not create and paths.inspect_path(self.root) is None:
+                yield None
+                return
+            with project.child(self.root.name, create=create, existing=True) as directory:
+                if directory.identity["device"] != project.identity["device"]:
+                    _fail("project_binding_mismatch")
+                with ownership.initialization_lock(self.root, create=create, passive=not create):
+                    directory.check()
+                    yield directory
+                    directory.check()
+
+    def _empty(self):
+        return {"schema_version": 1, "scope": self.project.scope_id, "revision": 0,
+                "versions": {}, "active": None, "baseline": None, "policy": None, "events": []}
+
+    def _read(self, directory):
+        empty = self._empty()
+        if directory is None:
+            return empty
+        if paths.inspect_path(self.root / REGISTRY) is None:
+            if workspace._names(directory) - {".storage.lock", PENDING_REGISTRY}:
+                _fail("registry_invalid")
+            return empty
+        try:
+            raw = workspace._read(directory, REGISTRY, MAX_REGISTRY_BYTES)
+            envelope = strict_json(raw)
+            value = envelope["registry"]
+            if (set(envelope) != {"registry", "commitment", "directory", "application"}
+                    or set(value) != set(empty) or envelope["commitment"] != _digest(value)
+                    or envelope["application"] != self.project.to_dict()["application_id"]
+                    or envelope["directory"] != directory.identity
+                    or canonical_json(envelope) != raw or type(value["schema_version"]) is not int
+                    or value["schema_version"] != 1
+                    or value["scope"] != self.project.scope_id
+                    or type(value["revision"]) is not int
+                    or type(value["events"]) is not list
+                    or not 0 <= value["revision"] == len(value["events"]) <= MAX_EVENTS
+                    or type(value["versions"]) is not dict or len(value["versions"]) > MAX_VERSIONS):
+                _fail("registry_invalid")
+            from .model_lake_registry import validate_state
+            validate_state(self, value)
+            return value
+        except (ValueError, KeyError, TypeError, RecursionError, AttributeError) as error:
+            if isinstance(error, ModelLakeError) and error.code == "evaluation_evidence_invalid":
+                raise
+            raise ModelLakeError("registry_invalid") from error
+
+    def _commit(self, directory, state, action, **details):
+        if state["revision"] >= MAX_EVENTS:
+            _fail("registry_capacity")
+        state["revision"] += 1
+        state["events"].append({"revision": state["revision"], "action": action,
+                                "at": datetime.now(timezone.utc).isoformat(), **details})
+        from .model_lake_registry import validate_state
+
+        try:
+            validate_state(self, state)
+        except (ValueError, KeyError, TypeError, RecursionError, AttributeError) as error:
+            if isinstance(error, ModelLakeError) and error.code == "evaluation_evidence_invalid":
+                raise
+            raise ModelLakeError("registry_invalid") from error
+        self._write_registry(directory, state)
+
+    def _write_registry(self, directory, state):
+        envelope = {"registry": state, "commitment": _digest(state), "directory": directory.identity,
+                    "application": self.project.to_dict()["application_id"]}
+        data = canonical_json(envelope)
+        if len(data) > MAX_REGISTRY_BYTES:
+            _fail("registry_capacity")
+        _remove_pending(directory, PENDING_REGISTRY)
+        workspace._write(directory, PENDING_REGISTRY, data)
+        if workspace._read(directory, PENDING_REGISTRY, MAX_REGISTRY_BYTES) != data:
+            _fail("registry_invalid")
+        if os.name == "nt":
+            with directory.file(PENDING_REGISTRY, os.O_RDONLY) as fd:
+                info = os.fstat(fd)
+            _publish_windows(directory, PENDING_REGISTRY, REGISTRY, info, replace=True)
+        else:
+            _file_operation(directory, os.replace, PENDING_REGISTRY, REGISTRY)
+
+    def _capacity(self, directory, state=None):
+        used = pending = artifact_count = orphan = metadata = 0
+        known = {_artifact_name(item["source"]) for item in state["versions"].values()} if state is not None else None
+        if directory is not None:
+            names = workspace._names(directory)
+            if len(names) > MAX_VERSIONS + 4:
+                _fail("registry_capacity")
+            if REGISTRY in names:
+                metadata = paths.inspect_path(self.root / REGISTRY).st_size
+            for name in names - {".storage.lock", REGISTRY, PENDING_REGISTRY}:
+                if name != PENDING_CHECKPOINT and _ARTIFACT.fullmatch(name) is None:
+                    _fail("registry_invalid")
+                info = paths.inspect_path(self.root / name)
+                if info is None or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    _fail("artifact_invalid")
+                if name == PENDING_CHECKPOINT:
+                    pending = info.st_size
+                else:
+                    used += info.st_size
+                    artifact_count += 1
+                    if known is not None and name not in known:
+                        orphan += info.st_size
+        return {"artifact_bytes": used, "pending_bytes": pending, "artifact_count": artifact_count,
+                "limit_bytes": MAX_PROJECT_BYTES,
+                "max_artifact_bytes": MAX_ARTIFACT_BYTES, "max_versions": MAX_VERSIONS,
+                "max_revisions": MAX_EVENTS, "max_registry_bytes": MAX_REGISTRY_BYTES,
+                "registry_bytes": metadata, "registry_bytes_remaining": max(0, MAX_REGISTRY_BYTES - metadata),
+                "orphan_artifact_bytes": orphan, "revisions_remaining": MAX_EVENTS - (state or {}).get("revision", 0),
+                "max_evaluations_per_version": 8}
+
+    def snapshot(self):
+        with self._locked() as directory:
+            state = self._read(directory)
+            return {**state, "capacity": self._capacity(directory, state)}
+
+    def _version_id(self, source):
+        return _digest(["model-lake-version-v1", self.project.scope_id,
+                        source["run_id"], source["role"], source["output_sha256"],
+                        source["bytes"], source["sha256"]])
+
+    def register(self, run_id, role, *, name="", description=""):
+        domain._uuid(run_id)
+        if role not in _ROLES:
+            _fail("checkpoint_role_required")
+        if type(name) is not str or type(description) is not str or len(name) > 120 or len(description) > 2000:
+            _fail("invalid_model_description")
+        with self._locked(create=True) as directory:
+            state = self._read(directory)
+            for item in state["versions"].values():
+                source = item["source"]
+                if (source["run_id"], source["role"]) == (run_id, role):
+                    _inspect_artifact(directory, _artifact_name(source), source)
+                    return item
+            if len(state["versions"]) >= MAX_VERSIONS or state["revision"] >= MAX_EVENTS:
+                _fail("registry_capacity")
+            if state["revision"] == 0 and paths.inspect_path(self.root / REGISTRY) is None:
+                self._write_registry(directory, state)
+            _remove_pending(directory, PENDING_CHECKPOINT)
+            pending = False
+            try:
+                capacity = self._capacity(directory)
+                with capture_training(self.project, run_id, role) as (source, transfer):
+                    artifact = _artifact_name(source)
+                    if paths.inspect_path(self.root / artifact) is None:
+                        if (capacity["artifact_bytes"] + source["bytes"] > MAX_PROJECT_BYTES
+                                or capacity["artifact_count"] >= MAX_VERSIONS):
+                            _fail("artifact_capacity")
+                        if not 1 <= source["bytes"] <= MAX_ARTIFACT_BYTES:
+                            _fail("artifact_capacity")
+                        pending = True
+                        transfer(directory, PENDING_CHECKPOINT)
+                        _inspect_artifact(directory, PENDING_CHECKPOINT, source)
+                    else:
+                        _inspect_artifact(directory, artifact, source)
+                if pending:
+                    with directory.file(PENDING_CHECKPOINT, os.O_RDONLY) as fd:
+                        info = _verify_fd(directory, PENDING_CHECKPOINT, fd, source)
+                    if paths.inspect_path(self.root / artifact) is not None:
+                        _fail("artifact_collision")
+                    if os.name == "nt":
+                        _publish_windows(directory, PENDING_CHECKPOINT, artifact, info)
+                    else:
+                        directory.publish(PENDING_CHECKPOINT, artifact, identity=native._identity(info))
+                    _inspect_artifact(directory, artifact, source)
+                version_id = self._version_id(source)
+                item = {"id": version_id, "status": "candidate", "source": source, "parent": None,
+                        "name": name, "description": description, "evaluations": {},
+                        "created_at": datetime.now(timezone.utc).isoformat()}
+                state["versions"][version_id] = item
+                self._commit(directory, state, "register", version_id=version_id)
+                return item
+            finally:
+                if pending:
+                    _remove_pending(directory, PENDING_CHECKPOINT)
+
+    def _version(self, state, version_id):
+        if type(version_id) is not str or domain._SHA.fullmatch(version_id) is None:
+            _fail("version_not_found")
+        item = state["versions"].get(version_id)
+        if item is None:
+            _fail("version_not_found")
+        return item
+
+    @contextmanager
+    def checkpoint(self, version_id):
+        with self._locked() as directory:
+            item = self._version(self._read(directory), version_id)
+            source = item["source"]
+            name = _artifact_name(source)
+            if item["status"] == "rejected":
+                _fail("version_rejected")
+            try:
+                with directory.file(name, os.O_RDONLY) as fd:
+                    before = _verify_fd(directory, name, fd, source)
+                    with os.fdopen(os.dup(fd), "rb") as stream:
+                        yield stream
+                    after = directory.same_file(name, fd)
+                    if run_paths._file_state(before) != run_paths._file_state(after):
+                        _fail("artifact_invalid")
+            except (OSError, domain.TrainingRunError):
+                _fail("artifact_invalid")
+
+    @contextmanager
+    def _change(self, revision):
+        with self._locked() as directory:
+            state = self._read(directory)
+            if type(revision) is not int or state["revision"] != revision:
+                _fail("stale_revision")
+            if directory is None:
+                _fail("version_not_found")
+            yield directory, state
+
+    def _verify_version(self, directory, item):
+        if item["status"] == "rejected":
+            _fail("version_rejected")
+        source = item["source"]
+        _inspect_artifact(directory, _artifact_name(source), source)
+
+    @staticmethod
+    def _reason(reason):
+        if type(reason) is not str or not reason.strip() or len(reason) > 500:
+            _fail("decision_reason_required")
+
+    @staticmethod
+    def _evidence(item, evidence_id):
+        if type(evidence_id) is not str or evidence_id not in item["evaluations"]:
+            _fail("evaluation_required")
+        return item["evaluations"][evidence_id]
+
+    def attach(self, version_id, run_id, *, revision):
+        from .model_lake_science import evidence
+
+        domain._uuid(run_id)
+        with self._change(revision) as (directory, state):
+            item = self._version(state, version_id)
+            self._verify_version(directory, item)
+            for evidence_id, entry in item["evaluations"].items():
+                if entry["result"]["run_id"] == run_id:
+                    return evidence_id
+            if len(item["evaluations"]) >= 8:
+                _fail("evidence_capacity")
+            record = evidence(self.project, run_id, item["source"], version_id)
+            evidence_id = record["result"]["output_sha256"]
+            if evidence_id in item["evaluations"]:
+                return evidence_id
+            item["evaluations"][evidence_id] = record
+            self._commit(directory, state, "attach_evaluation", version_id=version_id,
+                         evaluation_id=evidence_id, run_id=run_id)
+            return evidence_id
+
+    def set_baseline(self, version_id, evidence_id, *, revision, replace, reason):
+        self._reason(reason)
+        with self._change(revision) as (directory, state):
+            previous = state["baseline"]
+            if replace is not (previous is not None):
+                _fail("baseline_state_changed")
+            item = self._version(state, version_id)
+            self._verify_version(directory, item)
+            self._evidence(item, evidence_id)
+            reference = {"version_id": version_id, "evaluation_id": evidence_id}
+            if reference == previous:
+                _fail("baseline_unchanged")
+            state["baseline"] = reference
+            self._commit(directory, state, "replace_baseline" if replace else "establish_baseline",
+                         baseline=reference, previous_baseline=previous, reason=reason)
+            return reference
+
+    def set_policy(self, rules, *, revision):
+        from .model_lake_science import validate_rules
+
+        validate_rules(rules)
+        with self._change(revision) as (directory, state):
+            policy = {"schema_version": 1, "id": _digest(["model-lake-policy-v1", rules]),
+                      "rules": rules}
+            if policy == state["policy"]:
+                return policy
+            state["policy"] = policy
+            self._commit(directory, state, "set_policy", policy=policy)
+            return policy
+
+    def _comparison(self, directory, state, version_id, evidence_id):
+        from .model_lake_science import compare, evaluate_rules
+
+        reference, policy = state["baseline"], state["policy"]
+        if reference is None:
+            _fail("baseline_required")
+        if reference["version_id"] == version_id:
+            _fail("distinct_candidate_required")
+        baseline = self._version(state, reference["version_id"])
+        candidate = self._version(state, version_id)
+        if directory is not None:
+            self._verify_version(directory, baseline)
+            self._verify_version(directory, candidate)
+        elif baseline["status"] == "rejected" or candidate["status"] == "rejected":
+            _fail("registry_invalid")
+        first = self._evidence(baseline, reference["evaluation_id"])
+        second = self._evidence(candidate, evidence_id)
+        comparability = compare(first["contract"], second["contract"],
+                                baseline["source"]["train_images"], candidate["source"]["train_images"])
+        outcomes = (evaluate_rules(first["observations"], second["observations"], policy["rules"])
+                    if policy is not None and comparability["classification"] == "strict" else [])
+        eligible = (candidate["status"] == "candidate" and bool(outcomes)
+                    and all(row["outcome"] == "passed" for row in outcomes if row["rule"]["required"]))
+        return {"baseline": reference, "candidate": version_id, "evaluation_id": evidence_id,
+                "active": state["active"], "policy_id": policy["id"] if policy else None,
+                "comparability": comparability, "outcomes": outcomes, "eligible": eligible}
+
+    def assess(self, version_id, evidence_id, *, revision):
+        with self._change(revision) as (directory, state):
+            result = self._comparison(directory, state, version_id, evidence_id)
+            report = {"revision": revision + 1, **result}
+            report["id"] = _digest(["model-lake-assessment-v1", report])
+            if report["eligible"]:
+                probe = {**state, "revision": revision + 2, "events": [*state["events"],
+                         {"revision": revision + 1, "action": "assess", "at": "0" * 32, "assessment": report},
+                         {"revision": revision + 2, "action": "promote", "at": "0" * 32, "version_id": version_id,
+                          "previous_active": state["active"], "reason": "\x00" * 500, "assessment_id": report["id"]}]}
+                envelope = {"registry": probe, "commitment": "0" * 64, "directory": directory.identity,
+                            "application": self.project.to_dict()["application_id"]}
+                if revision + 2 > MAX_EVENTS or len(canonical_json(envelope)) + 32 > MAX_REGISTRY_BYTES:
+                    _fail("promotion_capacity")
+            self._commit(directory, state, "assess", assessment=report)
+            return report
+
+    def _activate(self, directory, state, item, action, reason, **details):
+        self._verify_version(directory, item)
+        previous = state["active"]
+        version_id = item["id"]
+        if previous == version_id:
+            _fail("model_already_active")
+        if previous is not None:
+            state["versions"][previous]["status"] = "superseded"
+        item["status"] = "active"
+        state["active"] = version_id
+        self._commit(directory, state, action, version_id=version_id, previous_active=previous,
+                     reason=reason, **details)
+        return item
+
+    def promote(self, version_id, assessment_id, *, revision, reason):
+        self._reason(reason)
+        with self._change(revision) as (directory, state):
+            report = state["events"][-1].get("assessment") if state["events"] else None
+            if (report is None or report["id"] != assessment_id or report["candidate"] != version_id
+                    or report["revision"] != revision):
+                _fail("stale_assessment")
+            expected = self._comparison(directory, state, version_id, report["evaluation_id"])
+            if not expected["eligible"] or any(report[key] != value for key, value in expected.items()):
+                _fail("promotion_ineligible")
+            item = self._version(state, version_id)
+            return self._activate(directory, state, item, "promote", reason, assessment_id=assessment_id)
+
+    def reject(self, version_id, *, revision, reason):
+        self._reason(reason)
+        with self._change(revision) as (directory, state):
+            item = self._version(state, version_id)
+            if item["status"] != "candidate" or (state["baseline"] or {}).get("version_id") == version_id:
+                _fail("rejection_ineligible")
+            item["status"] = "rejected"
+            self._commit(directory, state, "reject", version_id=version_id, reason=reason)
+            return item
+
+    def select(self, version_id, *, revision, reason):
+        self._reason(reason)
+        with self._change(revision) as (directory, state):
+            item = self._version(state, version_id)
+            if (item["status"] != "superseded" and (state["baseline"] or {}).get("version_id") != version_id):
+                _fail("selection_ineligible")
+            return self._activate(directory, state, item, "select", reason)
+
+    def rollback(self, version_id, *, revision, reason):
+        self._reason(reason)
+        with self._change(revision) as (directory, state):
+            if state["active"] is None:
+                _fail("rollback_ineligible")
+            if version_id is None:
+                for event in reversed(state["events"]):
+                    if event["action"] in ("select", "promote", "rollback"):
+                        version_id = event["previous_active"]
+                        break
+            if version_id is None:
+                _fail("rollback_ineligible")
+            item = self._version(state, version_id)
+            if item["status"] != "superseded":
+                _fail("rollback_ineligible")
+            return self._activate(directory, state, item, "rollback", reason)
+
+    def get(self, version_id):
+        with self._locked() as directory:
+            return self._version(self._read(directory), version_id)
+
+    def details(self, version_id):
+        with self._locked() as directory:
+            state = self._read(directory)
+            item = self._version(state, version_id)
+            source = item["source"]
+            try:
+                _inspect_artifact(directory, _artifact_name(source), source)
+                verification = "verified"
+            except ModelLakeError:
+                verification = "missing_or_corrupted"
+            history = [event for event in state["events"] if version_id in (
+                event.get("version_id"), event.get("previous_active"), (event.get("baseline") or {}).get("version_id"),
+                (event.get("previous_baseline") or {}).get("version_id"),
+                (event.get("assessment") or {}).get("candidate"),
+            )]
+            evidence = {key: {field: value for field, value in entry.items() if field != "proof"}
+                        for key, entry in item["evaluations"].items()}
+            return {**item, "evaluations": evidence, "verification": verification, "history": history}

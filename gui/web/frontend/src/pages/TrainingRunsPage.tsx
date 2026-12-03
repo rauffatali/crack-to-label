@@ -1,6 +1,6 @@
 import axios from 'axios'
 import { useEffect, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { Link, useSearchParams } from 'react-router-dom'
 import { api, type TrainerRun } from '../api/client'
 import { useStore } from '../store'
 import TrainingStartForm from './TrainingStartForm'
@@ -177,7 +177,10 @@ export default function TrainingRunsPage() {
       <div className="mx-auto max-w-6xl space-y-5">
         <header className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="text-2xl font-semibold">Training runs</h1>
-          <Link className="btn-secondary" to={datasetPath ? '/annotate' : '/'}>Back to project</Link>
+          <nav className="flex flex-wrap gap-2" aria-label="Project workspaces">
+            {datasetPath && <Link className="btn-secondary" to="/model-lake">Model Lake</Link>}
+            <Link className="btn-secondary" to={datasetPath ? '/annotate' : '/'}>Back to project</Link>
+          </nav>
         </header>
         {datasetPath ? <ProjectTraining key={datasetPath} /> : <p>Open a project to view its training history.</p>}
       </div>
@@ -186,6 +189,10 @@ export default function TrainingRunsPage() {
 }
 
 function ProjectTraining() {
-  const [submittedRun, setSubmittedRun] = useState<string | null>(null)
+  const [query] = useSearchParams()
+  const run = query.get('run')
+  const [submittedRun, setSubmittedRun] = useState<string | null>(
+    run && /^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/.test(run) ? run : null,
+  )
   return <><TrainingStartForm onRun={setSubmittedRun} /><RunHistory submittedRun={submittedRun} follow={setSubmittedRun} /></>
 }

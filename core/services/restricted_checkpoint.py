@@ -5,9 +5,10 @@ from __future__ import annotations
 import pickle
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
-import torch
+if TYPE_CHECKING:
+    import torch
 
 
 RESTRICTED_LOAD_REJECTED = "CHECKPOINT_RESTRICTED_LOAD_REJECTED"
@@ -45,6 +46,8 @@ class RestrictedCheckpointError(RuntimeError):
 
 
 def _extract_state_dict(checkpoint: Any) -> Mapping[str, torch.Tensor]:
+    import torch
+
     if not isinstance(checkpoint, Mapping):
         raise RestrictedCheckpointError(STATE_DICT_INVALID)
 
@@ -79,6 +82,8 @@ def load_restricted_state_dict(
     There is deliberately no unrestricted retry path in this helper.
     """
     try:
+        import torch
+
         checkpoint = torch.load(
             path,
             map_location=map_location,

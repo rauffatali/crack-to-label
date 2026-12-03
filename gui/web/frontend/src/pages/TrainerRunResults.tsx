@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
-import { api, type TrainerCapabilities, type TrainerEvaluationConfig, type TrainerMetricRow,
+import { Link } from 'react-router-dom'
+import { api, modelLakeError, type TrainerCapabilities, type TrainerEvaluationConfig, type TrainerMetricRow,
   type TrainerResults, type TrainerRun, type TrainerSubmission, type TrainerComparison } from '../api/client'
 
 import TrainerEvaluationEvidence from './TrainerEvaluationEvidence'
@@ -299,6 +300,10 @@ export default function TrainerRunResults({ run, scope, peers, follow }: {
   run: TrainerRun; scope: string; peers: TrainerRun[]; follow: (id: string) => void;
 }) {
   const [result, setResult] = useState<TrainerResults | null>(null)
+  const [registered, setRegistered] = useState<Partial<Record<'best' | 'last', string>>>({})
+  const [registering, setRegistering] = useState(false)
+  const [modelName, setModelName] = useState('')
+  const [modelDescription, setModelDescription] = useState('')
   const [error, setError] = useState('')
   useEffect(() => {
     const controller = new AbortController()
@@ -310,6 +315,22 @@ export default function TrainerRunResults({ run, scope, peers, follow }: {
   if (!result) return <p role="status">{error || 'Verifying stored results…'}</p>
   const provenance = result.provenance
   const model = provenance.model_identity
+  async function register(role: 'best' | 'last') {
+    setRegistering(true)
+    setError('')
+    try {
+      const capability = await api.getTrainerCapabilities()
+      if (capability.project_scope !== scope) throw new Error('Project changed.')
+      const version = await api.updateModelLake<{ id: string }>(capability, '/versions', {
+        run_id: run.run_id, role, name: modelName.trim(), description: modelDescription.trim(),
+      })
+      setRegistered(previous => ({ ...previous, [role]: version.id }))
+    } catch (error) {
+      setError(modelLakeError(error))
+    } finally {
+      setRegistering(false)
+    }
+  }
   return <section className="space-y-4 rounded border border-gray-700 bg-gray-800 p-4">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h2 className="text-lg font-semibold">{result.kind === 'evaluation' ? 'Evaluation results' : 'Training results'}</h2>
@@ -347,17 +368,34 @@ export default function TrainerRunResults({ run, scope, peers, follow }: {
           <div key={name}><dt className="inline">{name} </dt><dd className="inline">{value}</dd></div>)}</dl>
       </details>}
       <h3 className="font-semibold">Checkpoints</h3>
+      <details>
+        <summary>Model Lake display details</summary>
+        <div className="mt-2 grid gap-2 sm:grid-cols-2">
+          <label>Display name <input className="input w-full" value={modelName} maxLength={120}
+            onChange={event => setModelName(event.target.value)} /></label>
+          <label>Description <textarea className="input w-full" value={modelDescription} maxLength={2000}
+            onChange={event => setModelDescription(event.target.value)} /></label>
+        </div>
+      </details>
       <ul className="space-y-1">
         {(['best', 'last'] as const).map(role => {
           const checkpoint = result.checkpoints[role]
           return <li key={role} className="break-all">{role} · {checkpoint ?
-            <>epoch {number(checkpoint.epoch)} · {number(checkpoint.bytes)} bytes · SHA-256 <code>{checkpoint.sha256}</code></> :
+            <>epoch {number(checkpoint.epoch)} · {number(checkpoint.bytes)} bytes · SHA-256 <code>{checkpoint.sha256}</code>
+              {registered[role]
+                ? <Link className="btn-secondary ml-2" to={`/model-lake?version=${registered[role]}`}>Open {role} in Model Lake</Link>
+                : <button type="button" className="btn-secondary ml-2" disabled={registering}
+                    onClick={() => void register(role)}>{registering ? 'Registering…' : `Register ${role}`}</button>}
+            </> :
             'Unavailable'}</li>
         })}
       </ul>
       <EvaluationForm result={result} scope={scope} follow={follow} />
     </>}
-    {result.kind === 'evaluation' && <EvaluationDetails result={result} scope={scope} peers={peers} />}
+    {result.kind === 'evaluation' && <>
+      <EvaluationDetails result={result} scope={scope} peers={peers} />
+      <Link className="btn-secondary" to={`/model-lake?evaluation=${run.run_id}`}>Attach in Model Lake</Link>
+    </>}
     <details><summary>Artifact inventory</summary><ul className="break-all text-sm">
       {result.artifacts.map(item => <li key={item.role}>{item.role} · {item.bytes.toLocaleString()} bytes · <code>{item.sha256}</code></li>)}
     </ul></details>

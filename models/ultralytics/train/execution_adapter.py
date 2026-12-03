@@ -84,7 +84,7 @@ def validate_execution_request(request, *, project):
             run._fail("provider_preflight_failed")
         if "evaluation" in value:
             evaluation = value["evaluation"]
-            if evaluation["schema_version"] == 2:
+            if evaluation["schema_version"] >= 2:
                 from .pixel_evaluation import preflight_pixels
                 if (evaluation["pixel_mode"] == "per_class") != (target.task == "segment"):
                     run._fail("provider_preflight_failed")
@@ -210,6 +210,17 @@ def _validate_evaluation_source(project, value):
     from core.trainer.training_verified_output import open_verified_output
 
     intent = value["evaluation"]
+    if "model_version_id" in intent:
+        from core.trainer.model_lake import ModelLake
+        entry = ModelLake(project).get(intent["model_version_id"])
+        source = entry["source"]
+        if (entry["status"] == "rejected" or source["plan"] != value["plan"]
+                or (source["run_id"], source["role"], source["output_sha256"], source["bytes"], source["sha256"])
+                != (intent["source_run_id"], intent["checkpoint_role"], intent["source_output_sha256"],
+                    intent["checkpoint_bytes"], intent["checkpoint_sha256"])):
+            run._fail("provider_preflight_failed")
+        _validate_evaluation_population(project, value, source)
+        return
     store = TrainingRunStore.open(project=project)
     source = store.get(intent["source_run_id"]).to_dict()
     if ("evaluation" in source or source["plan"] != value["plan"] or source["state"] != "SUCCEEDED"
@@ -221,6 +232,13 @@ def _validate_evaluation_source(project, value):
         if (execution is None or execution["artifact_policy"]["schema_version"] != 4
                 or verified.rows.get(f"artifacts/{name}") != (intent["checkpoint_bytes"], intent["checkpoint_sha256"])):
             run._fail("provider_preflight_failed")
+    _validate_evaluation_population(project, value, execution)
+
+
+def _validate_evaluation_population(project, value, execution):
+    from core.trainer import training_run as run
+
+    intent = value["evaluation"]
     if intent["dataset"] == "training_validation":
         if (execution["publication_id"], execution["manifest_sha256"]) != (value["publication_id"], value["manifest_sha256"]):
             run._fail("provider_preflight_failed")
@@ -244,7 +262,8 @@ def _independent_dataset(project, plan, source, snapshot_id):
         research=source["recipe_profile"] in (RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE))
 
 
-def create_evaluation_request(*, project, source_run_id, role, dataset, settings, profile, device, snapshot_id=None):
+def create_evaluation_request(*, project, source_run_id, role, dataset, settings, profile, device,
+                              snapshot_id=None, model_version_id=None):
     from core.trainer import evaluation, training_run as run
     from core.trainer.training_run_store import TrainingRunStore
     from core.trainer.training_output_broker import PUBLISHED_NAMES
@@ -257,31 +276,50 @@ def create_evaluation_request(*, project, source_run_id, role, dataset, settings
     if (role not in ("best", "last") or dataset not in ("training_validation", "independent_test")
             or (snapshot_id is None) != (dataset == "training_validation")):
         run._fail("provider_preflight_failed")
-    store = TrainingRunStore.open(project=project)
-    source = store.get(source_run_id).to_dict()
-    if "evaluation" in source:
-        run._fail("provider_preflight_failed")
-    plan = plans.training_plan_from_dict(source["plan"])
-    target = resolve_model_target(plan.model_identity)
     trusted = profile == TRUSTED
-    with open_verified_output(store, source) as output:
-        execution = output.execution(source)
-        if (execution is None or execution.get("artifact_policy", {}).get("schema_version") != 4
-                or trusted != is_trusted_local(execution) or (not trusted and device != "cpu")):
+    if model_version_id is None:
+        store = TrainingRunStore.open(project=project)
+        source = store.get(source_run_id).to_dict()
+        if "evaluation" in source:
             run._fail("provider_preflight_failed")
-        filename = PUBLISHED_NAMES[role]
-        checkpoint = output.read("artifacts", filename, limit=production_envelope(target.resource_name).checkpoint)
-        size, digest = output.rows[f"artifacts/{filename}"]
+        plan = plans.training_plan_from_dict(source["plan"])
+        target = resolve_model_target(plan.model_identity)
+        with open_verified_output(store, source) as output:
+            execution = output.execution(source)
+            if (execution is None or execution.get("artifact_policy", {}).get("schema_version") != 4
+                    or trusted != is_trusted_local(execution) or (not trusted and device != "cpu")):
+                run._fail("provider_preflight_failed")
+            filename = PUBLISHED_NAMES[role]
+            checkpoint = output.read("artifacts", filename, limit=production_envelope(target.resource_name).checkpoint)
+            size, digest = output.rows[f"artifacts/{filename}"]
+        output_digest = source["result"]["output_sha256"]
+    else:
+        from core.trainer.model_lake import ModelLake
+        lake = ModelLake(project)
+        entry = lake.get(model_version_id)
+        execution = entry["source"]
+        if ((source_run_id, role) != (execution["run_id"], execution["role"])
+                or trusted != (execution["execution_profile"] == TRUSTED)
+                or (not trusted and device != "cpu")):
+            run._fail("provider_preflight_failed")
+        plan = plans.training_plan_from_dict(execution["plan"])
+        target = resolve_model_target(plan.model_identity)
+        size, digest = execution["bytes"], execution["sha256"]
+        with lake.checkpoint(model_version_id) as stream:
+            checkpoint = stream.read(production_envelope(target.resource_name).checkpoint + 1)
+        output_digest = execution["output_sha256"]
     selection = None
     publication_id = execution["publication_id"]
     if dataset == "independent_test":
         run._sha(snapshot_id)
         prepared, selection = _independent_dataset(project, plan, execution, snapshot_id)
         publication_id = prepared.publication_id
-    intent = {"schema_version": 2, "source_run_id": source_run_id, "selection": selection,
+    intent = {"schema_version": 3 if model_version_id is not None else 2, "source_run_id": source_run_id, "selection": selection,
               "pixel_mode": "per_class" if target.task == "segment" else "off",
-              "source_output_sha256": source["result"]["output_sha256"], "checkpoint_role": role,
+              "source_output_sha256": output_digest, "checkpoint_role": role,
               "checkpoint_sha256": digest, "checkpoint_bytes": size, "dataset": dataset, "settings": settings}
+    if model_version_id is not None:
+        intent["model_version_id"] = model_version_id
     return plan, _create_pinned_request(plan, project=project, publication_id=publication_id,
                                         checkpoint=checkpoint, recipe_profile=execution["recipe_profile"],
                                         trusted_local=trusted, device_uuid=None if device == "cpu" else device,

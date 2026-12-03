@@ -55,7 +55,7 @@ jobs:
         run: |
           uv venv --python 3.12 .venv
           uv pip sync --python .venv/bin/python .github/ci/requirements.lock
-          uv pip install --python .venv/bin/python "httpx==0.28.1" "requests==2.32.5"
+          uv pip install --python .venv/bin/python "httpx==0.28.1" "requests==2.32.5" "python-multipart==0.0.24"
       - name: Run tracked CI regressions
         run: .venv/bin/python -m unittest discover -s tests/ci -v
       - name: Verify the revision-release bootstrap
@@ -108,6 +108,8 @@ jobs:
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_supervisor -v
       - name: Run default-off provider protocol, workspace and catalog regressions
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_pin_diagnostics tests.core.trainer.test_training_linux_containment tests.core.trainer.test_provider_execution tests.core.trainer.test_training_workspace tests.models.ultralytics.train.test_execution_targets -v
+      - name: Run Model Lake custody, scientific policy and API regressions
+        run: .venv/bin/python -B -m unittest tests.core.trainer.test_model_lake tests.core.trainer.test_model_lake_science tests.backend.api.test_model_lake tests.backend.ai.test_ai_concurrency.SharedIdentityTests -v
       - name: Run trusted-local training contract regressions
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_scientific_results tests.core.trainer.test_training_package_a.RetainedTransferTests tests.core.trainer.test_training_trusted_local tests.core.trainer.test_training_gpu tests.core.trainer.test_training_capacity tests.core.trainer.test_training_run_finalization tests.core.trainer.test_training_staging_seal tests.models.ultralytics.train.test_worker_invocation_plan tests.core.trainer.test_training_platform_acceptance -v
       - name: Qualify production Linux launcher, containment and broker
@@ -137,11 +139,11 @@ jobs:
       - name: Type-check and build frontend
         working-directory: gui/web/frontend
         run: npm run build
-      - name: Test Trainer results in Chromium
+      - name: Test Trainer and Model Lake in Chromium
         working-directory: gui/web/frontend
         run: |
           npx playwright install --with-deps chromium
-          npm run test:e2e -- training-run-history.spec.ts
+          npm run test:e2e -- training-run-history.spec.ts model-lake.spec.ts
 
   windows-compat:
     name: Windows Compatibility
@@ -173,7 +175,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           uv pip sync --python .venv/Scripts/python.exe .github/ci/requirements.lock
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv pip install --python .venv/Scripts/python.exe "httpx==0.28.1" "requests==2.32.5"
+          uv pip install --python .venv/Scripts/python.exe "httpx==0.28.1" "requests==2.32.5" "python-multipart==0.0.24"
       - name: Run tracked CI regressions
         run: .venv/Scripts/python.exe -m unittest discover -s tests/ci -v
       - name: Verify the revision-release bootstrap
@@ -224,6 +226,8 @@ jobs:
         run: .venv/Scripts/python.exe -B -m unittest tests.models.ultralytics.train.test_execution_adapter.RequestTests.test_committed_request_preserves_sealed_intent_for_fake_only tests.models.ultralytics.train.test_dataset_preparation.PreparationTests.test_deterministic_classes_splits_png_pairs_and_empty_labels tests.models.ultralytics.train.test_dataset_preparation.PreparationTests.test_other_closed_detection_target_reuses_sealed_preparation -v
       - name: Run default-off provider protocol, workspace and catalog regressions
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_pin_diagnostics tests.core.trainer.test_training_linux_containment tests.core.trainer.test_provider_execution tests.core.trainer.test_training_workspace tests.models.ultralytics.train.test_execution_targets -v
+      - name: Run Model Lake custody, scientific policy and API regressions
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_model_lake tests.core.trainer.test_model_lake_science tests.backend.api.test_model_lake tests.backend.ai.test_ai_concurrency.SharedIdentityTests -v
       - name: Run trusted-local training contract regressions
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_scientific_results tests.core.trainer.test_training_trusted_local tests.core.trainer.test_training_gpu tests.core.trainer.test_training_capacity tests.core.trainer.test_training_run_finalization tests.core.trainer.test_training_staging_seal tests.models.ultralytics.train.test_worker_invocation_plan tests.core.trainer.test_training_platform_acceptance -v
 

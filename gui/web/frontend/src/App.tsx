@@ -7,6 +7,7 @@ import AnnotatorPage from './pages/AnnotatorPage'
 import CollectorPage from './pages/CollectorPage'
 import AnalyticsPage from './pages/AnalyticsPage'
 import TrainingRunsPage from './pages/TrainingRunsPage'
+import ModelLakePage from './pages/ModelLakePage'
 import { tryRestoreWebSession } from './lib/sessionRestore'
 import { formatShortcutLabel } from './lib/platform'
 import type { Toast } from './types'
@@ -358,6 +359,7 @@ export default function App() {
         <Route path="/collector" element={<CollectorPage />} />
         <Route path="/analytics" element={<AnalyticsPage />} />
         <Route path="/trainer" element={<TrainingRunsPage />} />
+        <Route path="/model-lake" element={<ModelLakePage />} />
         {/* Catch-all */}
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

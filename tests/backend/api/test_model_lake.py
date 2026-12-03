@@ -129,6 +129,10 @@ class ModelLakeAdmission(trainer_tests.ApplicationFixture, unittest.TestCase):
                     self.assertEqual(result.json()["detail"]["code"], "AI_PREDICTION_STALE")
 
     def test_empty_registry_refuses_promotion_with_controlled_error(self):
+        from core.trainer.model_lake import ModelLake
+        lake = ModelLake(self.project_storage)
+        with lake._locked(create=True) as directory:
+            lake._write_registry(directory, lake._empty())
         response = self.client.post("/api/model-lake/versions/" + "a" * 64 + "/promote",
                                     headers=self.headers, params=self.params,
                                     json={"revision": 0, "assessment_id": "b" * 64, "reason": "Review"})

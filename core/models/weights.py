@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import torch
-
 
 def get_repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
@@ -24,5 +22,7 @@ def ensure_download(url: str, filename: str | None = None) -> Path:
     name = filename or Path(url).name
     destination = weights_dir / name
     if not destination.exists():
+        import torch
+
         torch.hub.download_url_to_file(url, destination)
     return destination

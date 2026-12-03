@@ -365,6 +365,7 @@ export default function RightPanel() {
       }
 
       const fallbackLabel = useStore.getState().defaultDrawLabel ?? ''
+      const modelId = safeModelId(result.provenance?.version_id ?? result.provenance?.model)
 
       result.boxes.forEach((box, i) => {
         addBox({
@@ -374,7 +375,7 @@ export default function RightPanel() {
           y2: box[3],
           label: result.labels?.[i] || fallbackLabel,
           score: result.scores[i],
-          provenance: { origin: 'ai', ai_assisted: true, model_id: safeModelId(aiStatus?.model), initial_score: Number.isFinite(result.scores?.[i]) ? result.scores[i] : null, human_modified: false, human_confirmed: true },
+          provenance: { origin: 'ai', ai_assisted: true, model_id: modelId, initial_score: Number.isFinite(result.scores?.[i]) ? result.scores[i] : null, human_modified: false, human_confirmed: true },
         })
       })
 
@@ -383,11 +384,11 @@ export default function RightPanel() {
         addPolygon({
           points: pts as [number, number][],
           label: result.labels?.[polygonLabelOffset + i] || fallbackLabel,
-          provenance: { origin: 'ai', ai_assisted: true, model_id: safeModelId(aiStatus?.model), initial_score: null, human_modified: false, human_confirmed: true },
+          provenance: { origin: 'ai', ai_assisted: true, model_id: modelId, initial_score: null, human_modified: false, human_confirmed: true },
         })
       })
     },
-    [addBox, addPolygon, pushHistory, aiStatus?.model],
+    [addBox, addPolygon, pushHistory],
   )
 
   const filterPredictResultByPrompt = useCallback((result: PredictResponse, prompt: string): PredictResponse => {
@@ -421,7 +422,7 @@ export default function RightPanel() {
       }
     }
 
-    return { boxes: outBoxes, scores: outScores, polygons: outPolys, labels: outLabels }
+    return { ...result, boxes: outBoxes, scores: outScores, polygons: outPolys, labels: outLabels }
   }, [])
 
   const runPredict = useCallback(async () => {

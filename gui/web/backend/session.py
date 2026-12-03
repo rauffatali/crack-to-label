@@ -78,6 +78,8 @@ class SessionState:
     ai_loading_progress: float = 0.0
     ai_loading_message: str = ""
     ai_attempt_id: Optional[str] = None
+    ai_loaded_generation: Optional[str] = None
+    ai_requested_config: Optional[Dict] = None
     ai_error_code: Optional[str] = None
 
     # Hugging Face authentication is deliberately kept separate from the
@@ -256,6 +258,7 @@ class SessionState:
         attempt_id = uuid.uuid4().hex
         with self._lock:
             self.ai_attempt_id = attempt_id
+            self.ai_requested_config = dict(config)
             self.ai_loading = True
             self.ai_loading_progress = 0.0
             self.ai_loading_message = "Starting…"
@@ -333,6 +336,9 @@ class SessionState:
         with self._lock:
             previous = self.ai_runner
             self.ai_runner = runner
+            self.ai_loaded_generation = (self.ai_attempt_id or uuid.uuid4().hex) if runner is not None else None
+            if runner is None:
+                self.ai_active_config = None
             if config is not None:
                 self.ai_config = config
                 self.ai_active_config = config
@@ -482,6 +488,8 @@ class SessionState:
         self.ai_loading_progress = 0.0
         self.ai_loading_message = ""
         self.ai_attempt_id = None
+        self.ai_loaded_generation = None
+        self.ai_requested_config = None
         self.ai_error_code = None
         self.export_jobs = {}
         self.dataset_jobs = {}

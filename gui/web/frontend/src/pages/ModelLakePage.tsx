@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { api, modelLakeError, type LakeDetails, type LakeInventory, type LakeRule,
-  type LakeVersion, type TrainerCapabilities, type TrainerSubmission } from '../api/client'
+  type LakeVersion, type LakeMetric, type TrainerCapabilities, type TrainerSubmission } from '../api/client'
 import { useStore } from '../store'
 
 const field = 'input w-full rounded border border-gray-600 bg-gray-900 p-2 text-sm'
@@ -15,7 +15,10 @@ const format = (value: string) => value.replace(/_/g, ' ')
 
 type Operation = (path: string, values: object) => Promise<void>
 
-function PolicyEditor({ rules, disabled, submit }: { rules: LakeRule[]; disabled: boolean; submit: Operation }) {
+function PolicyEditor({ rules, metrics, disabled, submit }: {
+  rules: LakeRule[]; metrics: LakeMetric[]; disabled: boolean; submit: Operation;
+}) {
+  const choices = metrics.filter(metric => metric.policy_eligible)
   const [draft, setDraft] = useState(rules.length ? rules : [newRule])
   function update(index: number, patch: Partial<LakeRule>) {
     setDraft(current => current.map((rule, row) => row === index ? { ...rule, ...patch } : rule))
@@ -25,11 +28,21 @@ function PolicyEditor({ rules, disabled, submit }: { rules: LakeRule[]; disabled
     if (window.confirm('Save these promotion rules? Existing assessments will expire.')) void submit('/policy', { rules: draft })
   }}>
     <h2 className="font-semibold">Promotion policy</h2>
-    <p className="text-sm text-gray-300">Use exact metric names from the model’s evaluation. A minimum below zero permits a measured decrease.</p>
+    <p className="text-sm text-gray-300">A minimum below zero permits a measured decrease. Required metrics must be available in both evaluations.</p>
     {draft.map((rule, index) => <fieldset key={index} className="grid gap-2 rounded border border-gray-700 p-3 sm:grid-cols-3">
       <legend className="text-sm">Rule {index + 1}</legend>
-      <label>Metric <input className={field} required maxLength={100} value={rule.metric}
-        onChange={event => update(index, { metric: event.target.value })} /></label>
+      <label>Metric <select aria-label="Metric" className={field} value={rule.metric} required
+        onChange={event => {
+          const selected = choices.find(metric => metric.id === event.target.value)
+          if (selected) update(index, { metric: selected.id, direction: selected.direction ?? 'maximize' })
+        }}>
+        <option value="" disabled>Choose a metric</option>
+        {rule.metric && !choices.some(metric => metric.id === rule.metric) &&
+          <option value={rule.metric}>{rule.metric} · unavailable for selected model</option>}
+        {choices.map(metric => <option key={metric.id} value={metric.id}>
+          {metric.label}{metric.availability === 'unavailable' ? ' · currently unavailable' : ''}
+        </option>)}
+      </select></label>
       <label>Direction <select className={field} value={rule.direction}
         onChange={event => update(index, { direction: event.target.value as LakeRule['direction'] })}>
         <option value="maximize">Maximize</option><option value="minimize">Minimize</option>
@@ -45,7 +58,9 @@ function PolicyEditor({ rules, disabled, submit }: { rules: LakeRule[]; disabled
     <div className="flex flex-wrap gap-2">
       <button type="button" className="btn-secondary" disabled={draft.length >= 32}
         onClick={() => setDraft(current => [...current, { ...newRule, metric: '' }])}>Add rule</button>
-      <button className="btn-primary" disabled={disabled || !draft.some(rule => rule.required)}>Save policy</button>
+      <button className="btn-primary" disabled={disabled || !draft.some(rule => rule.required)
+        || draft.some(rule => !choices.some(metric => metric.id === rule.metric))
+        || new Set(draft.map(rule => rule.metric)).size !== draft.length}>Save policy</button>
     </div>
   </form>
 }
@@ -58,40 +73,108 @@ function EvaluateVersion({ capability, detail, comparison, attach, disabled }: {
   const [population, setPopulation] = useState<'training_validation' | 'independent_test'>('training_validation')
   const [snapshot, setSnapshot] = useState('')
   const [useBaseline, setUseBaseline] = useState(false)
+  const historyKey = `ctl:model-lake:evaluation:${capability.project_scope}:${detail.id}`
+  const [submissionId, setSubmissionId] = useState(() => sessionStorage.getItem(historyKey) ?? '')
+  const [recovering, setRecovering] = useState(Boolean(submissionId))
   const [receipt, setReceipt] = useState<TrainerSubmission | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const dataset = useBaseline && comparison ? comparison.dataset : population
-  const snapshotId = useBaseline && comparison ? comparison.selection?.snapshot_id ?? '' : snapshot
+  const validationMembers = detail.source.plan.split_plan.validation_member_ids
+  const baselineMembers = new Set(comparison?.member_ids ?? [])
+  const matchingValidationIds = baselineMembers.size > 0 && validationMembers.length === baselineMembers.size
+    && validationMembers.every(member => baselineMembers.has(member))
+  const canReuse = comparison?.dataset === 'independent_test'
+    ? Boolean(comparison.selection?.snapshot_id)
+    : matchingValidationIds && comparison?.source_run_id === detail.source.run_id
+  const reuse = useBaseline && canReuse
+  const dataset = reuse && comparison ? comparison.dataset : population
+  const snapshotId = reuse && comparison ? comparison.selection?.snapshot_id ?? '' : snapshot
   const running = receipt && ['preparing', 'running', 'cancel_requested'].includes(receipt.status)
+  const attached = !!receipt?.run_id && Object.values(detail.evaluations).some(entry => entry.result.run_id === receipt.run_id)
+
   useEffect(() => {
-    if (!receipt || !running) return
-    let current = true
-    const timeout = setTimeout(() => {
-      api.getTrainerSubmission(capability, receipt.submission_id).then(value => {
-        if (current) setReceipt(value)
-      }).catch(() => { if (current) setError('Evaluation status is unavailable.') })
-    }, 750)
-    return () => { current = false; clearTimeout(timeout) }
-  }, [capability, receipt, running])
+    if (!submissionId) return
+    const controller = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
+    async function refresh() {
+      try {
+        const value = await api.getTrainerSubmission(capability, submissionId)
+        if (controller.signal.aborted) return
+        setReceipt(value)
+        setRecovering(false)
+        if (value.run_id) sessionStorage.setItem(historyKey + ':run', value.run_id)
+        if (['finished', 'failed', 'cancelled'].includes(value.status)) return
+      } catch {
+        if (controller.signal.aborted) return
+        const savedRun = sessionStorage.getItem(historyKey + ':run')
+        if (savedRun) {
+          try {
+            const run = await api.getTrainerRun(capability.project_scope, savedRun, controller.signal)
+            if (controller.signal.aborted) return
+            const status = run.state === 'SUCCEEDED' ? 'finished' : run.state === 'CANCELLED' ? 'cancelled'
+              : run.state === 'FAILED' || run.state === 'INTERRUPTED' ? 'failed'
+              : run.state === 'CANCEL_REQUESTED' ? 'cancel_requested' : 'running'
+            setRecovering(false)
+            setReceipt({ submission_id: submissionId, status, run_id: savedRun, error: run.error?.code ?? null })
+            if (['finished', 'failed', 'cancelled'].includes(status)) return
+          } catch {
+            if (!controller.signal.aborted) setError('Evaluation status is unavailable.')
+          }
+        } else {
+          setRecovering(false)
+          setError('Evaluation status is unavailable. Check Training runs for recorded evaluations.')
+          return
+        }
+      }
+      if (!controller.signal.aborted) timer = setTimeout(refresh, 750)
+    }
+    void refresh()
+    return () => { controller.abort(); clearTimeout(timer) }
+  }, [capability, historyKey, submissionId])
+
+  async function cancel() {
+    if (!receipt) return
+    setBusy(true)
+    setError('')
+    try {
+      if (receipt.run_id) {
+        const run = await api.getTrainerRun(capability.project_scope, receipt.run_id, new AbortController().signal)
+        await api.cancelTrainerRun(capability.project_scope, run)
+        setReceipt({ ...receipt, status: 'cancel_requested' })
+      } else {
+        setReceipt(await api.getTrainerSubmission(capability, receipt.submission_id, true))
+      }
+    } catch { setError('Cancellation could not be confirmed. Check the current evaluation status.') }
+    finally { setBusy(false) }
+  }
 
   return <form className="space-y-2" onSubmit={async event => {
     event.preventDefault()
     setBusy(true)
     setError('')
     try {
-      setReceipt(await api.submitTrainerEvaluation(capability, { submission_id: crypto.randomUUID().replace(/-/g, ''),
+      const id = crypto.randomUUID().replace(/-/g, '')
+      const submitted = await api.submitTrainerEvaluation(capability, { submission_id: id,
         source_run_id: detail.source.run_id, checkpoint_role: detail.source.role, model_version_id: detail.id,
         dataset, ...(dataset === 'independent_test' ? { snapshot_id: snapshotId } : {}), profile, device,
-        ...(useBaseline && comparison ? { settings: comparison.settings } : {}) }))
+        ...(reuse && comparison ? { settings: comparison.settings } : {}) })
+      sessionStorage.removeItem(historyKey + ':run')
+      sessionStorage.setItem(historyKey, id)
+      setReceipt(submitted)
+      setSubmissionId(id)
     } catch (issue) { setError(modelLakeError(issue)) }
     finally { setBusy(false) }
   }}>
     <h3 className="font-semibold">Evaluate registered checkpoint</h3>
-    {comparison && <label className="block"><input type="checkbox" checked={useBaseline}
-      onChange={event => setUseBaseline(event.target.checked)} /> Reuse baseline dataset selection and settings</label>}
+    {comparison && canReuse && <label className="block"><input type="checkbox" checked={reuse}
+      onChange={event => setUseBaseline(event.target.checked)} /> Reuse baseline membership and settings</label>}
+    {comparison?.dataset === 'training_validation' && !canReuse && <p className="text-sm text-gray-300">
+      {matchingValidationIds ? 'The validation IDs match across separate training runs. Their immutable inputs still require verification.'
+        : 'The original validation splits have different members.'}{' '}
+      Evaluate both checkpoints on the same approved independent test snapshot for a strict comparison.
+    </p>}
     <div className="grid gap-2 sm:grid-cols-2">
-      <label>Evaluation dataset <select className={field} value={dataset} disabled={useBaseline}
+      <label>Evaluation dataset <select className={field} value={dataset} disabled={reuse}
         onChange={event => setPopulation(event.target.value as typeof population)}>
         <option value="training_validation">Original validation split</option>
         <option value="independent_test">Independent test snapshot</option>
@@ -102,14 +185,19 @@ function EvaluateVersion({ capability, detail, comparison, attach, disabled }: {
       </select></label>
     </div>
     {dataset === 'independent_test' && <label>Approved snapshot ID
-      <input className={field} value={snapshotId} disabled={useBaseline} onChange={event => setSnapshot(event.target.value.trim())} />
+      <input className={field} value={snapshotId} disabled={reuse} onChange={event => setSnapshot(event.target.value.trim())} />
     </label>}
-    <button className="btn-secondary" disabled={disabled || busy || !!running || !device
+    <button className="btn-secondary" disabled={disabled || busy || recovering || !!running || !device
       || (dataset === 'independent_test' && !hex64.test(snapshotId))}>Start evaluation</button>
     {error && <p role="alert">{error}</p>}
+    {recovering && <p role="status">Recovering evaluation status…</p>}
     {receipt && <p role="status">Evaluation {format(receipt.status)}{receipt.error ? ` · ${format(receipt.error)}` : ''}</p>}
-    {receipt?.status === 'finished' && receipt.run_id && <button type="button" className="btn-secondary"
+    {running && receipt.status !== 'cancel_requested' && <button type="button" className="btn-secondary"
+      disabled={busy} onClick={() => void cancel()}>Cancel evaluation</button>}
+    {receipt?.run_id && <Link className="block underline" to={`/trainer?run=${receipt.run_id}`}>Open evaluation in Training runs</Link>}
+    {receipt?.status === 'finished' && receipt.run_id && !attached && <button type="button" className="btn-secondary"
       disabled={disabled} onClick={() => void attach(receipt.run_id!)}>Attach completed evaluation</button>}
+    {attached && <p role="status">Verified evaluation attached</p>}
   </form>
 }
 
@@ -156,19 +244,27 @@ function SelectedVersion({ version, detail, state, capability, busy, perform, in
     </details>
     <div className="space-y-2 border-t border-gray-700 pt-3">
       <h3 className="font-semibold">Evaluation evidence</h3>
+      <p>{version.evaluation_count} of {state.capacity.max_evaluations_per_version} evaluations attached</p>
       {evidence ? <>
         <label>Evaluation <select className={field} value={evidenceId} onChange={event => setSelectedEvidence(event.target.value)}>
           {Object.entries(detail.evaluations).map(([id, entry]) => <option key={id} value={id}>
             {format(entry.result.evaluation.dataset)} · {short(entry.result.run_id)}
           </option>)}
         </select></label>
+        <Link className="block underline" to={`/trainer?run=${evidence.result.run_id}`}>Open attached evaluation in Training runs</Link>
         <details><summary>Verified observations and provenance</summary>
           <div className="max-h-64 overflow-auto"><table className="w-full text-left text-sm">
             <thead><tr><th scope="col">Metric</th><th scope="col">Observation</th></tr></thead>
             <tbody>{Object.entries(evidence.observations).map(([name, value]) => <tr key={name}>
-              <th scope="row" className="font-normal">{name}</th><td>{value?.toPrecision(6) ?? 'Unavailable'}</td>
+              <th scope="row" className="font-normal">{detail.metric_catalog.metrics.find(metric => metric.id === name)?.label ?? name}</th><td>{value?.toPrecision(6) ?? 'Unavailable'}</td>
             </tr>)}</tbody>
           </table></div>
+          {!!Object.keys(evidence.contributors ?? {}).length && <dl className="grid gap-1 py-2 text-sm">
+            {Object.entries(evidence.contributors ?? {}).map(([name, count]) => <div key={name}>
+              <dt className="inline">{detail.metric_catalog.metrics.find(metric => metric.id === name)?.label ?? name}</dt>
+              <dd className="inline"> · {count}</dd>
+            </div>)}
+          </dl>}
           <pre className="max-h-48 overflow-auto text-xs">{JSON.stringify(evidence.result.provenance, null, 2)}</pre>
         </details>
       </> : <p>No verified evaluations attached.</p>}
@@ -302,6 +398,10 @@ function ProjectLake() {
           </div>
           <p className="text-sm text-gray-300">{bytes(state.capacity.artifact_bytes)} of {bytes(state.capacity.limit_bytes)} bytes ·{' '}
             {state.versions.length} of {state.capacity.max_versions} versions</p>
+          <p>Registry metadata · {bytes(state.capacity.registry_bytes)} bytes used · {bytes(state.capacity.registry_bytes_remaining)} bytes available</p>
+          <p>Registry revisions · {state.revision} of {state.capacity.max_revisions} · {state.capacity.revisions_remaining} remaining</p>
+          {state.capacity.pending_bytes > 0 && <p>Pending checkpoint transfer · {bytes(state.capacity.pending_bytes)} bytes</p>}
+          {state.capacity.orphan_artifact_bytes > 0 && <p>Unreferenced checkpoint allocation · {bytes(state.capacity.orphan_artifact_bytes)} bytes</p>}
           <label>Status filter <select className={field} value={filter} onChange={event => setFilter(event.target.value)}>
             <option value="">All statuses</option>
             {['candidate', 'active', 'superseded', 'rejected'].map(status => <option key={status}>{status}</option>)}
@@ -318,9 +418,15 @@ function ProjectLake() {
           <h2 className="font-semibold">Annotation runtime</h2>
           <p>Scientific baseline · {short(state.baseline?.version_id ?? null)}</p>
           <p>Persistent active selection · {short(state.active)}</p>
-          <p role="status">Loaded model · {short(runtime.version_id)}{runtime.preview ? ' · preview' : ''}{runtime.device ? ` · ${runtime.device}` : ''}</p>
-          {runtime.loading && <p role="status">Loading {short(runtime.requested_version)}…</p>}
-          {runtime.error && <p role="alert">Load failed · {format(runtime.error)}</p>}
+          <p role="status">Loaded model · {runtime.loaded_model?.model ? `${runtime.loaded_model.model} · ` : ''}
+            {short(runtime.version_id)}{runtime.preview ? ' · preview' : ''}{runtime.loaded_model?.device ? ` · ${runtime.loaded_model.device}` : ''}</p>
+          {runtime.loaded_model?.generation && <p className="text-sm">Loaded generation · {short(runtime.loaded_model.generation)}</p>}
+          {runtime.requested_model && (runtime.loading || runtime.error) && <p role="status">
+            Requested model · {runtime.requested_model.model} · {short(runtime.requested_version)} · {runtime.requested_model.device}
+          </p>}
+          {runtime.error && <p role="alert">{runtime.error === 'annotation_insufficient_memory'
+            ? 'Available memory is below the admission threshold. Unload the current model before trying again.'
+            : `Load failed · ${format(runtime.error)}`}</p>}
           {runtime.version_id && runtime.version_id !== state.active && <p>The loaded model differs from the active selection.</p>}
           <label>Inference device <select className={field} value={device} onChange={event => setDevice(event.target.value as typeof device)}>
             <option value="cpu">CPU</option><option value="cuda">CUDA</option>
@@ -347,8 +453,8 @@ function ProjectLake() {
           ? <SelectedVersion key={detail.id} version={selectedVersion} detail={detail} state={state} capability={capability}
             busy={busy} perform={perform} initialEvaluation={query.get('evaluation') ?? ''} />
           : <p role="status">Verifying registered model…</p>)}
-        {!!state.versions.length && <PolicyEditor key={state.policy?.id ?? 'new'}
-          rules={state.policy?.rules ?? []} submit={perform} disabled={busy} />}
+        {detail && <PolicyEditor key={state.policy?.id ?? 'new'}
+          rules={state.policy?.rules ?? []} metrics={detail.metric_catalog.metrics} submit={perform} disabled={busy} />}
       </div>
     </div>
   </>

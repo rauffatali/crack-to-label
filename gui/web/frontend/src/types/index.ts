@@ -370,7 +370,22 @@ export interface AIConfig {
   load_attempt_id?: string;
 }
 
+export interface AIRuntimeIdentity {
+  model: string;
+  scale: string | null;
+  family: string | null;
+  task: string | null;
+  version_id: string | null;
+  checkpoint_sha256: string | null;
+  project_scope: string | null;
+  preview: boolean;
+  generation: string | null;
+  device: string | null;
+}
+
 export interface AIStatus {
+  loaded_model?: AIRuntimeIdentity | null;
+  requested_model?: AIRuntimeIdentity | null;
   loaded: boolean;
   loading: boolean;
   model: string | null;
@@ -422,6 +437,7 @@ export interface SAMPromptData {
 }
 
 export interface PredictResponse {
+  provenance?: AIRuntimeIdentity | null;
   boxes: [number, number, number, number][];
   labels: string[];
   scores: number[];

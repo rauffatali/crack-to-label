@@ -17,6 +17,10 @@ from tests.backend.api import test_trainer_training_submissions as trainer_tests
 @unittest.skipUnless(os.environ.get("CTL_QUALIFY_REAL_TRAINING") == "1", "explicit native application qualification")
 class NativeModelLake(trainer_tests.ApplicationFixture, unittest.TestCase):
     exercise = trainer_tests.ApplicationNativeAcceptance.exercise
+    _cancel_evaluation = trainer_tests.ApplicationNativeAcceptance._cancel_evaluation
+
+    def check_live_application(self, *, baseline, candidate):
+        pass
 
     def exercise_model_lake(self, model, profile, device):
         self.exercise(model=model, profile=profile)
@@ -27,6 +31,7 @@ class NativeModelLake(trainer_tests.ApplicationFixture, unittest.TestCase):
         app = self.client.app
         app.include_router(model_lake.router)
         app.include_router(ai.router)
+        app.include_router(ai.ws_router)
         session = SessionState(dataset_path=self.dataset, labels=["crack"], images=self.session.images,
                                app_state=SimpleNamespace(dataset_path=self.dataset))
         session.settings["ai"]["confidence"] = 0.001
@@ -66,16 +71,33 @@ class NativeModelLake(trainer_tests.ApplicationFixture, unittest.TestCase):
                 self.assertEqual(job["status"], "finished", job)
                 break
         second = post(candidate_path + "/evidence", {"run_id": job["run_id"], "revision": 3})
+        for name, run in (("baseline", evaluated["run_id"]), ("candidate", job["run_id"])):
+            (store._root / "work" / run).rename(self.workspace / f"disposable-{name}-evaluation-unavailable")
         post(baseline_path + "/baseline", {**first, "revision": 4, "replace": False, "reason": "Initial reference"})
         post(baseline_path + "/select", {"revision": 5, "reason": "Initial annotation model"})
         post("/policy", {"revision": 6, "rules": [
+            {"metric": "box.map50", "direction": "maximize", "minimum": 1.0, "required": True},
+            {"metric": "box.map50_95", "direction": "minimize", "minimum": 1.0, "required": True}]})
+        refused = post(candidate_path + "/assessment", {**second, "revision": 7})
+        self.assertFalse(refused["eligible"], refused)
+        error = post(candidate_path + "/promote",
+                     {"revision": 8, "assessment_id": refused["id"], "reason": "Verify the policy gate"}, 409)
+        self.assertEqual(error["detail"]["code"], "promotion_ineligible")
+        post("/policy", {"revision": 8, "rules": [
             {"metric": "box.map50", "direction": "maximize", "minimum": 0.0, "required": True}]})
-        assessment = post(candidate_path + "/assessment", {**second, "revision": 7})
+        assessment = post(candidate_path + "/assessment", {**second, "revision": 9})
         self.assertTrue(assessment["eligible"], assessment)
 
         def loaded(path, version, revision, preview):
+            import psutil
+            from gui.web.backend.services.annotation_loading import registered_budget
+
+            process = psutil.Process()
+            resident_before = process.memory_info().rss
+            peak_resident = resident_before
             post(path, {"revision": revision, "device": device, "trust_acknowledged": True}, 202)
             for _ in range(150):
+                peak_resident = max(peak_resident, process.memory_info().rss)
                 runtime = inventory()["runtime"]
                 if not runtime["loading"]:
                     break
@@ -85,9 +107,27 @@ class NativeModelLake(trainer_tests.ApplicationFixture, unittest.TestCase):
             self.assertEqual(runtime["device"], device)
             self.assertEqual(runtime["sha256"], next(item["sha256"] for item in inventory()["versions"]
                                                      if item["id"] == version))
+            status = self.client.get("/api/ai/status").json()
+            self.assertEqual(status["loaded_model"], runtime["loaded_model"])
+            with self.client.websocket_connect("ws://127.0.0.1:7878/ws/ai/progress", headers={"Origin": "http://127.0.0.1:7878"}) as ws:
+                self.assertEqual(ws.receive_json()["loaded_model"], status["loaded_model"])
             prediction = self.client.post("/api/ai/predict", json={"image_id": 0})
             self.assertEqual(prediction.status_code, 200, prediction.text)
             result = prediction.json()
+            self.assertEqual(result["provenance"], status["loaded_model"])
+            self.assertEqual(result["provenance"]["version_id"], version)
+            self.assertEqual(result["provenance"]["project_scope"], self.scope)
+            from models.ultralytics.train.checkpoint_catalog import CHECKPOINTS
+            identity = result["provenance"]
+            expected_family = model.split("-")[0].removesuffix(".pt")[:-1]
+            self.assertIn(model, CHECKPOINTS)
+            self.assertEqual((identity["family"], identity["scale"], identity["task"]),
+                             (expected_family, model.split("-")[0].removesuffix(".pt")[-1],
+                              "segment" if model.endswith("-seg.pt") else "detect"))
+            size = next(item["bytes"] for item in inventory()["versions"] if item["id"] == version)
+            print("MODEL_LAKE_RESOURCE", {"resident_before": resident_before,
+                  "sampled_peak": max(peak_resident, process.memory_info().rss),
+                  "additional_budget": registered_budget(size), "device": device}, flush=True)
             self.assertTrue(result["boxes"])
             self.assertEqual(set(result["labels"]), {"crack"})
             self.assertEqual(bool(result["polygons"]), model.endswith("-seg.pt"))
@@ -95,21 +135,50 @@ class NativeModelLake(trainer_tests.ApplicationFixture, unittest.TestCase):
                                                    if isinstance(value, list)}, flush=True)
             return result
 
-        post("/load", {"revision": 8, "device": device, "trust_acknowledged": False}, 422)
-        loaded("/load", baseline, 8, False)
-        loaded(candidate_path + "/preview", candidate, 8, True)
-        self.assertEqual(inventory()["active"], baseline)
-        loaded("/load", baseline, 8, False)
-        post(candidate_path + "/promote", {"revision": 8, "assessment_id": assessment["id"], "reason": "Policy passed"})
-        self.assertEqual(inventory()["runtime"]["version_id"], baseline)
-        loaded("/load", candidate, 9, False)
-        post("/rollback", {"revision": 9, "reason": "Restore previous annotation model"})
+        post("/load", {"revision": 10, "device": device, "trust_acknowledged": False}, 422)
         loaded("/load", baseline, 10, False)
+        loaded(candidate_path + "/preview", candidate, 10, True)
+        self.assertEqual(inventory()["active"], baseline)
+        loaded("/load", baseline, 10, False)
+        self.check_live_application(baseline=baseline, candidate=candidate)
+        post(candidate_path + "/promote", {"revision": 10, "assessment_id": assessment["id"], "reason": "Policy passed"})
+        self.assertEqual(inventory()["runtime"]["version_id"], baseline)
+        loaded("/load", candidate, 11, False)
+        post("/rollback", {"revision": 11, "reason": "Restore previous annotation model"})
+        loaded("/load", baseline, 12, False)
         self.assertEqual(inventory()["baseline"]["version_id"], baseline)
+        self.assertEqual(inventory()["runtime"]["version_id"], baseline)
+
+        if model.startswith("yolo26"):
+            from core.trainer.model_lake import ModelLake
+            lake = ModelLake(self.project_storage)
+            artifact = lake.root / (inventory()["runtime"]["sha256"] + ".pt")
+            intact = self.workspace / "intact-checkpoint.pt"
+            artifact.rename(intact)
+            try:
+                artifact.write_bytes(b"corrupted")
+                post("/load", {"revision": 12, "device": device, "trust_acknowledged": True}, 202)
+                for _ in range(100):
+                    failed = inventory()["runtime"]
+                    if not failed["loading"]:
+                        break
+                    time.sleep(.1)
+                self.assertEqual(failed["error"], "artifact_invalid", failed)
+                self.assertEqual(failed["version_id"], baseline)
+            finally:
+                artifact.unlink(missing_ok=True)
+                intact.rename(artifact)
+            self._cancel_evaluation(evaluation, headers, during_publication=False)
+            cancelled, = [row.to_dict() for row in store.list_runs(limit=10) if row.to_dict()["state"] == "CANCELLED"]
+            post(candidate_path + "/evidence", {"run_id": cancelled["run_id"], "revision": 12}, 404)
 
     @unittest.skipUnless(sys.platform == "win32", "Windows CPU")
     def test_windows_detection(self):
-        self.exercise_model_lake("yolov8n.pt", "trusted-local-v1", "cpu")
+        self.exercise_model_lake("yolo11n.pt", "trusted-local-v1", "cpu")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows CPU")
+    def test_windows_yolo26_segmentation(self):
+        self.exercise_model_lake("yolo26s-seg.pt", "trusted-local-v1", "cpu")
 
     @unittest.skipUnless(sys.platform == "win32", "Windows CUDA")
     def test_windows_segmentation_cuda(self):
@@ -118,6 +187,10 @@ class NativeModelLake(trainer_tests.ApplicationFixture, unittest.TestCase):
     @unittest.skipUnless(sys.platform == "linux", "strict Linux CPU")
     def test_linux_small_detection(self):
         self.exercise_model_lake("yolo11s.pt", "strict-linux-cpu-v1", "cpu")
+
+    @unittest.skipUnless(sys.platform == "linux", "strict Linux CPU")
+    def test_linux_yolo26_segmentation(self):
+        self.exercise_model_lake("yolo26s-seg.pt", "strict-linux-cpu-v1", "cpu")
 
     @unittest.skipUnless(sys.platform == "linux", "strict Linux CPU")
     def test_linux_cross_run_independent_comparison(self):

@@ -17,6 +17,7 @@ import type {
   HFAuthValidation,
   AIConfig,
   AIStatus,
+  AIRuntimeIdentity,
   SAMPromptData,
   PredictResponse,
   Settings,
@@ -343,6 +344,16 @@ export interface LakeAssessment {
     improvement: number | null; outcome: string }[];
 }
 
+export interface LakeMetric {
+  id: string;
+  label: string;
+  unit: 'fraction' | 'count';
+  reduction: string;
+  policy_eligible: boolean;
+  direction: LakeRule['direction'] | null;
+  availability: 'available' | 'unavailable';
+}
+
 export interface LakeInventory {
   scope: string;
   revision: number;
@@ -350,10 +361,13 @@ export interface LakeInventory {
   baseline: { version_id: string; evaluation_id: string } | null;
   policy: { id: string; rules: LakeRule[] } | null;
   assessment: LakeAssessment | null;
-  comparison?: Pick<TrainerEvaluationIntent, 'dataset' | 'selection' | 'settings'> | null;
-  capacity: { artifact_bytes: number; pending_bytes: number; limit_bytes: number; max_versions: number };
+  comparison?: (Pick<TrainerEvaluationIntent, 'dataset' | 'selection' | 'settings'> & { member_ids: string[]; source_run_id: string }) | null;
+  capacity: { artifact_bytes: number; pending_bytes: number; limit_bytes: number; max_versions: number;
+    registry_bytes: number; registry_bytes_remaining: number; max_registry_bytes: number; max_revisions: number;
+    revisions_remaining: number; orphan_artifact_bytes: number; max_evaluations_per_version: number };
   runtime: { version_id: string | null; sha256: string | null; preview: boolean; loading: boolean;
-    requested_version: string | null; error: string | null; device: string | null };
+    requested_version: string | null; error: string | null; device: string | null;
+    loaded_model?: AIRuntimeIdentity | null; requested_model?: AIRuntimeIdentity | null; attempt_id?: string | null };
   versions: LakeVersion[];
 }
 
@@ -363,10 +377,11 @@ export interface LakeDetails {
   description: string;
   parent: string | null;
   verification: string;
-  source: { classes: string[]; plan: unknown; run_id: string; role: 'best' | 'last';
+  metric_catalog: { schema_version: number; metrics: LakeMetric[] };
+  source: { classes: string[]; plan: { split_plan: { validation_member_ids: string[] } }; run_id: string; role: 'best' | 'last';
     epoch: number | null; execution_profile: string; software: unknown; metrics: TrainerMetricRow | null };
   evaluations: Record<string, { result: Extract<TrainerResults, { kind: 'evaluation' }>;
-    observations: Record<string, number | null> }>;
+    observations: Record<string, number | null>; contributors?: Record<string, number> }>;
   history: { revision: number; action: string; at: string; reason?: string }[];
 }
 
@@ -393,6 +408,13 @@ export function modelLakeError(error: unknown) {
   const messages: Record<string, string> = {
     stale_revision: 'The registry changed. Review the current selection before retrying.',
     stale_assessment: 'Run a new assessment before promoting this version.',
+    registry_invalid: 'The Model Lake registry failed validation.',
+    evaluation_evidence_invalid: 'The retained evaluation failed scientific verification.',
+    registry_capacity: 'The registry has reached its metadata or revision limit.',
+    promotion_capacity: 'The registry has insufficient capacity for both assessment and promotion.',
+    evidence_capacity: 'This version has reached its attached evaluation limit.',
+    annotation_insufficient_memory: 'Available memory is below the admission threshold.',
+    annotation_load_busy: 'Another annotation model is loading.',
     artifact_invalid: 'The registered checkpoint is missing or corrupted.',
     artifact_capacity: 'This checkpoint would exceed the project storage limit.',
     evaluation_checkpoint_mismatch: 'The evaluation is bound to a different checkpoint.',

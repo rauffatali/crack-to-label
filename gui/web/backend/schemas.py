@@ -515,7 +515,21 @@ class PredictRequest(BaseModel):
     interactive: bool = False
 
 
+class AIRuntimeIdentity(BaseModel):
+    model: str
+    scale: str | None = None
+    family: str | None = None
+    task: str | None = None
+    version_id: str | None = None
+    checkpoint_sha256: str | None = None
+    project_scope: str | None = None
+    preview: bool = False
+    generation: str | None = None
+    device: str | None = None
+
+
 class PredictResponse(BaseModel):
+    provenance: AIRuntimeIdentity | None = None
     boxes: List[List[float]]
     labels: List[str]
     scores: List[float]
@@ -748,6 +762,8 @@ class ImageMetadata(BaseModel):
 
 
 class AIStatusResponse(BaseModel):
+    loaded_model: AIRuntimeIdentity | None = None
+    requested_model: AIRuntimeIdentity | None = None
     loaded: bool
     loading: bool
     model: Optional[str] = None

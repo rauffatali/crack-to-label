@@ -131,6 +131,8 @@ def inventory(request: Request, response: Response, project_scope: Digest,
         baseline = state["versions"][reference["version_id"]]
         intent = baseline["evaluations"][reference["evaluation_id"]]["result"]["evaluation"]
         comparison = {key: intent.get(key) for key in ("dataset", "selection", "settings")}
+        comparison["source_run_id"] = baseline["source"]["run_id"]
+        comparison["member_ids"] = baseline["evaluations"][reference["evaluation_id"]]["result"]["population"]["member_ids"]
     return {key: state[key] for key in ("scope", "revision", "active", "baseline", "policy", "capacity")} | {
         "versions": [_summary(item) for item in state["versions"].values()],
         "assessment": assessed, "comparison": comparison, "runtime": inference.runtime(get_session()),
@@ -142,7 +144,18 @@ def details(version_id: Digest, request: Request, response: Response, project_sc
             x_trainer_control: str = Header(default="")):
     lake = _lake(request, project_scope, x_trainer_control)
     response.headers["Cache-Control"] = "no-store"
-    return _call(lake.details, version_id)
+    detail = _call(lake.details, version_id)
+    from core.trainer.model_lake_metrics import catalog, pixel_counts
+    source = detail["source"]
+    observed = {key: value for entry in detail["evaluations"].values()
+                for key, value in entry["observations"].items() if value is not None}
+    available_counts = set()
+    for entry in detail["evaluations"].values():
+        entry["contributors"] = pixel_counts(entry["result"]["pixel_metrics"])
+        available_counts.update(entry["contributors"])
+    detail["metric_catalog"] = catalog(source["plan"]["task_identity"]["task_kind"],
+                                      source["classes"], observed, available_counts)
+    return detail
 
 
 @router.post("/versions", status_code=201)

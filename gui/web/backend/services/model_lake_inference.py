@@ -3,6 +3,7 @@
 import hashlib
 from importlib.metadata import PackageNotFoundError, version
 import tempfile
+import shutil
 import threading
 import uuid
 
@@ -11,10 +12,10 @@ from core.services.checkpoint_trust import TRUST_ACK_REQUIRED_CODE
 from core.trainer.model_identity import training_model_identity_from_dict
 from core.trainer.model_lake import ModelLakeError
 from models.ultralytics.train.model_support import resolve_model_target
+from .annotation_loading import LOAD_SLOT, available_memory, registered_budget
 
 
 _NAMES = {"yolov8": "YOLOv8", "yolo11": "YOLO11", "yolo26": "YOLO26"}
-_LOAD_SLOT = threading.BoundedSemaphore(1)
 _FRAMEWORK = {"ultralytics": "8.4.2", "torch": "2.8.0+cu126"}
 
 
@@ -65,12 +66,20 @@ def _runner(lake, entry, descriptor, target, device, model_params):
     if device == "cuda" and not torch.cuda.is_available():
         raise ModelLakeError("annotation_device_unavailable")
 
+    host_need, device_need = registered_budget(entry["source"]["bytes"])
+    host_available, device_available = available_memory(device)
+    if host_available < host_need or (device_available is not None and device_available < device_need):
+        raise ModelLakeError("annotation_insufficient_memory")
+
+    if shutil.disk_usage(tempfile.gettempdir()).free < entry["source"]["bytes"] + (64 << 20):
+        raise ModelLakeError("annotation_insufficient_temporary_storage")
+
     from core.models.registry import create_model_runner
 
     runner = create_model_runner(descriptor, device=device, model_params=model_params)
-    if runner is None or str(runner.device) != device:
-        raise ModelLakeError("annotation_device_unavailable")
     try:
+        if runner is None or str(runner.device) != device:
+            raise ModelLakeError("annotation_device_unavailable")
         with tempfile.TemporaryFile(mode="w+b") as checkpoint:
             _frozen_checkpoint(lake, entry, checkpoint)
             runner.load_registered_weights(checkpoint, target, entry["source"]["classes"])
@@ -83,19 +92,17 @@ def _runner(lake, entry, descriptor, target, device, model_params):
         raise
 
 
-def _runtime(session):
-    active = session.ai_active_config or {}
-    configured = session.ai_config or {}
-    return {"version_id": active.get("model_version_id"), "sha256": active.get("checkpoint_sha256"),
-            "preview": active.get("model_lake_preview", False), "loading": session.ai_loading,
-            "requested_version": configured.get("model_version_id"), "error": session.ai_error_code,
-            "device": str(session.ai_runner.device) if session.ai_runner is not None
-            and active.get("model_version_id") is not None else None}
-
-
 def runtime(session):
-    with session._lock:
-        return _runtime(session)
+    from ..api.ai import _status
+
+    status = _status(session)
+    active, requested = status.loaded_model, status.requested_model
+    return {"version_id": active.version_id if active else None,
+            "sha256": active.checkpoint_sha256 if active else None,
+            "preview": active.preview if active else False, "loading": status.loading,
+            "requested_version": requested.version_id if requested else None, "error": status.error_code,
+            "device": active.device if active and active.version_id else None,
+            "loaded_model": active, "requested_model": requested, "attempt_id": status.load_attempt_id}
 
 
 def start_load(session, lake, *, version_id, preview, revision, trust_acknowledged, device):
@@ -120,8 +127,9 @@ def start_load(session, lake, *, version_id, preview, revision, trust_acknowledg
     config = {"category": _category(target.task), "model": descriptor.name, "size": identity.model_scale,
               "weights": "registered", "source_type": "registered_trainer", "backend": descriptor.backend,
               "model_lake_scope": lake.project.scope_id, "model_version_id": version_id,
-              "model_lake_preview": preview, "checkpoint_sha256": entry["source"]["sha256"]}
-    if not _LOAD_SLOT.acquire(blocking=False):
+              "model_lake_preview": preview, "checkpoint_sha256": entry["source"]["sha256"],
+              "model_family": identity.model_family, "model_task": target.task, "requested_device": device}
+    if not LOAD_SLOT.acquire(blocking=False):
         raise ModelLakeError("annotation_load_busy")
     attempt = None
     try:
@@ -140,7 +148,7 @@ def start_load(session, lake, *, version_id, preview, revision, trust_acknowledg
     except BaseException:
         if attempt:
             _load_failed(session, attempt, "annotation_load_unavailable")
-        _LOAD_SLOT.release()
+        LOAD_SLOT.release()
         raise
     return {"attempt_id": attempt, "version_id": version_id}
 
@@ -175,7 +183,7 @@ def _load(session, lake, entry, descriptor, target, device, params, config, atte
         _load_failed(session, attempt, getattr(error, "code", "annotation_load_failed"))
     finally:
         _dispose_runner(runner)
-        _LOAD_SLOT.release()
+        LOAD_SLOT.release()
 
 
 def _load_failed(session, attempt, code):
@@ -208,6 +216,7 @@ def unload(session, scope, *, version_id=None):
             previous = session.ai_runner
             session.ai_runner = None
             session.ai_active_config = None
+            session.ai_loaded_generation = None
         if pending:
             session.ai_attempt_id = uuid.uuid4().hex
             session.ai_loading = False
@@ -215,6 +224,7 @@ def unload(session, scope, *, version_id=None):
             session.ai_loading_message = ""
             session.ai_error_code = None
             session.ai_config = session.ai_active_config
+            session.ai_requested_config = None
     if previous is not None:
         lock = session.prediction_lock_for(previous)
         with lock:

@@ -2482,6 +2482,7 @@ export const useStore = create<AppStore>()(
         set((state) => {
           const runnerChanged =
             state.aiStatus?.model !== status.model
+            || state.aiStatus?.loaded_model?.generation !== status.loaded_model?.generation
             || (Boolean(state.aiStatus?.loaded) && !status.loaded);
           return {
             aiStatus: status,

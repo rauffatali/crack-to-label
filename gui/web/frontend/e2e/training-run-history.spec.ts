@@ -174,3 +174,53 @@ test('verified results show persisted curves and submit the selected checkpoint 
   await expect(page.getByText('Evaluation finished')).toBeVisible()
   await page.screenshot({ path: testInfo.outputPath('verified-results.png'), fullPage: true })
 })
+
+test('a late comparison never replaces the latest selection', async ({ page }) => {
+  await installMockBackend(page)
+  const scope = 'a'.repeat(64)
+  const main = '1'.repeat(32)
+  const first = '2'.repeat(32)
+  const second = '3'.repeat(32)
+  const source = '4'.repeat(32)
+  const digest = '5'.repeat(64)
+  const peers = [main, first, second].map(run_id => ({
+    run_id, execution_kind: 'ultralytics_train_v1', state: 'SUCCEEDED',
+    revision: 8, created_at: '2026-12-03T08:00:00Z', progress: { completed: 3, total: 3 },
+    evaluation_source_run_id: source, result: { kind: 'ultralytics_train_v1', output_sha256: digest },
+  }))
+  const scores = { precision: .5, recall: .5, map50: .5, map50_95: .5 }
+  const result = {
+    kind: 'evaluation', run_id: main, elapsed_seconds: 1, output_sha256: digest, verification: 'verified',
+    artifacts: [], evaluation: { source_run_id: source, checkpoint_role: 'best', checkpoint_sha256: digest,
+      dataset: 'training_validation', settings: { image_size: 96, batch_size: 2, confidence_ppm: 1000,
+        iou_ppm: 700000, max_detections: 300, seed: 0, precision: 'fp32' } },
+    metrics: { images: 2, instances: 2, duration_ms: 1000, box: scores, mask: null, classes: [] },
+    provenance: { plan_id: digest, snapshot_id: digest, split_plan: { train_member_ids: [], validation_member_ids: [] },
+      model_identity: { model_family: 'yolov8', model_scale: 'n', architecture_head: 'detect' },
+      training_config: { epochs: 1, batch_size: 2, training_seed: 7 }, execution_profile: 'trusted-local-v1', device: 'cpu' },
+  }
+  await page.route('**/api/trainer/current-project', route => route.fulfill({ json: { project_scope: scope } }))
+  await page.route('**/api/trainer/runs?**', route => route.fulfill({ json: { items: peers, next_after_run_id: null } }))
+  await page.route(`**/api/trainer/runs/${main}/results?**`, route => route.fulfill({ json: result }))
+  let releaseFirst!: () => void
+  const gate = new Promise<void>(resolve => { releaseFirst = resolve })
+  await page.route(`**/api/trainer/runs/${main}/comparison?**`, async route => {
+    const id = new URL(route.request().url()).searchParams.get('other_run_id')
+    if (id === first) await gate
+    await route.fulfill({json: { classification: 'environment_differences',
+      differences: [id === first ? 'obsolete_device' : 'current_device'],
+      other: { ...result, run_id: id, evaluation: { ...result.evaluation, checkpoint_role: 'last' } },
+    }}).catch(() => undefined)
+  })
+  await openTrainingHistory(page)
+  await page.getByRole('row').filter({ hasText: main }).getByRole('button', { name: 'View verified results' }).click()
+  const selector = page.getByLabel('Compare with')
+  const request = page.waitForRequest(url => url.url().includes(`other_run_id=${first}`))
+  await selector.selectOption(first)
+  await request
+  await selector.selectOption(second)
+  await expect(page.getByText('Environment differences: current device.')).toBeVisible()
+  releaseFirst()
+  await expect(page.getByText('Environment differences: current device.')).toBeVisible()
+  await expect(page.getByText(/obsolete device/)).toHaveCount(0)
+})

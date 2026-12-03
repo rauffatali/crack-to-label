@@ -10,10 +10,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-RELEASE_TAG_RE = re.compile(r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
-PROJECT_VERSION_RE = re.compile(
-    r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.dev(0|[1-9][0-9]*))?$"
-)
+RELEASE_COMPONENTS = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:\.([1-9][0-9]*))?"
+RELEASE_TAG_RE = re.compile(rf"v{RELEASE_COMPONENTS}")
+PROJECT_VERSION_RE = re.compile(rf"{RELEASE_COMPONENTS}(?:\.dev(0|[1-9][0-9]*))?")
 
 
 class UpdateError(Exception):
@@ -26,30 +25,31 @@ class Version:
     minor: int
     patch: int
     dev: int | None = None
+    revision: int = 0
 
     @property
-    def precedence(self) -> tuple[int, int, int, int, int]:
+    def precedence(self) -> tuple[int, int, int, int, int, int]:
         if self.dev is None:
-            return (self.major, self.minor, self.patch, 1, 0)
-        return (self.major, self.minor, self.patch, 0, self.dev)
+            return (self.major, self.minor, self.patch, self.revision, 1, 0)
+        return (self.major, self.minor, self.patch, self.revision, 0, self.dev)
 
 
 def parse_release_tag(value: str) -> Version:
     match = RELEASE_TAG_RE.fullmatch(value)
     if match is None:
-        raise UpdateError(f"Invalid release tag {value!r}; expected vMAJOR.MINOR.PATCH.")
-    return Version(*(int(part) for part in match.groups()))
+        raise UpdateError(f"Invalid release tag {value!r}; expected vMAJOR.MINOR.PATCH[.REVISION].")
+    return parse_project_version(value[1:])
 
 
 def parse_project_version(value: str) -> Version:
     match = PROJECT_VERSION_RE.fullmatch(value)
     if match is None:
         raise UpdateError(
-            f"Unsupported project version {value!r}; expected MAJOR.MINOR.PATCH"
-            " or MAJOR.MINOR.PATCH.devN."
+            f"Unsupported project version {value!r}; expected MAJOR.MINOR.PATCH[.REVISION][.devN]."
         )
-    major, minor, patch, dev = match.groups()
-    return Version(int(major), int(minor), int(patch), int(dev) if dev is not None else None)
+    major, minor, patch, revision, dev = match.groups()
+    return Version(int(major), int(minor), int(patch), dev=int(dev) if dev is not None else None,
+                   revision=int(revision or 0))
 
 
 def git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:

@@ -73,7 +73,7 @@ def capabilities(reference=None):
     eligible_cuda = []
     for uuid, total, free in gpu.discover_devices() if windows or wsl else ():
         qualified = native and total >= gpu.MIN_TOTAL_MIB and free >= gpu.MIN_FREE_MIB
-        devices.append({"id": uuid, "label": f"CUDA Â· {total} MiB Â· {uuid}",
+        devices.append({"id": uuid, "label": f"CUDA · {total} MiB · {uuid}",
                         "total_mib": total, "free_mib": free, "eligible": qualified})
         if qualified:
             eligible_cuda.append(uuid)
@@ -253,7 +253,8 @@ class TrainingSubmissions:
                     raise SubmissionError("host_profile_unavailable")
                 plan, request = execution_adapter.create_evaluation_request(
                     project=project, source_run_id=body.source_run_id, role=body.checkpoint_role,
-                    dataset=body.dataset, settings=body.settings.model_dump(), profile=body.profile, device=body.device)
+                    dataset=body.dataset, settings=body.settings.model_dump(), profile=body.profile,
+                    device=body.device, snapshot_id=body.snapshot_id)
             else:
                 plan, request = _plan_and_request(project, job.body)
             with self._lock:

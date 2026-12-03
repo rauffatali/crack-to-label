@@ -308,9 +308,8 @@ def execute(request, progress, cancelled, output, *, _framework=None):
     if evaluation is not None:
         from .evaluation_worker import execute_evaluation
         execute_evaluation(model, execution=execution, inputs=inputs, stage_root=stage_root, torch=torch,
-                           accelerator=accelerator, cancelled=cancelled)
-        progress(1)
-        return {"completed_epochs": 1, "request_sha256": plan.request_sha256}
+                           accelerator=accelerator, cancelled=cancelled, progress=progress)
+        return {"completed_epochs": request["epochs"], "request_sha256": plan.request_sha256}
     model.add_callback("on_train_batch_end", lambda _trainer: cancelled())
     completed = 0
     steps = 0

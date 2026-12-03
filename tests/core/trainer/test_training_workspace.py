@@ -87,3 +87,15 @@ class WorkspaceTests(Fixture, unittest.TestCase):
                 with w.provision(runtime_cap, request_sha256="a" * 64, inputs=()):
                     self.fail("unbounded reservation")
             self.assertEqual(caught.exception.code, "provider_quota_exceeded")
+
+    def test_retained_allocation_blocks_new_reservation_without_eviction(self):
+        with self.capability() as runtime_cap:
+            with w.provision(runtime_cap, request_sha256="a" * 64, inputs=(("fixture.txt", b"fixture"),)) as cap:
+                retained = cap._directory.path / "inputs" / "fixture.txt"
+        budget = w.MAX_BYTES + w.MAX_OBJECTS * 4096
+        with self.capability() as runtime_cap, patch.object(w, "PROJECT_WORKSPACE_BYTES", budget):
+            with self.assertRaises(d.TrainingRunError) as caught:
+                with w.provision(runtime_cap, request_sha256="a" * 64, inputs=()):
+                    self.fail("aggregate reservation exceeded")
+            self.assertEqual(caught.exception.code, "provider_quota_exceeded")
+        self.assertEqual(retained.read_bytes(), b"fixture")

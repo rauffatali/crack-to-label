@@ -135,6 +135,11 @@ jobs:
       - name: Type-check and build frontend
         working-directory: gui/web/frontend
         run: npm run build
+      - name: Test Trainer results in Chromium
+        working-directory: gui/web/frontend
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:e2e -- training-run-history.spec.ts
 
   windows-compat:
     name: Windows Compatibility

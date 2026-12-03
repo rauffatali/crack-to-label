@@ -223,6 +223,11 @@ class VersionedUpdateTests(unittest.TestCase):
 
         self.assertLess(low.precedence, high.precedence)
         self.assertLess(dev.precedence, high.precedence)
+        patch_dev = versioned_update.parse_project_version("0.2.15.1.dev0")
+        patch = versioned_update.parse_release_tag("v0.2.15.1")
+        self.assertLess(versioned_update.parse_release_tag("v0.2.15").precedence, patch_dev.precedence)
+        self.assertLess(patch_dev.precedence, patch.precedence)
+        self.assertLess(patch.precedence, versioned_update.parse_project_version("0.2.16.dev0").precedence)
 
     def test_project_version_is_used_when_head_has_no_stable_release_tag(self) -> None:
         current, label = versioned_update.current_version(self.client)

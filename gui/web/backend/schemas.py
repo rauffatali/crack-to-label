@@ -972,7 +972,8 @@ class TrainerEvaluationRequest(_RunReadModel):
     submission_id: RunId
     source_run_id: RunId
     checkpoint_role: Literal["best", "last"]
-    dataset: Literal["training_validation"]
+    dataset: Literal["training_validation", "independent_test"]
+    snapshot_id: StableImageId | None = None
     profile: Literal["strict-linux-cpu-v1", "trusted-local-v1"]
     device: str = Field(pattern=r"^(cpu|GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$")
     settings: TrainerEvaluationSettings = Field(default_factory=TrainerEvaluationSettings)

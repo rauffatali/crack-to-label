@@ -11,7 +11,8 @@ from core.trainer import training_run as d
 from core.trainer import training_runtime as native
 
 
-MAX_WORKSPACES = 4
+MAX_WORKSPACES = 16
+PROJECT_WORKSPACE_BYTES = 2 * 1024**3
 MAX_BYTES = 512 * 1024 * 1024
 MAX_FILES = 256
 RESEARCH_INPUT_FILES = 196
@@ -354,6 +355,9 @@ def provision(runtime, *, request_sha256, inputs, research=False):
         root = runtime._directories[0]
         parent = stack.enter_context(root.child("work", create=True, existing=True))
         retained = _names(parent)
+        if len(retained) >= MAX_WORKSPACES:
+            d._fail("provider_quota_exceeded")
+        retained_bytes = 0
         for name in retained:
             d._uuid(name)
             with parent.child(name) as old:
@@ -369,8 +373,10 @@ def provision(runtime, *, request_sha256, inputs, research=False):
                         or record.get("scope_id") != runtime._binding["scope_id"]
                         or record.get("charge") != MAX_BYTES or record.get("identity") != old.identity):
                     d._fail("runtime_conflict")
-                inventory(old)
-        if len(retained) >= MAX_WORKSPACES:
+                rows = inventory(old)
+                retained_bytes += sum(((size + 4095) // 4096) * 4096 for _, size, _ in rows)
+                retained_bytes += MAX_OBJECTS * 4096
+        if retained_bytes + MAX_BYTES + MAX_OBJECTS * 4096 > PROJECT_WORKSPACE_BYTES:
             d._fail("provider_quota_exceeded")
         directory = stack.enter_context(parent.child(runtime._binding["run_id"], create=True))
         marker = d._canonical({"schema_version": 1, **runtime._binding,

@@ -175,3 +175,61 @@ def _prepare_dataset(plan, *, destination, head, reuse, research):
                 or json.loads(committed.manifest)["provenance"] != provenance):
             raise
         return committed
+
+
+@publication._errors
+def prepare_independent_dataset(plan, *, project, snapshot_id, source_dataset, research=False):
+    """Seal an approved evaluation-only snapshot under the same project authority."""
+    destination = project.provider_dataset_destination()
+    snapshot = snapshots.load_materialized_snapshot(destination._root, snapshot_id)
+    classes = sorted(snapshot.spec.class_map, key=lambda item: item.class_id)
+    source = json.loads(source_dataset.manifest)
+    if [item.to_dict() for item in classes] != source["provenance"]["class_order"]:
+        publication._fail("invalid_class_mapping")
+    members = tuple(sorted(snapshot.manifest.members, key=lambda item: item.stable_image_id))
+    if not 1 <= len(members) <= (95 if research else 62):
+        publication._fail("publication_too_large")
+    held_out = {item.stable_image_id for item in members}
+    source_ids = set(plan.split_plan.to_dict()["train_member_ids"]) | set(plan.split_plan.to_dict()["validation_member_ids"])
+    source_images = {row["sha256"] for row in source["files"] if row["name"] in {
+        member + ".png" for member in source_ids}}
+    if held_out & source_ids or len(source_images) == 0:
+        publication._fail("evaluation_dataset_overlap")
+    captured = _capture(destination, snapshot, research=research)
+    mapping = {item.label: item.class_id for item in classes}
+    assets = []
+    for member in members:
+        image = captured[member.image_path]
+        if publication.digest(image) in source_images:
+            publication._fail("evaluation_dataset_overlap")
+        annotation = snapshots.decode_json(captured[member.annotation_path])
+        snapshots.validate_annotation(annotation, snapshot.spec, member, image)
+        assets.extend(((member.stable_image_id + ".png", image),
+                       (member.stable_image_id + ".txt", serialize_labels(plan, annotation, mapping))))
+    assets.extend((("train.txt", b""),
+                   ("validation.txt", ("\n".join(f"./{item.stable_image_id}.png" for item in members)
+                                       + "\n").encode("ascii")),
+                   ("data.yaml", publication.canonical({"train": "train.txt", "val": "validation.txt",
+                                                        "names": [item.label for item in classes]}))))
+    assets = tuple(sorted(assets))
+    selection = {"snapshot_id": snapshot_id, "member_ids": sorted(held_out)}
+    provenance = {"plan": plan.to_dict(), "class_order": [item.to_dict() for item in classes],
+                  "preparation_contract": "ultralytics-independent-png-vectors-v1",
+                  "selection": selection, "source_publication_id": source_dataset.publication_id}
+    publication_id = publication.digest(publication.canonical({
+        "scope_id": project.scope_id, "provenance": provenance,
+        "files": [[name, publication.digest(data)] for name, data in assets]}))
+    existing = publication.read_publication(destination, publication_id, expected_assets=assets)
+    if existing is not None:
+        if json.loads(existing.manifest)["provenance"] != provenance:
+            publication._fail("publication_changed")
+        return existing, selection
+    try:
+        dataset = publication.publish(destination, publication_id, provenance=provenance, assets=assets, research=research)
+    except publication.PublicationError as error:
+        if error.code != "publication_conflict":
+            raise
+        dataset = publication.read_publication(destination, publication_id, expected_assets=assets)
+        if dataset is None or json.loads(dataset.manifest)["provenance"] != provenance:
+            raise
+    return dataset, selection

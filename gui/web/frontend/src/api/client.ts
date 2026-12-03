@@ -207,7 +207,8 @@ interface TrainerEvaluationIntent {
   source_run_id: string;
   checkpoint_role: 'best' | 'last';
   checkpoint_sha256: string;
-  dataset: 'training_validation';
+  dataset: 'training_validation' | 'independent_test';
+  selection?: { snapshot_id: string; member_ids: string[] } | null;
   settings: TrainerEvaluationConfig;
 }
 
@@ -226,18 +227,57 @@ interface TrainerResultBase {
     execution_profile?: string;
     device?: string;
     publication_id?: string;
+    software?: Record<string, string | null> | null;
   };
 }
 
 export type TrainerResults = TrainerResultBase & (
-  {kind: 'historical_training'} |
+  {kind: 'historical_training'; epochs?: TrainerMetricRow[]; final?: TrainerMetricRow} |
   {kind: 'training'; epochs: TrainerMetricRow[]; final: TrainerMetricRow; best: TrainerMetricRow | null;
    training_duration_ms?: number | null; optimizer_steps?: number | null;
+   effective_training_settings?: Record<string, string> | null;
    checkpoints: Record<'best' | 'last', (TrainerArtifact & {epoch: number | null}) | null>} |
-  {kind: 'evaluation'; evaluation: TrainerEvaluationIntent; metrics: {
+  {kind: 'evaluation'; evaluation: TrainerEvaluationIntent;
+   population?: {labels: string[]; source_counts: number[]; evaluated_counts: number[]; digest: string};
+   pixel_metrics?: {classes: TrainerPixelClass[]} | null;
+   metrics: {
     images: number; instances: number; duration_ms: number; box: TrainerScores | null; mask: TrainerScores | null;
-    classes: {class_id: number; instances: number; box: TrainerScores | null; mask: TrainerScores | null}[];
+    classes: {class_id: number; label?: string; instances: number; box: TrainerScores | null; mask: TrainerScores | null}[];
+    charts?: TrainerEvaluationCharts;
   }});
+
+export interface TrainerEvaluationCharts {
+  curves: Record<string, [number, number][]>;
+  confusion_counts: number[][] | null;
+}
+
+export interface TrainerPixelClass {
+  class_id: number;
+  label: string;
+  mean_iou: number;
+  median_iou: number;
+  global_iou: number;
+  mean_dice: number;
+  median_dice: number;
+  global_dice: number;
+  zero_prediction_count: number;
+  foreground_positive: {image_count: number; mean_iou: number | null; mean_dice: number | null};
+  background_only: {image_count: number; mean_iou: number | null; mean_dice: number | null};
+  per_image: {member_id: string; shape: number[]; truth: number; predicted: number; intersection: number;
+    union: number; iou: number; dice: number; precision: number | null; recall: number | null}[];
+}
+
+export interface TrainerComparison {
+  classification: 'strict' | 'environment_differences' | 'incompatible';
+  differences: string[];
+  other: TrainerResults;
+}
+
+async function getTrainerComparison(projectScope: string, runId: string, otherId: string, signal: AbortSignal) {
+  const { data } = await http.get<TrainerComparison>(`/trainer/runs/${runId}/comparison`,
+    { params: { project_scope: projectScope, other_run_id: otherId }, signal });
+  return data;
+}
 
 async function getTrainerResults(projectScope: string, runId: string, signal?: AbortSignal) {
   const { data } = await http.get<TrainerResults>(`/trainer/runs/${runId}/results`,
@@ -762,6 +802,7 @@ export const api = {
   getTrainerSubmission,
   getTrainerArtifacts,
   getTrainerResults,
+  getTrainerComparison,
   getTrainerResultCsv,
   submitTrainerEvaluation,
   // Dataset

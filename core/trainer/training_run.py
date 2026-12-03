@@ -362,7 +362,13 @@ def header_fields(value):
 
 
 def provider_total(value):
-    return 1 if "evaluation" in value else value["plan"]["training_config"]["epochs"]
+    evaluation = value.get("evaluation")
+    if evaluation is None:
+        return value["plan"]["training_config"]["epochs"]
+    if evaluation["schema_version"] == 1:
+        return 1
+    from .evaluation import evaluation_members
+    return 1 + len(evaluation_members(value)) * (2 if evaluation["pixel_mode"] == "per_class" else 1)
 
 
 def _validate_run(value):

@@ -177,8 +177,12 @@ def read_results(scope, run_id):
                 population = read_population(execution, read_asset, segmentation=segmentation)
                 if summary.get("schema_version") == 2 and summary.get("population") != population.to_dict():
                     domain._fail("provider_output_invalid")
-                metrics = read_metrics(raw, images=len(population.members), segmentation=segmentation,
-                                       expected_counts=population.evaluated_counts)
+                try:
+                    metrics = read_metrics(raw, images=len(population.members), segmentation=segmentation,
+                                           expected_counts=population.evaluated_counts)
+                except domain.TrainingRunError as exc:
+                    raise HTTPException(409, detail={"code": "evaluation_metrics_unverified",
+                        "message": "Retained evaluation metrics failed scientific validation."}) from exc
                 pixels = verify_extensions(metrics, run["evaluation"], population, read_asset)
                 metrics.pop("pixel_rows", None)
                 for row, label in zip(metrics["classes"], population.labels, strict=True):
@@ -233,17 +237,29 @@ def export_results(value):
     elif value["kind"] == "evaluation":
         keys = ("precision", "recall", "map50", "map50_95")
         writer.writerow(["run_id", "output_sha256", "class_id", "instances", "metric_group", *keys,
-                         "member_id", "truth_pixels", "predicted_pixels", "intersection_pixels", "union_pixels", "iou", "dice"])
+                         "member_id", "truth_pixels", "predicted_pixels", "intersection_pixels", "union_pixels", "iou",
+                         "dice", "image_count", "precision_image_count", "recall_image_count"])
         for row in (value["metrics"], *value["metrics"]["classes"]):
             for group in ("box", "mask"):
                 if row[group] is not None:
                     writer.writerow([value["run_id"], value["output_sha256"], row.get("class_id", "all"),
-                                     row["instances"], group, *(row[group][key] for key in keys), *([None] * 7)])
+                                     row["instances"], group, *(row[group][key] for key in keys), *([None] * 10)])
         for cls in (value.get("pixel_metrics") or {}).get("classes", []):
+            prefix = [value["run_id"], value["output_sha256"], cls["class_id"], None]
             for row in cls["per_image"]:
-                writer.writerow([value["run_id"], value["output_sha256"], cls["class_id"], None, "pixel",
+                writer.writerow([*prefix, "pixel",
                                  row["precision"], row["recall"], None, None, row["member_id"],
-                                 *(row[key] for key in ("truth", "predicted", "intersection", "union", "iou", "dice"))])
+                                 *(row[key] for key in ("truth", "predicted", "intersection", "union", "iou", "dice")),
+                                 None, None, None])
+            for group, stats in (("pixel_macro", cls), ("pixel_foreground_macro", cls["foreground_positive"]),
+                                 ("pixel_background_macro", cls["background_only"])):
+                writer.writerow([*prefix, group, stats["mean_precision"], stats["mean_recall"], None, None,
+                                 *([None] * 5), stats["mean_iou"], stats["mean_dice"], stats["image_count"],
+                                 stats["precision_image_count"], stats["recall_image_count"]])
+            writer.writerow([*prefix, "pixel_micro", cls["global_precision"], cls["global_recall"], None, None, None,
+                             *(cls[f"global_{metric}"] for metric in ("truth", "predicted", "intersection", "union",
+                                                                       "iou", "dice")),
+                             cls["image_count"], None, None])
     else:
         writer.writerow(["run_id", "output_sha256", "role", "bytes", "sha256"])
         for artifact in value["artifacts"]:

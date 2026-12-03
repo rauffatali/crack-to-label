@@ -661,7 +661,17 @@ The parent derives class target counts from sealed labels. Ultralytics 8.4.2
 deduplicates float32 class-and-box rows, using polygon envelopes for segments.
 The report records the source counts and evaluated target counts. The parent
 verifies the population, artifact bytes and independently checkable statistics.
-Prediction-dependent scores come from the admitted validator.
+Each box or mask aggregate is the unweighted mean over classes with targets,
+including classes with no predictions. A non-finite class observation makes the
+corresponding mean unavailable. The parent checks these relationships with
+an absolute tolerance of 10⁻¹² for the framework's float64 values.
+The ten-threshold AP mean must be between AP50 divided by ten and
+(AP50 plus nine) divided by ten. Training CSV validation allows 0.000006 for
+framework rounding. Matching is performed separately at each IoU threshold.
+The validator does not impose a monotonic AP sequence. Prediction-dependent
+scores come from the admitted validator. Historical evaluation artifacts are
+preserved and fail results readback with `evaluation_metrics_unverified` if
+their scores fail validation.
 
 The results include class-mean box and mask precision-recall and confidence
 curves from the validator. Confusion matrices show counts and normalization by
@@ -680,6 +690,12 @@ confidence and NMS settings. Masks are unioned within each class. IoU is
 intersection divided by union and Dice is twice the intersection divided by the
 sum of predicted and truth pixels. Empty-empty images contribute 1 to both.
 Precision and recall are unavailable when their respective denominator is zero.
+Macro precision and recall average defined per-image fractions and report the
+number of contributing images, including within the foreground-positive and
+background-only subsets. Micro precision and recall divide the pooled
+intersection by pooled predicted and truth pixels, respectively. If no image
+contributes to a macro metric, its value is unavailable. The verified JSON and
+CSV exports include both aggregations and preserve the per-image evidence.
 Foreground-positive and background-only results are shown separately alongside
 the mean, median, global overlap, and zero-prediction counts.
 

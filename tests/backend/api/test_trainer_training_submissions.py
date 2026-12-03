@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from csv import DictReader
 import hashlib
 import json
 import os
@@ -367,6 +368,21 @@ print(n)
         csv = reopened.get(result_url, params={"project_scope": self.scope, "format": "csv"})
         self.assertEqual(csv.status_code, 200, csv.text)
         self.assertIn(evidence["output_sha256"], csv.text)
+        if model.endswith("-seg.pt"):
+            from statistics import mean
+
+            exported_rows = list(DictReader(csv.text.splitlines()))
+            macro, = [row for row in exported_rows if row["metric_group"] == "pixel_macro"]
+            micro, = [row for row in exported_rows if row["metric_group"] == "pixel_micro"]
+            self.assertEqual(len([row for row in exported_rows if row["metric_group"] == "pixel"]), count)
+            for metric, denominator in (("precision", "global_predicted"), ("recall", "global_truth")):
+                available = [row[metric] for row in pixels["per_image"] if row[metric] is not None]
+                self.assertEqual(pixels[f"mean_{metric}"], mean(available) if available else None)
+                self.assertEqual(int(macro[f"{metric}_image_count"]), len(available))
+                self.assertEqual(macro[metric], str(mean(available)) if available else "")
+                pooled = pixels["global_intersection"] / pixels[denominator] if pixels[denominator] else None
+                self.assertEqual(pixels[f"global_{metric}"], pooled)
+                self.assertEqual(micro[metric], str(pooled) if pooled is not None else "")
         self.assertEqual(evaluated["progress"]["completed"], evaluated["progress"]["total"])
         print("APP_EVALUATED", {"run_id": evaluated["run_id"], "exit_code": 0,
                                "progress": evaluated["progress"], "population": evidence["population"],

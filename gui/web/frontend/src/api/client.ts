@@ -251,7 +251,17 @@ export interface TrainerEvaluationCharts {
   confusion_counts: number[][] | null;
 }
 
-export interface TrainerPixelClass {
+export interface TrainerPixelMacro {
+  image_count: number;
+  mean_iou: number | null;
+  mean_dice: number | null;
+  mean_precision: number | null;
+  mean_recall: number | null;
+  precision_image_count: number;
+  recall_image_count: number;
+}
+
+export interface TrainerPixelClass extends TrainerPixelMacro {
   class_id: number;
   label: string;
   mean_iou: number;
@@ -260,9 +270,11 @@ export interface TrainerPixelClass {
   mean_dice: number;
   median_dice: number;
   global_dice: number;
+  global_precision: number | null;
+  global_recall: number | null;
   zero_prediction_count: number;
-  foreground_positive: {image_count: number; mean_iou: number | null; mean_dice: number | null};
-  background_only: {image_count: number; mean_iou: number | null; mean_dice: number | null};
+  foreground_positive: TrainerPixelMacro;
+  background_only: TrainerPixelMacro;
   per_image: {member_id: string; shape: number[]; truth: number; predicted: number; intersection: number;
     union: number; iou: number; dice: number; precision: number | null; recall: number | null}[];
 }

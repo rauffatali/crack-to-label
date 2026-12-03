@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import type { TrainerEvaluationCharts, TrainerPixelClass } from '../api/client'
+import type { TrainerEvaluationCharts, TrainerPixelClass, TrainerPixelMacro } from '../api/client'
 
 function label(value: string) {
   return value.replace(/_/g, ' ')
@@ -80,6 +80,11 @@ function VerifiedCharts({ charts, labels }: { charts: TrainerEvaluationCharts; l
   </section>
 }
 
+function MacroPrecisionRecall({ stats }: { stats: TrainerPixelMacro }) {
+  return <span>precision {metric(stats.mean_precision)} ({stats.precision_image_count}/{stats.image_count} images),
+    recall {metric(stats.mean_recall)} ({stats.recall_image_count}/{stats.image_count} images)</span>
+}
+
 function PixelResults({ classes }: { classes: TrainerPixelClass[] }) {
   const [classId, setClassId] = useState(classes[0].class_id)
   const selected = classes.find(item => item.class_id === classId) ?? classes[0]
@@ -91,9 +96,15 @@ function PixelResults({ classes }: { classes: TrainerPixelClass[] }) {
     </select></label>
     <p>IoU mean {metric(selected.mean_iou)}, median {metric(selected.median_iou)}, global {metric(selected.global_iou)}</p>
     <p>Dice mean {metric(selected.mean_dice)}, median {metric(selected.median_dice)}, global {metric(selected.global_dice)}</p>
+    <p>Macro (mean across images) · <MacroPrecisionRecall stats={selected} /></p>
+    <p>Micro (pooled pixels) · precision {metric(selected.global_precision)}, recall {metric(selected.global_recall)}</p>
     <p>{selected.zero_prediction_count} images with zero prediction pixels</p>
     <p>{selected.foreground_positive.image_count} foreground-positive images with mean IoU {metric(selected.foreground_positive.mean_iou)}</p>
     <p>{selected.background_only.image_count} background-only images with mean IoU {metric(selected.background_only.mean_iou)}</p>
+    <details><summary>Macro precision and recall by subset</summary>
+      <p>Foreground-positive · <MacroPrecisionRecall stats={selected.foreground_positive} /></p>
+      <p>Background-only · <MacroPrecisionRecall stats={selected.background_only} /></p>
+    </details>
     <details><summary>Per-image pixel metrics</summary>
       <div className="overflow-auto"><table className="text-sm">
         <thead><tr>{['Member ID', 'Dimensions', 'Truth', 'Predicted', 'Intersection', 'Union', 'IoU', 'Dice',

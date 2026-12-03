@@ -12,6 +12,7 @@ import re
 from core.trainer import training_run as d
 from core.trainer import training_runtime as runtime
 from core.trainer import training_workspace as w
+from .metric_consistency import verify_ap_mean
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +40,8 @@ class StagedOutput:
 METRIC_FIELD = re.compile(
     r"time|(?:train|val)/(?:box|cls|dfl|seg|sem)_loss|lr/pg[0-9]+|metrics/(?:precision|recall|mAP50(?:-95)?)\([BM]\)"
 )
+
+
 def _validate_observation(row, previous_time):
     for key, value in row.items():
         if key == "epoch" or value is None:
@@ -47,6 +50,10 @@ def _validate_observation(row, previous_time):
             d._fail("provider_output_invalid")
         if key.startswith("metrics/") and value > 1:
             d._fail("provider_output_invalid")
+    for task in ("B", "M"):
+        # Training validation rounds to five decimal places before the six-significant-digit CSV write.
+        verify_ap_mean(row.get(f"metrics/mAP50({task})"), row.get(f"metrics/mAP50-95({task})"),
+                       tolerance=6e-6)
     elapsed = row.get("time")
     if elapsed is None:
         return previous_time

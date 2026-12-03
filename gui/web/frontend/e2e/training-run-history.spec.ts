@@ -195,6 +195,17 @@ test('a late comparison never replaces the latest selection', async ({ page }) =
       dataset: 'training_validation', settings: { image_size: 96, batch_size: 2, confidence_ppm: 1000,
         iou_ppm: 700000, max_detections: 300, seed: 0, precision: 'fp32' } },
     metrics: { images: 2, instances: 2, duration_ms: 1000, box: scores, mask: null, classes: [] },
+    pixel_metrics: { classes: [{
+      class_id: 0, label: 'Crack', image_count: 2, mean_iou: .4, median_iou: .4, global_iou: .3,
+      mean_dice: .5, median_dice: .5, global_dice: .4, zero_prediction_count: 0,
+      mean_precision: .5, mean_recall: .75, global_precision: .25, global_recall: .6,
+      precision_image_count: 2, recall_image_count: 1,
+      foreground_positive: { image_count: 1, mean_iou: .8, mean_precision: 1, mean_recall: .75,
+        precision_image_count: 1, recall_image_count: 1 },
+      background_only: { image_count: 1, mean_iou: 0, mean_precision: 0, mean_recall: null,
+        precision_image_count: 1, recall_image_count: 0 },
+      per_image: [],
+    }] },
     provenance: { plan_id: digest, snapshot_id: digest, split_plan: { train_member_ids: [], validation_member_ids: [] },
       model_identity: { model_family: 'yolov8', model_scale: 'n', architecture_head: 'detect' },
       training_config: { epochs: 1, batch_size: 2, training_seed: 7 }, execution_profile: 'trusted-local-v1', device: 'cpu' },
@@ -214,6 +225,11 @@ test('a late comparison never replaces the latest selection', async ({ page }) =
   })
   await openTrainingHistory(page)
   await page.getByRole('row').filter({ hasText: main }).getByRole('button', { name: 'View verified results' }).click()
+  await expect(page.getByText('Macro (mean across images) · precision 0.5 (2/2 images), recall 0.75 (1/2 images)'))
+    .toBeVisible()
+  await expect(page.getByText('Micro (pooled pixels) · precision 0.25, recall 0.6')).toBeVisible()
+  await page.getByText('Macro precision and recall by subset', { exact: true }).click()
+  await expect(page.getByText('Background-only · precision 0 (1/1 images), recall Unavailable (0/1 images)')).toBeVisible()
   const selector = page.getByLabel('Compare with')
   const request = page.waitForRequest(url => url.url().includes(`other_run_id=${first}`))
   await selector.selectOption(first)

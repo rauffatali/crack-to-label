@@ -7,6 +7,11 @@ from core.trainer import training_run as domain
 from core.trainer import training_workspace as workspace
 from .staged_output import StagedOutput
 from .evaluation_population import read_population
+from .metric_consistency import verify_ap_mean
+
+
+# The pinned Metric aggregates float64 arrays. Allow for different summation orders.
+SCORE_TOLERANCE = 1e-12
 
 
 def _scores(value):
@@ -16,6 +21,17 @@ def _scores(value):
             if number is not None and (type(number) not in (int, float) or not 0 <= number <= 1
                                        or not math.isfinite(number)):
                 domain._fail("provider_output_invalid")
+        verify_ap_mean(value["map50"], value["map50_95"], tolerance=SCORE_TOLERANCE)
+
+
+def _verify_means(overall, classes):
+    for name, actual in overall.items():
+        observations = [scores[name] for scores in classes]
+        if None in observations:
+            if actual is not None:
+                domain._fail("provider_output_invalid")
+        elif actual is None or abs(actual - math.fsum(observations) / len(observations)) > SCORE_TOLERANCE:
+            domain._fail("provider_output_invalid")
 
 
 def read_metrics(data, *, images, segmentation, expected_counts):
@@ -56,6 +72,9 @@ def read_metrics(data, *, images, segmentation, expected_counts):
         total += row["instances"]
     if total != value["instances"]:
         domain._fail("provider_output_invalid")
+    for group in ("box", "mask"):
+        if value[group] is not None:
+            _verify_means(value[group], [row[group] for row in classes if row["instances"]])
     return value
 
 

@@ -13,6 +13,90 @@ from models.ultralytics.train.staged_output import open_staged_output
 
 
 class ScientificResultsTests(unittest.TestCase):
+    def test_evaluation_aggregates_match_present_class_means(self):
+        first = dict(precision=.1, recall=.2, map50=.3, map50_95=.25)
+        zero = dict.fromkeys(first, 0)
+        second = dict(precision=.5, recall=.4, map50=.1, map50_95=.2)
+        for schema in (1, 2):
+            report = {"schema_version": schema, "images": 2, "instances": 2, "duration_ms": 100,
+                      "box": first, "mask": None,
+                      "classes": [{"class_id": 0, "instances": 2, "box": first, "mask": None}]}
+            if schema == 2:
+                report.update(pixel_rows=None, charts={})
+
+            def read(changes=None, counts=(2,), segmentation=False):
+                return read_metrics(training_run._canonical(report | (changes or {})) + b"\n",
+                                    images=2, segmentation=segmentation, expected_counts=counts)
+
+            self.assertEqual(read(), report)
+            with self.assertRaises(training_run.TrainingRunError):
+                read({"box": dict.fromkeys(first, 1.0)})
+            with self.assertRaises(training_run.TrainingRunError):
+                read({"box": {**first, "precision": None}})
+            self.assertEqual(read({"box": {**first, "precision": .1 + 1e-14}})["box"]["recall"], .2)
+            rows = [{"class_id": 0, "instances": 2, "box": first, "mask": second},
+                    {"class_id": 1, "instances": 0, "box": None, "mask": None},
+                    {"class_id": 2, "instances": 8, "box": zero, "mask": second}]
+            mean_box = {key: value / 2 for key, value in first.items()}
+            changes = {"classes": rows, "instances": 10, "box": mean_box, "mask": second}
+            self.assertEqual(read(changes, (2, 0, 8), True)["mask"], second)
+            with self.assertRaises(training_run.TrainingRunError):
+                read(changes | {"mask": mean_box}, (2, 0, 8), True)
+            empty = {"class_id": 0, "instances": 0, "box": None, "mask": None}
+            self.assertIsNone(read({"instances": 0, "classes": [empty], "box": None}, (0,))["box"])
+            missing = {**first, "precision": None}
+            self.assertEqual(read({"box": missing, "classes": [report["classes"][0] | {"box": missing}]})
+                             ["box"], missing)
+
+    def test_pinned_ap_threshold_mean_bounds(self):
+        from models.ultralytics.train.staged_output import _metrics
+
+        for suffix in ("B", "M"):
+            header = f"epoch,metrics/mAP50({suffix}),metrics/mAP50-95({suffix})\n".encode()
+            with self.assertRaises(training_run.TrainingRunError):
+                _metrics(header + b"1,0.1,0.92\n", 1, 1024, scientific=True)
+            with self.assertRaises(training_run.TrainingRunError):
+                _metrics(header + b"1,0.5,0.04\n", 1, 1024, scientific=True)
+            self.assertTrue(_metrics(header + b"1,0.1,0.9\n", 1, 1024, scientific=True))
+            self.assertTrue(_metrics(header + b"1,0.5,0.049995\n", 1, 1024, scientific=True))
+
+    def test_pixel_macro_and_micro_precision_and_recall(self):
+        from models.ultralytics.train.pixel_evaluation import summarize
+
+        result = summarize([(2, 4, 2), (8, 2, 1), (0, 2, 0), (2, 0, 0), (0, 0, 0)])
+        self.assertAlmostEqual(result["mean_precision"], 1 / 3)
+        self.assertAlmostEqual(result["global_precision"], 3 / 8)
+        self.assertAlmostEqual(result["mean_recall"], .375)
+        self.assertAlmostEqual(result["global_recall"], .25)
+        self.assertEqual(result["precision_image_count"], 3)
+        self.assertEqual(result["recall_image_count"], 3)
+        self.assertAlmostEqual(result["foreground_positive"]["mean_precision"], .5)
+        self.assertEqual(result["background_only"]["mean_precision"], 0)
+        self.assertIsNone(result["background_only"]["mean_recall"])
+        empty = summarize([(0, 0, 0)])
+        self.assertIsNone(empty["mean_precision"])
+        self.assertIsNone(empty["mean_recall"])
+        self.assertEqual(empty["precision_image_count"], 0)
+        self.assertEqual(empty["mean_iou"], 1)
+
+    def test_verified_pixel_summaries_keep_class_coverage_separate(self):
+        import io
+        from PIL import Image
+        from models.ultralytics.train.pixel_evaluation import verify_pixels
+
+        png = io.BytesIO()
+        Image.new("RGB", (10, 10)).save(png, format="PNG")
+        assets = {"first.png": png.getvalue(), "second.png": png.getvalue(),
+                  "first.txt": b"0 0 0 .1 0 .1 .1 0 .1\n", "second.txt": b"1 0 0 .2 0 .2 .2 0 .2\n"}
+        rows = [{"member_id": "first", "shape": [10, 10], "counts": [[0, 4, 2, 2], [1, 0, 1, 0]]},
+                {"member_id": "second", "shape": [10, 10], "counts": [[1, 9, 0, 0]]}]
+        population = SimpleNamespace(labels=("crack", "seam"), members=("first", "second"))
+        crack, seam = verify_pixels(rows, population, assets.__getitem__)["classes"]
+        self.assertEqual((crack["label"], crack["mean_precision"], crack["mean_recall"]), ("crack", 1, .5))
+        self.assertEqual((seam["label"], seam["mean_precision"], seam["mean_recall"]), ("seam", 0, 0))
+        self.assertIsNone(seam["foreground_positive"]["mean_precision"])
+        self.assertIsNone(crack["background_only"]["mean_recall"])
+
     def test_checkpoint_epochs_match_available_roles_and_last_observation(self):
         from models.ultralytics.train.staged_output import validate_checkpoint_epochs
 
@@ -289,6 +373,7 @@ class ScientificResultsTests(unittest.TestCase):
                 import numpy as np
                 import torch
                 import ultralytics
+                from ultralytics.engine.validator import BaseValidator
                 from ultralytics.utils.metrics import SegmentMetrics, box_iou, mask_iou
         self.assertEqual(ultralytics.__version__, "8.4.2")
         from models.ultralytics.train.evaluation_worker import collect_metrics
@@ -306,3 +391,31 @@ class ScientificResultsTests(unittest.TestCase):
         self.assertEqual(result["instances"], 1)
         self.assertAlmostEqual(result["box"]["map50_95"], .995)
         self.assertEqual(result["mask"]["map50_95"], 0)
+        result["duration_ms"] = 0
+        read_metrics(training_run._canonical(result) + b"\n", images=1, segmentation=True, expected_counts=(1,))
+
+        mixed = SegmentMetrics(names={0: "crack", 1: "seam", 2: "absent"})
+        mixed.update_stats({"tp": box_match, "tp_m": mask_match, "conf": np.array([.99]),
+                            "pred_cls": np.array([0]), "target_cls": np.array([0, 1, 1]),
+                            "target_img": np.array([0, 1])})
+        mixed.process(plot=False)
+        result = collect_metrics(mixed, 1, segmentation=True)
+        result["duration_ms"] = 0
+        self.assertAlmostEqual(result["box"]["map50_95"], .995 / 2)
+        self.assertEqual(result["classes"][1]["box"]["map50_95"], 0)
+        self.assertIsNone(result["classes"][2]["box"])
+        read_metrics(training_run._canonical(result) + b"\n", images=1, segmentation=True, expected_counts=(1, 2, 0))
+
+        # A lower-index prediction disappears at stricter IoUs, changing which detection gets credit.
+        labels, predictions = torch.tensor([0]), torch.tensor([0, 0])
+        overlaps = box_iou(bounds, torch.tensor([[0., 0., 1.2, 2.], [0., 0., 2., 2.]]))
+        matches = BaseValidator.match_predictions(SimpleNamespace(iouv=threshold), predictions, labels, overlaps)
+        switched = SegmentMetrics(names={0: "crack"})
+        switched.update_stats({"tp": matches.numpy(), "tp_m": matches.numpy(), "conf": np.array([.2, .9]),
+                               "pred_cls": np.array([0, 0]), "target_cls": np.array([0]),
+                               "target_img": np.array([0])})
+        switched.process(plot=False)
+        result = collect_metrics(switched, 1, segmentation=True)
+        result["duration_ms"] = 0
+        self.assertGreater(result["box"]["map50_95"], result["box"]["map50"])
+        read_metrics(training_run._canonical(result) + b"\n", images=1, segmentation=True, expected_counts=(1,))

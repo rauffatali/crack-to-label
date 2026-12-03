@@ -5,7 +5,7 @@ from pathlib import Path
 import os
 import sqlite3
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 import uuid
 from types import SimpleNamespace
 
@@ -96,6 +96,41 @@ class ReadApiTests(StoreFixture, unittest.TestCase):
         self.assertEqual(detail["error"], {"code": "provider_quota_exceeded"})
         events = self.get("/" + run.run_id + "/events").json()["items"]
         self.assertEqual(events[-1]["payload"]["error"], detail["error"])
+
+    def test_historical_evaluation_conflict_does_not_export_verified_scores(self):
+        run = self.provider_running().to_dict()
+        run["state"] = "SUCCEEDED"
+        run["launch"]["process_exit"] = {"exit_code": 0}
+        run["result"] = {"request_sha256": "a" * 64, "output_sha256": "b" * 64}
+        intent = {"schema_version": 1, "dataset": "training_validation", "settings": {"confidence_ppm": 1000}}
+        run["evaluation"] = intent
+        scores = {"precision": .1, "recall": .2, "map50": .3, "map50_95": .25}
+        report = {"schema_version": 1, "images": 2, "instances": 2, "duration_ms": 100,
+                  "box": scores, "mask": None,
+                  "classes": [{"class_id": 0, "instances": 2, "box": scores, "mask": None}]}
+        verified = MagicMock()
+        custody = verified.__enter__.return_value
+        custody.artifacts.return_value = []
+        custody.execution.return_value = {"artifact_policy": {"schema_version": 4},
+                                          "publication_id": "id", "manifest_sha256": "digest"}
+        population = SimpleNamespace(members=("first", "second"), labels=("crack",), evaluated_counts=(2,),
+                                     to_dict=lambda: {"evaluated_counts": [2]})
+        store = SimpleNamespace(get=lambda run_id: SimpleNamespace(to_dict=lambda: run))
+        with patch.object(reads, "_store", return_value=store), patch(
+                "core.trainer.training_verified_output.open_verified_output",
+                return_value=verified), patch(
+                "models.ultralytics.train.evaluation_population.read_population", return_value=population):
+            for aggregate, status in ((scores, 200), (dict.fromkeys(scores, 1.0), 409)):
+                raw = domain._canonical(report | {"box": aggregate}) + b"\n"
+                for format in ("json", "csv"):
+                    custody.read.side_effect = [raw, domain._canonical({"schema_version": 1, "evaluation": intent})]
+                    result = self.get(f"/{run['run_id']}/results", format=format)
+                    self.assertEqual(result.status_code, status, result.text)
+                    if status == 409:
+                        self.assertEqual(result.json()["detail"]["code"], "evaluation_metrics_unverified")
+                    else:
+                        self.assertIn(run["result"]["output_sha256"], result.text)
+            custody.write.assert_not_called()
 
     def test_empty_missing_and_noncreating(self):
         before = self.inventory()

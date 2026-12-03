@@ -51,7 +51,12 @@ def scores(row):
 
 
 def _averages(items):
+    precision = [item["precision"] for item in items if item["precision"] is not None]
+    recall = [item["recall"] for item in items if item["recall"] is not None]
     return {"image_count": len(items),
+            "mean_precision": mean(precision) if precision else None,
+            "mean_recall": mean(recall) if recall else None,
+            "precision_image_count": len(precision), "recall_image_count": len(recall),
             "mean_iou": mean(item["iou"] for item in items) if items else None,
             "median_iou": median(item["iou"] for item in items) if items else None,
             "mean_dice": mean(item["dice"] for item in items) if items else None,

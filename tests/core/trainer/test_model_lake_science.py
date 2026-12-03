@@ -36,3 +36,18 @@ class ModelLakeScienceTests(unittest.TestCase):
         self.assertAlmostEqual(result["pixel.micro.iou"], 3 / 7)
         self.assertAlmostEqual(result["pixel.macro.image_mean_iou"], 0.3)
         self.assertAlmostEqual(result["pixel.class.0.foreground_positive.mean_iou"], 0.5)
+
+    def test_foreground_precision_and_recall_are_selectable_scientific_metrics(self):
+        from core.trainer.model_lake_metrics import catalog
+
+        paths = ["pixel.class.0.foreground_positive.mean_precision",
+                 "pixel.class.0.foreground_positive.mean_recall"]
+        baseline = dict.fromkeys(paths, 0.6)
+        candidate = {paths[0]: 0.7, paths[1]: None}
+        rules = [{"metric": path, "direction": "maximize", "minimum": 0, "required": index == 0}
+                 for index, path in enumerate(paths)]
+        actual = science.evaluate_rules(baseline, candidate, rules)
+        self.assertEqual([row["outcome"] for row in actual], ["passed", "unavailable"])
+        entries = {entry["id"]: entry for entry in catalog("instance_segmentation", ["crack"], candidate)["metrics"]}
+        self.assertEqual([entries[path]["availability"] for path in paths], ["available", "unavailable"])
+        self.assertTrue(all(entries[path]["policy_eligible"] for path in paths))

@@ -59,7 +59,7 @@ def read_verified_result(run, verified):
     raw = verified.read("artifacts", "metrics.jsonl", limit=524288)
     summary = domain._decode(verified.read("artifacts", "summary.json", limit=16384))
     if "evaluation" in run:
-        if summary.get("evaluation") != run["evaluation"]:
+        if execution.get("evaluation") != run["evaluation"] or summary.get("evaluation") != run["evaluation"]:
             domain._fail("provider_output_invalid")
         segmentation = plan["task_identity"]["task_kind"] == "instance_segmentation"
         def read_asset(name):

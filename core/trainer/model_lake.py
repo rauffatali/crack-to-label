@@ -224,28 +224,11 @@ class ModelLake:
                     or not 0 <= value["revision"] == len(value["events"]) <= MAX_EVENTS
                     or type(value["versions"]) is not dict or len(value["versions"]) > MAX_VERSIONS):
                 _fail("registry_invalid")
-            versions = value["versions"]
-            for revision, event in enumerate(value["events"], 1):
-                if type(event) is not dict or event["revision"] != revision or type(event["action"]) is not str:
-                    _fail("registry_invalid")
-            reference = value["baseline"]
-            if reference is not None:
-                item = versions[reference["version_id"]]
-                if reference["evaluation_id"] not in item["evaluations"] or item["status"] == "rejected":
-                    _fail("registry_invalid")
-            active = [key for key, item in versions.items() if item["status"] == "active"]
-            if active != ([value["active"]] if value["active"] is not None else []):
-                _fail("registry_invalid")
-            for key, item in versions.items():
-                source = item["source"]
-                if (key != item["id"] or key != self._version_id(source)
-                        or item["status"] not in {"candidate", "active", "superseded", "rejected"}
-                        or item["parent"] is not None or not 1 <= source["bytes"] <= MAX_ARTIFACT_BYTES):
-                    _fail("registry_invalid")
-                _artifact_name(source)
+            from .model_lake_registry import validate_state
+            validate_state(self, value)
             return value
         except (ValueError, KeyError, TypeError, RecursionError, AttributeError) as error:
-            if isinstance(error, ModelLakeError):
+            if isinstance(error, ModelLakeError) and error.code == "evaluation_evidence_invalid":
                 raise
             raise ModelLakeError("registry_invalid") from error
 
@@ -255,6 +238,14 @@ class ModelLake:
         state["revision"] += 1
         state["events"].append({"revision": state["revision"], "action": action,
                                 "at": datetime.now(timezone.utc).isoformat(), **details})
+        from .model_lake_registry import validate_state
+
+        try:
+            validate_state(self, state)
+        except (ValueError, KeyError, TypeError, RecursionError, AttributeError) as error:
+            if isinstance(error, ModelLakeError) and error.code == "evaluation_evidence_invalid":
+                raise
+            raise ModelLakeError("registry_invalid") from error
         self._write_registry(directory, state)
 
     def _write_registry(self, directory, state):
@@ -274,12 +265,15 @@ class ModelLake:
         else:
             _file_operation(directory, os.replace, PENDING_REGISTRY, REGISTRY)
 
-    def _capacity(self, directory):
-        used = pending = artifact_count = 0
+    def _capacity(self, directory, state=None):
+        used = pending = artifact_count = orphan = metadata = 0
+        known = {_artifact_name(item["source"]) for item in state["versions"].values()} if state is not None else None
         if directory is not None:
             names = workspace._names(directory)
             if len(names) > MAX_VERSIONS + 4:
                 _fail("registry_capacity")
+            if REGISTRY in names:
+                metadata = paths.inspect_path(self.root / REGISTRY).st_size
             for name in names - {".storage.lock", REGISTRY, PENDING_REGISTRY}:
                 if name != PENDING_CHECKPOINT and _ARTIFACT.fullmatch(name) is None:
                     _fail("registry_invalid")
@@ -291,14 +285,20 @@ class ModelLake:
                 else:
                     used += info.st_size
                     artifact_count += 1
+                    if known is not None and name not in known:
+                        orphan += info.st_size
         return {"artifact_bytes": used, "pending_bytes": pending, "artifact_count": artifact_count,
                 "limit_bytes": MAX_PROJECT_BYTES,
                 "max_artifact_bytes": MAX_ARTIFACT_BYTES, "max_versions": MAX_VERSIONS,
-                "max_revisions": MAX_EVENTS, "max_registry_bytes": MAX_REGISTRY_BYTES}
+                "max_revisions": MAX_EVENTS, "max_registry_bytes": MAX_REGISTRY_BYTES,
+                "registry_bytes": metadata, "registry_bytes_remaining": max(0, MAX_REGISTRY_BYTES - metadata),
+                "orphan_artifact_bytes": orphan, "revisions_remaining": MAX_EVENTS - (state or {}).get("revision", 0),
+                "max_evaluations_per_version": 8}
 
     def snapshot(self):
         with self._locked() as directory:
-            return {**self._read(directory), "capacity": self._capacity(directory)}
+            state = self._read(directory)
+            return {**state, "capacity": self._capacity(directory, state)}
 
     def _version_id(self, source):
         return _digest(["model-lake-version-v1", self.project.scope_id,
@@ -421,12 +421,15 @@ class ModelLake:
         with self._change(revision) as (directory, state):
             item = self._version(state, version_id)
             self._verify_version(directory, item)
+            for evidence_id, entry in item["evaluations"].items():
+                if entry["result"]["run_id"] == run_id:
+                    return evidence_id
+            if len(item["evaluations"]) >= 8:
+                _fail("evidence_capacity")
             record = evidence(self.project, run_id, item["source"], version_id)
             evidence_id = record["result"]["output_sha256"]
             if evidence_id in item["evaluations"]:
                 return evidence_id
-            if len(item["evaluations"]) >= 8:
-                _fail("evidence_capacity")
             item["evaluations"][evidence_id] = record
             self._commit(directory, state, "attach_evaluation", version_id=version_id,
                          evaluation_id=evidence_id, run_id=run_id)
@@ -472,8 +475,11 @@ class ModelLake:
             _fail("distinct_candidate_required")
         baseline = self._version(state, reference["version_id"])
         candidate = self._version(state, version_id)
-        self._verify_version(directory, baseline)
-        self._verify_version(directory, candidate)
+        if directory is not None:
+            self._verify_version(directory, baseline)
+            self._verify_version(directory, candidate)
+        elif baseline["status"] == "rejected" or candidate["status"] == "rejected":
+            _fail("registry_invalid")
         first = self._evidence(baseline, reference["evaluation_id"])
         second = self._evidence(candidate, evidence_id)
         comparability = compare(first["contract"], second["contract"],
@@ -491,6 +497,15 @@ class ModelLake:
             result = self._comparison(directory, state, version_id, evidence_id)
             report = {"revision": revision + 1, **result}
             report["id"] = _digest(["model-lake-assessment-v1", report])
+            if report["eligible"]:
+                probe = {**state, "revision": revision + 2, "events": [*state["events"],
+                         {"revision": revision + 1, "action": "assess", "at": "0" * 32, "assessment": report},
+                         {"revision": revision + 2, "action": "promote", "at": "0" * 32, "version_id": version_id,
+                          "previous_active": state["active"], "reason": "\x00" * 500, "assessment_id": report["id"]}]}
+                envelope = {"registry": probe, "commitment": "0" * 64, "directory": directory.identity,
+                            "application": self.project.to_dict()["application_id"]}
+                if revision + 2 > MAX_EVENTS or len(canonical_json(envelope)) + 32 > MAX_REGISTRY_BYTES:
+                    _fail("promotion_capacity")
             self._commit(directory, state, "assess", assessment=report)
             return report
 
@@ -511,8 +526,7 @@ class ModelLake:
     def promote(self, version_id, assessment_id, *, revision, reason):
         self._reason(reason)
         with self._change(revision) as (directory, state):
-            last = state["events"][-1]
-            report = last.get("assessment")
+            report = state["events"][-1].get("assessment") if state["events"] else None
             if (report is None or report["id"] != assessment_id or report["candidate"] != version_id
                     or report["revision"] != revision):
                 _fail("stale_assessment")
@@ -576,4 +590,6 @@ class ModelLake:
                 (event.get("previous_baseline") or {}).get("version_id"),
                 (event.get("assessment") or {}).get("candidate"),
             )]
-            return {**item, "verification": verification, "history": history}
+            evidence = {key: {field: value for field, value in entry.items() if field != "proof"}
+                        for key, entry in item["evaluations"].items()}
+            return {**item, "evaluations": evidence, "verification": verification, "history": history}

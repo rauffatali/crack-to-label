@@ -358,6 +358,10 @@ class OutputBroker:
                             or not self.outputs.keys() <= policy["roles"].keys()
                             or len(self.outputs) > policy["max_artifacts"]):
                         d._fail("provider_output_invalid")
+                    if (policy["checkpoint_selection"] == "framework_roles" and not any(
+                            self.outputs[role]["identity"][2] > 0
+                            for role in self.outputs.keys() & {"best", "last"})):
+                        d._fail("provider_output_invalid")
                     try:
                         sizes = []
                         for role, row in self.outputs.items():

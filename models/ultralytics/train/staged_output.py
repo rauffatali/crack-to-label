@@ -4,6 +4,7 @@ from contextlib import ExitStack, contextmanager
 import csv
 from dataclasses import dataclass
 import io
+import json
 import math
 import os
 import re
@@ -11,6 +12,7 @@ import re
 from core.trainer import training_run as d
 from core.trainer import training_runtime as runtime
 from core.trainer import training_workspace as w
+from .metric_consistency import verify_ap_mean
 
 
 @dataclass(frozen=True, slots=True)
@@ -36,8 +38,55 @@ class StagedOutput:
 
 
 METRIC_FIELD = re.compile(
-    r"time|(?:train|val)/[A-Za-z0-9_]+_loss|lr/pg[0-9]+|metrics/(?:precision|recall|mAP50(?:-95)?)\([BM]\)"
+    r"time|(?:train|val)/(?:box|cls|dfl|seg|sem)_loss|lr/pg[0-9]+|metrics/(?:precision|recall|mAP50(?:-95)?)\([BM]\)"
 )
+
+
+def _validate_observation(row, previous_time):
+    for key, value in row.items():
+        if key == "epoch" or value is None:
+            continue
+        if type(value) not in (int, float) or not 0 <= value < float("inf"):
+            d._fail("provider_output_invalid")
+        if key.startswith("metrics/") and value > 1:
+            d._fail("provider_output_invalid")
+    for task in ("B", "M"):
+        # Training validation rounds to five decimal places before the six-significant-digit CSV write.
+        verify_ap_mean(row.get(f"metrics/mAP50({task})"), row.get(f"metrics/mAP50-95({task})"),
+                       tolerance=6e-6)
+    elapsed = row.get("time")
+    if elapsed is None:
+        return previous_time
+    if elapsed < previous_time:
+        d._fail("provider_output_invalid")
+    return elapsed
+
+
+def read_epoch_metrics(data, epochs, *, historical=False):
+    """Decode canonical rows while preserving unavailable observations."""
+    rows = []
+    previous_time = 0
+    columns = None
+    for epoch, encoded in enumerate(data.splitlines(keepends=True), 1):
+        try:
+            row = json.loads(encoded)
+            if type(row) is not dict or d._canonical(row) + b"\n" != encoded:
+                d._fail("provider_output_invalid")
+        except (ValueError, RecursionError, UnicodeError):
+            d._fail("provider_output_invalid")
+        d._integer(row.get("epoch"), epoch, epoch)
+        if columns is None:
+            columns = row.keys()
+        if row.keys() != columns or not 2 <= len(row) <= 64:
+            d._fail("provider_output_invalid")
+        accepted = {key: value for key, value in row.items() if key == "epoch" or METRIC_FIELD.fullmatch(key)}
+        if not historical and accepted.keys() != row.keys():
+            d._fail("provider_output_invalid")
+        previous_time = _validate_observation(accepted, previous_time)
+        rows.append(accepted)
+    if len(rows) != epochs:
+        d._fail("provider_output_invalid")
+    return rows
 
 
 def _metric_value(value):
@@ -58,13 +107,19 @@ def _metrics(raw, epochs, limit, *, scientific=False):
         d._fail("provider_output_invalid")
     encoded = bytearray()
     completed = 0
+    previous_time = 0
     for expected, row in enumerate(rows, 1):
         if expected > epochs or len(row) != len(fields):
             d._fail("provider_output_invalid")
         values = [float(row[0]), *(_metric_value(value) for value in row[1:])]
         if values[0] != expected or (not scientific and any(value is None for value in values)):
             d._fail("provider_output_invalid")
-        record = d._canonical(dict(zip(fields, [expected, *values[1:]]))) + b"\n"
+        values_by_key = dict(zip(fields, [expected, *values[1:]]))
+        if scientific:
+            if row[0] != str(expected):
+                d._fail("provider_output_invalid")
+            previous_time = _validate_observation(values_by_key, previous_time)
+        record = d._canonical(values_by_key) + b"\n"
         if len(encoded) + len(record) > limit:
             d._fail("provider_quota_exceeded")
         encoded.extend(record)
@@ -106,7 +161,7 @@ def open_staged_output(directory, *, epochs, role_limits, trusted_local=False, t
             if int(weights.identity["device"]) != device:
                 d._fail("provider_output_invalid")
             names = w._names(weights)
-            if (not scientific and "last.pt" not in names) or not names <= {"last.pt", "best.pt"}:
+            if not names or (not scientific and "last.pt" not in names) or not names <= {"last.pt", "best.pt"}:
                 d._fail("provider_output_invalid")
             selected = "best.pt" if "best.pt" in names else "last.pt"
             observed = {}
@@ -163,17 +218,20 @@ def _summary(directory, allowed, names, epochs, task):
                     or key != "optimizer" and re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,10})?", value) is None):
                 d._fail("provider_output_invalid")
         observations = metadata["checkpoint_epochs"]
-        d._fields(observations, ("best", "last"))
-        for role, epoch in observations.items():
-            if epoch is not None:
-                d._integer(epoch, 1, epochs)
-                if role + ".pt" not in names:
-                    d._fail("provider_output_invalid")
-    if observations["best"] is not None and observations["last"] is not None:
-        if observations["best"] > observations["last"]:
-            d._fail("provider_output_invalid")
+    validate_checkpoint_epochs(observations, {name.removesuffix(".pt") for name in names}, epochs)
     return {"schema_version": 2, "completed_epochs": epochs, "checkpoint_epochs": observations,
             "duration_ms": duration, "optimizer_steps": optimizer_steps, "effective_settings": settings,
             "checkpoint_selection": {"framework": "ultralytics", "framework_version": "8.4.2",
                                      "fitness": ["box_map50_95", "mask_map50_95"] if task == "segment"
                                      else ["box_map50_95"], "ties": "latest"}}
+
+
+def validate_checkpoint_epochs(observations, roles, epochs):
+    d._fields(observations, ("best", "last"))
+    if not roles:
+        d._fail("provider_output_invalid")
+    for role, epoch in observations.items():
+        if epoch is not None:
+            d._integer(epoch, 1, epochs)
+            if role not in roles or (role == "last" and epoch != epochs):
+                d._fail("provider_output_invalid")

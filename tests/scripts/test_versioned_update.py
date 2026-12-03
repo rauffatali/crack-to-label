@@ -223,6 +223,80 @@ class VersionedUpdateTests(unittest.TestCase):
 
         self.assertLess(low.precedence, high.precedence)
         self.assertLess(dev.precedence, high.precedence)
+        patch_dev = versioned_update.parse_project_version("0.2.15.1.dev0")
+        patch = versioned_update.parse_release_tag("v0.2.15.1")
+        self.assertLess(versioned_update.parse_release_tag("v0.2.15").precedence, patch_dev.precedence)
+        self.assertLess(patch_dev.precedence, patch.precedence)
+        self.assertLess(patch.precedence, versioned_update.parse_project_version("0.2.16.dev0").precedence)
+        for invalid in ("v0.2.15.0", "v0.2.15.01", "v0.2.15.1.dev0", "v0.2.15.1.1"):
+            with self.subTest(invalid=invalid), self.assertRaises(versioned_update.UpdateError):
+                versioned_update.parse_release_tag(invalid)
+
+    def test_revision_bootstrap_preserves_files_and_enables_directional_switching(self) -> None:
+        source = self.tmp_path / "source"
+        origin = self.tmp_path / "origin.git"
+        client = self.tmp_path / "legacy client"
+        legacy = os.environ.get("CTL_LEGACY_RELEASE_SOURCE")
+        (source / "scripts").mkdir()
+
+        def commit_release(version, release_source, include_launchers=True):
+            (source / "pyproject.toml").write_text(f'[project]\nversion = "{version}"\n', encoding="utf-8")
+            shutil.copyfile(release_source / "scripts" / "versioned_update.py", source / "scripts" / "versioned_update.py")
+            if include_launchers:
+                for launcher in ("run.bat", "run.sh"):
+                    shutil.copyfile(release_source / launcher, source / launcher)
+            git(source, "add", "pyproject.toml", "scripts/versioned_update.py", "run.bat", "run.sh")
+            git(source, "commit", "-m", f"fixture {version}")
+            git(source, "tag", "-a", f"v{version}", "-m", f"fixture {version}")
+
+        def launch(tag):
+            command = ["cmd", "/d", "/c", "run.bat"] if os.name == "nt" else ["bash", "./run.sh"]
+            return subprocess.run([*command, "--upgrade", tag, "--ctk"], cwd=client, env=GIT_ENV,
+                                  text=True, capture_output=True, timeout=60, check=False)
+
+        with (source / ".gitignore").open("a", encoding="utf-8") as ignore:
+            ignore.write("settings.local\n")
+        git(source, "add", ".gitignore")
+        git(source, "commit", "-m", "preserve installation-local settings")
+        commit_release("0.2.15", Path(legacy) if legacy else REPOSITORY_ROOT)
+        git(source, "push", str(origin), "refs/tags/v0.2.15")
+        git(self.tmp_path, "clone", "--no-tags", "--branch", "v0.2.15", str(origin), str(client))
+        configure_repository(client)
+        settings, dataset = client / "settings.local", client / "project-data.bin"
+        settings.write_bytes(b"fixture configuration")
+        dataset.write_bytes(b"fixture data")
+
+        commit_release("0.2.15.1", REPOSITORY_ROOT)
+        next_release = git(source, "rev-parse", "refs/tags/v0.2.15.1^{commit}")
+        (source / "run.sh").write_text('printf "%s" "$1" > launched.txt\n', encoding="utf-8")
+        (source / "run.bat").write_text("@echo off\necho %1>launched.txt\n", encoding="utf-8")
+        commit_release("0.2.16", REPOSITORY_ROOT, include_launchers=False)
+        git(source, "push", str(origin), "refs/tags/v0.2.15.1", "refs/tags/v0.2.16")
+
+        if legacy:
+            old = launch("v0.2.15.1")
+            self.assertNotEqual(old.returncode, 0)
+            self.assertIn("Invalid release tag", old.stdout + old.stderr)
+            self.assertEqual(git(client, "describe", "--tags", "--exact-match", "HEAD"), "v0.2.15")
+        self.assertEqual(git(client, "remote", "get-url", "origin"), str(origin))
+        self.assertEqual(git(client, "status", "--porcelain", "--untracked-files=no"), "")
+        git(client, "fetch", "--no-tags", "origin", "refs/tags/v0.2.15.1:refs/tags/v0.2.15.1")
+        git(client, "checkout", "--no-overwrite-ignore", "--detach", "refs/tags/v0.2.15.1^{commit}")
+        self.assertEqual(git(client, "describe", "--tags", "--exact-match", "HEAD"), "v0.2.15.1")
+        self.assertEqual(git(client, "rev-parse", "HEAD"), next_release)
+        assert_detached(self, client)
+        future = launch("v0.2.16")
+        self.assertEqual(future.returncode, 0, future.stdout + future.stderr)
+        self.assertEqual((client / "launched.txt").read_text().strip(), "--ctk")
+        self.assertEqual(git(client, "describe", "--tags", "--exact-match", "HEAD"), "v0.2.16")
+        wrong = invoke(client, "upgrade", "v0.2.15.1")
+        self.assertNotEqual(wrong.returncode, 0)
+        self.assertIn("use --downgrade", wrong.stderr)
+        downgrade = invoke(client, "downgrade", "v0.2.15.1")
+        self.assertEqual(downgrade.returncode, 0, downgrade.stderr)
+        self.assertEqual(git(client, "rev-parse", "HEAD"), next_release)
+        self.assertEqual(settings.read_bytes(), b"fixture configuration")
+        self.assertEqual(dataset.read_bytes(), b"fixture data")
 
     def test_project_version_is_used_when_head_has_no_stable_release_tag(self) -> None:
         current, label = versioned_update.current_version(self.client)

@@ -553,6 +553,19 @@ def get_training_results(run_id: str, request: Request, response: Response, proj
     return value
 
 
+@router.get("/runs/{run_id}/comparison")
+def compare_trainer_results(run_id: str, request: Request, response: Response,
+                            other_run_id: str = Query(...), project_scope: str = Query(...)):
+    from core.trainer.evaluation import comparison
+    from ..services.training_run_reads import read_results
+
+    _trainer_local_peer(request)
+    left = read_results(project_scope, run_id)
+    right = read_results(project_scope, other_run_id)
+    response.headers["Cache-Control"] = "no-store"
+    return {**comparison(left, right), "other": right}
+
+
 @router.post("/runs/{run_id}/cancel", response_model=TrainerRunDetailResponse)
 def request_training_run_cancellation(run_id: str, body: TrainerRunCancelRequest, request: Request):
     from core.trainer import training_run as domain

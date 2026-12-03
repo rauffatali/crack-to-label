@@ -2,6 +2,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from csv import DictReader
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -74,6 +76,16 @@ class ApplicationFixture(SnapshotFixture):
 
 
 class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
+    def test_cuda_device_label_uses_a_single_utf8_middle_dot_per_separator(self):
+        device = "GPU-12345678-1234-1234-1234-123456789abc"
+        with patch.object(training_submissions.sys, "platform", "win32"), \
+                patch.object(training_submissions, "native_availability",
+                             return_value=SimpleNamespace(native_identity_available=True)), \
+                patch.object(training_submissions.gpu, "discover_devices", return_value=((device, 8192, 8000),)):
+            caps = training_submissions.capabilities()
+        label = caps["devices"][1]["label"].encode("utf-8")
+        self.assertEqual(label, b"CUDA \xc2\xb7 8192 MiB \xc2\xb7 " + device.encode("ascii"))
+
     def test_strict_profile_requires_writable_startup(self):
         for allowed in (False, True):
             with self.subTest(allowed=allowed), \
@@ -160,13 +172,21 @@ class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
 @unittest.skipUnless(os.environ.get("CTL_QUALIFY_REAL_TRAINING") == "1", "explicit native application qualification")
 class ApplicationNativeAcceptance(ApplicationFixture, unittest.TestCase):
     def exercise(self, *, profile="trusted-local-v1", cuda=False, cancel=False, research=False,
-                 model="yolov8n.pt", images=8, check_evaluation_lifecycle=False):
+                 model="yolov8n.pt", images=8, check_evaluation_lifecycle=False, independent=False):
         if sys.platform == "win32":
             from core.trainer import training_launch_windows as native
         else:
             from core.trainer import training_launch_linux as native
+        from core.trainer.training_supervisor import TrainingRunSupervisor
         native_create = native._Child
+        abort = TrainingRunSupervisor._abort
         children = []
+
+        def capture_abort(supervisor, owner, error):
+            locations = [(Path(frame.filename).name, frame.lineno, frame.name)
+                         for frame in traceback.extract_tb(error.__traceback__)]
+            print("APP_ABORT", type(error).__name__, getattr(error, "code", None), locations, flush=True)
+            return abort(supervisor, owner, error)
 
         def capture(*args, **kwargs):
             child = native_create(*args, **kwargs)
@@ -174,6 +194,7 @@ class ApplicationNativeAcceptance(ApplicationFixture, unittest.TestCase):
             return child
 
         self.enterContext(patch.object(native, "_Child", side_effect=capture))
+        self.enterContext(patch.object(TrainingRunSupervisor, "_abort", capture_abort))
         path = Path(os.environ["CTL_QUALIFICATION_WEIGHTS"]) / model
         if model == "yolo11n.pt" and "CTL_APP_YOLO11_CHECKPOINT" in os.environ:
             path = Path(os.environ["CTL_APP_YOLO11_CHECKPOINT"])
@@ -285,9 +306,15 @@ print(n)
 """
         verify_settings = self.workspace / "verify-settings"
         verify_settings.mkdir()
+        verify_cache = self.workspace / "verify-cache"
+        verify_cache.mkdir()
+        verify_temp = self.workspace / "verify-temp"
+        verify_temp.mkdir()
         probe = subprocess.run([sys.executable, "-B", "-c", compare, str(checkpoint), str(artifacts / "best.pt")],
                                cwd=self.workspace, capture_output=True, text=True, timeout=60, check=True,
                                env={**os.environ, "YOLO_CONFIG_DIR": str(verify_settings), "YOLO_OFFLINE": "true",
+                                    "XDG_CACHE_HOME": str(verify_cache), "TORCH_HOME": str(verify_cache),
+                                    "TMP": str(verify_temp), "TEMP": str(verify_temp), "TMPDIR": str(verify_temp),
                                     "YOLO_AUTOINSTALL": "false"})
         telemetry = next(line for line in children[0].diagnostic.decode().splitlines()
                          if line.startswith("training-evidence "))
@@ -331,11 +358,70 @@ print(n)
         self.assertEqual(evidence["metrics"]["instances"], count)
         self.assertIsNotNone(evidence["metrics"]["box"])
         self.assertEqual(evidence["metrics"]["mask"] is not None, model.endswith("-seg.pt"))
+        self.assertIn("box_precision_recall", evidence["metrics"]["charts"]["curves"])
+        self.assertEqual(len(evidence["metrics"]["charts"]["confusion_counts"]), 2)
+        if model.endswith("-seg.pt"):
+            self.assertIn("mask_precision_recall", evidence["metrics"]["charts"]["curves"])
+            pixels = evidence["pixel_metrics"]["classes"][0]
+            self.assertEqual(len(pixels["per_image"]), count)
+            self.assertEqual(pixels["global_truth"], count * 37 * 37)
         csv = reopened.get(result_url, params={"project_scope": self.scope, "format": "csv"})
         self.assertEqual(csv.status_code, 200, csv.text)
         self.assertIn(evidence["output_sha256"], csv.text)
-        print("APP_EVALUATED", {"run_id": evaluated["run_id"], "exit_code": 0, "metrics": evidence["metrics"],
-                               "artifacts": evidence["artifacts"]}, flush=True)
+        if model.endswith("-seg.pt"):
+            from statistics import mean
+
+            exported_rows = list(DictReader(csv.text.splitlines()))
+            macro, = [row for row in exported_rows if row["metric_group"] == "pixel_macro"]
+            micro, = [row for row in exported_rows if row["metric_group"] == "pixel_micro"]
+            self.assertEqual(len([row for row in exported_rows if row["metric_group"] == "pixel"]), count)
+            for metric, denominator in (("precision", "global_predicted"), ("recall", "global_truth")):
+                available = [row[metric] for row in pixels["per_image"] if row[metric] is not None]
+                self.assertEqual(pixels[f"mean_{metric}"], mean(available) if available else None)
+                self.assertEqual(int(macro[f"{metric}_image_count"]), len(available))
+                self.assertEqual(macro[metric], str(mean(available)) if available else "")
+                pooled = pixels["global_intersection"] / pixels[denominator] if pixels[denominator] else None
+                self.assertEqual(pixels[f"global_{metric}"], pooled)
+                self.assertEqual(micro[metric], str(pooled) if pooled is not None else "")
+        self.assertEqual(evaluated["progress"]["completed"], evaluated["progress"]["total"])
+        print("APP_EVALUATED", {"run_id": evaluated["run_id"], "exit_code": 0,
+                               "progress": evaluated["progress"], "population": evidence["population"],
+                               "charts": list(evidence["metrics"]["charts"]["curves"]),
+                               "pixels": evidence["pixel_metrics"], "artifacts": evidence["artifacts"]}, flush=True)
+
+        if independent:
+            independent_members = []
+            for index in range(3):
+                name = f"images/independent-{index}.png"
+                Image.new("RGB", (96, 96), (75 + index, 25, 30)).save(self.dataset / name)
+                self.write_annotation(name, "0 0.5 0.5 0.375 0.375\n")
+                self.session.images.append(name)
+                self.approve(name)
+                independent_members.append(name)
+            held_out = self.proposal(independent_members, profile=profile)
+            requests = [
+                {**evaluation, "checkpoint_role": "last"},
+                {**evaluation, "checkpoint_role": "last", "dataset": "independent_test",
+                 "snapshot_id": held_out["snapshot_id"]},
+            ]
+            for index, selection in enumerate(requests):
+                request = {**selection, "submission_id": uuid.uuid4().hex}
+                response = self.client.post("/api/trainer/evaluations", json=request, headers=headers)
+                self.assertEqual(response.status_code, 202, response.text)
+                for completed in self.poll(request, headers):
+                    if completed["status"] in ("failed", "cancelled", "finished"):
+                        self.assertEqual(completed["status"], "finished", completed)
+                        break
+                compared = reopened.get(result_url.removesuffix("/results") + "/comparison",
+                                        params={"project_scope": self.scope, "other_run_id": completed["run_id"]})
+                self.assertEqual(compared.status_code, 200, compared.text)
+                comparison = compared.json()
+                self.assertEqual(comparison["classification"], "incompatible" if index else "strict")
+                expected_count = len(independent_members) if index else count
+                self.assertEqual(comparison["other"]["metrics"]["images"], expected_count)
+                self.assertEqual(comparison["other"]["evaluation"]["checkpoint_sha256"], roles["last"]["sha256"])
+                print("APP_COMPARISON", comparison["classification"], comparison["differences"],
+                      comparison["other"]["population"], flush=True)
 
         if check_evaluation_lifecycle:
             self._cancel_evaluation(evaluation, headers, during_publication=False)
@@ -428,7 +514,7 @@ print(n)
 
     @unittest.skipUnless(sys.platform == "linux", "strict Linux CPU")
     def test_linux_strict_cpu(self):
-        self.exercise(profile="strict-linux-cpu-v1")
+        self.exercise(profile="strict-linux-cpu-v1", independent=True)
 
     @unittest.skipUnless(sys.platform == "linux", "strict Linux CPU")
     def test_linux_strict_cpu_segmentation(self):

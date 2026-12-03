@@ -122,7 +122,15 @@ function RunHistory({ submittedRun, follow }: { submittedRun: string | null; fol
                   </td>
                   <td className="p-3">
                     {run.progress.completed} / {run.progress.total}
-                    {run.execution_kind === 'ultralytics_train_v1' && !run.evaluation_source_run_id ? ' epochs' : ''}
+                    {run.evaluation_source_run_id ? ' evaluation steps' :
+                      run.execution_kind === 'ultralytics_train_v1' ? ' epochs' : ''}
+                    {run.evaluation_source_run_id && run.state === 'RUNNING' && (
+                      <div className="text-gray-400">
+                        {run.progress.completed === 0 ? 'Verifying inputs and loading the model' :
+                          run.progress.completed === run.progress.total ? 'Verifying retained evidence' :
+                          'Evaluating the selected dataset'}
+                      </div>
+                    )}
                   </td>
                   <td className="p-3">
                     {run.result?.kind === 'ultralytics_train_v1' && (

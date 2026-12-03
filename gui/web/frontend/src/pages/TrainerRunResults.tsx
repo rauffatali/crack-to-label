@@ -1,6 +1,8 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { api, type TrainerCapabilities, type TrainerEvaluationConfig, type TrainerMetricRow,
-  type TrainerResults, type TrainerRun, type TrainerSubmission } from '../api/client'
+  type TrainerResults, type TrainerRun, type TrainerSubmission, type TrainerComparison } from '../api/client'
+
+import TrainerEvaluationEvidence from './TrainerEvaluationEvidence'
 
 const defaults: TrainerEvaluationConfig = {
   image_size: 160, batch_size: 2, confidence_ppm: 1000, iou_ppm: 700000,
@@ -42,7 +44,12 @@ function MetricTable({ rows }: { rows: { label: string; metrics: TrainerMetricRo
   )
 }
 
-function TrainingCurve({ rows }: { rows: TrainerMetricRow[] }) {
+function TrainingCurve({ rows: observationsByEpoch }: { rows: TrainerMetricRow[] }) {
+  const rows = useMemo<TrainerMetricRow[]>(() => observationsByEpoch.map((row, index) => {
+    const previous = index === 0 ? 0 : observationsByEpoch[index - 1].time
+    return { ...row, ...(typeof row.time === 'number' && typeof previous === 'number'
+      ? { 'Epoch duration (s)': row.time - previous } : {}) }
+  }), [observationsByEpoch])
   const metrics = [...new Set(rows.flatMap(row => Object.keys(row)))].filter(key => !['epoch', 'time'].includes(key))
   const [selected, setSelected] = useState(metrics[0] ?? '')
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -113,6 +120,19 @@ function EvaluationForm({ result, scope, follow }: {
   const [role, setRole] = useState<'best' | 'last'>(result.checkpoints.best ? 'best' : 'last')
   const [settings, setSettings] = useState(defaults)
   const [device, setDevice] = useState('cpu')
+  const [dataset, setDataset] = useState<'training_validation' | 'independent_test'>('training_validation')
+  const [approved, setApproved] = useState<Awaited<ReturnType<typeof api.getTrainerApprovedImages>> | null>(null)
+  const [members, setMembers] = useState<string[]>([])
+  const sourceIds = new Set([...result.provenance.split_plan.train_member_ids, ...result.provenance.split_plan.validation_member_ids])
+  const independentChoices = approved?.items.filter(item => !sourceIds.has(item.stable_image_id)) ?? []
+  useEffect(() => {
+    if (dataset !== 'independent_test') return
+    let current = true
+    api.getTrainerApprovedImages().then(value => {
+      if (current) setApproved(value)
+    }).catch(() => { if (current) setError('Approved evaluation images could not be loaded.') })
+    return () => { current = false }
+  }, [dataset])
   const [receipt, setReceipt] = useState<TrainerSubmission | null>(null)
   const [posting, setPosting] = useState(false)
   const [error, setError] = useState('')
@@ -152,9 +172,11 @@ function EvaluationForm({ result, scope, follow }: {
     setPosting(true)
     setError('')
     try {
+      const snapshot_id = dataset === 'independent_test' && approved
+        ? await api.prepareTrainerSnapshot(approved.inventory_token, members) : undefined
       const value = await api.submitTrainerEvaluation(capabilities, {
         submission_id: crypto.randomUUID().replace(/-/g, ''), source_run_id: result.run_id,
-        checkpoint_role: role, dataset: 'training_validation', device, profile, settings,
+        checkpoint_role: role, dataset, ...(snapshot_id ? { snapshot_id } : {}), device, profile, settings,
       })
       setReceipt(value)
       if (value.run_id) follow(value.run_id)
@@ -167,8 +189,10 @@ function EvaluationForm({ result, scope, follow }: {
         <option value="best" disabled={!result.checkpoints.best}>Best</option>
         <option value="last" disabled={!result.checkpoints.last}>Last</option>
       </select></label>
-      <label>Dataset <select className="input block" defaultValue="training_validation">
+      <label>Dataset <select className="input block" aria-label="Evaluation dataset" value={dataset}
+        onChange={event => setDataset(event.target.value as 'training_validation' | 'independent_test')}>
         <option value="training_validation">Frozen validation split ({result.provenance.split_plan.validation_member_ids.length} images)</option>
+        <option value="independent_test">Independent test selection</option>
       </select></label>
       <div>Execution profile <p>{profile}</p></div>
       <label>Device <select className="input block" value={device} onChange={event => setDevice(event.target.value)}>
@@ -182,8 +206,19 @@ function EvaluationForm({ result, scope, follow }: {
           onChange={event => setSettings({ ...settings, [key]: Math.round(event.target.valueAsNumber * scale) })} /></label>
       })}
     </div>
-    <p className="text-sm text-gray-400">This is a separate evaluation on the training run’s validation split. Precision mode is FP32.</p>
-    <button className="btn-primary" disabled={posting || Boolean(active) || !devices.includes(device)}>Start evaluation</button>
+    {dataset === 'independent_test' && <fieldset className="space-y-2">
+      <legend>Approved test images</legend>
+      {!approved ? <p>Loading approved images…</p> : independentChoices.length === 0 ?
+        <p>No approved images outside the source training and validation splits are available.</p> :
+        <ul className="max-h-52 overflow-auto">{independentChoices.map(item => <li key={item.stable_image_id}>
+          <label><input type="checkbox" className="mr-2" checked={members.includes(item.stable_image_id)}
+            onChange={event => setMembers(event.target.checked ? [...members, item.stable_image_id] :
+              members.filter(id => id !== item.stable_image_id))} />{item.normalized_rel_path}</label>
+        </li>)}</ul>}
+    </fieldset>}
+    <p className="text-sm text-gray-400">Evaluation uses FP32 and the selected immutable image and annotation data.</p>
+    <button className="btn-primary" disabled={posting || Boolean(active) || !devices.includes(device)
+      || (dataset === 'independent_test' && !members.length)}>Start evaluation</button>
     {active && receipt && !receipt.run_id && <button type="button" className="btn-secondary ml-2"
       onClick={async () => {
         if (!capabilities) return
@@ -203,27 +238,30 @@ function evaluationRows(result: Extract<TrainerResults, {kind: 'evaluation'}>) {
 function EvaluationDetails({ result, scope, peers }: {
   result: Extract<TrainerResults, {kind: 'evaluation'}>; scope: string; peers: TrainerRun[];
 }) {
-  const [other, setOther] = useState<Extract<TrainerResults, {kind: 'evaluation'}> | null>(null)
+  const [comparison, setComparison] = useState<TrainerComparison | null>(null)
   const [message, setMessage] = useState('')
+  const pending = useRef<AbortController | null>(null)
+  useEffect(() => () => pending.current?.abort(), [])
+  const other = comparison?.other.kind === 'evaluation' ? comparison.other : null
   const candidates = peers.filter(run => run.run_id !== result.run_id && run.state === 'SUCCEEDED'
     && run.evaluation_source_run_id === result.evaluation.source_run_id)
-  const comparable = other && other.evaluation.checkpoint_role !== result.evaluation.checkpoint_role
-    && other.evaluation.dataset === result.evaluation.dataset
-    && other.provenance.publication_id === result.provenance.publication_id
-    && other.provenance.device === result.provenance.device
-    && other.provenance.execution_profile === result.provenance.execution_profile
-    && JSON.stringify(other.evaluation.settings) === JSON.stringify(result.evaluation.settings)
+  const datasetLabel = result.evaluation.dataset === 'independent_test' ? 'independent test' : 'validation'
   return <>
-    <p>Checkpoint <strong>{result.evaluation.checkpoint_role}</strong> · {result.metrics.images} validation images ·{' '}
+    <p>Checkpoint <strong>{result.evaluation.checkpoint_role}</strong> · {result.metrics.images} {datasetLabel} images ·{' '}
       {result.metrics.instances} instances · {number(result.metrics.duration_ms / 1000)} s</p>
     <p className="break-all text-xs">Checkpoint SHA-256 {result.evaluation.checkpoint_sha256}</p>
-    <MetricTable rows={evaluationRows(result)} />
+    {result.metrics.instances ? <MetricTable rows={evaluationRows(result)} /> :
+      <p>Instance metrics are unavailable for a dataset with zero targets.</p>}
     <details><summary>Per-class metrics</summary>
       {result.metrics.classes.map(row => <section key={row.class_id} className="mt-2">
-        <h4>Class {row.class_id} · {row.instances} instances</h4>
-        <MetricTable rows={[{ label: 'Box', metrics: row.box }, { label: 'Mask', metrics: row.mask }].filter(group => group.metrics !== null)} />
+        <h4>{row.label ?? 'Class'} (ID {row.class_id}) · {row.instances} instances</h4>
+        {row.instances ? <MetricTable rows={[{ label: 'Box', metrics: row.box }, { label: 'Mask', metrics: row.mask }]
+          .filter(group => group.metrics !== null)} /> : <p>Instance metrics unavailable for this class.</p>}
       </section>)}
     </details>
+    {result.evaluation.selection && <p className="break-all">Independent test snapshot {result.evaluation.selection.snapshot_id}</p>}
+    <TrainerEvaluationEvidence charts={result.metrics.charts} labels={result.population?.labels ?? []}
+      pixels={result.pixel_metrics?.classes} />
     <details><summary>Evaluation settings</summary><dl className="text-sm">
       {settingsFields.map(([key, label]) => <div key={key}><dt className="inline">{label} </dt>
         <dd className="inline">{number(result.evaluation.settings[key] / (key.endsWith('_ppm') ? 1e6 : 1))}</dd></div>)}
@@ -231,18 +269,26 @@ function EvaluationDetails({ result, scope, peers }: {
     </dl></details>
     {candidates.length > 0 && <label>Compare with <select className="input" defaultValue="" onChange={async event => {
       const id = event.target.value
-      setOther(null)
+      pending.current?.abort()
+      setComparison(null)
       setMessage('')
       if (!id) return
+      const controller = new AbortController()
+      pending.current = controller
       try {
-        const selected = await api.getTrainerResults(scope, id)
-        if (selected.kind === 'evaluation') setOther(selected)
-      } catch { setMessage('The comparison result is unavailable.') }
+        const selected = await api.getTrainerComparison(scope, result.run_id, id, controller.signal)
+        if (!controller.signal.aborted) setComparison(selected)
+      } catch {
+        if (!controller.signal.aborted) setMessage('The comparison result is unavailable.')
+      }
     }}><option value="">Select an evaluation</option>
       {candidates.map(run => <option key={run.run_id} value={run.run_id}>{new Date(run.created_at).toLocaleString()} · {run.run_id.slice(0, 8)}</option>)}
     </select></label>}
     {message && <p role="status">{message}</p>}
-    {other && (!comparable ? <p>The checkpoint roles, datasets, devices, profiles, or settings do not match the requirements for a best-versus-last comparison.</p> :
+    {comparison?.classification === 'environment_differences' &&
+      <p>Environment differences: {comparison.differences.map(value => value.replace(/_/g, ' ')).join(', ')}.</p>}
+    {other && (comparison?.classification === 'incompatible' ?
+      <p>Incompatible evaluations: {comparison.differences.map(value => value.replace(/_/g, ' ')).join(', ')}.</p> :
       <MetricTable rows={[result, other].flatMap(item => evaluationRows(item).map(row => ({
         ...row, label: `${item.evaluation.checkpoint_role} ${row.label.toLowerCase()}`,
       })))} />)}
@@ -284,12 +330,22 @@ export default function TrainerRunResults({ run, scope, peers, follow }: {
       <p>Snapshot {provenance.snapshot_id}</p><p>Plan {provenance.plan_id}</p>
       <p>{provenance.split_plan.train_member_ids.length} training images · {provenance.split_plan.validation_member_ids.length} validation images</p>
       <p>{provenance.training_config.epochs} epochs · Batch {provenance.training_config.batch_size} · Seed {provenance.training_config.training_seed}</p>
+      {provenance.software && <dl className="text-sm">{Object.entries(provenance.software).map(([name, value]) =>
+        <div key={name}><dt className="inline">{name.replace(/_/g, ' ')} </dt><dd className="inline">{value ?? 'Unavailable'}</dd></div>)}</dl>}
     </details>
-    {result.kind === 'historical_training' && <p>Historical run. Detailed metrics and checkpoint roles are unavailable in this record.</p>}
+    {result.kind === 'historical_training' && <>
+      <p>Historical run. The retained checkpoint has its original opaque role.</p>
+      {result.epochs ? <><MetricTable rows={[{ label: 'Final epoch', metrics: result.final ?? null }]} />
+        <TrainingCurve rows={result.epochs} /></> : <p>Detailed epoch metrics unavailable.</p>}
+    </>}
     {result.kind === 'training' && <>
       {result.training_duration_ms != null && <p>Framework training time {number(result.training_duration_ms / 1000)} s</p>}
       <MetricTable rows={[{ label: 'Final epoch', metrics: result.final }, { label: 'Best checkpoint epoch', metrics: result.best }]} />
       <TrainingCurve rows={result.epochs} />
+      {result.effective_training_settings && <details><summary>Effective framework settings</summary>
+        <dl>{Object.entries(result.effective_training_settings).map(([name, value]) =>
+          <div key={name}><dt className="inline">{name} </dt><dd className="inline">{value}</dd></div>)}</dl>
+      </details>}
       <h3 className="font-semibold">Checkpoints</h3>
       <ul className="space-y-1">
         {(['best', 'last'] as const).map(role => {

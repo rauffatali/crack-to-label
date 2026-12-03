@@ -625,20 +625,27 @@ components retain the framework's units and names. Precision, recall and mAP
 are fractions. Box and mask metrics are identified by (B) and (M).
 Missing, malformed or non-finite scalar observations are unavailable. Duplicate
 headers, duplicate or out-of-order epochs and malformed row structure invalidate
-publication. CSV missing values are empty fields. Plots leave gaps in the series
-where a value is unavailable.
+publication. The parser also rejects unknown columns, out-of-range fractions,
+negative known losses or learning rates, and negative or decreasing cumulative
+time. Epoch duration is the difference between adjacent cumulative times when
+both are available. CSV missing values are empty fields, and plots leave gaps.
+Successful training includes at least one independently verified checkpoint role.
 
-Historical records remain readable. Their original commitment and single
-checkpoint inventory are preserved. Historical artifacts are ineligible for
-checkpoint evaluation through this workflow.
+Historical records retain their original schema and opaque checkpoint role.
+Compatible historical epoch rows are shown after digest and shape verification.
+Evaluation requires an authenticated best or last role and a compatible
+scientific execution record, which the historical single-checkpoint format lacks.
 
 ### Checkpoint evaluation
 
-Choose a verified best or last checkpoint, the frozen validation split, and an
-available device. This is a separate validator execution against the exact
-validation membership and annotation bytes used by the training plan. This
-selection can inform comparison within that run. It is not an untouched test
-dataset and does not support a claim about independent held-out performance.
+Choose a verified best or last checkpoint, a dataset role, and an available
+device. **Frozen training validation** reuses the training plan's frozen
+validation members. **Independent test dataset** materializes an explicitly
+selected set of approved images in the same project and binds the separate
+snapshot and exact class order. Any shared stable image identity or committed
+PNG digest with either source split is rejected. This detects identical sealed
+images. Near duplicates, recropped images and related scenes require study-level
+controls.
 
 Evaluation uses the source run's execution profile, with an explicit eligible CPU
 or CUDA device in that profile. The settings record the image size, batch size,
@@ -650,10 +657,54 @@ recall from its interpolated operating point. mAP50 is average precision at
 IoU 0.50 and mAP50-95 averages over IoU 0.50 through 0.95 in increments of
 0.05. GPU execution can vary across runs.
 
-Compare best and last when their dataset, evaluation settings, execution profile
-and device agree. JSON export includes the plan and run identities, exact split,
-checkpoint digest, software and execution settings and verified artifact
-inventory. CSV exports the scalar observations with run and output digests.
+The parent derives class target counts from sealed labels. Ultralytics 8.4.2
+deduplicates float32 class-and-box rows, using polygon envelopes for segments.
+The report records the source counts and evaluated target counts. The parent
+verifies the population, artifact bytes and independently checkable statistics.
+Each box or mask aggregate is the unweighted mean over classes with targets,
+including classes with no predictions. A non-finite class observation makes the
+corresponding mean unavailable. The parent checks these relationships with
+an absolute tolerance of 10⁻¹² for the framework's float64 values.
+The ten-threshold AP mean must be between AP50 divided by ten and
+(AP50 plus nine) divided by ten. Training CSV validation allows 0.000006 for
+framework rounding. Matching is performed separately at each IoU threshold.
+The validator does not impose a monotonic AP sequence. Prediction-dependent
+scores come from the admitted validator. Historical evaluation artifacts are
+preserved and fail results readback with `evaluation_metrics_unverified` if
+their scores fail validation.
+
+The results include class-mean box and mask precision-recall and confidence
+curves from the validator. Confusion matrices show counts and normalization by
+true class. The pinned validator uses box matching at IoU 0.45 for this matrix.
+With the default 0.001 validation prefilter, the matrix uses confidence 0.25.
+Otherwise it uses the selected prefilter confidence. JSON records both matrix
+thresholds. Matrices are available for up to 64 classes. Curves are unavailable
+when the split has no targets. Training trends include available losses,
+learning rates and observed epoch durations.
+
+Segmentation includes a separate per-class pixel evaluation. Committed polygons
+are rasterized at native PNG dimensions by flooring scaled vertices and filling
+inclusive integer boundaries. Ultralytics native retina masks are used at their
+original image dimensions, with a binary cutoff of 0.5 and the recorded
+confidence and NMS settings. Masks are unioned within each class. IoU is
+intersection divided by union and Dice is twice the intersection divided by the
+sum of predicted and truth pixels. Empty-empty images contribute 1 to both.
+Precision and recall are unavailable when their respective denominator is zero.
+Macro precision and recall average defined per-image fractions and report the
+number of contributing images, including within the foreground-positive and
+background-only subsets. Micro precision and recall divide the pooled
+intersection by pooled predicted and truth pixels, respectively. If no image
+contributes to a macro metric, its value is unavailable. The verified JSON and
+CSV exports include both aggregations and preserve the per-image evidence.
+Foreground-positive and background-only results are shown separately alongside
+the mean, median, global overlap, and zero-prediction counts.
+
+The comparison reports strict agreement, disclosed environment differences,
+or incompatible scientific provenance. Both results must share source lineage,
+an identical evaluation population and class mapping, and the same algorithm,
+settings and metric schema. JSON export includes charts, pixel evidence, the
+plan, software and exact commitments. CSV exports scalar evidence with run and
+output digests.
 
 ### Storage and execution
 
@@ -662,9 +713,12 @@ YOLOv8 large and 160 MiB for extra-large. Admission charges both retained roles
 against the existing combined storage ceiling, in addition to the immutable
 input copy and the existing staging budget. Strict Linux applies hard staging
 quotas. Trusted-local staging is sampled during execution and checked after
-process cessation. The existing per-project limit of four retained workspaces
-counts training and evaluation. Neither profile automatically falls back to
-the other.
+process cessation. Projects can retain up to 16 workspaces within a shared
+2 GiB allocation budget, with a full per-run reservation on admission. Completed
+training and evaluation evidence is retained until an explicit storage operation.
+Evaluation GPU admission accounts for checkpoint bytes, batch and input size,
+task, and bounded native segmentation masks. CUDA memory controls remain
+allocator controls. Execution profiles require explicit selection.
 
 The application handles checkpoints as opaque bytes. A native worker loads
 the verified selected checkpoint after authentication and admission. The

@@ -77,8 +77,9 @@ goto :usage
 :usage
 echo Usage: run.bat [--update] [--ctk ^| --web]
 echo        run.bat --update
-echo        run.bat --upgrade vMAJOR.MINOR.PATCH [--ctk ^| --web]
-echo        run.bat --downgrade vMAJOR.MINOR.PATCH [--ctk ^| --web]
+echo        run.bat --upgrade TAG [--ctk ^| --web]
+echo        run.bat --downgrade TAG [--ctk ^| --web]
+echo Stable TAG accepts vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH.REVISION.
 popd
 exit /b 1
 

@@ -4,8 +4,6 @@
 from datetime import datetime
 import csv
 import io
-import json
-import math
 
 from fastapi import HTTPException
 from core.storage import ApplicationStorage, StorageError
@@ -115,28 +113,6 @@ def read_artifacts(scope, run_id):
     except OSError as exc:
         raise HTTPException(409, detail={"code": "run_storage_conflict"}) from exc
 
-def _epoch_rows(data, epochs):
-    from models.ultralytics.train.staged_output import METRIC_FIELD
-
-    rows = []
-    for epoch, encoded in enumerate(data.splitlines(keepends=True), 1):
-        try:
-            row = json.loads(encoded)
-            if type(row) is not dict or domain._canonical(row) + b"\n" != encoded:
-                domain._fail("provider_output_invalid")
-        except (ValueError, RecursionError, UnicodeError):
-            domain._fail("provider_output_invalid")
-        domain._integer(row.get("epoch"), epoch, epoch)
-        for key, value in row.items():
-            if key != "epoch" and (not METRIC_FIELD.fullmatch(key) or value is not None
-                                    and (type(value) not in (int, float) or not math.isfinite(value))):
-                domain._fail("provider_output_invalid")
-        rows.append(row)
-    if len(rows) != epochs:
-        domain._fail("provider_output_invalid")
-    return rows
-
-
 def _seconds(start, finish):
     if start is None or finish is None:
         return None
@@ -145,7 +121,9 @@ def _seconds(start, finish):
 
 def read_results(scope, run_id):
     from core.trainer.training_verified_output import open_verified_output
-    from models.ultralytics.train.evaluation_output import read_metrics
+    from models.ultralytics.train.evaluation_output import read_metrics, verify_extensions
+    from models.ultralytics.train.evaluation_population import read_population
+    from models.ultralytics.train.staged_output import read_epoch_metrics, validate_checkpoint_epochs
 
     validate(scope, run_id)
     try:
@@ -166,35 +144,66 @@ def read_results(scope, run_id):
                      "artifacts": artifacts, "output_sha256": run["result"]["output_sha256"]}
             value["provenance"]["initial_checkpoint"] = {
                 key: plan["checkpoint_identity"][key] for key in ("byte_count", "sha256")}
-            if execution is None or execution.get("artifact_policy", {}).get("schema_version") != 4:
+            if execution is not None:
+                accelerator = execution.get("accelerator", {})
+                value["provenance"].update(
+                    request_sha256=run["result"]["request_sha256"],
+                    publication_id=execution["publication_id"], manifest_sha256=execution["manifest_sha256"],
+                    execution_profile=execution.get("execution_profile") or accelerator.get("profile") or "strict-linux-cpu-v1",
+                    device=accelerator.get("device_uuid", "cpu"), recipe_profile=execution.get("recipe_profile"),
+                    software=execution.get("software"), platform=run["launch"]["worker_identity"]["platform"],
+                    framework_version="8.4.2" if execution.get("software") else None,
+                    torch_version="2.8.0+cu126" if execution.get("software") else None)
+            policy = (execution or {}).get("artifact_policy", {}).get("schema_version")
+            if policy != 4:
+                if policy == 3 and "artifacts/metrics.jsonl" in verified.rows:
+                    raw = verified.read("artifacts", "metrics.jsonl", limit=524288)
+                    try:
+                        rows = read_epoch_metrics(raw, run["result"]["completed_epochs"], historical=True)
+                    except domain.TrainingRunError:
+                        return {**value, "metrics_status": "unavailable"}
+                    if rows and len(rows[0]) > 1:
+                        return {**value, "metrics_status": "available", "epochs": rows, "final": rows[-1]}
                 return value
             value["schema_version"] = 2
-            value["provenance"].update(
-                request_sha256=run["result"]["request_sha256"],
-                publication_id=execution["publication_id"], manifest_sha256=execution["manifest_sha256"],
-                execution_profile=execution.get("execution_profile") or "strict-linux-cpu-v1",
-                device=execution.get("accelerator", {}).get("device_uuid", "cpu"),
-                recipe_profile=execution["recipe_profile"], software=execution.get("software"),
-                platform=run["launch"]["worker_identity"]["platform"],
-                framework_version="8.4.2", torch_version="2.8.0+cu126")
             raw = verified.read("artifacts", "metrics.jsonl", limit=524288)
             summary = domain._decode(verified.read("artifacts", "summary.json", limit=16384))
             if "evaluation" in run:
                 if summary.get("evaluation") != run["evaluation"]:
                     domain._fail("provider_output_invalid")
-                images = len(plan["split_plan"]["validation_member_ids"])
-                metrics = read_metrics(raw, images=images,
-                                       segmentation=plan["task_identity"]["task_kind"] == "instance_segmentation")
+                segmentation = plan["task_identity"]["task_kind"] == "instance_segmentation"
+                def read_asset(name):
+                    return verified.read("inputs", name, limit=48 << 20)
+                population = read_population(execution, read_asset, segmentation=segmentation)
+                if summary.get("schema_version") == 2 and summary.get("population") != population.to_dict():
+                    domain._fail("provider_output_invalid")
+                try:
+                    metrics = read_metrics(raw, images=len(population.members), segmentation=segmentation,
+                                           expected_counts=population.evaluated_counts)
+                except domain.TrainingRunError as exc:
+                    raise HTTPException(409, detail={"code": "evaluation_metrics_unverified",
+                        "message": "Retained evaluation metrics failed scientific validation."}) from exc
+                pixels = verify_extensions(metrics, run["evaluation"], population, read_asset)
+                metrics.pop("pixel_rows", None)
+                for row, label in zip(metrics["classes"], population.labels, strict=True):
+                    row["label"] = label
+                confidence = run["evaluation"]["settings"]["confidence_ppm"]
+                confusion = ({"match_iou_ppm": 450000, "confidence_ppm": 250000 if confidence == 1000 else confidence}
+                             if (metrics.get("charts") or {}).get("confusion_counts") is not None else None)
                 return {**value, "kind": "evaluation", "evaluation": run["evaluation"], "metrics": metrics,
-                        "algorithm": {"name": "ultralytics_validation", "split": "val",
+                        "population": population.to_dict(), "pixel_metrics": pixels,
+                        "algorithm": {"name": "ultralytics_validation", "version": run["evaluation"]["schema_version"],
+                                      "split": run["evaluation"]["dataset"],
                                       "overlap_thresholds": [0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95],
-                                      "workers": 0, "deterministic": False, "precision": "fp32"}}
+                                      "workers": 0, "deterministic": False, "precision": "fp32",
+                                      "confusion_matrix": confusion}}
             epochs = run["result"]["completed_epochs"]
             if summary["schema_version"] != 2 or summary["completed_epochs"] != epochs:
                 domain._fail("provider_output_invalid")
-            observations = _epoch_rows(raw, epochs)
+            observations = read_epoch_metrics(raw, epochs)
             by_role = {item["role"]: item for item in artifacts}
             checkpoint_epochs = summary["checkpoint_epochs"]
+            validate_checkpoint_epochs(checkpoint_epochs, by_role.keys() & {"best", "last"}, epochs)
             checkpoints = {role: ({**by_role[role], "epoch": checkpoint_epochs[role]}
                                    if role in by_role else None) for role in ("best", "last")}
             best_epoch = checkpoint_epochs["best"]
@@ -214,19 +223,43 @@ def read_results(scope, run_id):
 def export_results(value):
     buffer = io.StringIO(newline="")
     writer = csv.writer(buffer)
-    if value["kind"] == "training":
+    if value["kind"] in ("training", "historical_training") and value.get("epochs"):
         keys = ["epoch", *sorted(set().union(*(row.keys() for row in value["epochs"])) - {"epoch"})]
-        writer.writerow(["run_id", "output_sha256", *keys])
+        prefix = ["run_id", "output_sha256"]
+        identity = [value["run_id"], value["output_sha256"]]
+        if value["kind"] == "historical_training":
+            prefix.append("checkpoint_sha256")
+            identity.append(next((item["sha256"] for item in value["artifacts"] if item["role"] == "checkpoint"),
+                                 None))
+        writer.writerow([*prefix, *keys])
         for observation in value["epochs"]:
-            writer.writerow([value["run_id"], value["output_sha256"], *(observation.get(key) for key in keys)])
+            writer.writerow([*identity, *(observation.get(key) for key in keys)])
     elif value["kind"] == "evaluation":
         keys = ("precision", "recall", "map50", "map50_95")
-        writer.writerow(["run_id", "output_sha256", "class_id", "instances", "metric_group", *keys])
+        writer.writerow(["run_id", "output_sha256", "class_id", "instances", "metric_group", *keys,
+                         "member_id", "truth_pixels", "predicted_pixels", "intersection_pixels", "union_pixels", "iou",
+                         "dice", "image_count", "precision_image_count", "recall_image_count"])
         for row in (value["metrics"], *value["metrics"]["classes"]):
             for group in ("box", "mask"):
                 if row[group] is not None:
                     writer.writerow([value["run_id"], value["output_sha256"], row.get("class_id", "all"),
-                                     row["instances"], group, *(row[group][key] for key in keys)])
+                                     row["instances"], group, *(row[group][key] for key in keys), *([None] * 10)])
+        for cls in (value.get("pixel_metrics") or {}).get("classes", []):
+            prefix = [value["run_id"], value["output_sha256"], cls["class_id"], None]
+            for row in cls["per_image"]:
+                writer.writerow([*prefix, "pixel",
+                                 row["precision"], row["recall"], None, None, row["member_id"],
+                                 *(row[key] for key in ("truth", "predicted", "intersection", "union", "iou", "dice")),
+                                 None, None, None])
+            for group, stats in (("pixel_macro", cls), ("pixel_foreground_macro", cls["foreground_positive"]),
+                                 ("pixel_background_macro", cls["background_only"])):
+                writer.writerow([*prefix, group, stats["mean_precision"], stats["mean_recall"], None, None,
+                                 *([None] * 5), stats["mean_iou"], stats["mean_dice"], stats["image_count"],
+                                 stats["precision_image_count"], stats["recall_image_count"]])
+            writer.writerow([*prefix, "pixel_micro", cls["global_precision"], cls["global_recall"], None, None, None,
+                             *(cls[f"global_{metric}"] for metric in ("truth", "predicted", "intersection", "union",
+                                                                       "iou", "dice")),
+                             cls["image_count"], None, None])
     else:
         writer.writerow(["run_id", "output_sha256", "role", "bytes", "sha256"])
         for artifact in value["artifacts"]:

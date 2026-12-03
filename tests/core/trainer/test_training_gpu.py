@@ -16,6 +16,32 @@ DEVICE = "GPU-12345678-1234-1234-1234-123456789abc"
 
 
 class GPURequestTests(unittest.TestCase):
+    def test_evaluation_admission_charges_image_grid_retained_model_and_native_masks(self):
+        from core.trainer.evaluation import DEFAULT_SETTINGS
+
+        model = "yolov8n-seg.pt"
+        size = checkpoint_catalog.CHECKPOINTS[model].byte_count
+        compact = {"settings": {**DEFAULT_SETTINGS, "image_size": 96, "batch_size": 1}}
+        expanded = {"settings": {**DEFAULT_SETTINGS, "image_size": 320, "max_detections": 128},
+                    "max_image_pixels": 1024**2}
+        largest_retained = 64 << 20
+        base_total, base_free = gpu.evaluation_memory_requirements(model, compact, size)
+        total, free = gpu.evaluation_memory_requirements(model, expanded, largest_retained)
+        self.assertGreater(total, base_total)
+        self.assertGreater(free, base_free)
+        value, _ = self.request()
+        baseline = checkpoint_catalog.CHECKPOINTS["yolov8n.pt"]
+        value["plan"]["checkpoint_identity"].update(byte_count=baseline.byte_count, sha256=baseline.sha256)
+        value["files"].append(["yolov8n.pt", largest_retained, "f" * 64])
+        value["evaluation"] = {**expanded, "checkpoint_bytes": largest_retained, "checkpoint_sha256": "f" * 64}
+        detected_total, detected_free = gpu.evaluation_memory_requirements("yolov8n.pt", expanded, largest_retained)
+        with patch.object(gpu, "_query_devices", return_value=((DEVICE, detected_total, detected_free - 1),)):
+            with self.assertRaises(d.TrainingRunError) as refused:
+                gpu.preflight(value)
+            self.assertEqual(refused.exception.code, "provider_quota_exceeded")
+        with patch.object(gpu, "_query_devices", return_value=((DEVICE, detected_total, detected_free),)):
+            gpu.preflight(value)
+
     def request(self, *, family="yolov8", epochs=1):
         target = next(item for item in model_support.enumerate_ultralytics_model_targets()
                       if (item.model_family, item.model_scale, item.architecture_head) == (family, "n", "detect"))

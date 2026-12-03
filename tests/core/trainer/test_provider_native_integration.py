@@ -162,7 +162,7 @@ def write_worker(path, *, mode, sentinel, queue_name=None):
 spec=importlib.util.spec_from_file_location("owned_provider",{str(production)!r})
 worker=importlib.util.module_from_spec(spec); spec.loader.exec_module(worker)
 def execute(request,progress,cancelled,output,*,framework=None):
- if {mode!r} in ("writable-stage","framework-init","missing-output","staged-nonzero","staged-eof","staged-quota"):
+ if {mode!r} in ("writable-stage","framework-init","missing-output","staged-nonzero","staged-eof","staged-quota","no-checkpoint"):
   from core.trainer.training_namespace_owner import STAGING_PATH
   stage=os.path.join(STAGING_PATH,"framework")
   mount_stat=os.stat(STAGING_PATH)
@@ -240,13 +240,17 @@ def execute(request,progress,cancelled,output,*,framework=None):
   if {mode!r}!="missing-output":
    os.mkdir(stage,0o700)
    os.mkdir(os.path.join(stage,"weights"),0o700)
-   with open(os.path.join(stage,"weights","last.pt"),"xb") as stream:
-    block=bytes(range(256))*256
-    for _ in range({STAGED_BLOCKS} if {mode!r}=="writable-stage" else 1):stream.write(block)
+   if {mode!r}!="no-checkpoint":
+    with open(os.path.join(stage,"weights","last.pt"),"xb") as stream:
+     block=bytes(range(256))*256
+     for _ in range({STAGED_BLOCKS} if {mode!r}=="writable-stage" else 1):stream.write(block)
    with open(os.path.join(stage,"args.yaml"),"x",encoding="ascii") as stream:stream.write("fixture: true\\n")
    with open(os.path.join(stage,"results.csv"),"x",encoding="ascii") as stream:
-    stream.write("epoch,loss\\n")
-    for index in range(1,request["epochs"]+1):stream.write(str(index)+","+str(metric)+"\\n")
+    scientific={mode!r} in ("writable-stage","no-checkpoint")
+    stream.write("epoch,time,train/box_loss\\n" if scientific else "epoch,loss\\n")
+    for index in range(1,request["epochs"]+1):
+     time_column=str(index)+"," if scientific else ""
+     stream.write(str(index)+","+time_column+str(metric)+"\\n")
   for index in range(1,request["epochs"]+1):progress(index)
   return {{"request_sha256":request["request_sha256"],"completed_epochs":request["epochs"]}}
  api=c.CDLL(None,use_errno=True); api.syscall.restype=c.c_long
@@ -901,6 +905,10 @@ print(json.dumps({"changed_common_parameter_tensors": len(changed),
         with patch.object(training_run_reads, "_store", return_value=self.store):
             historical = training_run_reads.read_results(self.project_storage.scope_id, observed.run_id)
         self.assertEqual(historical["kind"], "historical_training")
+        self.assertEqual(historical["schema_version"], 1)
+        self.assertEqual(historical["metrics_status"], "available")
+        epochs = observed.to_dict()["result"]["completed_epochs"]
+        self.assertEqual(historical["final"], {"epoch": epochs, "time": float(epochs), "train/box_loss": 0.125})
         self.assertEqual(historical["output_sha256"], observed.to_dict()["result"]["output_sha256"])
         self.assertEqual({artifact["role"] for artifact in historical["artifacts"]}, {"checkpoint", "summary", "metrics"})
         self.assertIn(digest, training_run_reads.export_results(historical))
@@ -909,6 +917,51 @@ print(json.dumps({"changed_common_parameter_tensors": len(changed),
             "worker": launch["worker_identity"], "exit_code": launch["process_exit"]["exit_code"],
             "sha256": digest, "byte_count": checkpoint.stat().st_size, "state": observed.state,
         }, sort_keys=True), flush=True)
+        from fastapi import HTTPException
+        metrics = checkpoint.parent / "metrics.jsonl"
+        metrics.write_bytes(metrics.read_bytes().replace(b"0.125", b"0.250"))
+        with (
+            patch.object(training_run_reads, "_store", return_value=self.store),
+            self.assertRaises(HTTPException) as changed,
+        ):
+            training_run_reads.read_results(self.project_storage.scope_id, observed.run_id)
+        self.assertEqual(changed.exception.status_code, 409)
+
+    def test_scientific_success_requires_checkpoints_across_supervisor_and_broker(self):
+        from contextlib import nullcontext
+        from core.trainer.training_capacity import scientific_roles
+        from models.ultralytics.train.execution_adapter import _software_identity
+        from models.ultralytics.train import staged_output
+
+        self.production_request()
+        execution = self.request.to_dict()
+        policy = execution["artifact_policy"]
+        roles = scientific_roles(policy["roles"]["checkpoint"])
+        policy.update(schema_version=4, checkpoint_selection="framework_roles", roles=roles,
+                      aggregate_bytes=sum(roles.values()), max_artifacts=len(roles), required_roles=["metrics", "summary"])
+        execution["software"] = _software_identity()
+        self.request = workspace.ExecutionRequest(domain._canonical(execution), self.request.inputs)
+        for fake_parent_parser in (False, True):
+            with self.subTest(fake_parent_parser=fake_parent_parser):
+                self.run = service.create_provider_training_run(self.plan, store=self.store,
+                                                               request_sha256=self.request.sha256)
+                epochs = self.plan.training_config.epochs
+                rows = b"".join(domain._canonical({"epoch": i, "time": float(i)}) + b"\n"
+                                for i in range(1, epochs + 1))
+                staged = staged_output.StagedOutput((), rows, b'{}\n')
+                omit_parser = patch.object(staged_output, "open_staged_output", return_value=nullcontext(staged))
+                with patch.object(executor, "_command_for_runtime", return_value=self.command("no-checkpoint")), \
+                        (omit_parser if fake_parent_parser else nullcontext()):
+                    result = self.start().to_dict()
+                self.assertEqual(result["launch"]["process_exit"]["exit_code"], 0)
+                self.assertEqual(result["state"], "FAILED")
+                self.assertEqual(result["error"], {"code": "provider_output_invalid"})
+                self.assertIsNone(result["result"])
+                journal = self.workspace_path() / "config" / outputs.JOURNAL
+                self.assertEqual(journal.exists(), fake_parent_parser)
+                if fake_parent_parser:
+                    events = [json.loads(row) for row in journal.read_bytes().splitlines()]
+                    self.assertNotIn("sealed", [event["event"] for event in events])
 
     def test_production_writable_provider_framework_initialization(self):
         from core.trainer import training_launch_linux as native

@@ -18,16 +18,49 @@ def validate_settings(value):
 
 
 def validate_intent(value):
-    domain._fields(value, ("schema_version", "source_run_id", "source_output_sha256", "checkpoint_role",
-                           "checkpoint_sha256", "checkpoint_bytes", "dataset", "settings"))
-    domain._integer(value["schema_version"], 1, 1)
+    fields = ("schema_version", "source_run_id", "source_output_sha256", "checkpoint_role",
+              "checkpoint_sha256", "checkpoint_bytes", "dataset", "settings")
+    if type(value) is not dict:
+        domain._fail("provider_preflight_failed")
+    domain._integer(value.get("schema_version"), 1, 2)
+    if value["schema_version"] == 2:
+        fields += ("selection", "pixel_mode", "max_image_pixels")
+    domain._fields(value, fields)
     domain._uuid(value["source_run_id"])
     domain._sha(value["source_output_sha256"])
     domain._sha(value["checkpoint_sha256"])
     domain._integer(value["checkpoint_bytes"], 1, 160 << 20)
-    if value["checkpoint_role"] not in ("best", "last") or value["dataset"] != "training_validation":
+    if value["checkpoint_role"] not in ("best", "last"):
         domain._fail("provider_preflight_failed")
+    if value["schema_version"] == 1:
+        if value["dataset"] != "training_validation":
+            domain._fail("provider_preflight_failed")
+    else:
+        if value["pixel_mode"] not in ("off", "per_class"):
+            domain._fail("provider_preflight_failed")
+        domain._integer(value["max_image_pixels"], 1 if value["pixel_mode"] == "per_class" else 0,
+                        4 << 20 if value["pixel_mode"] == "per_class" else 0)
+        if value["dataset"] == "independent_test":
+            selection = value["selection"]
+            domain._fields(selection, ("snapshot_id", "member_ids"))
+            domain._sha(selection["snapshot_id"])
+            members = selection["member_ids"]
+            if type(members) is not list or not 1 <= len(members) <= 95:
+                domain._fail("provider_preflight_failed")
+            for member in members:
+                domain._sha(member)
+            if members != sorted(set(members)):
+                domain._fail("provider_preflight_failed")
+        elif value["dataset"] != "training_validation" or value["selection"] is not None:
+            domain._fail("provider_preflight_failed")
     validate_settings(value["settings"])
+
+
+def evaluation_members(execution):
+    evaluation = execution["evaluation"]
+    if evaluation["dataset"] == "independent_test":
+        return tuple(evaluation["selection"]["member_ids"])
+    return tuple(execution["plan"]["split_plan"]["validation_member_ids"])
 
 
 def checkpoint_binding(execution):
@@ -36,3 +69,30 @@ def checkpoint_binding(execution):
         return evaluation["checkpoint_bytes"], evaluation["checkpoint_sha256"]
     checkpoint = execution["plan"]["checkpoint_identity"]
     return checkpoint["byte_count"], checkpoint["sha256"]
+
+
+def comparison(left, right):
+    """Classify two verified result projections on their scientific and runtime provenance."""
+    if left.get("kind") != "evaluation" or right.get("kind") != "evaluation":
+        return {"classification": "incompatible", "differences": ["evaluation_result"]}
+    def scientific(value):
+        intent, evidence = value["evaluation"], value["population"]
+        return {"checkpoint_lineage": (intent["source_run_id"], intent["source_output_sha256"]),
+                "dataset_role": intent["dataset"], "dataset_members_and_annotations": evidence["digest"],
+                "class_mapping": evidence["labels"], "target_contract": evidence["target_contract"],
+                "settings": intent["settings"], "algorithm": value["algorithm"],
+                "pixel_mode": intent.get("pixel_mode", "off"),
+                "metric_schema": value["metrics"]["schema_version"],
+                "framework": value["provenance"]["framework_version"]}
+    def environment(value):
+        provenance = value["provenance"]
+        return {key: provenance.get(key) for key in ("device", "execution_profile", "platform", "torch_version", "software")}
+    first, second = scientific(left), scientific(right)
+    different = [key for key, value in first.items() if value != second[key]]
+    if left["evaluation"]["checkpoint_role"] == right["evaluation"]["checkpoint_role"]:
+        different.append("checkpoint_roles")
+    if different:
+        return {"classification": "incompatible", "differences": different}
+    first, second = environment(left), environment(right)
+    different = [key for key, value in first.items() if value != second[key]]
+    return {"classification": "environment_differences" if different else "strict", "differences": different}

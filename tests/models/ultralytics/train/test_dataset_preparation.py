@@ -46,6 +46,45 @@ class PreparationFixture(SnapshotFixture):
 
 
 class PreparationTests(PreparationFixture, unittest.TestCase):
+    def test_independent_snapshot_binds_members_and_rejects_both_overlap_identities(self):
+        source = adapter.prepare_detection_dataset(self.plan, destination=self.destination)
+
+        def prepare(names):
+            snapshot = self.materialize(self.make_spec(names))
+            return adapter.prepare_independent_dataset(self.plan, project=self.project_storage,
+                snapshot_id=snapshot.manifest.snapshot_id, source_dataset=source)
+
+        def add(name, data):
+            (self.dataset / name).write_bytes(data)
+            self.session.images.append(name)
+            self.write_annotation(name, "0 0.5 0.5 0.25 0.25\n")
+            self.approve(name)
+
+        with self.assertRaises(p.PublicationError) as same_member:
+            prepare([self.images[0]])
+        self.assertEqual(same_member.exception.code, "evaluation_dataset_overlap")
+        add("images/renamed.png", (self.dataset / self.images[0]).read_bytes())
+        with self.assertRaises(p.PublicationError) as same_content:
+            prepare(["images/renamed.png"])
+        self.assertEqual(same_content.exception.code, "evaluation_dataset_overlap")
+        from io import BytesIO
+        image = BytesIO()
+        Image.new("RGB", (32, 32), (170, 110, 50)).save(image, format="PNG")
+        add("images/independent.png", image.getvalue())
+        dataset, selection = prepare(["images/independent.png"])
+        assets = dict(dataset.assets)
+        member, = selection["member_ids"]
+        self.assertEqual(assets["train.txt"], b"")
+        self.assertEqual(assets["validation.txt"], f"./{member}.png\n".encode("ascii"))
+        self.assertEqual(json.loads(dataset.manifest)["provenance"]["source_publication_id"], source.publication_id)
+        self.assertEqual(prepare(["images/independent.png"]), (dataset, selection))
+        self.session.labels.append("different-class")
+        self.lifecycle = type(self.lifecycle)(self.dataset, self.session.labels)
+        add("images/incompatible.png", image.getvalue())
+        with self.assertRaises(p.PublicationError) as different_classes:
+            prepare(["images/incompatible.png"])
+        self.assertEqual(different_classes.exception.code, "invalid_class_mapping")
+
     def test_research_publication_and_request_byte_boundary(self):
         rng = random.Random(3701)
         members = []

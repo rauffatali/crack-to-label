@@ -219,10 +219,27 @@ def preflight(value):
     if (not matches(name, checkpoint["byte_count"], checkpoint["sha256"])
             or [name, size, digest] not in value["files"]):
         d._fail("provider_preflight_failed")
-    minimum_total, minimum_free = model_memory_requirements(
-        name, (value.get("evaluation", {}).get("settings") or value["recipe"])["batch_size"],
-        "evaluation" in value or value.get("recipe_profile") == TRUSTED_RESEARCH_RECIPE)
+    evaluation = value.get("evaluation")
+    if evaluation is None:
+        minimum_total, minimum_free = model_memory_requirements(
+            name, value["recipe"]["batch_size"], value.get("recipe_profile") == TRUSTED_RESEARCH_RECIPE)
+    else:
+        minimum_total, minimum_free = evaluation_memory_requirements(name, evaluation, size)
     sample(value["accelerator"]["device_uuid"], minimum_free=minimum_free, minimum_total=minimum_total)
+
+
+def evaluation_memory_requirements(name, evaluation, checkpoint_size):
+    settings = evaluation["settings"]
+    mib = 1 << 20
+    weights = max(CHECKPOINTS[name].byte_count, checkpoint_size)
+    # Reserve for feature maps on the batch's input grid and native-resolution mask logits.
+    input_area = settings["image_size"] ** 2 * settings["batch_size"]
+    input_mib = (2048 * input_area + mib - 1) // mib
+    native_area = evaluation.get("max_image_pixels", 0) * settings["max_detections"]
+    mask_mib = (6 * native_area + mib - 1) // mib
+    model_mib = 12 * ((weights + mib - 1) // mib)
+    working_mib = 1536 + model_mib + 96 * settings["batch_size"] + input_mib + mask_mib
+    return max(MIN_TOTAL_MIB, (working_mib * 8 + 2) // 3), max(MIN_FREE_MIB, working_mib + 512)
 
 
 def model_memory_requirements(name, batch, research):

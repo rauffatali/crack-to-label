@@ -157,9 +157,39 @@ This installs the desktop app, shared AI backends, and the web backend Python de
 ### Secondary: launcher-based setup
 
 If you prefer the bundled launcher, `run.bat --ctk` or `run.bat --web` can prompt to install missing Python packages and create a local `.venv` when needed.
-To update to the latest stable version, run `run.bat --update` (or `./run.sh --update`).
-To switch to a specific release, use `--upgrade vMAJOR.MINOR.PATCH` or `--downgrade vMAJOR.MINOR.PATCH`.
+To fast-forward the configured upstream or default branch, run `run.bat --update` (or `./run.sh --update`).
+To switch to a specific release, use `--upgrade TAG` or `--downgrade TAG`.
 Checkouts at `v0.2.2` should first run the legacy `--update` command once to get a launcher that supports directional version switching.
+
+### First upgrade from v0.2.15 to v0.2.15.1
+
+The updater shipped in v0.2.15 rejects four-component tags. Once v0.2.15.1
+has been published, close the application and open a terminal in the existing
+Git checkout. Verify that `origin` points to the official repository and that
+the tracked tree is clean. Continue only if both commands succeed and the
+second command prints nothing.
+
+```text
+git remote get-url origin
+git status --porcelain --untracked-files=no
+```
+
+Fetch the exact release and check out its commit. If either command fails,
+stop and resolve the reported problem before launching. The checkout protects
+ignored files and refuses conflicting untracked files.
+
+```text
+git fetch --no-tags origin refs/tags/v0.2.15.1:refs/tags/v0.2.15.1
+git checkout --no-overwrite-ignore --detach "refs/tags/v0.2.15.1^{commit}"
+git describe --tags --exact-match HEAD
+```
+
+The last command should print `v0.2.15.1`. Launch normally from the same
+checkout using `run.bat` on Windows or `./run.sh` on Linux. Keep using the
+same installation settings and data locations. Subsequent switches can use the
+updated launcher's directional commands. Source ZIP installations have no Git
+updater. Extract the new release separately and use the same external data and
+settings locations.
 
 ### Fallback: manual pip installs
 
@@ -216,7 +246,7 @@ Notes:
 - `--update` requires `git` and a git checkout of this repo.
 - `--update` follows the configured upstream or stable branch. Use `--upgrade` or `--downgrade` with an exact release tag to choose a version.
 - `--update` refuses local tracked changes; commit or stash them first.
-- `--upgrade` only accepts a version higher than the current project version; `--downgrade` only accepts a lower one. The target must be a `vMAJOR.MINOR.PATCH` tag on `origin`.
+- `--upgrade` accepts a higher version and `--downgrade` accepts a lower version. The target must be a stable `vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH.REVISION` tag on `origin`.
 - If the current commit has multiple stable release tags, version switching stops with an ambiguity error.
 - In the upgrade examples, replace `vMAJOR.MINOR.PATCH` with an existing higher release tag on `origin`.
 - Version switches leave the checkout detached at the selected tag. They refuse local tracked changes; untracked files are preserved unless they conflict with files in the target release.

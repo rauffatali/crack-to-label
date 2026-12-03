@@ -14,8 +14,9 @@ Usage:
 	./run.sh --update
 	./run.sh --update --ctk
 	./run.sh --update --web
-	./run.sh --upgrade vMAJOR.MINOR.PATCH [--ctk|--web]
-	./run.sh --downgrade vMAJOR.MINOR.PATCH [--ctk|--web]
+	./run.sh --upgrade TAG [--ctk|--web]
+	./run.sh --downgrade TAG [--ctk|--web]
+	Stable TAG accepts vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH.REVISION.
 	./run.sh --ctk
 	./run.sh --web
 EOF

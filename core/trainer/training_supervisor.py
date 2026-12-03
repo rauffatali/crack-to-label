@@ -3,6 +3,7 @@
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
 import hashlib
+import logging
 import os
 import sys
 import threading
@@ -23,6 +24,15 @@ from core.trainer.training_run_store import TrainingRunStore
 CLOSE_SECONDS = 30.0
 _RETAINED_OWNERS = {}
 _RETAINED_LOCK = threading.Lock()
+_LOG = logging.getLogger(__name__)
+
+
+def _intervention_diagnostic(stage, error, original):
+    _LOG.warning(
+        "Training supervisor intervention stage=%s exception=%s errno=%s winerror=%s original=%s",
+        stage, type(error).__name__, getattr(error, "errno", None), getattr(error, "winerror", None),
+        original.code if isinstance(original, d.TrainingRunError) else type(original).__name__,
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -427,7 +437,8 @@ class TrainingRunSupervisor:
             with directory.child("framework") as framework, ExitStack() as staged:
                 if "evaluation" in execution:
                     from models.ultralytics.train.evaluation_output import staged_evaluation
-                    output = staged_evaluation(framework, execution=execution, limits=limits, task=task)
+                    output = staged_evaluation(framework, execution=execution, limits=limits, task=task,
+                                               assets=dict(request.inputs))
                 else:
                     output = staged.enter_context(open_staged_output(
                         framework, epochs=result["completed_epochs"], role_limits=limits,
@@ -456,8 +467,9 @@ class TrainingRunSupervisor:
         cleanup_error = None
         try:
             exit_code = owner.stop()
-        except BaseException:
+        except BaseException as exc:
             stopped = False
+            _intervention_diagnostic("native-stop", exc, error)
         if getattr(error, "_supervisor_readback_exhausted", False):
             if not stopped:
                 d._fail("cancellation_requires_intervention")
@@ -474,6 +486,7 @@ class TrainingRunSupervisor:
                 owner.namespace.close(require_zero=False)
             except (OSError, d.TrainingRunError) as exc:
                 cleanup_error = exc
+                _intervention_diagnostic("owned-stage-removal", exc, error)
         if current.state not in d.TERMINAL:
             if not stopped or cleanup_error is not None:
                 state, code = "INTERRUPTED", "cancellation_requires_intervention"

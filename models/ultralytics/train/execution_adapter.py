@@ -83,6 +83,13 @@ def validate_execution_request(request, *, project):
                 or tuple(sorted(inputs.items())) != tuple(sorted(dataset.assets))):
             run._fail("provider_preflight_failed")
         if "evaluation" in value:
+            evaluation = value["evaluation"]
+            if evaluation["schema_version"] == 2:
+                from .pixel_evaluation import preflight_pixels
+                if (evaluation["pixel_mode"] == "per_class") != (target.task == "segment"):
+                    run._fail("provider_preflight_failed")
+                if preflight_pixels(value, inputs) != evaluation["max_image_pixels"]:
+                    run._fail("provider_preflight_failed")
             _validate_evaluation_source(project, value)
         return target
     except (publication.PublicationError, ValueError, KeyError, TypeError, AttributeError):
@@ -180,7 +187,9 @@ def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_
         if scientific_results:
             value["software"] = _software_identity()
         if evaluation is not None:
+            from .pixel_evaluation import preflight_pixels
             value["evaluation"] = evaluation
+            evaluation["max_image_pixels"] = preflight_pixels(value, dict(dataset.assets))
         if trusted_local:
             value["execution_profile"] = trusted.PROFILE
         if device_uuid is not None:
@@ -210,13 +219,32 @@ def _validate_evaluation_source(project, value):
         execution = verified.execution(source)
         name = PUBLISHED_NAMES[intent["checkpoint_role"]]
         if (execution is None or execution["artifact_policy"]["schema_version"] != 4
-                or execution["publication_id"] != value["publication_id"]
-                or execution["manifest_sha256"] != value["manifest_sha256"]
                 or verified.rows.get(f"artifacts/{name}") != (intent["checkpoint_bytes"], intent["checkpoint_sha256"])):
+            run._fail("provider_preflight_failed")
+    if intent["dataset"] == "training_validation":
+        if (execution["publication_id"], execution["manifest_sha256"]) != (value["publication_id"], value["manifest_sha256"]):
+            run._fail("provider_preflight_failed")
+    else:
+        plan = plans.training_plan_from_dict(value["plan"])
+        dataset, selection = _independent_dataset(project, plan, execution, intent["selection"]["snapshot_id"])
+        if (selection != intent["selection"] or dataset.publication_id != value["publication_id"]
+                or publication.digest(dataset.manifest) != value["manifest_sha256"]):
             run._fail("provider_preflight_failed")
 
 
-def create_evaluation_request(*, project, source_run_id, role, dataset, settings, profile, device):
+def _independent_dataset(project, plan, source, snapshot_id):
+    from .dataset_preparation import prepare_independent_dataset
+    from core.trainer.training_capacity import RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE
+    from core.trainer import training_run as run
+
+    source_dataset = publication.read_publication(project.provider_dataset_destination(), source["publication_id"])
+    if source_dataset is None or publication.digest(source_dataset.manifest) != source["manifest_sha256"]:
+        run._fail("provider_preflight_failed")
+    return prepare_independent_dataset(plan, project=project, snapshot_id=snapshot_id, source_dataset=source_dataset,
+        research=source["recipe_profile"] in (RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE))
+
+
+def create_evaluation_request(*, project, source_run_id, role, dataset, settings, profile, device, snapshot_id=None):
     from core.trainer import evaluation, training_run as run
     from core.trainer.training_run_store import TrainingRunStore
     from core.trainer.training_output_broker import PUBLISHED_NAMES
@@ -226,7 +254,8 @@ def create_evaluation_request(*, project, source_run_id, role, dataset, settings
     from .model_support import resolve_model_target
 
     evaluation.validate_settings(settings)
-    if role not in ("best", "last") or dataset != "training_validation":
+    if (role not in ("best", "last") or dataset not in ("training_validation", "independent_test")
+            or (snapshot_id is None) != (dataset == "training_validation")):
         run._fail("provider_preflight_failed")
     store = TrainingRunStore.open(project=project)
     source = store.get(source_run_id).to_dict()
@@ -243,11 +272,17 @@ def create_evaluation_request(*, project, source_run_id, role, dataset, settings
         filename = PUBLISHED_NAMES[role]
         checkpoint = output.read("artifacts", filename, limit=production_envelope(target.resource_name).checkpoint)
         size, digest = output.rows[f"artifacts/{filename}"]
-    intent = {"schema_version": 1, "source_run_id": source_run_id,
+    selection = None
+    publication_id = execution["publication_id"]
+    if dataset == "independent_test":
+        run._sha(snapshot_id)
+        prepared, selection = _independent_dataset(project, plan, execution, snapshot_id)
+        publication_id = prepared.publication_id
+    intent = {"schema_version": 2, "source_run_id": source_run_id, "selection": selection,
+              "pixel_mode": "per_class" if target.task == "segment" else "off",
               "source_output_sha256": source["result"]["output_sha256"], "checkpoint_role": role,
               "checkpoint_sha256": digest, "checkpoint_bytes": size, "dataset": dataset, "settings": settings}
-    evaluation.validate_intent(intent)
-    return plan, _create_pinned_request(plan, project=project, publication_id=execution["publication_id"],
+    return plan, _create_pinned_request(plan, project=project, publication_id=publication_id,
                                         checkpoint=checkpoint, recipe_profile=execution["recipe_profile"],
                                         trusted_local=trusted, device_uuid=None if device == "cpu" else device,
                                         scientific_results=True, evaluation=intent)

@@ -1,7 +1,7 @@
 import axios from 'axios'
 import { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { api, type TrainerRun } from '../api/client'
+import { api, type TrainerRun, type TrainerRunRecovery } from '../api/client'
 import { useStore } from '../store'
 import TrainingStartForm from './TrainingStartForm'
 import TrainerRunResults from './TrainerRunResults'
@@ -15,6 +15,55 @@ const stateLabel: Record<TrainerRun['state'], string> = {
   FAILED: 'Failed',
   CANCELLED: 'Cancelled',
   INTERRUPTED: 'Interrupted',
+}
+
+const recoveryLabel: Record<TrainerRunRecovery['status'], string> = {
+  not_started: 'Execution has not started.',
+  terminal: 'The run has a recorded terminal state.',
+  busy: 'Another operation holds the Trainer lock. Check again after it completes.',
+  unverified: 'Worker ownership could not be verified. Manual intervention is required.',
+  alive_unowned: 'The recorded worker is alive, but the current Trainer does not own it.',
+  cessation_observed: 'The recorded worker has stopped. Manual intervention is required.',
+  requires_intervention: 'Runtime or output evidence is incomplete. Manual intervention is required.',
+}
+
+const errorLabel: Record<string, string> = {
+  provider_training_timeout: 'Framework execution reached its time limit.',
+  provider_heartbeat_timeout: 'The framework stopped reporting progress within its heartbeat window.',
+  provider_native_exit_timeout: 'The worker did not exit within its deadline after reporting results.',
+  provider_staging_verification_timeout: 'Verifying staged output reached its time limit.',
+  cancellation_requires_intervention: 'Trainer could not complete execution or cleanup safely. Check recovery status.',
+}
+
+function RunRecovery({ scope, run }: { scope: string; run: TrainerRun }) {
+  const [message, setMessage] = useState('')
+  const [checking, setChecking] = useState(false)
+
+  async function check() {
+    setChecking(true)
+    setMessage('')
+    try {
+      const observed = await api.checkTrainerRunRecovery(scope, run)
+      if (observed.project_scope !== scope || observed.run_id !== run.run_id || observed.revision !== run.revision) {
+        setMessage('Run status changed. Refresh the run before checking again.')
+        return
+      }
+      setMessage(recoveryLabel[observed.status])
+    } catch (failure) {
+      setMessage(axios.isAxiosError(failure) && failure.response?.status === 409
+        ? 'Recovery could not be verified. Check the latest run state and try again.'
+        : 'Recovery status is currently unavailable.')
+    } finally {
+      setChecking(false)
+    }
+  }
+
+  return <div className="mt-2">
+    <button type="button" className="btn-secondary" disabled={checking} onClick={() => { void check() }}>
+      {checking ? 'Checking recovery…' : 'Check recovery'}
+    </button>
+    {message && <p role="status" className="mt-1 text-gray-300">{message}</p>}
+  </div>
 }
 
 function RunHistory({ submittedRun, follow }: { submittedRun: string | null; follow: (id: string) => void }) {
@@ -142,7 +191,11 @@ function RunHistory({ submittedRun, follow }: { submittedRun: string | null; fol
                         </button>
                       </>
                     )}
-                    {run.error && <code className="break-all text-xs text-amber-300">{run.error.code}</code>}
+                    {run.error && <p className="break-words text-xs text-amber-300" title={run.error.code}>
+                      {errorLabel[run.error.code] ?? run.error.code}
+                    </p>}
+                    {projectScope && run.execution_kind === 'ultralytics_train_v1' && run.state !== 'SUCCEEDED' &&
+                      <RunRecovery key={run.revision} run={run} scope={projectScope} />}
                   </td>
                 </tr>
               ))}

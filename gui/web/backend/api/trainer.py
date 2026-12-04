@@ -423,6 +423,7 @@ def revoke_image_approval(
 
 from ..services.training_run_reads import project_run, read_artifacts, read_runs, validate as validate_run_read
 from ..schemas import (TrainerProjectScopeResponse, TrainerRunCancelRequest, TrainerRunDetailResponse,
+                       TrainerRunRecoveryResponse,
                        TrainerEvaluationRequest, TrainerRunEventsResponse, TrainerRunListResponse, TrainerStartRequest)
 from ..services.training_submissions import SubmissionError, capabilities
 
@@ -568,6 +569,17 @@ def compare_trainer_results(run_id: str, request: Request, response: Response,
 
 @router.post("/runs/{run_id}/cancel", response_model=TrainerRunDetailResponse)
 def request_training_run_cancellation(run_id: str, body: TrainerRunCancelRequest, request: Request):
+    return _run_control(run_id, body, request)
+
+
+@router.post("/runs/{run_id}/reconcile", response_model=TrainerRunRecoveryResponse)
+def inspect_training_run_recovery(run_id: str, body: TrainerRunCancelRequest, request: Request,
+                                  response: Response):
+    response.headers["Cache-Control"] = "no-store"
+    return _run_control(run_id, body, request, inspect_recovery=True)
+
+
+def _run_control(run_id, body, request, *, inspect_recovery=False):
     from core.trainer import training_run as domain
     from core.trainer.training_run_store import TrainingRunStore
     from core.trainer.training_supervisor import TrainingRunSupervisor
@@ -583,9 +595,15 @@ def request_training_run_cancellation(run_id: str, body: TrainerRunCancelRequest
         run = store.get(run_id)
         if run.to_dict()["execution_kind"] != domain.PROVIDER_KIND:
             raise HTTPException(404, detail={"code": "run_not_found"})
+        controller = TrainingRunSupervisor(store)
+        if inspect_recovery:
+            assessment = controller.reconcile(run_id, expected_revision=body.expected_revision)
+            return {"project_scope": scope, "run_id": run_id, "revision": assessment.run.revision,
+                    "status": assessment.status, "code": assessment.code,
+                    "requires_intervention": assessment.requires_intervention}
         if run.state not in ("CREATED", "STARTING", "RUNNING", "CANCEL_REQUESTED"):
             raise HTTPException(409, detail={"code": "run_not_cancellable"})
-        cancelled = TrainingRunSupervisor(store).cancel(run_id, expected_revision=body.expected_revision)
+        cancelled = controller.cancel(run_id, expected_revision=body.expected_revision)
     except MaterializationError as exc:
         _raise_materialization_error(exc)
     except StorageError as exc:

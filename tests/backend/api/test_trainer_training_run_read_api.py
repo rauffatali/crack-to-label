@@ -160,6 +160,29 @@ class ReadApiTests(StoreFixture, unittest.TestCase):
             self.assertEqual(self.client.get(current).status_code, 404)
         self.assertEqual(self.inventory(), before)
 
+    def test_explicit_recovery_check_is_revision_bound_and_noncreating(self):
+        run = self.provider_running()
+        url = f"/api/trainer/runs/{run.run_id}/reconcile"
+        payload = {"project_scope": self.scope, "expected_revision": run.revision}
+        before = self.inventory()
+        with patch("gui.web.backend.api.trainer.get_session",
+                   return_value=SimpleNamespace(dataset_path=self.source)), patch.object(
+                       TrainingRunStore, "initialize", side_effect=AssertionError("unexpected initialization")):
+            for _ in range(2):
+                result = self.client.post(url, json=payload)
+                self.assertEqual(result.status_code, 200, result.text)
+                self.assertEqual(result.json(), {
+                    "project_scope": self.scope, "run_id": run.run_id, "revision": run.revision,
+                    "status": "requires_intervention", "code": "runtime_missing",
+                    "requires_intervention": True,
+                })
+                self.assertEqual(result.headers["Cache-Control"], "no-store")
+            self.assertEqual(self.client.post(url, json={**payload,
+                "expected_revision": run.revision - 1}).status_code, 409)
+            self.assertEqual(self.client.post(url, json={**payload, "project_scope": "f" * 64}).status_code, 404)
+        self.assertEqual(self.inventory(), before)
+        self.assertEqual(self.store.get(run.run_id), run)
+
     def test_cancel_records_only_a_durable_request_and_rejects_a_stale_revision(self):
         run = self.provider_running()
         url = f"/api/trainer/runs/{run.run_id}/cancel"

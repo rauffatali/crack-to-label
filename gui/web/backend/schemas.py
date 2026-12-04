@@ -894,7 +894,9 @@ class TrainerRunError(_RunReadModel):
 
 class TrainerProviderError(_RunReadModel):
     code: Literal["provider_preflight_failed", "provider_execution_failed",
-                  "provider_output_invalid", "provider_quota_exceeded"]
+                  "provider_output_invalid", "provider_quota_exceeded",
+                  "provider_training_timeout", "provider_heartbeat_timeout",
+                  "provider_native_exit_timeout", "provider_staging_verification_timeout"]
 
 
 RunProgress = Annotated[TrainerRunProgress | TrainerProviderProgress, Field(discriminator="phase")]
@@ -951,6 +953,17 @@ class TrainerProjectScopeResponse(_RunReadModel):
 class TrainerRunCancelRequest(_RunReadModel):
     project_scope: RunScope
     expected_revision: Annotated[int, Field(ge=1, le=65535)]
+
+
+class TrainerRunRecoveryResponse(_RunReadModel):
+    project_scope: RunScope
+    run_id: RunId
+    revision: Annotated[int, Field(ge=1, le=65535)]
+    status: Literal["not_started", "terminal", "busy", "unverified",
+                    "alive_unowned", "cessation_observed", "requires_intervention"]
+    code: Literal["run_store_busy", "runtime_missing", "runtime_conflict",
+                  "ownership_unverified", "cancellation_requires_intervention"] | None
+    requires_intervention: bool
 
 
 class TrainerStartSplitRequest(TrainerExplicitSplitPolicy):

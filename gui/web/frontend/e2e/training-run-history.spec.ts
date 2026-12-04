@@ -74,6 +74,47 @@ test('cancellation sends the displayed revision and waits for a durable terminal
   await expect(page.getByText('Cancelled', { exact: true })).toBeVisible()
 })
 
+test('recovery checks use the displayed revision and require an explicit action after reopening', async ({ page }) => {
+  await installMockBackend(page)
+  const scope = 'a'.repeat(64)
+  const runId = '11111111111141118111111111111111'
+  let checks = 0
+  await page.route('**/api/trainer/current-project', route =>
+    route.fulfill({ json: { project_scope: scope } }))
+  await page.route('**/api/trainer/runs?**', route => route.fulfill({ json: {
+    items: [{
+      run_id: runId, execution_kind: 'ultralytics_train_v1', state: 'INTERRUPTED',
+      revision: 6, created_at: '2026-12-02T09:00:00Z', progress: { completed: 0, total: 2 },
+      result: null, error: { code: 'cancellation_requires_intervention' },
+    }],
+    next_after_run_id: null,
+  } }))
+  await page.route(`**/api/trainer/runs/${runId}/reconcile`, route => {
+    checks++
+    expect(route.request().method()).toBe('POST')
+    expect(route.request().postDataJSON()).toEqual({ project_scope: scope, expected_revision: 6 })
+    return route.fulfill({ json: {
+      project_scope: scope, run_id: runId, revision: 6, status: 'requires_intervention',
+      code: 'runtime_missing', requires_intervention: true,
+    } })
+  })
+  await openTrainingHistory(page)
+  const check = page.getByRole('button', { name: 'Check recovery', exact: true })
+  const message = page.getByText('Runtime or output evidence is incomplete. Manual intervention is required.')
+  await expect(check).toBeVisible()
+  expect(checks).toBe(0)
+  await check.click()
+  await expect(message).toBeVisible()
+  await page.getByRole('link', { name: 'Back to project' }).click()
+  await page.getByRole('button', { name: 'Training runs' }).click()
+  await expect(check).toBeVisible()
+  await expect(message).toHaveCount(0)
+  expect(checks).toBe(1)
+  await check.click()
+  await expect(message).toBeVisible()
+  expect(checks).toBe(2)
+})
+
 test('start materializes the selected split and submits project-bound intent', async ({ page }) => {
   await installMockBackend(page)
   const scope = 'a'.repeat(64)

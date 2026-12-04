@@ -98,6 +98,23 @@ async function cancelTrainerRun(projectScope: string, run: TrainerRun) {
   return data.run;
 }
 
+export interface TrainerRunRecovery {
+  project_scope: string;
+  run_id: string;
+  revision: number;
+  status: 'not_started' | 'terminal' | 'busy' | 'unverified' |
+    'alive_unowned' | 'cessation_observed' | 'requires_intervention';
+  code: string | null;
+  requires_intervention: boolean;
+}
+
+async function checkTrainerRunRecovery(projectScope: string, run: TrainerRun) {
+  const { data } = await http.post<TrainerRunRecovery>(`/trainer/runs/${run.run_id}/reconcile`, {
+    project_scope: projectScope, expected_revision: run.revision,
+  });
+  return data;
+}
+
 export interface TrainerCapabilities {
   project_scope: string;
   control_token: string;
@@ -919,6 +936,7 @@ export const api = {
   getTrainerRuns,
   getTrainerRun,
   cancelTrainerRun,
+  checkTrainerRunRecovery,
   getModelLake,
   getModelLakeDetails,
   updateModelLake,

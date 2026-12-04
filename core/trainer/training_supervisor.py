@@ -1,8 +1,7 @@
 """Explicit caller-thread supervision of the fixed inert contract probe."""
 
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
-import hashlib
 import logging
 import os
 import sys
@@ -33,6 +32,21 @@ def _intervention_diagnostic(stage, error, original):
         stage, type(error).__name__, getattr(error, "errno", None), getattr(error, "winerror", None),
         original.code if isinstance(original, d.TrainingRunError) else type(original).__name__,
     )
+
+
+@contextmanager
+def _timed_phase(run_id, phase):
+    start = time.monotonic()
+    outcome = "ok"
+    try:
+        yield
+    except BaseException as error:
+        outcome = error.code if isinstance(error, d.TrainingRunError) else type(error).__name__
+        raise
+    finally:
+        _LOG.log(logging.INFO if outcome == "ok" else logging.WARNING,
+                 "Trainer phase run=%s phase=%s seconds=%.3f outcome=%s",
+                 run_id, phase, time.monotonic() - start, outcome)
 
 
 @dataclass(frozen=True, slots=True)
@@ -344,13 +358,14 @@ class TrainingRunSupervisor:
         retained = getattr(owner, "namespace", None) is not None
         timing = getattr(owner, "timing", PRODUCTION_TIMING)
         heartbeat = time.monotonic() + timing.heartbeat
+        staged_result = False
         accelerator = getattr(owner, "gpu", None)
         next_sample = time.monotonic() + 2
         next_stage_sample = time.monotonic()
         from .training_trusted_local import TrustedStage
 
         def observe(kind, payload):
-            nonlocal heartbeat, next_sample, next_stage_sample
+            nonlocal heartbeat, next_sample, next_stage_sample, staged_result
             run = self._current(owner)
             if type(owner.namespace) is TrustedStage and kind == "poll" and time.monotonic() >= next_stage_sample:
                 owner.namespace.sample()
@@ -360,10 +375,11 @@ class TrainingRunSupervisor:
                 sample(accelerator["device_uuid"], minimum_free=512)
                 next_sample = time.monotonic() + 2
             if retained and kind == "poll" and time.monotonic() >= heartbeat:
-                raise TimeoutError("provider heartbeat deadline")
+                d._fail("provider_heartbeat_timeout")
             if kind in {"progress", "heartbeat"}:
                 heartbeat = time.monotonic() + timing.heartbeat
             elif kind == "staged_result":
+                staged_result = True
                 heartbeat = float("inf")  # Native exit is governed by the training deadline.
             if kind == "progress":
                 progress = d.ProviderProgress(payload["completed"], payload["total"])
@@ -374,26 +390,30 @@ class TrainingRunSupervisor:
             return owner.broker.accept(payload)
 
         seconds = timing.training if retained else 60
-        try:
-            result = owner.child._provider_result(deadline=time.monotonic() + seconds, observe=observe,
-                                                  output=None if retained else output, retained=retained)
-        except TimeoutError:
-            if retained:
-                d._fail("provider_execution_failed")
-            raise
-        exit_code = owner.stop()
+        with _timed_phase(owner.run_id, "framework_and_native_exit"):
+            try:
+                result = owner.child._provider_result(deadline=time.monotonic() + seconds, observe=observe,
+                                                      output=None if retained else output, retained=retained)
+            except TimeoutError:
+                if retained:
+                    d._fail("provider_native_exit_timeout" if staged_result else "provider_training_timeout")
+                raise
+        with _timed_phase(owner.run_id, "native_cessation"):
+            exit_code = owner.stop()
         if exit_code != 0:
             d._fail("worker_exit_nonzero")
         run = self._current(owner)
         if retained:
             run = self._exit(owner, run, exit_code)
             result = self._publish_retained(owner, run, admission, result)
-            owner.namespace.close()
+            with _timed_phase(owner.run_id, "staging_cleanup"):
+                owner.namespace.close()
             if self._current(owner) != run:
                 d._fail("run_conflict")
-            return _mutate(self._store, run, "_terminal", "execution_terminal",
-                           {"state": "SUCCEEDED", "result": result, "error": None},
-                           state="SUCCEEDED", result=result, **self._credentials(owner, run))[0]
+            with _timed_phase(owner.run_id, "registry_publication"):
+                return _mutate(self._store, run, "_terminal", "execution_terminal",
+                               {"state": "SUCCEEDED", "result": result, "error": None},
+                               state="SUCCEEDED", result=result, **self._credentials(owner, run))[0]
         owner.broker._current()
         if (not owner.broker.sealed or result["request_sha256"] != owner.request.sha256
                 or result["output_sha256"] != owner.workspace.output_digest()):
@@ -413,16 +433,22 @@ class TrainingRunSupervisor:
         from models.ultralytics.train.staged_output import open_staged_output
 
         namespace, request, workspace = owner.namespace, owner.request, owner.workspace
-        namespace.revoke()
+        with _timed_phase(run.run_id, "writer_revocation"):
+            namespace.revoke()
         deadline = time.monotonic() + owner.timing.transfer
 
-        def check_transfer():
-            if time.monotonic() >= deadline:
-                d._fail("cancellation_requires_intervention")
+        def check_budget(phase, code):
             if self._current(owner) != run:
                 d._fail("run_conflict")
+            if time.monotonic() >= deadline:
+                _LOG.warning("Trainer deadline run=%s phase=%s", run.run_id, phase)
+                d._fail(code)
 
-        capacity = authorize_retained_production(namespace, request, run, workspace, admission)
+        def check_transfer():
+            check_budget("broker_transfer", "cancellation_requires_intervention")
+
+        with _timed_phase(run.run_id, "staging_seal"):
+            capacity = authorize_retained_production(namespace, request, run, workspace, admission)
         limits = capacity.to_dict()["limits"]["roles"]
         from .training_trusted_local import TrustedStage
         from .training_workspace import _names
@@ -435,27 +461,23 @@ class TrainingRunSupervisor:
             if not {"framework"} <= _names(directory) <= {"framework", "private"}:
                 d._fail("provider_output_invalid")
             with directory.child("framework") as framework, ExitStack() as staged:
-                if "evaluation" in execution:
-                    from models.ultralytics.train.evaluation_output import staged_evaluation
-                    output = staged_evaluation(framework, execution=execution, limits=limits, task=task,
-                                               assets=dict(request.inputs))
-                else:
-                    output = staged.enter_context(open_staged_output(
-                        framework, epochs=result["completed_epochs"], role_limits=limits,
-                        trusted_local=type(namespace) is TrustedStage, task=task))
-                with OutputBroker(workspace, request, run, admission, capacity=capacity) as broker:
+                with _timed_phase(run.run_id, "staging_verification"):
+                    if "evaluation" in execution:
+                        from models.ultralytics.train.evaluation_output import staged_evaluation
+                        output = staged_evaluation(framework, execution=execution, limits=limits, task=task,
+                                                   assets=dict(request.inputs))
+                    else:
+                        output = staged.enter_context(open_staged_output(
+                            framework, epochs=result["completed_epochs"], role_limits=limits,
+                            trusted_local=type(namespace) is TrustedStage, task=task))
+                    check_budget("staging_verification", "provider_staging_verification_timeout")
+                with (_timed_phase(run.run_id, "broker_transfer"),
+                      OutputBroker(workspace, request, run, admission, capacity=capacity) as broker):
                     for checkpoint in output.checkpoints:
                         broker._ingest_retained(checkpoint.role, checkpoint.fd, check=check_transfer)
                     for role, content in (("metrics", output.metrics), ("summary", output.summary)):
-                        digest = hashlib.sha256(content).hexdigest()
-                        for operation, value in (
-                            ("begin", {"role": role, "byte_count": len(content), "sha256": digest}),
-                            *(("chunk", {"hex": content[offset:offset + 4096].hex()})
-                              for offset in range(0, len(content), 4096)),
-                            ("commit", {}),
-                        ):
-                            check_transfer()
-                            broker.accept({"transaction": broker.sequence + 1, "operation": operation, "value": value})
+                        broker._ingest_retained_bytes(role, content, check=check_transfer)
+                    check_transfer()
                     sealed = broker.accept({"transaction": broker.sequence + 1, "operation": "seal", "value": {}})
                     broker._current()
                     check_transfer()

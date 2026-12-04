@@ -255,6 +255,29 @@ class OutputBroker:
                 d._fail("cancellation_requires_intervention")
             raise
 
+    def _ingest_retained_bytes(self, role, content, *, check):
+        """Publish supervisor-produced metadata using one durable broker transaction per boundary."""
+        if role not in {"metrics", "summary"} or type(content) is not bytes:
+            d._fail("provider_output_invalid")
+        check()
+        try:
+            self.accept({"transaction": self.sequence + 1, "operation": "begin",
+                         "value": {"role": role, "byte_count": len(content),
+                                   "sha256": hashlib.sha256(content).hexdigest()}})
+            with self._lock:
+                # The commit verifies the complete pending digest and pinned identity.
+                for offset in range(0, len(content), TRANSFER_BLOCK):
+                    check()
+                    self._write_pending(memoryview(content)[offset:offset + TRANSFER_BLOCK])
+                os.fsync(self.pending["fd"])
+            check()
+            return self.accept({"transaction": self.sequence + 1, "operation": "commit", "value": {}})
+        except BaseException as error:
+            self._retained_failed = True
+            if isinstance(error, OSError):
+                d._fail("cancellation_requires_intervention")
+            raise
+
     def _write_pending(self, data):
         pending = self.pending
         if len(data) > self.reserved - pending["written"]:

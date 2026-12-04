@@ -32,8 +32,12 @@ _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9
 _EXECUTOR = {"executor_kind": "local-process", "executor_contract_version": 1, "worker_protocol_version": 1}
 _RESULT = {"kind": "contract_probe", "passed": True, "worker_protocol_version": 1}
 PROVIDER_KIND = "ultralytics_train_v1"
-PROVIDER_FAILURES = frozenset(("provider_preflight_failed", "provider_execution_failed",
-                               "provider_output_invalid", "provider_quota_exceeded"))
+WORKER_PROVIDER_FAILURES = frozenset(("provider_preflight_failed", "provider_execution_failed",
+                                      "provider_output_invalid", "provider_quota_exceeded"))
+PROVIDER_FAILURES = WORKER_PROVIDER_FAILURES | frozenset((
+    "provider_training_timeout", "provider_heartbeat_timeout",
+    "provider_native_exit_timeout", "provider_staging_verification_timeout",
+))
 _CODES = _CODES | PROVIDER_FAILURES
 
 

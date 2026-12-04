@@ -202,7 +202,8 @@ def _serve(channel, identity, execute, *, namespace_staging=False, trusted_local
                     break
         except OSError:
             pass
-        failure = error.code if isinstance(error, d.TrainingRunError) and error.code in d.PROVIDER_FAILURES else "provider_execution_failed"
+        failure = (error.code if isinstance(error, d.TrainingRunError) and error.code in d.WORKER_PROVIDER_FAILURES
+                   else "provider_execution_failed")
         send("failed", {"code": failure}, deadline)
     protocol.eof()
 

@@ -377,7 +377,7 @@ class ProviderProtocol(Protocol):
                 return "result", self._admission
             if kind == "failed":
                 d._fields(payload, ("code",))
-                if type(payload["code"]) is not str or payload["code"] not in d.PROVIDER_FAILURES:
+                if type(payload["code"]) is not str or payload["code"] not in d.WORKER_PROVIDER_FAILURES:
                     _bad()
                 return "failed", self._admission
         if direction == CONTROLLER and kind == "cancel" and self._phase in ("result", "failed"):

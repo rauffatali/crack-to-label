@@ -5,6 +5,7 @@ import { api, type TrainerRun, type TrainerRunRecovery } from '../api/client'
 import { useStore } from '../store'
 import TrainingStartForm from './TrainingStartForm'
 import TrainerRunResults from './TrainerRunResults'
+import { TrainerRetry, TrainerSubmissionHistory } from './TrainerSubmissionHistory'
 
 const stateLabel: Record<TrainerRun['state'], string> = {
   CREATED: 'Created',
@@ -115,6 +116,11 @@ function RunHistory({ submittedRun, follow }: { submittedRun: string | null; fol
     }
   }, [cursor, projectScope, submittedRun])
 
+  function findRun(id: string) {
+    setCursors([null])
+    follow(id)
+  }
+
   async function cancel(run: TrainerRun) {
     if (projectScope === null || cancelPending !== null) return
     setCancelPending(run.run_id)
@@ -158,6 +164,9 @@ function RunHistory({ submittedRun, follow }: { submittedRun: string | null; fol
                     <div>{run.evaluation_source_run_id ? 'Checkpoint evaluation' : run.execution_kind === 'contract_probe' ? 'Contract probe' : 'Ultralytics training'}</div>
                     <div className="text-gray-400">{new Date(run.created_at).toLocaleString()}</div>
                     <code className="text-xs text-gray-400">{run.run_id}</code>
+                    {run.retry_of && <button className="btn-secondary mt-2" onClick={() => findRun(run.retry_of!)}>
+                      Find previous attempt
+                    </button>}
                   </th>
                   <td className="p-3">
                     <div>{stateLabel[run.state]}</div>
@@ -195,7 +204,8 @@ function RunHistory({ submittedRun, follow }: { submittedRun: string | null; fol
                       {errorLabel[run.error.code] ?? run.error.code}
                     </p>}
                     {projectScope && run.execution_kind === 'ultralytics_train_v1' && run.state !== 'SUCCEEDED' &&
-                      <RunRecovery key={run.revision} run={run} scope={projectScope} />}
+                      <RunRecovery key={`recovery-${run.revision}`} run={run} scope={projectScope} />}
+                    {projectScope && <TrainerRetry key={`retry-${run.revision}`} scope={projectScope} run={run} follow={findRun} />}
                   </td>
                 </tr>
               ))}
@@ -219,6 +229,7 @@ function RunHistory({ submittedRun, follow }: { submittedRun: string | null; fol
           }}>Next</button>
         </nav>
       )}
+      {projectScope && <TrainerSubmissionHistory key={projectScope} scope={projectScope} follow={findRun} />}
     </>
   )
 }

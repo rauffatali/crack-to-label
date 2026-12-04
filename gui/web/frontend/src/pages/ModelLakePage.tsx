@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
+import axios from 'axios'
 import { api, modelLakeError, type LakeDetails, type LakeInventory, type LakeRule,
   type LakeVersion, type LakeMetric, type TrainerCapabilities, type TrainerSubmission } from '../api/client'
 import { useStore } from '../store'
@@ -76,7 +77,7 @@ function EvaluateVersion({ capability, detail, comparison, attach, disabled }: {
   const historyKey = `ctl:model-lake:evaluation:${capability.project_scope}:${detail.id}`
   const [submissionId, setSubmissionId] = useState(() => sessionStorage.getItem(historyKey) ?? '')
   const [recovering, setRecovering] = useState(Boolean(submissionId))
-  const [receipt, setReceipt] = useState<TrainerSubmission | null>(null)
+  const [receipt, setReceipt] = useState<Pick<TrainerSubmission, 'submission_id' | 'status' | 'run_id' | 'error'> | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const validationMembers = detail.source.plan.split_plan.validation_member_ids
@@ -96,14 +97,30 @@ function EvaluateVersion({ capability, detail, comparison, attach, disabled }: {
     if (!submissionId) return
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
+    let credentials = capability
     async function refresh() {
       try {
-        const value = await api.getTrainerSubmission(capability, submissionId)
+        let value
+        try {
+          value = await api.getTrainerSubmission(credentials, submissionId)
+        } catch (failure) {
+          if (!axios.isAxiosError(failure) || failure.response?.status !== 403) throw failure
+          credentials = await api.getTrainerCapabilities()
+          if (controller.signal.aborted || credentials.project_scope !== capability.project_scope) return
+          value = await api.getTrainerSubmission(credentials, submissionId)
+        }
         if (controller.signal.aborted) return
+        if (value.scope_id !== capability.project_scope || value.kind !== 'evaluation' ||
+            value.model_version_id !== detail.id) {
+          setRecovering(false)
+          setError('This receipt cannot be verified for the selected model version.')
+          return
+        }
         setReceipt(value)
         setRecovering(false)
         if (value.run_id) sessionStorage.setItem(historyKey + ':run', value.run_id)
-        if (['finished', 'failed', 'cancelled'].includes(value.status)) return
+        if (['finished', 'failed', 'cancelled', 'requires_intervention', 'interrupted',
+              'preparation_unverified', 'run_associated'].includes(value.status)) return
       } catch {
         if (controller.signal.aborted) return
         const savedRun = sessionStorage.getItem(historyKey + ':run')
@@ -111,6 +128,11 @@ function EvaluateVersion({ capability, detail, comparison, attach, disabled }: {
           try {
             const run = await api.getTrainerRun(capability.project_scope, savedRun, controller.signal)
             if (controller.signal.aborted) return
+            if (run.submission_id || run.evaluation_source_run_id !== detail.source.run_id) {
+              setRecovering(false)
+              setError('Evaluation receipt is unavailable. Check submission history.')
+              return
+            }
             const status = run.state === 'SUCCEEDED' ? 'finished' : run.state === 'CANCELLED' ? 'cancelled'
               : run.state === 'FAILED' || run.state === 'INTERRUPTED' ? 'failed'
               : run.state === 'CANCEL_REQUESTED' ? 'cancel_requested' : 'running'
@@ -130,7 +152,7 @@ function EvaluateVersion({ capability, detail, comparison, attach, disabled }: {
     }
     void refresh()
     return () => { controller.abort(); clearTimeout(timer) }
-  }, [capability, historyKey, submissionId])
+  }, [capability, detail.id, detail.source.run_id, historyKey, submissionId])
 
   async function cancel() {
     if (!receipt) return

@@ -63,9 +63,13 @@ export interface TrainerRun {
   run_id: string;
   execution_kind: 'contract_probe' | 'ultralytics_train_v1';
   state: 'CREATED' | 'STARTING' | 'RUNNING' | 'CANCEL_REQUESTED' | 'SUCCEEDED' | 'FAILED' | 'CANCELLED' | 'INTERRUPTED';
+  plan_id?: string;
   revision: number;
   created_at: string;
   evaluation_source_run_id?: string | null;
+  submission_id?: string | null;
+  retry_of?: string | null;
+  process_exit?: { exit_code: number; observed_at: string } | null;
   progress: { completed: number; total: number };
   result: { kind: 'contract_probe' } | { kind: 'ultralytics_train_v1'; output_sha256: string } | null;
   error: { code: string } | null;
@@ -134,9 +138,43 @@ export interface TrainerCapabilities {
 
 export interface TrainerSubmission {
   submission_id: string;
-  status: 'preparing' | 'running' | 'cancel_requested' | 'finished' | 'failed' | 'cancelled';
+  scope_id: string;
+  kind: 'training' | 'evaluation' | 'retry';
+  status: 'preparing' | 'running' | 'cancel_requested' | 'finished' | 'failed' | 'cancelled' |
+    'preparation_unverified' | 'run_associated' | 'interrupted' | 'requires_intervention';
+  created_at: string;
+  updated_at: string;
+  revision: number;
+  run_revision: number | null;
+  retry_of: string | null;
+  model_version_id?: string | null;
   run_id: string | null;
   error: string | null;
+}
+
+async function getTrainerSubmissions(cap: TrainerCapabilities, signal: AbortSignal, after: string | null) {
+  const { data } = await http.get<{ project_scope: string; items: TrainerSubmission[];
+    next_after_submission_id: string | null }>('/trainer/submissions', {
+    signal, params: { project_scope: cap.project_scope, after_submission_id: after },
+    headers: { 'X-Trainer-Control': cap.control_token },
+  });
+  return data;
+}
+
+async function acknowledgeTrainerSubmission(cap: TrainerCapabilities, receipt: TrainerSubmission) {
+  const { data } = await http.post<TrainerSubmission>(`/trainer/submissions/${receipt.submission_id}/abandon`, {
+    project_scope: cap.project_scope, expected_revision: receipt.revision,
+    expected_run_revision: receipt.run_revision,
+  }, { headers: { 'X-Trainer-Control': cap.control_token } });
+  return data;
+}
+
+async function retryTrainerRun(cap: TrainerCapabilities, run: TrainerRun, submissionId: string) {
+  const { data } = await http.post<TrainerSubmission>(`/trainer/runs/${run.run_id}/retry`, {
+    project_scope: cap.project_scope, source_run_id: run.run_id, expected_revision: run.revision,
+    submission_id: submissionId,
+  }, { headers: { 'X-Trainer-Control': cap.control_token } });
+  return data;
 }
 
 async function getTrainerCapabilities(reference?: string) {
@@ -948,6 +986,9 @@ export const api = {
   prepareTrainerSnapshot,
   submitTrainerRun,
   getTrainerSubmission,
+  getTrainerSubmissions,
+  acknowledgeTrainerSubmission,
+  retryTrainerRun,
   getTrainerArtifacts,
   getTrainerResults,
   getTrainerComparison,

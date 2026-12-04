@@ -115,6 +115,61 @@ test('recovery checks use the displayed revision and require an explicit action 
   expect(checks).toBe(2)
 })
 
+test('submission history refreshes the backend token and retry creates a linked receipt after confirmation', async ({ page }) => {
+  await installMockBackend(page)
+  const scope = 'a'.repeat(64)
+  const runId = '11111111111141118111111111111111'
+  const originalId = '22222222222242228222222222222222'
+  const initial = {
+    scope_id: scope, kind: 'training', status: 'cancelled', submission_id: originalId,
+    created_at: '2026-12-04T01:00:00Z', updated_at: '2026-12-04T01:01:00Z',
+    run_id: runId, revision: 3, run_revision: 7, error: null, retry_of: null,
+  }
+  let token = 'initial'
+  let requests = 0
+  let attempts = [initial]
+  await page.route('**/api/trainer/current-project', route =>
+    route.fulfill({ json: { project_scope: scope } }))
+  await page.route(url => url.pathname === '/api/trainer/capabilities', route =>
+    route.fulfill({ json: { project_scope: scope, control_token: token, models: [], profiles: {},
+      limits: {}, devices: [], framework_available: false } }))
+  await page.route(url => url.pathname === '/api/trainer/submissions', route => {
+    if (route.request().headers()['x-trainer-control'] !== token) return route.fulfill({ status: 403 })
+    return route.fulfill({ json: { project_scope: scope, items: attempts, next_after_submission_id: null } })
+  })
+  await page.route('**/api/trainer/runs?**', route => route.fulfill({ json: {
+    items: [{ run_id: runId, execution_kind: 'ultralytics_train_v1', state: 'CANCELLED', revision: 7,
+      submission_id: originalId, plan_id: 'b'.repeat(64), created_at: initial.created_at,
+      progress: { completed: 0, total: 1 }, result: null, error: null }],
+    next_after_run_id: null,
+  } }))
+  await page.route(`**/api/trainer/runs/${runId}/retry`, route => {
+    requests++
+    expect(route.request().headers()['x-trainer-control']).toBe(token)
+    const body = route.request().postDataJSON()
+    expect(body).toMatchObject({ project_scope: scope, source_run_id: runId, expected_revision: 7 })
+    expect(body.submission_id).toMatch(/^[a-f0-9]{32}$/)
+    const receipt = { ...initial, status: 'preparing', kind: 'retry', submission_id: body.submission_id,
+      run_id: null, revision: 1, run_revision: null, retry_of: runId }
+    attempts = [receipt, initial]
+    return route.fulfill({ status: 202, json: receipt })
+  })
+  await openTrainingHistory(page)
+  const region = page.getByRole('region', { name: 'Trainer submissions' })
+  await expect(region.getByText('Training · Cancelled')).toBeVisible()
+  token = 'replacement'
+  await page.getByRole('button', { name: 'Retry training', exact: true }).click()
+  await expect(page.getByText('Retry training from its original initialization. Optimizer-state continuation is unavailable.')).toBeVisible()
+  expect(requests).toBe(0)
+  await page.getByRole('button', { name: 'Confirm retry', exact: true }).click()
+  await expect(region.getByText('Training retry · Preparing')).toBeVisible({ timeout: 18000 })
+  expect(requests).toBe(1)
+  await page.getByRole('link', { name: 'Back to project' }).click()
+  await page.getByRole('button', { name: 'Training runs' }).click()
+  await expect(region.getByText('Training retry · Preparing')).toBeVisible()
+  expect(requests).toBe(1)
+})
+
 test('start materializes the selected split and submits project-bound intent', async ({ page }) => {
   await installMockBackend(page)
   const scope = 'a'.repeat(64)

@@ -210,6 +210,9 @@ class StoreTests(StoreFixture, unittest.TestCase):
             self.error("run_record_corrupt", lambda: self.store.get(self.run.run_id))
             db.write_bytes(original)
         self.mutate_sql("PRAGMA user_version=2")
+        self.error("run_record_corrupt", lambda: s.TrainingRunStore.open(project=self.project))
+        db.write_bytes(original)
+        self.mutate_sql("PRAGMA user_version=3")
         self.error("unsupported_run_store_schema", lambda: s.TrainingRunStore.open(project=self.project))
 
     def test_extra_schema_and_marker_database_binding(self):

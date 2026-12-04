@@ -24,7 +24,8 @@ _CODES = frozenset(("invalid_training_run", "unsupported_training_run_schema", "
                     "run_scope_mismatch", "store_binding_mismatch", "unsafe_path", "run_store_not_found",
                     "run_store_unavailable", "unsupported_run_store_schema", "run_store_read_only",
                     "run_record_corrupt", "run_not_found", "run_conflict", "run_store_busy",
-                    "run_not_startable")) | FAILURE_CODES | INTERRUPTION_CODES
+                    "run_not_startable", "submission_conflict", "submission_busy",
+                    "submission_corrupt", "submission_capacity_exhausted")) | FAILURE_CODES | INTERRUPTION_CODES
 _UUID = re.compile(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}\Z")
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
 _DECIMAL = re.compile(r"(?:0|[1-9][0-9]{0,38})\Z")
@@ -362,7 +363,7 @@ class TrainingRun:
 
 
 def header_fields(value):
-    return HEADER_FIELDS + (("evaluation",) if "evaluation" in value else ())
+    return HEADER_FIELDS + tuple(field for field in ("evaluation", "submission") if field in value)
 
 
 def provider_total(value):
@@ -392,6 +393,17 @@ def _validate_run(value):
     except _plan.TrainingPlanError as exc:
         _fail("plan_binding_mismatch" if exc.code == "training_plan_digest_mismatch" else "invalid_training_run")
     provider = value["execution_kind"] == PROVIDER_KIND
+    if "submission" in value:
+        commitment = value["submission"]
+        _fields(commitment, ("submission_id", "intent_sha256", "publication_id", "retry_of"))
+        _uuid(commitment["submission_id"])
+        _sha(commitment["intent_sha256"])
+        _sha(commitment["publication_id"])
+        if commitment["retry_of"] is not None:
+            _uuid(commitment["retry_of"])
+        if (not provider or commitment["retry_of"] == value["run_id"]
+                or "evaluation" in value and commitment["retry_of"] is not None):
+            _fail()
     if "evaluation" in value:
         from .evaluation import validate_intent
         validate_intent(value["evaluation"])

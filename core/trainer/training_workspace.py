@@ -420,7 +420,7 @@ def open_admitted(descriptor, binding, request_sha256):
         check_inputs()
 
 
-def broker_requires_intervention(store, run):
+def broker_requires_intervention(store, run, *, allow_empty=False):
     """Inspect retained provider state without creating, adopting or reclaiming outputs."""
     from .training_output_broker import requires_intervention
     wire = run.to_dict()
@@ -433,6 +433,10 @@ def broker_requires_intervention(store, run):
                     or record.get("identity") != directory.identity
                     or record.get("request_sha256") != wire["executor_identity"]["request_sha256"]):
                 return True
+            if allow_empty:
+                with directory.child("config") as config, directory.child("artifacts") as artifacts:
+                    if not _names(config) and not _names(artifacts):
+                        return False
             return requires_intervention(directory, run)
     except (OSError, d.TrainingRunError):
         return True

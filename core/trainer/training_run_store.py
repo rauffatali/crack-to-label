@@ -7,6 +7,7 @@ import os
 
 from core.trainer import training_run as d
 from core.trainer import training_run_paths as p
+from core.trainer import training_submission_store as submissions
 
 
 _APPLICATION_ID = 0x43544C52
@@ -93,14 +94,20 @@ def _database(root, *, write, new=False):
 def _validate_binding(connection, marker):
     if connection.execute("PRAGMA application_id").fetchone() != (_APPLICATION_ID,):
         d._fail("run_record_corrupt")
-    if connection.execute("PRAGMA user_version").fetchone() != (1,):
+    version = submissions._version(connection)
+    if version not in (1, 2):
         d._fail("unsupported_run_store_schema")
     objects = connection.execute("SELECT type,name,sql FROM sqlite_schema ORDER BY name").fetchall()
     actual = {name: sql for kind, name, sql in objects if kind == "table"}
-    if actual != dict(zip(("store_meta", "runs", "events"), _SCHEMA)):
+    expected = dict(zip(("store_meta", "runs", "events"), _SCHEMA))
+    indexes = {"sqlite_autoindex_runs_1", "sqlite_autoindex_events_1"}
+    if version == 2:
+        expected["submissions"] = submissions.SCHEMA
+        indexes.update(("sqlite_autoindex_submissions_1", "sqlite_autoindex_submissions_2"))
+    if actual != expected:
         d._fail("run_record_corrupt")
-    if any(kind != "table" and not (kind == "index" and sql is None and name in (
-            "sqlite_autoindex_runs_1", "sqlite_autoindex_events_1")) for kind, name, sql in objects):
+    if any(kind != "table" and not (kind == "index" and sql is None and name in indexes)
+           for kind, name, sql in objects):
         d._fail("run_record_corrupt")
     if connection.execute("SELECT singleton,length(marker) FROM store_meta").fetchall() != [(1, len(marker))]:
         d._fail("store_binding_mismatch")
@@ -144,6 +151,7 @@ def _verify_recovery_binding(root, marker):
                 with p._verification_snapshot(root) as (database, pending):
                     with _memory_database(_committed_image(database, pending)) as recovered:
                         _validate_store(recovered, marker)
+                        submissions.validate_recovery_image(recovered, marker)
             except (MemoryError, OverflowError):
                 d._fail("run_store_unavailable")
 
@@ -247,10 +255,11 @@ def _now(clock, floor=None):
     return max(stamp, floor) if floor is not None else stamp
 
 
-def _context(project, root, marker, writable, clock=None, uuid_factory=None):
+def _context(project, root, marker, writable, clock=None, uuid_factory=None, *, inspect_pending=False):
     value = object.__new__(TrainingRunStore)
     for key, item in (("_project", project), ("_root", root), ("_marker", marker),
-                      ("_writable", writable), ("_clock", clock), ("_uuid_factory", uuid_factory)):
+                      ("_writable", writable), ("_clock", clock), ("_uuid_factory", uuid_factory),
+                      ("_inspect_pending", inspect_pending)):
         object.__setattr__(value, key, item)
     return value
 
@@ -345,6 +354,7 @@ class TrainingRunStore:
     _writable: bool
     _clock: object
     _uuid_factory: object
+    _inspect_pending: bool
 
     def __new__(cls, *args, **kwargs):
         raise TypeError("Use TrainingRunStore.initialize or TrainingRunStore.open.")
@@ -385,18 +395,18 @@ class TrainingRunStore:
         return _context(project, root, marker, True, clock, uuid_factory)
 
     @classmethod
-    def open(cls, *, project, writable=False):
-        if cls is not TrainingRunStore or type(writable) is not bool:
+    def open(cls, *, project, writable=False, inspect_pending=False):
+        if cls is not TrainingRunStore or type(writable) is not bool or type(inspect_pending) is not bool:
             d._fail()
         root = p._root(project)
         marker = p._verify(project, root)
-        value = _context(project, root, marker, writable)
+        value = _context(project, root, marker, writable, inspect_pending=inspect_pending)
         with value._session():
             pass
         return value
 
     @contextmanager
-    def _session(self, *, write=False):
+    def _session(self, *, write=False, inspect_pending=False):
         if type(self) is not TrainingRunStore:
             d._fail()
         if write and not self._writable:
@@ -404,6 +414,19 @@ class TrainingRunStore:
         p._verify(self._project, self._root, self._marker)
         with _sqlite_errors(), p._mutex(self._root), p._lock(self._root):
             p._verify(self._project, self._root, self._marker, coordinated=True)
+            if (inspect_pending or self._inspect_pending) and not write:
+                wal = p._regular(self._root / "runs.sqlite3-wal", required=False)
+                if wal is not None and wal.st_size:
+                    ceiling = 64 * 1024 * 1024
+                    if wal.st_size + p._regular(self._root / "runs.sqlite3").st_size > ceiling:
+                        d._fail("run_store_unavailable")
+                    with p._verification_snapshot(self._root) as (database, pending):
+                        with _memory_database(_committed_image(database, pending)) as connection:
+                            _validate_store(connection, self._marker)
+                            submissions.validate_recovery_image(connection, self._marker)
+                            yield connection
+                    p._verify(self._project, self._root, self._marker, coordinated=True)
+                    return
             p._clean_wal(self._root)
             if write:
                 _verify_recovery_binding(self._root, self._marker)
@@ -536,7 +559,7 @@ class TrainingRunStore:
                           {"process_exit": {"exit_code": exit_code}}, nonce=nonce,
                           controller_id=controller_id, worker_identity=worker_identity)
 
-    def _create(self, plan, *, request_sha256=None, evaluation=None):
+    def _create(self, plan, *, request_sha256=None, evaluation=None, submission_id=None, publication_id=None):
         if not self._writable:
             d._fail("run_store_read_only")
         owner = p._decode_marker(self._marker)
@@ -550,9 +573,25 @@ class TrainingRunStore:
             h["executor_identity"] = d.provider_executor(request_sha256)
         if evaluation is not None:
             h["evaluation"] = evaluation
-        run = d._initial(h)
-        _, projection = _parts(run)
         with self._session(write=True) as connection:
+            if submission_id is not None:
+                record = submissions._read(connection, self._marker, submission_id)
+                if (record is None or record["phase"] != "preparing" or request_sha256 is None
+                        or (evaluation is not None) != (record["kind"] == "evaluation")):
+                    d._fail("submission_conflict")
+                timestamp = max(timestamp, record["updated_at"])
+                h["created_at"] = timestamp
+                if record["retry_of"] is not None:
+                    original = _load(connection, record["retry_of"], self._marker).to_dict()
+                    if (original["revision"] != record["intent"]["expected_revision"]
+                            or original["state"] not in {"FAILED", "CANCELLED"} or "evaluation" in original
+                            or original["plan"] != h["plan"]
+                            or original["executor_identity"] != h["executor_identity"]
+                            or original.get("submission", {}).get("publication_id") != publication_id):
+                        d._fail("submission_conflict")
+                h["submission"] = submissions.binding({**record, "publication_id": publication_id})
+            run = d._initial(h)
+            _, projection = _parts(run)
             if connection.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone():
                 d._fail("run_conflict")
             header_hash = d._header_hash(h)
@@ -562,5 +601,9 @@ class TrainingRunStore:
             connection.execute("INSERT INTO runs VALUES (?,?,?,?,?,?,?,?)", (run_id, d._canonical(h), header_hash,
                 d._canonical(projection), d._projection_hash(projection, header_hash, digest), 1, 1, digest))
             _append_event(connection, event, "0" * 64)
+            if submission_id is not None:
+                associated = submissions._transition(connection, self, record, "associated", run_id=run_id,
+                                                     publication_id=publication_id)
+                submissions._pair(connection, self._marker, associated)
             _commit(connection)
         return run

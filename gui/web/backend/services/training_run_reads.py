@@ -49,7 +49,16 @@ def _store(scope):
         raise HTTPException(404, detail={"code": "run_not_found",
                                         "message": "Run history cannot be read."})
     application = ApplicationStorage.open(root_override=root)
-    return TrainingRunStore.open(project=application.open_project(scope))
+    project = application.open_project(scope)
+    try:
+        return TrainingRunStore.open(project=project)
+    except domain.TrainingRunError as error:
+        if error.code != "run_store_unavailable":
+            raise
+        try:
+            return TrainingRunStore.open(project=project, inspect_pending=True)
+        except domain.TrainingRunError:
+            raise error from None
 
 
 def project_run(run):
@@ -59,6 +68,9 @@ def project_run(run):
              "cancel_requested_at", "progress", "result", "error")
     projected = {name: value[name] for name in names}
     projected["plan_id"] = run.plan_id
+    if "submission" in value:
+        projected["submission_id"] = value["submission"]["submission_id"]
+        projected["retry_of"] = value["submission"]["retry_of"]
     if "evaluation" in value:
         projected["evaluation_source_run_id"] = value["evaluation"]["source_run_id"]
     projected["process_exit"] = value["launch"]["process_exit"] if value["launch"] else None

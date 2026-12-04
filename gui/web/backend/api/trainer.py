@@ -423,7 +423,7 @@ def revoke_image_approval(
 
 from ..services.training_run_reads import project_run, read_artifacts, read_runs, validate as validate_run_read
 from ..schemas import (TrainerProjectScopeResponse, TrainerRunCancelRequest, TrainerRunDetailResponse,
-                       TrainerRunRecoveryResponse,
+                       TrainerRunRecoveryResponse, TrainerRetryRequest, TrainerSubmissionRecoveryRequest,
                        TrainerEvaluationRequest, TrainerRunEventsResponse, TrainerRunListResponse, TrainerStartRequest)
 from ..services.training_submissions import SubmissionError, capabilities
 
@@ -473,20 +473,69 @@ def submit_training(body: TrainerStartRequest, request: Request, x_trainer_contr
     return _submit_provider_job(body, request, x_trainer_control)
 
 
+@router.post("/runs/{run_id}/retry", status_code=202)
+def retry_training(run_id: str, body: TrainerRetryRequest, request: Request,
+                   x_trainer_control: str = Header(default="")):
+    """Create a linked attempt from the original initialization checkpoint."""
+    if run_id != body.source_run_id:
+        raise HTTPException(422, detail={"code": "invalid_run_query"})
+    return _submit_provider_job(body, request, x_trainer_control)
+
+
+def _submission_project(scope):
+    if _trainer_scope() != scope:
+        raise HTTPException(404, detail={"code": "project_not_found"})
+    return ApplicationStorage.open(root_override=storage_paths.resolve_application_root()).open_project(scope)
+
+
 def _submit_provider_job(body, request, x_trainer_control):
     from core.trainer.training_run import TrainingRunError
 
     owner = _submission_control(request, x_trainer_control, body.project_scope)
-    if _trainer_scope() != body.project_scope:
-        raise HTTPException(404, detail={"code": "project_not_found"})
     try:
-        project = ApplicationStorage.open(root_override=storage_paths.resolve_application_root()).open_project(
-            body.project_scope)
+        project = _submission_project(body.project_scope)
         return owner.submit(project, body)
     except StorageError as exc:
         _raise_storage_error(exc)
     except (SubmissionError, TrainingRunError) as exc:
         raise HTTPException(409, detail={"code": exc.code}) from exc
+
+
+@router.get("/submissions")
+def list_training_submissions(request: Request, response: Response, project_scope: str = Query(...),
+                              after_submission_id: str | None = Query(None), limit: str = Query("12"),
+                              x_trainer_control: str = Header(default="")):
+    from core.trainer.training_run import TrainingRunError
+
+    size, _ = validate_run_read(project_scope, cursor=after_submission_id, limit=limit)
+    owner = _submission_control(request, x_trainer_control, project_scope)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return {"project_scope": project_scope,
+                **owner.list(_submission_project(project_scope), after=after_submission_id, limit=size)}
+    except StorageError as exc:
+        _raise_storage_error(exc)
+    except (SubmissionError, TrainingRunError) as exc:
+        raise HTTPException(409, detail={"code": exc.code}) from exc
+
+
+@router.post("/submissions/{submission_id}/abandon")
+def acknowledge_abandoned_training_submission(submission_id: str, body: TrainerSubmissionRecoveryRequest,
+                                              request: Request, response: Response,
+                                              x_trainer_control: str = Header(default="")):
+    from core.trainer.training_run import TrainingRunError
+
+    validate_run_read(body.project_scope, submission_id)
+    owner = _submission_control(request, x_trainer_control, body.project_scope)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return owner.abandon(_submission_project(body.project_scope), submission_id,
+                             expected_revision=body.expected_revision,
+                             expected_run_revision=body.expected_run_revision)
+    except StorageError as exc:
+        _raise_storage_error(exc)
+    except (SubmissionError, TrainingRunError) as exc:
+        raise HTTPException(404 if exc.code == "submission_not_found" else 409, detail={"code": exc.code}) from exc
 
 
 @router.get("/submissions/{submission_id}")
@@ -497,11 +546,11 @@ def get_training_submission(submission_id: str, request: Request, response: Resp
 
     validate_run_read(project_scope, submission_id)
     owner = _submission_control(request, x_trainer_control, project_scope)
-    if request.method == "POST" and _trainer_scope() != project_scope:
-        raise HTTPException(404, detail={"code": "project_not_found"})
     response.headers["Cache-Control"] = "no-store"
     try:
-        return owner.get(project_scope, submission_id, cancel=request.method == "POST")
+        return owner.get(_submission_project(project_scope), submission_id, cancel=request.method == "POST")
+    except StorageError as exc:
+        _raise_storage_error(exc)
     except (SubmissionError, TrainingRunError) as exc:
         raise HTTPException(404 if exc.code == "submission_not_found" else 409, detail={"code": exc.code}) from exc
 

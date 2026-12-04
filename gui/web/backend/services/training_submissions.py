@@ -1,11 +1,11 @@
 """Application admission and background ownership for provider training."""
 
-from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 import hashlib
 import hmac
 import logging
 from pathlib import Path
+import re
 import secrets
 import sys
 import threading
@@ -13,6 +13,8 @@ import threading
 from core.trainer import checkpoint_identity, dataset_split_plan, geometry_policy, task_identity, adapter_identity
 from core.trainer import training_capacity as capacity, training_gpu as gpu, training_run as domain
 from core.trainer import training_plan_builder
+from core.trainer import training_runtime, training_submission_store as receipts
+from core.trainer.training_workspace import broker_requires_intervention
 from core.trainer.training_linux_containment import ContainmentUnavailable
 from core.trainer.training_namespace_owner import probe_writable_startup
 from core.trainer.training_process import availability as native_availability
@@ -25,7 +27,7 @@ from models.ultralytics.train import dataset_preparation, execution_adapter, mod
 from models.ultralytics.train.checkpoint_catalog import CATALOG_VERSION, CHECKPOINTS, MAX_CHECKPOINT_BYTES, RELEASE_URL, matches
 from core.trainer.provider_dataset_publication import MAX_BYTES, RESEARCH_BYTES, RESEARCH_IMAGES
 
-from ..schemas import TrainerEvaluationRequest
+from ..schemas import TrainerEvaluationRequest, TrainerRetryRequest, TrainerStartRequest
 from .custom_model_uploads import managed_weights_root, resolve_managed_checkpoint_reference
 
 STRICT = "strict-linux-cpu-v1"
@@ -114,7 +116,7 @@ def capabilities(reference=None):
     }
 
 
-def _plan_and_request(project, body):
+def _plan_and_request(project, body, *, original=None):
     if body.model not in CHECKPOINTS:
         raise SubmissionError("trusted_checkpoint_unavailable")
     identity, data = _checkpoint(body.checkpoint_reference, limit=CHECKPOINTS[body.model].byte_count)
@@ -140,6 +142,15 @@ def _plan_and_request(project, body):
             raise SubmissionError("gpu_workload_ineligible")
 
     root = resolve_training_root(project=project)
+    if original is not None:
+        from core.trainer.training_plan import training_plan_from_dict
+
+        plan = training_plan_from_dict(original["plan"])
+        if identity != plan.checkpoint_identity:
+            raise SubmissionError("retry_initialization_changed")
+        training_plan_builder.revalidate_training_plan(plan, root=root)
+        publication_id = original["submission"]["publication_id"]
+        return _execution_request(project, body, plan, publication_id, data, recipe)
     split = dataset_split_plan.create_dataset_split_plan(body.snapshot_id, body.split.model_dump(), root=root)
     split = dataset_split_plan.dataset_split_plan_from_dict(split["split_plan"])
     split_wire = split.to_dict()
@@ -164,6 +175,10 @@ def _plan_and_request(project, body):
     prepare = dataset_preparation.prepare_segmentation_dataset if segment else dataset_preparation.prepare_detection_dataset
     publication_id = prepare(plan, destination=project.provider_dataset_destination(),
                              reuse=True, research=research).publication_id
+    return _execution_request(project, body, plan, publication_id, data, recipe)
+
+
+def _execution_request(project, body, plan, publication_id, data, recipe):
     options = {"project": project, "publication_id": publication_id,
                "checkpoint": data, "recipe_profile": recipe, "scientific_results": True}
     if body.profile == STRICT:
@@ -175,23 +190,109 @@ def _plan_and_request(project, body):
 @dataclass
 class _Submission:
     body: object
-    status: str = "preparing"
-    run_id: str | None = None
-    error: str | None = None
-    cancel: threading.Event = field(default_factory=threading.Event)
+    store: TrainingRunStore
 
-    def public(self):
-        return {"submission_id": self.body.submission_id, "status": self.status,
-                "run_id": self.run_id, "error": self.error}
+    @property
+    def key(self):
+        return self.body.project_scope, self.body.submission_id
+
+
+def _open(project, *, writable=False, create=False):
+    try:
+        store = TrainingRunStore.open(project=project, writable=writable, inspect_pending=True)
+    except domain.TrainingRunError as error:
+        if error.code == "run_store_not_found":
+            if create:
+                return TrainingRunStore.initialize(project=project)
+            raise SubmissionError("submission_not_found") from error
+        raise
+    if writable:
+        from core.trainer.training_run_paths import _regular
+
+        wal = _regular(store._root / "runs.sqlite3-wal", required=False)
+        if wal is not None and wal.st_size:
+            return TrainingRunStore.initialize(project=project)
+    return store
+
+
+def _failure(error):
+    code = getattr(error, "code", None)
+    if type(code) is str and re.fullmatch(r"[a-z0-9_]{1,80}", code):
+        return code
+    return "trainer_submission_failed"
+
+
+def _retry_source(store, body):
+    source = store.get(body.source_run_id).to_dict()
+    if source["revision"] != body.expected_revision:
+        raise SubmissionError("retry_stale_revision")
+    if (source["execution_kind"] != domain.PROVIDER_KIND or "evaluation" in source
+            or source["state"] not in {"FAILED", "CANCELLED"} or "submission" not in source):
+        raise SubmissionError("retry_ineligible")
+    launch = source["launch"]
+    if launch is not None:
+        if launch["process_exit"] is None or launch["worker_identity"] is None:
+            raise SubmissionError("retry_ownership_unverified")
+        try:
+            with training_runtime._prepare_lease(store, create=False) as prepared, prepared.acquire(timeout=0):
+                training_runtime._verify_runtime(store, source["run_id"], nonce=launch["nonce"])
+                if broker_requires_intervention(store, store.get(source["run_id"]), allow_empty=True):
+                    raise SubmissionError("retry_output_requires_intervention")
+        except domain.TrainingRunError as error:
+            raise SubmissionError("retry_ownership_unverified") from error
+    current = source
+    visited = set()
+    while current["run_id"] not in visited:
+        visited.add(current["run_id"])
+        original, linked = receipts.get(store, current["submission"]["submission_id"])
+        if original is None or linked is None or linked.run_id != current["run_id"]:
+            raise SubmissionError("retry_ineligible")
+        if original["kind"] == "training":
+            return TrainerStartRequest.model_validate(original["intent"]), source
+        if original["kind"] != "retry":
+            break
+        current = store.get(original["retry_of"]).to_dict()
+    raise SubmissionError("retry_ineligible")
+
+
+def _project(record, run, *, active=False):
+    contract = {"training": TrainerStartRequest, "evaluation": TrainerEvaluationRequest,
+                "retry": TrainerRetryRequest}[record["kind"]]
+    try:
+        intent = contract.model_validate(record["intent"]).model_dump(mode="json")
+    except ValueError as error:
+        raise SubmissionError("submission_corrupt") from error
+    if intent != record["intent"]:
+        raise SubmissionError("submission_corrupt")
+    phase, error, updated = record["phase"], record["error"], record["updated_at"]
+    status = phase
+    run_revision = None
+    if run is not None:
+        wire = run.to_dict()
+        run_revision = run.revision
+        updated = max(updated, wire["updated_at"])
+        error = (wire["error"] or {}).get("code")
+        status = {"SUCCEEDED": "finished", "FAILED": "failed", "CANCELLED": "cancelled",
+                  "INTERRUPTED": "requires_intervention"}.get(
+                      run.state, "requires_intervention" if not active and run.state != "CREATED"
+                      else "cancel_requested" if run.state == "CANCEL_REQUESTED"
+                      else "running" if active else "run_associated")
+        if status == "requires_intervention" and error is None:
+            error = "ownership_unverified"
+    elif phase in {"accepted", "preparing"}:
+        status = "preparing" if active else "preparation_unverified"
+    return {key: record[key] for key in ("schema_version", "submission_id", "scope_id", "kind", "created_at",
+                                         "phase", "revision", "run_id", "retry_of")} | {
+        "status": status, "error": error, "updated_at": updated, "run_revision": run_revision,
+        "model_version_id": intent.get("model_version_id")}
 
 
 class TrainingSubmissions:
-    """Bound one active owner and retain a short in-memory submission receipt history."""
+    """Coordinate local jobs while durable receipts identify operations across processes."""
 
     def __init__(self):
         self._key = secrets.token_bytes(32)
         self._lock = threading.Lock()
-        self._jobs = OrderedDict()
         self._thread = None
         self._supervisor = None
         self._active = None
@@ -204,116 +305,161 @@ class TrainingSubmissions:
     def validate_token(self, scope, token):
         return len(token) == 64 and token.isascii() and hmac.compare_digest(self.token(scope), token)
 
+    def _active_key(self):
+        return None if self._active is None else self._active.key
+
     def submit(self, project, body):
-        key = (project.scope_id, body.submission_id)
+        intent = body.model_dump(mode="json")
+        kind = ("evaluation" if isinstance(body, TrainerEvaluationRequest) else
+                "retry" if isinstance(body, TrainerRetryRequest) else "training")
+        retry_of = body.source_run_id if kind == "retry" else None
         with self._lock:
+            store = _open(project, writable=True, create=True)
+            existing, run = receipts.get(store, body.submission_id)
+            active_key = self._active_key()
+            if existing is not None:
+                if existing["intent"] != intent or existing["kind"] != kind:
+                    raise SubmissionError("submission_conflict")
+                return _project(existing, run, active=active_key == (project.scope_id, body.submission_id))
             if self._closed or self._uncertain:
                 domain._fail("executor_unavailable")
-            previous = self._jobs.get(key)
-            if previous is not None:
-                if previous.body != body:
-                    raise SubmissionError("submission_conflict")
-                return previous.public()
-            if self._active is not None:
+            if active_key is not None:
                 raise SubmissionError("trainer_busy")
-            job = _Submission(body.model_copy(deep=True))
-            self._jobs[key] = self._active = job
-            while len(self._jobs) > 32:
-                self._jobs.popitem(last=False)
+            if kind == "retry":
+                try:
+                    _retry_source(store, body)
+                except SubmissionError:
+                    previous, previous_run = receipts.get(store, body.submission_id)
+                    if previous is None:
+                        raise
+                    if previous["intent"] != intent or previous["kind"] != kind:
+                        raise SubmissionError("submission_conflict")
+                    return _project(previous, previous_run)
+            record, run, created = receipts.accept(store, kind=kind, intent=intent, retry_of=retry_of)
+            if not created:
+                return _project(record, run)
+            job = _Submission(body, store)
+            self._active = job
             self._thread = threading.Thread(target=self._execute, args=(project, job),
                                             name="ctl-training-owner", daemon=True)
             try:
                 self._thread.start()
             except RuntimeError:
-                self._jobs.pop(key)
                 self._active = self._thread = None
+                receipts.transition(store, body.submission_id, record["revision"], "failed",
+                                    error="executor_unavailable")
                 domain._fail("executor_unavailable")
-            return job.public()
+            return _project(record, None, active=True)
 
-    def get(self, scope, submission_id, *, cancel=False):
-        with self._lock:
-            job = self._jobs.get((scope, submission_id))
-            if job is None:
-                raise SubmissionError("submission_not_found")
-            if cancel:
-                if job.status not in ("preparing", "cancel_requested") or job.run_id is not None:
+    def get(self, project, submission_id, *, cancel=False):
+        store = _open(project, writable=cancel)
+        record, run = receipts.get(store, submission_id)
+        if record is None:
+            raise SubmissionError("submission_not_found")
+        if cancel:
+            if run is not None:
+                if run.state not in {"CREATED", "STARTING", "RUNNING", "CANCEL_REQUESTED"}:
                     raise SubmissionError("submission_conflict")
-                job.cancel.set()
-                job.status = "cancel_requested"
-            return job.public()
+                run = TrainingRunSupervisor(store).cancel(run.run_id, expected_revision=run.revision)
+            elif record["phase"] != "cancelled":
+                record = receipts.transition(store, submission_id, record["revision"], "cancelled")
+        with self._lock:
+            return _project(record, run, active=self._active_key() == (project.scope_id, submission_id))
+
+    def list(self, project, *, after=None, limit=12):
+        try:
+            rows, cursor = receipts.list_recent(_open(project), after=after, limit=limit)
+        except SubmissionError as error:
+            if error.code != "submission_not_found":
+                raise
+            rows, cursor = (), None
+        with self._lock:
+            key = self._active_key()
+        return {"items": [_project(record, run, active=key == (project.scope_id, record["submission_id"]))
+                          for record, run in rows], "next_after_submission_id": cursor}
+
+    def abandon(self, project, submission_id, *, expected_revision, expected_run_revision=None):
+        store = _open(project, writable=True)
+        with receipts.lease(store):
+            record, run = receipts.get(store, submission_id)
+            if record is None:
+                raise SubmissionError("submission_not_found")
+            if record["revision"] != expected_revision:
+                raise SubmissionError("submission_conflict")
+            if run is None:
+                if expected_run_revision is not None:
+                    raise SubmissionError("submission_conflict")
+                if record["phase"] != "interrupted":
+                    record = receipts.transition(store, submission_id, expected_revision, "interrupted",
+                                                 error="preparation_abandoned")
+            elif run.revision != expected_run_revision or run.state != "CREATED":
+                raise SubmissionError("recovery_requires_intervention")
+            else:
+                run = TrainingRunSupervisor(store).cancel(run.run_id, expected_revision=run.revision)
+        return _project(record, run)
+
+    def _prepare(self, project, job):
+        body = job.body
+        if isinstance(body, TrainerEvaluationRequest):
+            if body.device not in capabilities()["profiles"].get(body.profile, ()):
+                raise SubmissionError("host_profile_unavailable")
+            return execution_adapter.create_evaluation_request(
+                project=project, source_run_id=body.source_run_id, role=body.checkpoint_role,
+                dataset=body.dataset, settings=body.settings.model_dump(), profile=body.profile,
+                device=body.device, snapshot_id=body.snapshot_id, model_version_id=body.model_version_id)
+        if isinstance(body, TrainerRetryRequest):
+            original_body, original = _retry_source(job.store, body)
+            plan, request = _plan_and_request(project, original_body, original=original)
+            if request.sha256 != original["executor_identity"]["request_sha256"]:
+                raise SubmissionError("retry_execution_changed")
+            return plan, request
+        return _plan_and_request(project, body)
 
     def _execute(self, project, job):
-        status = "finished"
-        code = None
-        store = None
+        store, submission_id = job.store, job.body.submission_id
         try:
-            if isinstance(job.body, TrainerEvaluationRequest):
-                body = job.body
-                if body.device not in capabilities()["profiles"].get(body.profile, ()):
-                    raise SubmissionError("host_profile_unavailable")
-                plan, request = execution_adapter.create_evaluation_request(
-                    project=project, source_run_id=body.source_run_id, role=body.checkpoint_role,
-                    dataset=body.dataset, settings=body.settings.model_dump(), profile=body.profile,
-                    device=body.device, snapshot_id=body.snapshot_id, model_version_id=body.model_version_id)
-            else:
-                plan, request = _plan_and_request(project, job.body)
-            with self._lock:
-                if job.cancel.is_set() or self._closed:
-                    status = "cancelled"
+            with receipts.lease(store):
+                record, _ = receipts.get(store, submission_id)
+                if record["phase"] != "accepted":
                     return
-            store = TrainingRunStore.initialize(project=project)
-            evaluation = request.to_dict().get("evaluation")
-            if evaluation is None:
-                run = create_provider_training_run(plan, store=store, request_sha256=request.sha256)
-            else:
-                run = create_provider_training_run(plan, store=store, request_sha256=request.sha256, evaluation=evaluation)
-            controller = TrainingRunSupervisor(store)
-            with self._lock:
-                job.run_id = run.run_id
-                self._supervisor = controller
-                cancelled = job.cancel.is_set() or self._closed
-                job.status = "cancel_requested" if cancelled else "running"
-            if cancelled:
-                controller.cancel(run.run_id, expected_revision=run.revision)
-                status = "cancelled"
-            else:
+                receipts.transition(store, submission_id, record["revision"], "preparing")
+                plan, request = self._prepare(project, job)
+                with self._lock:
+                    if self._closed:
+                        current, _ = receipts.get(store, submission_id)
+                        if current["phase"] == "preparing":
+                            receipts.transition(store, submission_id, current["revision"], "cancelled")
+                        return
+                    execution = request.to_dict()
+                    run = create_provider_training_run(plan, store=store, request_sha256=request.sha256,
+                        evaluation=execution.get("evaluation"), submission_id=submission_id,
+                        publication_id=execution["publication_id"])
+                    controller = TrainingRunSupervisor(store)
+                    self._supervisor = controller
                 outcome = controller.start(run.run_id, expected_revision=run.revision, request=request)
-                if outcome.state == "CANCELLED":
-                    status = "cancelled"
-                elif outcome.state != "SUCCEEDED":
-                    status = "failed"
-                    code = (outcome.to_dict()["error"] or {}).get("code", "trainer_submission_failed")
+                if (outcome.to_dict()["error"] or {}).get("code") == "cancellation_requires_intervention":
+                    with self._lock:
+                        self._uncertain = True
         except Exception as error:
-            status = "failed"
-            code = getattr(error, "code", "trainer_submission_failed")
+            code = _failure(error)
             if code == "cancellation_requires_intervention":
-                chain = []
-                cause = error
-                while cause is not None and len(chain) < 8:
-                    chain.append((type(cause).__name__, getattr(cause, "code", None),
-                                  getattr(cause, "errno", None), getattr(cause, "winerror", None),
-                                  getattr(cause, "__notes__", ())))
-                    cause = cause.__cause__ or cause.__context__
-                _LOG.error("Trainer run %s cleanup requires intervention: %s", job.run_id, chain)
-            if code in ("run_conflict", "run_not_startable") and store is not None and job.run_id is not None:
-                try:
-                    if store.get(job.run_id).state == "CANCELLED":
-                        status, code = "cancelled", None
-                except domain.TrainingRunError:
-                    pass
+                with self._lock:
+                    self._uncertain = True
+                _LOG.error("Trainer submission %s requires intervention", submission_id)
+            try:
+                current, linked = receipts.get(store, submission_id)
+                if current is not None and linked is None and current["phase"] in {"accepted", "preparing"}:
+                    receipts.transition(store, submission_id, current["revision"], "failed", error=code)
+            except domain.TrainingRunError:
+                _LOG.warning("Trainer receipt %s needs reconciliation after %s", submission_id, code)
         finally:
             with self._lock:
-                job.status, job.error = status, code
-                if code == "cancellation_requires_intervention":
-                    self._uncertain = True
                 self._supervisor = self._active = None
 
     def close(self):
         with self._lock:
             self._closed = True
-            job, supervisor, thread = self._active, self._supervisor, self._thread
-            if job is not None:
-                job.cancel.set()
+            supervisor, thread = self._supervisor, self._thread
         try:
             if supervisor is not None:
                 supervisor.close()

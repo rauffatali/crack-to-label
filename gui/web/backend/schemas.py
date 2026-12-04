@@ -912,6 +912,8 @@ class TrainerRunExit(_RunReadModel):
 class TrainerRunRecord(_RunReadModel):
     run_id: RunId
     plan_id: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    submission_id: RunId | None = None
+    retry_of: RunId | None = None
     execution_kind: Literal["contract_probe", "ultralytics_train_v1"]
     state: Literal["CREATED", "STARTING", "RUNNING", "CANCEL_REQUESTED",
                    "SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"]
@@ -955,6 +957,15 @@ class TrainerRunCancelRequest(_RunReadModel):
     expected_revision: Annotated[int, Field(ge=1, le=65535)]
 
 
+class TrainerRetryRequest(TrainerRunCancelRequest):
+    submission_id: RunId
+    source_run_id: RunId
+
+
+class TrainerSubmissionRecoveryRequest(TrainerRunCancelRequest):
+    expected_run_revision: Annotated[int, Field(ge=1, le=65535)] | None = None
+
+
 class TrainerRunRecoveryResponse(_RunReadModel):
     project_scope: RunScope
     run_id: RunId
@@ -976,7 +987,7 @@ class TrainerStartRequest(_RunReadModel):
     submission_id: RunId
     snapshot_id: StableImageId
     split: TrainerStartSplitRequest
-    model: str = Field(min_length=1, max_length=64)
+    model: str = Field(max_length=64, pattern=r"^[a-z0-9-]+\.pt$")
     profile: Literal["strict-linux-cpu-v1", "trusted-local-v1"]
     workload: Literal["smoke", "research"]
     device: str = Field(pattern=r"^(cpu|GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$")

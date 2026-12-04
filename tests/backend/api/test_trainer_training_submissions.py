@@ -22,6 +22,7 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
 from core.trainer.training_run_store import TrainingRunStore
+from core.trainer import training_plan, training_run as domain, training_submission_store as receipts
 from gui.web.backend.api import trainer
 from gui.web.backend.local_security import install_local_security
 from gui.web.backend.services import training_submissions
@@ -76,6 +77,211 @@ class ApplicationFixture(SnapshotFixture):
 
 
 class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
+    def test_run_creation_and_receipt_association_commit_together(self):
+        from tests.core.trainer.test_training_run import header
+
+        body = self.proposal(self.images)
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        record, _, created = receipts.accept(store, kind="training", intent=body)
+        self.assertTrue(created)
+        preparing = receipts.transition(store, body["submission_id"], record["revision"], "preparing")
+        plan = training_plan.training_plan_from_dict(header()["plan"])
+        arguments = {"request_sha256": "a" * 64, "publication_id": "b" * 64,
+                     "submission_id": body["submission_id"]}
+        with patch.object(receipts, "_transition", side_effect=RuntimeError("crash after run insertion")):
+            with self.assertRaisesRegex(RuntimeError, "crash after run insertion"):
+                store._create(plan, **arguments)
+        reopened = TrainingRunStore.open(project=self.project_storage, writable=True)
+        self.assertEqual(reopened.list_runs(), ())
+        self.assertEqual(receipts.get(reopened, body["submission_id"]), (preparing, None))
+        created_run = reopened._create(plan, **arguments)
+        receipt, run = receipts.get(reopened, body["submission_id"])
+        self.assertEqual(created_run, run)
+        self.assertEqual(receipt["run_id"], run.run_id)
+        self.assertEqual(run.to_dict()["submission"], receipts.binding(receipt))
+        with self.assertRaises(domain.TrainingRunError):
+            reopened._create(plan, **arguments)
+        self.assertEqual(reopened.list_runs(), (run,))
+
+    def test_admission_is_idempotent_under_concurrent_store_writers_and_bounded(self):
+        body = self.proposal(self.images)
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        with patch.object(receipts, "MAX_RECORDS", 2), ThreadPoolExecutor(max_workers=2) as threads:
+            results = list(threads.map(lambda _: receipts.accept(store, kind="training", intent=body), range(2)))
+            self.assertEqual(sorted(result[2] for result in results), [False, True])
+            self.assertEqual(results[0][:2], results[1][:2])
+            distinct = {**body, "submission_id": uuid.uuid4().hex}
+            self.assertTrue(receipts.accept(store, kind="training", intent=distinct)[2])
+            with self.assertRaises(domain.TrainingRunError) as refusal:
+                receipts.accept(store, kind="training", intent={**body, "submission_id": uuid.uuid4().hex})
+            self.assertEqual(refusal.exception.code, "submission_capacity_exhausted")
+            page, cursor = receipts.list_recent(store, limit=1)
+            self.assertEqual(page[0][0]["submission_id"], distinct["submission_id"])
+            older, end = receipts.list_recent(store, after=cursor, limit=1)
+            self.assertEqual(older[0][0]["submission_id"], body["submission_id"])
+            self.assertIsNone(end)
+
+    def test_committed_receipt_in_wal_reopens_without_checkpointing(self):
+        body = self.proposal(self.images)
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        child = """
+import json, os, sys
+from core.storage import ApplicationStorage
+from core.trainer import training_run_store as runs, training_submission_store as receipts
+body = json.loads(sys.argv[1])
+project = ApplicationStorage.open().open_project(body["project_scope"])
+store = runs.TrainingRunStore.open(project=project, writable=True)
+runs._checkpoint = lambda *_: os._exit(17)
+receipts.accept(store, kind="training", intent=body)
+"""
+        crashed = subprocess.run([sys.executable, "-B", "-c", child, json.dumps(body)],
+                                 capture_output=True, timeout=40)
+        self.assertEqual(crashed.returncode, 17, crashed.stderr)
+        files = [store._root / name for name in ("runs.sqlite3", "runs.sqlite3-wal")]
+        before = [file.read_bytes() for file in files]
+        self.assertTrue(before[1])
+        reopened = TrainingRunStore.open(project=self.project_storage, inspect_pending=True)
+        receipt, run = receipts.get(reopened, body["submission_id"])
+        self.assertEqual(receipt["phase"], "accepted")
+        self.assertIsNone(run)
+        self.assertEqual([file.read_bytes() for file in files], before)
+        self.assertEqual(receipts.get(TrainingRunStore.initialize(project=self.project_storage),
+                                    body["submission_id"]), (receipt, None))
+
+    def test_committed_association_in_wal_reopens_through_run_history(self):
+        body = self.proposal(self.images)
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        receipt, _, _ = receipts.accept(store, kind="training", intent=body)
+        receipts.transition(store, body["submission_id"], receipt["revision"], "preparing")
+        child = """
+import os, sys
+from core.storage import ApplicationStorage
+from core.trainer import training_plan, training_run_store as runs
+from tests.core.trainer.test_training_run import header
+project = ApplicationStorage.open().open_project(sys.argv[1])
+store = runs.TrainingRunStore.open(project=project, writable=True)
+plan = training_plan.training_plan_from_dict(header()["plan"])
+runs._checkpoint = lambda *_: os._exit(17)
+store._create(plan, request_sha256="a"*64, submission_id=sys.argv[2], publication_id="b"*64)
+"""
+        crashed = subprocess.run([sys.executable, "-B", "-c", child, self.scope, body["submission_id"]],
+                                 capture_output=True, timeout=40)
+        self.assertEqual(crashed.returncode, 17, crashed.stderr)
+        files = [store._root / name for name in ("runs.sqlite3", "runs.sqlite3-wal")]
+        before = [file.read_bytes() for file in files]
+        headers = {"X-Trainer-Control": self.jobs.token(self.scope)}
+        response = self.client.get(f"/api/trainer/submissions/{body['submission_id']}",
+                                   params={"project_scope": self.scope}, headers=headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        receipt = response.json()
+        self.assertEqual(receipt["status"], "run_associated")
+        run = self.client.get(f"/api/trainer/runs/{receipt['run_id']}", params={"project_scope": self.scope})
+        self.assertEqual(run.status_code, 200, run.text)
+        self.assertEqual(run.json()["run"]["submission_id"], body["submission_id"])
+        self.assertEqual([file.read_bytes() for file in files], before)
+
+    def test_reopened_unowned_launch_cannot_be_abandoned_or_retried(self):
+        from tests.core.trainer.test_training_run import CONTROLLER, NONCE, header
+
+        body = self.proposal(self.images)
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        record, _, _ = receipts.accept(store, kind="training", intent=body)
+        receipts.transition(store, body["submission_id"], record["revision"], "preparing")
+        plan = training_plan.training_plan_from_dict(header()["plan"])
+        run = store._create(plan, request_sha256="a" * 64, submission_id=body["submission_id"],
+                            publication_id="b" * 64)
+        run = store._claim_launch(run.run_id, expected_revision=run.revision, nonce=NONCE, controller_id=CONTROLLER)
+        reopened = training_submissions.TrainingSubmissions()
+        self.addCleanup(reopened.close)
+        client = self.client_for(reopened)
+        headers = {"X-Trainer-Control": reopened.token(self.scope)}
+        path = f"/api/trainer/submissions/{body['submission_id']}"
+        response = client.get(path, headers=headers, params={"project_scope": self.scope})
+        self.assertEqual(response.status_code, 200, response.text)
+        record = response.json()
+        self.assertEqual(record["status"], "requires_intervention")
+        response = client.post(path + "/abandon", headers=headers, json={
+            "project_scope": self.scope, "expected_revision": record["revision"],
+            "expected_run_revision": run.revision})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()["detail"]["code"], "recovery_requires_intervention")
+        response = client.post(f"/api/trainer/runs/{run.run_id}/retry", headers=headers, json={
+            "project_scope": self.scope, "source_run_id": run.run_id, "expected_revision": run.revision,
+            "submission_id": uuid.uuid4().hex})
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(store.list_runs(), (run,))
+
+    def test_retry_association_refuses_changed_execution_and_preserves_original(self):
+        from tests.core.trainer.test_training_run import header
+
+        body = self.proposal(self.images)
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        plan = training_plan.training_plan_from_dict(header()["plan"])
+        receipt, _, _ = receipts.accept(store, kind="training", intent=body)
+        receipts.transition(store, body["submission_id"], receipt["revision"], "preparing")
+        original = store._create(plan, request_sha256="a" * 64, submission_id=body["submission_id"],
+                                 publication_id="b" * 64)
+        original = store.request_cancel(original.run_id, expected_revision=original.revision)
+        retry = {"project_scope": self.scope, "submission_id": uuid.uuid4().hex,
+                 "source_run_id": original.run_id, "expected_revision": original.revision}
+        receipt, _, _ = receipts.accept(store, kind="retry", intent=retry, retry_of=original.run_id)
+        receipts.transition(store, retry["submission_id"], receipt["revision"], "preparing")
+        for request_digest, publication in (("c" * 64, "b" * 64), ("a" * 64, "c" * 64)):
+            with self.subTest(request_digest=request_digest, publication=publication):
+                with self.assertRaises(domain.TrainingRunError) as refusal:
+                    store._create(plan, request_sha256=request_digest, publication_id=publication,
+                                  submission_id=retry["submission_id"])
+                self.assertEqual(refusal.exception.code, "submission_conflict")
+        self.assertEqual(store.list_runs(), (original,))
+        linked = store._create(plan, request_sha256="a" * 64, publication_id="b" * 64,
+                               submission_id=retry["submission_id"])
+        self.assertNotEqual(linked.run_id, original.run_id)
+        self.assertEqual(linked.to_dict()["submission"]["retry_of"], original.run_id)
+        self.assertEqual(receipts.get(store, retry["submission_id"])[1], linked)
+        self.assertEqual(store.get(original.run_id), original)
+
+    def test_recovery_requires_current_revision_and_does_not_override_active_owner(self):
+        body = self.proposal(self.images)
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        record, _, _ = receipts.accept(store, kind="training", intent=body)
+        path = f"/api/trainer/submissions/{body['submission_id']}/abandon"
+        headers = {"X-Trainer-Control": self.jobs.token(self.scope)}
+        payload = {"project_scope": self.scope, "expected_revision": record["revision"]}
+        with receipts.lease(store):
+            response = self.client.post(path, headers=headers, json=payload)
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertEqual(response.json()["detail"]["code"], "submission_busy")
+        self.assertEqual(receipts.get(store, body["submission_id"])[0], record)
+        response = self.client.post(path, headers=headers, json=payload)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["status"], "interrupted")
+        self.assertEqual(self.client.post(path, headers=headers, json=payload).status_code, 409)
+        self.assertEqual(store.list_runs(), ())
+
+    def test_receipt_reopens_and_duplicate_intent_does_not_prepare_again(self):
+        body = self.proposal(self.images)
+        path = "/api/trainer/submissions"
+        headers = {"X-Trainer-Control": self.jobs.token(self.scope)}
+        self.assertEqual(self.client.post(path, json=body, headers=headers).status_code, 202)
+        for job in self.poll(body, headers):
+            if job["status"] == "failed":
+                break
+        self.jobs.close()
+        reopened = training_submissions.TrainingSubmissions()
+        self.addCleanup(reopened.close)
+        client = self.client_for(reopened)
+        headers = {"X-Trainer-Control": reopened.token(self.scope)}
+        with patch.object(training_submissions, "_plan_and_request",
+                          side_effect=AssertionError("duplicate started preparation")):
+            response = client.get(path + "/" + body["submission_id"],
+                                  params={"project_scope": self.scope}, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json(), job)
+            self.assertEqual(client.post(path, json=body, headers=headers).json(), job)
+            conflict = client.post(path, json={**body, "epochs": 2}, headers=headers)
+            self.assertEqual(conflict.status_code, 409, conflict.text)
+        self.assertEqual(TrainingRunStore.open(project=self.project_storage).list_runs(), ())
+
     def test_cuda_device_label_uses_a_single_utf8_middle_dot_per_separator(self):
         device = "GPU-12345678-1234-1234-1234-123456789abc"
         with patch.object(training_submissions.sys, "platform", "win32"), \
@@ -144,7 +350,7 @@ class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
                         self.assertIsNone(job["run_id"])
                         break
 
-    def test_shutdown_during_preparation_does_not_initialize_a_run(self):
+    def test_shutdown_during_preparation_retains_cancelled_receipt_without_creating_run(self):
         body = self.proposal(self.images)
         entered, release = threading.Event(), threading.Event()
 
@@ -154,8 +360,7 @@ class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
             return None, None
 
         headers = {"X-Trainer-Control": self.jobs.token(self.scope)}
-        with patch.object(training_submissions, "_plan_and_request", side_effect=prepare), patch.object(
-                TrainingRunStore, "initialize", side_effect=AssertionError("run store initialization")):
+        with patch.object(training_submissions, "_plan_and_request", side_effect=prepare):
             self.assertEqual(self.client.post("/api/trainer/submissions", json=body, headers=headers).status_code, 202)
             self.assertTrue(entered.wait(5))
             with ThreadPoolExecutor(max_workers=1) as executor:
@@ -165,8 +370,9 @@ class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
                     time.sleep(.01)
                 release.set()
                 shutting_down.result(timeout=5)
-        self.assertEqual(self.jobs.get(self.scope, body["submission_id"])["status"], "cancelled")
-        self.assertIsNone(self.jobs.get(self.scope, body["submission_id"])["run_id"])
+        self.assertEqual(self.jobs.get(self.project_storage, body["submission_id"])["status"], "cancelled")
+        self.assertIsNone(self.jobs.get(self.project_storage, body["submission_id"])["run_id"])
+        self.assertEqual(TrainingRunStore.open(project=self.project_storage).list_runs(), ())
 
 
 @unittest.skipUnless(os.environ.get("CTL_QUALIFY_REAL_TRAINING") == "1", "explicit native application qualification")

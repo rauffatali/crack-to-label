@@ -117,6 +117,7 @@ def capabilities(reference=None):
                    "research_publication_bytes": RESEARCH_BYTES, "research_max_images": RESEARCH_IMAGES,
                    "extended_research_epochs": capacity.EXTENDED_RESEARCH_EPOCHS,
                    "extended_research_images": capacity.EXTENDED_RESEARCH_IMAGES,
+                   "extended_research_image_epochs": capacity.EXTENDED_RESEARCH_IMAGE_EPOCHS,
                    "extended_research_seconds": 1200},
     }
 
@@ -172,6 +173,7 @@ def _plan_and_request(project, body, *, original=None, preparation=None, mode="s
                 and (original_initialization is not None or body.registered_parent is not None)):
             raise SubmissionError("retry_initialization_changed")
         training_plan_builder.revalidate_training_plan(plan, root=root)
+        _check_extended_volume(plan.to_dict()["split_plan"], body.epochs, recipe)
         publication_id = original["submission"]["publication_id"]
         policy = original.get("submission_admission", {}).get("cpu_policy")
         return _execution_request(project, body, plan, publication_id, data, recipe, policy=policy)
@@ -183,6 +185,7 @@ def _plan_and_request(project, body, *, original=None, preparation=None, mode="s
                    else RESEARCH_IMAGES if research else SMOKE_IMAGES)
     if len(split_wire["train_member_ids"]) + len(split_wire["validation_member_ids"]) > image_limit:
         domain._fail("provider_quota_exceeded")
+    _check_extended_volume(split_wire, body.epochs, recipe)
     model = _supported_models()[body.model]
     segment = model.architecture_head == "instance_segment"
     adapter = adapter_identity.create_training_adapter_identity(
@@ -207,6 +210,12 @@ def _plan_and_request(project, body, *, original=None, preparation=None, mode="s
         return plan, None
     return _execution_request(project, body, plan, publication_id, data, recipe,
                               policy=cpu_policy() if body.profile == STRICT else None)
+
+
+def _check_extended_volume(split, epochs, recipe):
+    images = len(split["train_member_ids"]) + len(split["validation_member_ids"])
+    if recipe == capacity.EXTENDED_RESEARCH_RECIPE and images * epochs > capacity.EXTENDED_RESEARCH_IMAGE_EPOCHS:
+        domain._fail("provider_quota_exceeded")
 
 
 def _execution_request(project, body, plan, publication_id, data, recipe, *, policy):
@@ -379,7 +388,8 @@ class TrainingSubmissions:
                     if previous["intent"] != intent or previous["kind"] != kind:
                         raise SubmissionError("submission_conflict")
                     return _project(previous, previous_run)
-            record, run, created = receipts.accept(store, kind=kind, intent=intent, retry_of=retry_of)
+            with receipts.lease(store):
+                record, run, created = receipts.accept(store, kind=kind, intent=intent, retry_of=retry_of)
             if not created:
                 return _project(record, run)
             job = _Submission(body, store)

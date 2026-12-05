@@ -34,6 +34,8 @@ def read_verified_result(run, verified):
              "artifacts": artifacts, "output_sha256": run["result"]["output_sha256"]}
     value["provenance"]["initial_checkpoint"] = {
         key: plan["checkpoint_identity"][key] for key in ("byte_count", "sha256")}
+    if getattr(verified, "reclamation", None):
+        value["workspace_state"] = verified.reclamation[0]
     if execution is not None:
         accelerator = execution.get("accelerator", {})
         value["provenance"].update(

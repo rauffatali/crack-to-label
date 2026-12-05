@@ -12,17 +12,24 @@ from .training_initialization import parent_of, validate_parent_output
 
 
 class VerifiedRunOutput:
-    def __init__(self, directory, rows):
+    def __init__(self, directory, rows, reclamation=None):
         self.directory = directory
         self.rows = {name: (size, sha) for name, size, sha in rows}
+        self.reclamation = reclamation
 
     def artifacts(self):
         items = []
+        original = ({name: (size, sha) for name, size, sha in self.reclamation[3]}
+                    if self.reclamation else self.rows)
         for role, filename in PUBLISHED_NAMES.items():
-            entry = self.rows.get(f"artifacts/{filename}")
+            name = f"artifacts/{filename}"
+            entry = original.get(name)
             if entry is not None:
                 size, sha = entry
-                items.append({"role": role, "bytes": size, "sha256": sha})
+                record = {"role": role, "bytes": size, "sha256": sha}
+                if name not in self.rows:
+                    record["availability"] = "reclaimed"
+                items.append(record)
         return items
 
     def read(self, section, filename, *, limit):
@@ -92,23 +99,38 @@ class VerifiedRunOutput:
         return execution
 
 
+def verify_workspace_owner(directory, run):
+    owner = domain._decode(workspace._read(directory, "owner.json", 8192))
+    expected = {"run_id": run["run_id"], "scope_id": run["scope_id"], "store_id": run["store_id"],
+                "launch_nonce": run["launch"]["nonce"], "controller_id": run["launch"]["controller_id"],
+                "identity": directory.identity, "request_sha256": run["executor_identity"]["request_sha256"]}
+    if any(owner.get(key) != value for key, value in expected.items()):
+        domain._fail("ownership_unverified")
+
+
 @contextmanager
-def open_verified_output(store, run):
+def open_verified_output(store, run, *, allow_reclaimed=False):
+    from .storage_resources import StorageResourceError
+    from .training_workspace_reclamation import proof
+
     if run["state"] != "SUCCEEDED" or run["execution_kind"] != domain.PROVIDER_KIND:
         domain._fail("run_not_found")
-    run_id = run["run_id"]
-    with native._pin(store._root) as root, root.child("work") as work, work.child(run_id) as directory:
-        owner = domain._decode(workspace._read(directory, "owner.json", 8192))
-        expected = {"run_id": run_id, "scope_id": run["scope_id"], "store_id": run["store_id"],
-                    "launch_nonce": run["launch"]["nonce"], "controller_id": run["launch"]["controller_id"],
-                    "identity": directory.identity, "request_sha256": run["executor_identity"]["request_sha256"]}
-        if any(owner.get(key) != value for key, value in expected.items()):
-            domain._fail("ownership_unverified")
-        rows = workspace.inventory(directory)
-        digest = hashlib.sha256(domain._canonical([list(row) for row in rows])).hexdigest()
-        if digest != run["result"]["output_sha256"]:
+    with native._pin(store._root) as root, root.child("work") as work, work.child(run["run_id"]) as directory:
+        verify_workspace_owner(directory, run)
+        try:
+            reclamation = proof(directory, run)
+        except StorageResourceError:
             domain._fail("provider_output_invalid")
-        output = VerifiedRunOutput(directory, rows)
+        if reclamation is None:
+            rows = workspace.inventory(directory)
+            digest = hashlib.sha256(domain._canonical([list(row) for row in rows])).hexdigest()
+            if digest != run["result"]["output_sha256"]:
+                domain._fail("provider_output_invalid")
+        else:
+            if not allow_reclaimed:
+                domain._fail("provider_output_invalid")
+            rows = reclamation[2]
+        output = VerifiedRunOutput(directory, rows, reclamation)
         parent = parent_of(run["plan"])
         if parent is not None and "evaluation" not in run:
             execution = output.execution(run)

@@ -393,7 +393,7 @@ export default function TrainerRunResults({ run, scope, peers, follow }: {
           const checkpoint = result.checkpoints[role]
           return <li key={role} className="break-all">{role} · {checkpoint ?
             <>epoch {number(checkpoint.epoch)} · {number(checkpoint.bytes)} bytes · SHA-256 <code>{checkpoint.sha256}</code>
-              {registered[role]
+              {checkpoint.availability === 'reclaimed' ? ' · Workspace copy reclaimed' : registered[role]
                 ? <Link className="btn-secondary ml-2" to={`/model-lake?version=${registered[role]}`}>Open {role} in Model Lake</Link>
                 : <button type="button" className="btn-secondary ml-2" disabled={registering}
                     onClick={() => void register(role)}>{registering ? 'Registering…' : `Register ${role}`}</button>}
@@ -401,7 +401,10 @@ export default function TrainerRunResults({ run, scope, peers, follow }: {
             'Unavailable'}</li>
         })}
       </ul>
-      <EvaluationForm result={result} scope={scope} follow={follow} />
+      {result.workspace_state
+        ? <p>{result.workspace_state === 'reclaimed' ? 'Workspace data reclaimed.' : 'Workspace cleanup was interrupted.'}{' '}
+            Registered models can be evaluated from Model Lake.</p>
+        : <EvaluationForm result={result} scope={scope} follow={follow} />}
     </>}
     {result.kind === 'evaluation' && <>
       <EvaluationDetails result={result} scope={scope} peers={peers} />

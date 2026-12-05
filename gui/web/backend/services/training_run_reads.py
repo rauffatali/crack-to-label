@@ -117,7 +117,7 @@ def read_artifacts(scope, run_id):
         run = store.get(run_id).to_dict()
         if run["state"] != "SUCCEEDED" or run["execution_kind"] != domain.PROVIDER_KIND:
             raise HTTPException(404, detail={"code": "artifacts_not_found"})
-        with open_verified_output(store, run) as verified:
+        with open_verified_output(store, run, allow_reclaimed=True) as verified:
             return {"output_sha256": run["result"]["output_sha256"], "items": verified.artifacts()}
     except (StorageError, domain.TrainingRunError) as exc:
         _error(exc)
@@ -132,7 +132,7 @@ def read_results(scope, run_id):
     try:
         store = _store(scope)
         run = store.get(run_id).to_dict()
-        with open_verified_output(store, run) as verified:
+        with open_verified_output(store, run, allow_reclaimed=True) as verified:
             return read_verified_result(run, verified)
     except UnverifiedEvaluation as exc:
         raise HTTPException(409, detail={"code": "evaluation_metrics_unverified",

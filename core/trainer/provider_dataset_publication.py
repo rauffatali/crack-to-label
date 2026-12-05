@@ -34,12 +34,16 @@ RESEARCH_BYTES = 48 * 1024 * 1024
 RESEARCH_IMAGES = 96
 RESEARCH_FILES = 2 * EXTENDED_RESEARCH_IMAGES + 3
 MAX_RESERVATIONS = 4
+MAX_RECLAIMED = 128
 MAX_TOTAL_BYTES = MAX_RESERVATIONS * MAX_BYTES + 1
 RESEARCH_TOTAL_BYTES = MAX_RESERVATIONS * RESEARCH_BYTES + 1
 MAX_FILES = 128
 MAX_METADATA_BYTES = 64 * 1024
 _STAGE_LOCK = ".storage.lock"
 _ASSET_PENDING = ".asset.pending"
+RECLAMATION = ".reclaim.json"
+RECLAIMED = ".reclaimed.json"
+RECLAMATION_PENDING = ".reclaim.pending"
 
 
 class PublicationError(ValueError):
@@ -177,6 +181,17 @@ def _entries(directory):
     return set(os.listdir(directory.fd if directory.fd is not None else directory.path))
 
 
+def reclamation_marker(directory, publication_id, scope_id):
+    metadata = read_file(directory, "manifest.json", limit=MAX_METADATA_BYTES)
+    owner = read_file(directory, "owner.json", limit=8192)
+    sha = digest(metadata)
+    if owner != canonical({"schema_version": 1, "scope_id": scope_id, "publication_id": publication_id,
+                           "manifest_sha256": sha}):
+        _fail("publication_corrupt")
+    return canonical({"schema_version": 1, "scope_id": scope_id, "publication_id": publication_id,
+                      "manifest_sha256": sha, "directory": directory.identity})
+
+
 def _record(directory, publication_id, scope_id):
     encoded = read_file(directory, "reservation.json", limit=MAX_METADATA_BYTES)
     value = json.loads(encoded)
@@ -206,8 +221,21 @@ def _record(directory, publication_id, scope_id):
                     r"\.owner\.[0-9a-f]{32}\.pending", name)):
                 _fail("budget_unknown")
     actual = _entries(directory)
-    if not actual <= {"reservation.json", *value["files"]}:
+    reclamation = actual & {RECLAMATION, RECLAIMED, RECLAMATION_PENDING}
+    if not actual <= {"reservation.json", *value["files"], *reclamation}:
         _fail("budget_unknown")
+    if reclamation:
+        marker = reclamation_marker(directory, publication_id, scope_id)
+        if RECLAIMED in reclamation and RECLAMATION not in reclamation or any(
+                read_file(directory, name, limit=8192) != marker for name in reclamation):
+            _fail("budget_unknown")
+        if RECLAIMED in reclamation:
+            kept = {"reservation.json", "manifest.json", "owner.json", RECLAMATION, RECLAIMED}
+            if resumable:
+                kept.add(_STAGE_LOCK)
+            if actual != kept:
+                _fail("budget_unknown")
+        value["reclamation"] = "reclaimed" if RECLAIMED in reclamation else "interrupted"
     size = 0
     for name in actual:
         with directory.file(name, os.O_RDONLY) as fd:
@@ -225,9 +253,9 @@ def _account(parent, scope_id):
         if os.fstat(fd).st_size != 1:
             _fail("budget_unknown")
     ids = sorted(entries - {".storage.lock"})
-    if len(ids) > MAX_RESERVATIONS:
+    if len(ids) > MAX_RESERVATIONS + MAX_RECLAIMED:
         _fail("budget_unknown")
-    used, charged, committed = 1, 1, 0
+    used, charged, committed, reclaimed = 1, 1, 0, 0
     expanded = False
     for publication_id in ids:
         _id(publication_id)
@@ -235,11 +263,17 @@ def _account(parent, scope_id):
             size, reservation = _record(directory, publication_id, scope_id)
             charge = reservation["charge"]
             used += size
+            if reservation.get("reclamation") == "reclaimed":
+                reclaimed += 1
+                continue
             charged += charge
             expanded |= charge == RESEARCH_BYTES
-            committed += "owner.json" in _entries(directory)
-    return {"reservations": len(ids), "committed_markers": committed,
-            "uncommitted": len(ids) - committed, "observed_bytes": used,
+            committed += "owner.json" in _entries(directory) and "reclamation" not in reservation
+    reservations = len(ids) - reclaimed
+    if reservations > MAX_RESERVATIONS or reclaimed > MAX_RECLAIMED:
+        _fail("budget_unknown")
+    return {"reservations": reservations, "committed_markers": committed,
+            "uncommitted": reservations - committed, "reclaimed": reclaimed, "observed_bytes": used,
             "charged_bytes": charged, "reservation_limit": MAX_RESERVATIONS,
             "byte_limit": RESEARCH_TOTAL_BYTES if expanded else MAX_TOTAL_BYTES}
 
@@ -457,6 +491,8 @@ def read_publication(destination, publication_id, *, expected_assets=None, inclu
             marker_bytes = read_file(directory, "owner.json", limit=8192)
             marker = json.loads(marker_bytes)
             _, reservation = _record(directory, publication_id, project.scope_id)
+            if "reclamation" in reservation:
+                return None
             charge = reservation["charge"]
             metadata = read_file(directory, "manifest.json", limit=MAX_METADATA_BYTES)
             if marker != {"schema_version": 1, "scope_id": project.scope_id,

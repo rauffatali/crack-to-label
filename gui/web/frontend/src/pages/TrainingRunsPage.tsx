@@ -6,6 +6,7 @@ import { useStore } from '../store'
 import TrainingStartForm from './TrainingStartForm'
 import TrainerRunResults from './TrainerRunResults'
 import { TrainerRetry, TrainerSubmissionHistory } from './TrainerSubmissionHistory'
+import { TrainerStoragePanel } from './TrainerStoragePanel'
 
 const stateLabel: Record<TrainerRun['state'], string> = {
   CREATED: 'Created',
@@ -258,5 +259,6 @@ function ProjectTraining() {
   const [submittedRun, setSubmittedRun] = useState<string | null>(
     run && /^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/.test(run) ? run : null,
   )
-  return <><TrainingStartForm onRun={setSubmittedRun} /><RunHistory submittedRun={submittedRun} follow={setSubmittedRun} /></>
+  return <><TrainingStartForm onRun={setSubmittedRun} /><RunHistory submittedRun={submittedRun} follow={setSubmittedRun} />
+    <TrainerStoragePanel /></>
 }

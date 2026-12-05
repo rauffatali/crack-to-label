@@ -135,7 +135,8 @@ export interface TrainerCapabilities {
   limits: { smoke_epochs: number; smoke_batch: number; strict_research_epochs: number;
     strict_research_batch: number; trusted_research_epochs: number; cpu_research_batch: number;
     cuda_research_batch: number; max_images: number; research_max_images?: number;
-    extended_research_epochs?: number; extended_research_images?: number; extended_research_seconds?: number };
+    extended_research_epochs?: number; extended_research_images?: number; extended_research_image_epochs?: number;
+    extended_research_seconds?: number };
 }
 
 export interface TrainerSubmission {
@@ -153,6 +154,60 @@ export interface TrainerSubmission {
   preparation?: { publication_id: string; phase: 'publishing' | 'ready'; total: number; completed: number } | null;
   run_id: string | null;
   error: string | null;
+}
+
+export interface TrainerResourceReference {
+  kind: string; id: string; reason: string; live: boolean;
+}
+
+export interface TrainerStorageItem {
+  kind: string; id: string; state: string; files: number | null;
+  logical_bytes: number; allocated_bytes: number | null; reserved_bytes: number; retained_bytes: number;
+  references: TrainerResourceReference[]; blocking_reasons: string[]; reclaimable: boolean;
+}
+
+export interface TrainerStorageInventory {
+  project_scope: string;
+  items: TrainerStorageItem[];
+  limits: { provider_reservations: number; provider_bytes: number; workspace_bytes: number; submissions: number;
+    workspace_slots: number; project_workspace_bytes: number; model_artifact_bytes: number | null };
+}
+
+export interface TrainerSnapshotDetails {
+  project_scope: string; snapshot_id: string;
+  class_map: { class_id: number; label: string }[];
+  members: { stable_image_id: string; normalized_rel_path: string; annotation_count: number; approval_state: string }[];
+}
+
+export type TrainerReclamationKind = 'workspace' | 'provider_publication'
+
+export interface TrainerReclamationPreview {
+  project_scope: string; resource_id: string; kind: TrainerReclamationKind; preview_token: string | null;
+  state: string; reclaimable_bytes: number; blocking_reasons: string[]; references: TrainerResourceReference[];
+}
+
+type TrainerAuthority = Pick<TrainerCapabilities, 'project_scope' | 'control_token'>
+
+async function getTrainerStorage(cap: TrainerAuthority, signal?: AbortSignal) {
+  return (await http.get<TrainerStorageInventory>('/trainer/storage', lakeConfig(cap, signal))).data
+}
+
+async function getTrainerSnapshot(cap: TrainerAuthority, id: string, signal?: AbortSignal) {
+  return (await http.get<TrainerSnapshotDetails>(`/trainer/snapshot-library/${id}`, lakeConfig(cap, signal))).data
+}
+
+const reclaimPath = (kind: TrainerReclamationKind, id: string) =>
+  `/trainer/storage/${kind === 'workspace' ? 'workspaces' : 'publications'}/${id}/reclaim`
+
+async function previewTrainerReclamation(cap: TrainerCapabilities, kind: TrainerReclamationKind, id: string) {
+  return (await http.get<TrainerReclamationPreview>(
+    reclaimPath(kind, id), lakeConfig(cap))).data
+}
+
+async function confirmTrainerReclamation(cap: TrainerCapabilities, preview: TrainerReclamationPreview) {
+  return (await http.post<{ project_scope: string; resource_id: string; kind: TrainerReclamationKind;
+    reclaimed_bytes: number; state: string }>(reclaimPath(preview.kind, preview.resource_id),
+    { project_scope: cap.project_scope, preview_token: preview.preview_token }, lakeConfig(cap))).data
 }
 
 async function getTrainerSubmissions(cap: TrainerCapabilities, signal: AbortSignal, after: string | null) {
@@ -283,6 +338,7 @@ async function getTrainerArtifacts(projectScope: string, runId: string) {
 }
 
 export interface TrainerArtifact {
+  availability?: 'reclaimed';
   role: string;
   bytes: number;
   sha256: string;
@@ -311,6 +367,7 @@ interface TrainerEvaluationIntent {
 }
 
 interface TrainerResultBase {
+  workspace_state?: 'reclaimed' | 'interrupted';
   run_id: string;
   elapsed_seconds: number | null;
   output_sha256: string;
@@ -483,7 +540,7 @@ export interface LakeDetails {
   history: { revision: number; action: string; at: string; reason?: string }[];
 }
 
-function lakeConfig(capabilities: TrainerCapabilities, signal?: AbortSignal) {
+function lakeConfig(capabilities: TrainerAuthority, signal?: AbortSignal) {
   return { headers: { 'X-Trainer-Control': capabilities.control_token }, signal,
     params: { project_scope: capabilities.project_scope }, timeout: 120_000 };
 }
@@ -1033,6 +1090,10 @@ export const api = {
   acknowledgeTrainerSubmission,
   retryTrainerRun,
   continueTrainerPreparation,
+  getTrainerStorage,
+  getTrainerSnapshot,
+  previewTrainerReclamation,
+  confirmTrainerReclamation,
   recoverTrainerOperation,
   getTrainerArtifacts,
   getTrainerResults,

@@ -104,6 +104,41 @@ def association_fixture(scope, submission_id=None, *, epochs=1):
 
 
 class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
+    def test_extended_research_admits_individual_and_bounded_combined_workloads(self):
+        recipe = training_submissions.capacity.EXTENDED_RESEARCH_RECIPE
+        for images, epochs in ((104, 1), (8, 24), (104, 4), (112, 4)):
+            with self.subTest(images=images, epochs=epochs):
+                training_submissions._check_extended_volume(
+                    {"train_member_ids": list(range(images - 2)), "validation_member_ids": [1, 2]}, epochs, recipe)
+        with self.assertRaisesRegex(domain.TrainingRunError, "provider_quota_exceeded"):
+            training_submissions._check_extended_volume(
+                {"train_member_ids": list(range(102)), "validation_member_ids": [1, 2]}, 24, recipe)
+
+    def test_reclamation_http_requires_local_control_and_excludes_model_loading(self):
+        from core.trainer import provider_dataset_publication
+        from gui.web.backend.services.annotation_loading import LOAD_SLOT
+
+        TrainingRunStore.initialize(project=self.project_storage)
+        destination = self.project_storage.provider_dataset_destination()
+        publication_id = "c" * 64
+        provider_dataset_publication.publish(destination, publication_id, provenance={}, assets=(("a.png", b"proof"),))
+        url = f"/api/trainer/storage/publications/{publication_id}/reclaim"
+        params = {"project_scope": self.scope}
+        self.assertEqual(self.client.get(url, params=params).status_code, 403)
+        headers = {"X-Trainer-Control": self.jobs.token(self.scope)}
+        response = self.client.get(url, params=params, headers=headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        body = {**params, "preview_token": response.json()["preview_token"]}
+        with LOAD_SLOT:
+            refused = self.client.post(url, json=body, headers=headers)
+        self.assertEqual(refused.status_code, 409, refused.text)
+        self.assertEqual(refused.json()["detail"]["code"], "model_loading")
+        self.assertIsNotNone(provider_dataset_publication.read_publication(destination, publication_id))
+        finished = self.client.post(url, json=body, headers=headers)
+        self.assertEqual(finished.status_code, 200, finished.text)
+        self.assertEqual(finished.json()["state"], "reclaimed")
+
     def test_explicit_reopened_preparation_does_not_launch_training(self):
         body, plan, execution = association_fixture(self.scope)
         store = TrainingRunStore.initialize(project=self.project_storage)
@@ -514,7 +549,13 @@ class ApplicationNativeAcceptance(ApplicationFixture, unittest.TestCase):
             locations = [(Path(frame.filename).name, frame.lineno, frame.name)
                          for frame in traceback.extract_tb(error.__traceback__)]
             print("APP_ABORT", type(error).__name__, getattr(error, "code", None), locations, flush=True)
-            return abort(supervisor, owner, error)
+            try:
+                return abort(supervisor, owner, error)
+            finally:
+                if children:
+                    child = children[-1]
+                    print("APP_NATIVE_EXIT", getattr(child, "exit_code", None),
+                          bytes(getattr(child, "diagnostic", b"")).decode("utf-8", "replace"), flush=True)
 
         def capture(*args, **kwargs):
             child = native_create(*args, **kwargs)
@@ -851,7 +892,7 @@ print(n)
     def test_windows_extended_cpu_combined(self):
         settings = {"schema_version": 1, "image_size": 96, "optimizer": "SGD", "learning_rate_ppm": 1000,
                     "horizontal_flip_ppm": 250000}
-        self.exercise(model="yolo11n.pt", images=104, extended_epochs=24, train_only=True, research_settings=settings)
+        self.exercise(model="yolo11n.pt", images=104, extended_epochs=4, train_only=True, research_settings=settings)
 
     @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
     def test_windows_cpu_yolov8n_segmentation(self):

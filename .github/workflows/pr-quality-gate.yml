@@ -87,7 +87,7 @@ jobs:
       - name: Run passive TrainingRun read and exception safety regressions
         run: .venv/bin/python -B -m unittest tests.core.storage.test_ownership tests.backend.api.test_trainer_training_run_read_api tests.backend.api.test_trainer_training_submissions.ApplicationAdmissionTests tests.backend.api.test_backend_exception_safety -v
       - name: Run managed Trainer storage adoption regressions
-        run: .venv/bin/python -B -m unittest tests.core.trainer.test_storage_adoption tests.backend.api.test_trainer_materialization_api -v
+        run: .venv/bin/python -B -m unittest tests.core.trainer.test_storage_adoption tests.core.trainer.test_storage_resources tests.backend.api.test_trainer_materialization_api -v
       - name: Run durable TrainingRun persistence regressions
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_run tests.core.trainer.test_training_run_paths tests.core.trainer.test_training_run_store tests.core.trainer.test_training_run_service -v
       - name: Run executor protocol foundation regressions
@@ -203,7 +203,7 @@ jobs:
       - name: Run passive TrainingRun read and exception safety regressions
         run: .venv/Scripts/python.exe -B -m unittest tests.core.storage.test_ownership tests.backend.api.test_trainer_training_run_read_api tests.backend.api.test_trainer_training_submissions.ApplicationAdmissionTests tests.backend.api.test_backend_exception_safety -v
       - name: Run managed Trainer storage adoption regressions
-        run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_storage_adoption tests.backend.api.test_trainer_materialization_api -v
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_storage_adoption tests.core.trainer.test_storage_resources tests.backend.api.test_trainer_materialization_api -v
       - name: Run durable TrainingRun persistence regressions
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_run tests.core.trainer.test_training_run_paths tests.core.trainer.test_training_run_store tests.core.trainer.test_training_run_service -v
       - name: Run executor protocol foundation regressions

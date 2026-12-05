@@ -86,7 +86,7 @@ def _serve(channel, identity, execute, *, namespace_staging=False, trusted_local
     if accelerator is not None:
         keywords["_gpu"] = True
     if policy := request["execution"].get("cpu_policy"):
-        from .training_cpu_policy import constrain
+        from core.trainer.training_cpu_policy import constrain
 
         if not namespace_staging or trusted_local or accelerator is not None:
             d._fail("provider_preflight_failed")

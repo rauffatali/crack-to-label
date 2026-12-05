@@ -423,6 +423,7 @@ def revoke_image_approval(
 
 from ..services.training_run_reads import project_run, read_artifacts, read_runs, validate as validate_run_read
 from ..schemas import (TrainerProjectScopeResponse, TrainerRunCancelRequest, TrainerRunDetailResponse,
+                       TrainerReclamationRequest,
                        TrainerRunRecoveryResponse, TrainerRetryRequest, TrainerSubmissionRecoveryRequest,
                        TrainerEvaluationRequest, TrainerRunEventsResponse, TrainerRunListResponse, TrainerStartRequest)
 from ..services.training_submissions import SubmissionError, capabilities
@@ -486,6 +487,85 @@ def _submission_project(scope):
     if _trainer_scope() != scope:
         raise HTTPException(404, detail={"code": "project_not_found"})
     return ApplicationStorage.open(root_override=storage_paths.resolve_application_root()).open_project(scope)
+
+
+def _storage_resource_call(request, response, scope, token, operation, *args):
+    from core.trainer.model_lake import ModelLakeError
+    from core.trainer.provider_dataset_publication import PublicationError
+    from core.trainer.storage_resources import StorageResourceError
+    from core.trainer.training_run import TrainingRunError
+
+    validate_run_read(scope)
+    _submission_control(request, token, scope)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return operation(_submission_project(scope), *args)
+    except StorageError as exc:
+        _raise_storage_error(exc)
+    except MaterializationError as exc:
+        _raise_materialization_error(exc)
+    except (StorageResourceError, PublicationError, TrainingRunError, ModelLakeError, OSError) as exc:
+        raise HTTPException(409, detail={"code": getattr(exc, "code", "storage_unavailable")}) from exc
+
+
+@router.get("/storage")
+def read_training_storage(request: Request, response: Response, project_scope: str = Query(...),
+                          x_trainer_control: str = Header(default="")):
+    from core.trainer.storage_resources import inventory
+
+    return _storage_resource_call(request, response, project_scope, x_trainer_control, inventory)
+
+
+@router.get("/snapshot-library/{snapshot_id}")
+def inspect_training_snapshot(snapshot_id: str, request: Request, response: Response,
+                              project_scope: str = Query(...), x_trainer_control: str = Header(default="")):
+    from core.trainer.storage_resources import snapshot_details
+
+    return _storage_resource_call(request, response, project_scope, x_trainer_control, snapshot_details, snapshot_id)
+
+
+@router.get("/storage/publications/{publication_id}/reclaim")
+def preview_training_reclamation(publication_id: str, request: Request, response: Response,
+                                 project_scope: str = Query(...), x_trainer_control: str = Header(default="")):
+    from core.trainer.storage_reclamation import preview
+
+    return _storage_resource_call(request, response, project_scope, x_trainer_control, preview, publication_id)
+
+
+@router.post("/storage/publications/{publication_id}/reclaim")
+def confirm_training_reclamation(publication_id: str, body: TrainerReclamationRequest, request: Request,
+                                 response: Response, x_trainer_control: str = Header(default="")):
+    from core.trainer.storage_reclamation import confirm
+    return _storage_resource_call(request, response, body.project_scope, x_trainer_control,
+                                  _apply_reclamation, confirm, publication_id, body.preview_token)
+
+
+def _apply_reclamation(project, confirm, resource_id, preview_token):
+    from ..services.annotation_loading import LOAD_SLOT
+
+    if not LOAD_SLOT.acquire(blocking=False):
+        raise HTTPException(409, detail={"code": "model_loading"})
+    try:
+        return confirm(project, resource_id, preview_token)
+    finally:
+        LOAD_SLOT.release()
+
+
+@router.get("/storage/workspaces/{run_id}/reclaim")
+def preview_workspace_reclamation(run_id: str, request: Request, response: Response,
+                                  project_scope: str = Query(...), x_trainer_control: str = Header(default="")):
+    from core.trainer.training_workspace_reclamation import preview
+
+    return _storage_resource_call(request, response, project_scope, x_trainer_control, preview, run_id)
+
+
+@router.post("/storage/workspaces/{run_id}/reclaim")
+def confirm_workspace_reclamation(run_id: str, body: TrainerReclamationRequest, request: Request,
+                                  response: Response, x_trainer_control: str = Header(default="")):
+    from core.trainer.training_workspace_reclamation import confirm
+
+    return _storage_resource_call(request, response, body.project_scope, x_trainer_control,
+                                  _apply_reclamation, confirm, run_id, body.preview_token)
 
 
 def _submit_provider_job(body, request, x_trainer_control):

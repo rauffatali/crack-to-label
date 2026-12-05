@@ -262,7 +262,7 @@ def _names(directory):
     return set(os.listdir(directory.fd if directory.fd is not None else directory.path))
 
 
-def inventory(directory):
+def inventory(directory, *, exclude=()):
     """Verify every object through retained handles; never repair unknown content."""
     files, used, objects = [], 0, 0
 
@@ -271,6 +271,8 @@ def inventory(directory):
         if depth > MAX_DEPTH:
             d._fail("provider_quota_exceeded")
         for name in sorted(_names(parent)):
+            if not prefix and name in exclude:
+                continue
             objects += 1
             if objects > MAX_OBJECTS:
                 d._fail("provider_quota_exceeded")
@@ -342,7 +344,7 @@ class Workspace:
 
 @contextmanager
 def provision(runtime, *, request_sha256, inputs, research=False):
-    """Reserve one finite charged slot; interrupted workspaces are never reclaimed."""
+    """Reserve one finite charged slot; interrupted workspaces remain charged."""
     if type(runtime) is not native.VerifiedRuntime or runtime.execution_kind != d.PROVIDER_KIND:
         d._fail("runtime_conflict")
     runtime._check()
@@ -366,9 +368,13 @@ def provision(runtime, *, request_sha256, inputs, research=False):
         root = runtime._directories[0]
         parent = stack.enter_context(root.child("work", create=True, existing=True))
         retained = _names(parent)
-        if len(retained) >= MAX_WORKSPACES:
+        from .storage_resources import StorageResourceError
+        from .training_workspace_reclamation import COMPLETE, MAX_RECLAIMED, proof
+
+        if len(retained) >= MAX_WORKSPACES + MAX_RECLAIMED:
             d._fail("provider_quota_exceeded")
         retained_bytes = 0
+        retained_count = len(retained)
         for name in retained:
             d._uuid(name)
             with parent.child(name) as old:
@@ -384,10 +390,19 @@ def provision(runtime, *, request_sha256, inputs, research=False):
                         or record.get("scope_id") != runtime._binding["scope_id"]
                         or record.get("charge") != MAX_BYTES or record.get("identity") != old.identity):
                     d._fail("runtime_conflict")
-                rows = inventory(old)
+                if COMPLETE in _names(old):
+                    try:
+                        reclaimed = proof(old, runtime._store.get(name).to_dict())
+                    except StorageResourceError:
+                        d._fail("runtime_conflict")
+                    rows = reclaimed[2]
+                    retained_count -= 1
+                else:
+                    rows = inventory(old)
                 retained_bytes += sum(((size + 4095) // 4096) * 4096 for _, size, _ in rows)
                 retained_bytes += MAX_OBJECTS * 4096
-        if retained_bytes + MAX_BYTES + MAX_OBJECTS * 4096 > PROJECT_WORKSPACE_BYTES:
+        if (retained_count >= MAX_WORKSPACES
+                or retained_bytes + MAX_BYTES + MAX_OBJECTS * 4096 > PROJECT_WORKSPACE_BYTES):
             d._fail("provider_quota_exceeded")
         directory = stack.enter_context(parent.child(runtime._binding["run_id"], create=True))
         marker = d._canonical({"schema_version": 1, **runtime._binding,

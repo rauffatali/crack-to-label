@@ -782,9 +782,10 @@ Registering a child records its parent ID and leaves the child as a candidate.
 Research recipes can customize image size, optimizer, learning rate, and
 horizontal flipping. Trainer records requested settings in the immutable
 plan and verifies the effective settings before publishing results. Smoke
-uses fixed settings. Extended CPU research supports up to 112 selected images
-and 24 epochs within the published byte, batch, and time limits. It requires
-the trusted local CPU profile. The strict Linux CPU profile bounds the
+uses fixed settings. Extended CPU research supports up to 112 selected images,
+24 epochs, and 448 image-epochs. Multiply the number of selected images by the
+number of epochs to check the combined limit. Byte, batch, and time limits
+also apply. This workload requires trusted local CPU. The strict Linux CPU profile bounds the
 worker to at most two available logical CPUs with one framework thread and
 retains the aggregate CPU-time limit.
 
@@ -796,6 +797,28 @@ to launch the run. A changed or unverifiable preparation requires attention
 before Trainer can continue.
 A newly submitted attempt can reuse verified files left by a cancelled
 preparation when its immutable dataset and scientific settings match.
+
+Choose **Snapshot library** as the dataset source to reopen a sealed snapshot
+and assign its members to training and validation.
+
+### Trainer storage
+
+Open **Trainer storage** in Training runs to view the project's resources,
+capacity, and blocking references. Logical file sizes, measured allocation
+where available, reserved capacity, and retained bytes appear separately.
+
+Choose **Preview cleanup** and review the exact resource before confirming.
+An unreferenced provider publication is eligible. A successful training
+workspace becomes eligible once Model Lake holds a verified checkpoint from
+that run. Reclaiming the workspace releases the input and checkpoint copies
+while retaining the run identity, metrics, and publication evidence. Model
+Lake keeps its registered checkpoints and attached evaluation evidence.
+Evaluate reclaimed runs through Model Lake using an available registered
+checkpoint.
+
+If cleanup is interrupted, refresh the resource and request a new preview.
+Active operations and unverified resources retain their storage until the
+blocking reference or ownership issue is resolved.
 
 Each project can retain up to 128 versions, 2 GiB of checkpoint bytes, eight
 evaluations per version and 512 registry revisions, subject to a 16 MiB

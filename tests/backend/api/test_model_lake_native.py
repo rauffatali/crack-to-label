@@ -31,6 +31,7 @@ class NativeModelLake(trainer_tests.ApplicationFixture, unittest.TestCase):
                                app_state=SimpleNamespace(dataset_path=self.dataset))
         session.settings["ai"]["confidence"] = 0.001
         self.enterContext(patch.object(model_lake, "get_session", return_value=session))
+        self.enterContext(patch.object(trainer_tests.trainer, "get_session", return_value=session))
         self.enterContext(patch.object(ai, "get_session", return_value=session))
         headers = {"X-Trainer-Control": self.client.get("/api/trainer/capabilities").json()["control_token"]}
         params = {"project_scope": self.scope}
@@ -42,7 +43,19 @@ class NativeModelLake(trainer_tests.ApplicationFixture, unittest.TestCase):
             return response.json()
 
         parent = lake_post("/versions", {"run_id": trained["run_id"], "role": "best"}, 201)
-        (store._root / "work" / trained["run_id"]).rename(self.workspace / "parent-workspace-unavailable")
+        cleanup_path = f"/api/trainer/storage/workspaces/{trained['run_id']}/reclaim"
+        preview = self.client.get(cleanup_path, params=params, headers=headers)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertGreater(preview.json()["reclaimable_bytes"], parent["source"]["bytes"])
+        confirmed = self.client.post(cleanup_path, headers=headers, json={**params,
+            "preview_token": preview.json()["preview_token"]})
+        self.assertEqual(confirmed.status_code, 200, confirmed.text)
+        self.assertEqual(confirmed.json()["state"], "reclaimed")
+        self.assertFalse((store._root / "work" / trained["run_id"] / "artifacts" / "best.pt").exists())
+        historical = self.client.get(f"/api/trainer/runs/{trained['run_id']}/results", params=params)
+        self.assertEqual(historical.status_code, 200, historical.text)
+        self.assertEqual(historical.json()["workspace_state"], "reclaimed")
+        self.assertEqual(historical.json()["checkpoints"]["best"]["availability"], "reclaimed")
         (self.weights / ("a" * 32 + ".pt")).unlink()
         body.pop("checkpoint_reference")
         body.update(submission_id=uuid.uuid4().hex, training_seed=9,

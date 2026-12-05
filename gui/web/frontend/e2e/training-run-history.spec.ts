@@ -11,6 +11,50 @@ async function openTrainingHistory(page: Page) {
   await page.getByRole('button', { name: 'Training runs' }).click()
 }
 
+test('storage cleanup binds confirmation to the reviewed resource and reports reclamation', async ({ page }) => {
+  await installMockBackend(page)
+  const scope = 'a'.repeat(64)
+  const id = '11111111111141118111111111111111'
+  const token = 'b'.repeat(64)
+  let state = 'retained'
+  let confirms = 0
+  await page.route(url => url.pathname === '/api/trainer/current-project', route =>
+    route.fulfill({ json: { project_scope: scope } }))
+  await page.route(url => url.pathname === '/api/trainer/capabilities', route =>
+    route.fulfill({ json: { project_scope: scope, control_token: token, models: [], profiles: {},
+      checkpoint_assets: [], devices: [], limits: {}, framework_available: false } }))
+  await page.route(url => url.pathname === '/api/trainer/runs' || url.pathname === '/api/trainer/submissions', route =>
+    route.fulfill({ json: { project_scope: scope, items: [], next_after_run_id: null, next_after_submission_id: null } }))
+  await page.route(url => url.pathname === '/api/trainer/storage', route => route.fulfill({ json: {
+    project_scope: scope, items: [{ kind: 'workspace', id, state, files: 4, logical_bytes: 4096,
+      allocated_bytes: null, reserved_bytes: state === 'reclaimed' ? 0 : 4096, retained_bytes: 64,
+      blocking_reasons: [], references: [], reclaimable: state === 'retained' }],
+    limits: { provider_reservations: 4, provider_bytes: 4096, workspace_slots: 16, project_workspace_bytes: 8192 },
+  } }))
+  await page.route(url => url.pathname === `/api/trainer/storage/workspaces/${id}/reclaim`, route => {
+    expect(route.request().headers()['x-trainer-control']).toBe(token)
+    if (route.request().method() === 'GET') return route.fulfill({ json: {
+      project_scope: scope, kind: 'workspace', resource_id: id, preview_token: token,
+      state, blocking_reasons: [], references: [], reclaimable_bytes: 4032,
+    } })
+    expect(route.request().postDataJSON()).toEqual({ project_scope: scope, preview_token: token })
+    confirms++
+    state = 'reclaimed'
+    return route.fulfill({ json: { project_scope: scope, kind: 'workspace', resource_id: id, state, reclaimed_bytes: 4032 } })
+  })
+  await openTrainingHistory(page)
+  await page.getByText('Trainer storage', { exact: true }).click()
+  await page.getByRole('button', { name: 'Preview cleanup' }).click()
+  await expect(page.getByRole('region', { name: 'Cleanup preview' })).toContainText(id)
+  expect(confirms).toBe(0)
+  await page.getByRole('button', { name: 'Cancel preview' }).click()
+  expect(confirms).toBe(0)
+  await page.getByRole('button', { name: 'Preview cleanup' }).click()
+  await page.getByRole('button', { name: 'Confirm cleanup' }).click()
+  await expect(page.getByRole('cell', { name: 'reclaimed', exact: true })).toBeVisible()
+  expect(confirms).toBe(1)
+})
+
 test('training history polls a registered project and reloads its recorded outcome', async ({ page }) => {
   await installMockBackend(page)
   const scope = 'a'.repeat(64)

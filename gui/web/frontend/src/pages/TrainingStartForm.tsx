@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { api, type LakeVersion, type TrainerCapabilities, type TrainerSubmission } from '../api/client'
+import { api, type LakeVersion, type TrainerCapabilities, type TrainerSnapshotDetails, type TrainerSubmission } from '../api/client'
 import TrainingApprovalPanel from './TrainingApprovalPanel'
 
 const labelProfile = (profile: string) => profile === 'strict-linux-cpu-v1' ? 'Strict Linux CPU' : 'Trusted local'
@@ -11,6 +11,11 @@ const modelOf = (item: LakeVersion) =>
 export default function TrainingStartForm({ onRun }: { onRun: (runId: string) => void }) {
   const [cap, setCap] = useState<TrainerCapabilities | null>(null)
   const [images, setImages] = useState<Awaited<ReturnType<typeof api.getTrainerApprovedImages>> | null>(null)
+  const [source, setSource] = useState('approved')
+  const [snapshots, setSnapshots] = useState<string[]>([])
+  const [snapshotId, setSnapshotId] = useState('')
+  const [snapshot, setSnapshot] = useState<TrainerSnapshotDetails | null>(null)
+  const [snapshotError, setSnapshotError] = useState('')
   const [split, setSplit] = useState<Record<string, 'train' | 'validation' | ''>>({})
   const [profile, setProfile] = useState('')
   const [device, setDevice] = useState('')
@@ -39,9 +44,11 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
       ])
       setCap(capabilities)
       setVerifiedReference(capabilities.checkpoint_model ? candidate ?? '' : '')
-      setSplit(previous => Object.fromEntries(approved.items
-        .filter(item => previous[item.stable_image_id])
-        .map(item => [item.stable_image_id, previous[item.stable_image_id]])))
+      if (source === 'approved') {
+        setSplit(previous => Object.fromEntries(approved.items
+          .filter(item => previous[item.stable_image_id])
+          .map(item => [item.stable_image_id, previous[item.stable_image_id]])))
+      }
       setImages(approved)
       setMessage('')
     } catch {
@@ -50,6 +57,38 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
   }
 
   useEffect(() => { void refresh() }, [])
+
+  const projectScope = cap?.project_scope
+  const controlToken = cap?.control_token
+  useEffect(() => {
+    if (source !== 'snapshot' || !projectScope || !controlToken) return
+    const request = new AbortController()
+    const authority = { project_scope: projectScope, control_token: controlToken }
+    setSnapshotError('')
+    void api.getTrainerStorage(authority, request.signal).then(result => {
+      if (!request.signal.aborted && result.project_scope === projectScope) {
+        setSnapshots(result.items.filter(item => item.kind === 'snapshot' && item.state === 'retained').map(item => item.id))
+      }
+    }).catch(() => {
+      if (!request.signal.aborted) setSnapshotError('The project snapshot library is unavailable.')
+    })
+    return () => request.abort()
+  }, [source, projectScope, controlToken])
+
+  useEffect(() => {
+    if (source !== 'snapshot' || !snapshotId || !projectScope || !controlToken) return
+    const request = new AbortController()
+    setSnapshotError('')
+    void api.getTrainerSnapshot({ project_scope: projectScope, control_token: controlToken }, snapshotId, request.signal)
+      .then(result => {
+        if (!request.signal.aborted && result.project_scope === projectScope && result.snapshot_id === snapshotId) {
+          setSnapshot(result)
+        }
+      }).catch(() => {
+        if (!request.signal.aborted) setSnapshotError('The sealed snapshot could not be verified.')
+      })
+    return () => request.abort()
+  }, [source, snapshotId, projectScope, controlToken])
 
   async function selectInitialization(value: string) {
     setInitialization(value)
@@ -92,6 +131,7 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
 
   const train = Object.keys(split).filter(id => split[id] === 'train')
   const validation = Object.keys(split).filter(id => split[id] === 'validation')
+  const members = source === 'snapshot' ? snapshot?.members : images?.items
   const options = cap?.profiles[profile] ?? []
   const limits = cap?.limits
   const extended = workload === 'extended_research'
@@ -101,6 +141,7 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
     ? limits?.strict_research_batch : device === 'cpu' ? limits?.cpu_research_batch : limits?.cuda_research_batch) ?? 2
   const maxImages = (extended ? limits?.extended_research_images : workload === 'research'
     ? limits?.research_max_images : limits?.max_images) ?? 62
+  const imageEpochLimit = limits?.extended_research_image_epochs
   const requirements = cap?.models.find(item => item.resource === model)?.gpu_requirements?.[workload]?.[batch - 1]
   const selectedDevice = cap?.devices.find(item => item.id === device)
   const insufficientGpu = device !== 'cpu' && requirements && selectedDevice &&
@@ -117,8 +158,11 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
       ? 'Extended research requires trusted local CPU.'
     : insufficientGpu ? `This workload needs ${requirements[0]} MiB CUDA capacity and ${requirements[1]} MiB free.`
     : initializationIssue ? initializationIssue
+    : source === 'snapshot' && !snapshot ? 'Choose a verified snapshot.'
     : !train.length || !validation.length ? 'Assign approved images to both sets.'
     : train.length + validation.length > maxImages ? `Select at most ${maxImages} images for this workload.`
+    : extended && imageEpochLimit && (train.length + validation.length) * epochs > imageEpochLimit
+      ? `Reduce images or epochs to fit the combined limit of ${imageEpochLimit} image-epochs.`
     : epochs < 1 || epochs > maxEpochs || batch < 1 || batch > maxBatch ? 'Use values within the workload limits.'
     : ''
 
@@ -152,13 +196,15 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
 
   async function start(event: FormEvent) {
     event.preventDefault()
-    if (!cap || !images || working || reason) return
+    if (!cap || working || reason) return
     setWorking(true)
     setMessage('')
     const id = crypto.randomUUID().replace(/-/g, '')
     try {
-      const snapshot = await api.prepareTrainerSnapshot(images.inventory_token, [...train, ...validation])
-      const values = { submission_id: id, snapshot_id: snapshot, model, profile, workload, device,
+      const selectedSnapshot = source === 'snapshot' ? snapshot?.snapshot_id
+        : images ? await api.prepareTrainerSnapshot(images.inventory_token, [...train, ...validation]) : null
+      if (!selectedSnapshot) return
+      const values = { submission_id: id, snapshot_id: selectedSnapshot, model, profile, workload, device,
         ...(initialization === 'registered' && parent
           ? { registered_parent: { version_id: parent.id, role: parent.role } }
           : { checkpoint_reference: reference }), epochs, batch_size: batch, training_seed: seed,
@@ -282,12 +328,40 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
           </div>}
         </fieldset>}
         {cap && <TrainingApprovalPanel scope={cap.project_scope} onApproval={refresh} />}
+        <div className="grid gap-3 md:grid-cols-2">
+          <label>Dataset source
+            <select className="input mt-1 block w-full" value={source} disabled={working || active(job)} onChange={event => {
+              setSource(event.target.value)
+              setSplit({})
+              setSnapshot(null)
+              setSnapshotId('')
+              setSnapshotError('')
+            }}>
+              <option value="approved">Approved project images</option>
+              <option value="snapshot">Snapshot library</option>
+            </select>
+          </label>
+          {source === 'snapshot' && <label>Sealed snapshot
+            <select className="input mt-1 block w-full" value={snapshotId} disabled={working || active(job)}
+              onChange={event => {
+                setSnapshotId(event.target.value)
+                setSnapshot(null)
+                setSplit({})
+              }}>
+              <option value="">Select a snapshot</option>
+              {snapshots.map(id => <option value={id} key={id}>{id}</option>)}
+            </select>
+          </label>}
+        </div>
+        {snapshotError && <p role="status">{snapshotError}</p>}
+        {source === 'snapshot' && snapshot && <p className="text-sm">{snapshot.members.length} sealed images ·{' '}
+          Classes {snapshot.class_map.map(item => item.label).join(', ')}</p>}
         <fieldset className="max-h-52 overflow-y-auto rounded border border-gray-700 px-2">
           <legend>Approved dataset split</legend>
-          {!images?.items.length && <p className="p-2 text-sm">No approved images are available.</p>}
-          {images && images.matched_count > images.items.length &&
+          {source === 'approved' && !members?.length && <p className="p-2 text-sm">No approved images are available.</p>}
+          {source === 'approved' && images && images.matched_count > images.items.length &&
             <p className="p-2 text-sm">Showing {images.items.length} of {images.matched_count} approved images.</p>}
-          {images?.items.map(item => <label key={item.stable_image_id} className="flex items-center justify-between gap-3 p-2">
+          {members?.map(item => <label key={item.stable_image_id} className="flex items-center justify-between gap-3 p-2">
             <span className="break-all text-sm">{item.normalized_rel_path}</span>
             <select className="input" aria-label={item.normalized_rel_path} value={split[item.stable_image_id] ?? ''}
               onChange={event => setSplit({ ...split, [item.stable_image_id]: event.target.value as '' | 'train' | 'validation' })}>
@@ -296,6 +370,9 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
             </select>
           </label>)}
         </fieldset>
+        {members?.length ? <p className="text-sm">{train.length} training · {validation.length} validation</p> : null}
+        {extended && imageEpochLimit && <p className="text-sm">Extended CPU permits up to {maxImages} images,{' '}
+          {maxEpochs} epochs, and {imageEpochLimit} image-epochs per run.</p>}
         <div className="flex flex-wrap gap-3">
           <button type="submit" className="btn-primary" disabled={working || Boolean(reason)}>Start training</button>
           <button type="button" className="btn-secondary" disabled={working || active(job)} onClick={() => { void refresh() }}>

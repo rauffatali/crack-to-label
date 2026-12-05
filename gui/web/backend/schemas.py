@@ -966,6 +966,11 @@ class TrainerSubmissionRecoveryRequest(TrainerRunCancelRequest):
     expected_run_revision: Annotated[int, Field(ge=1, le=65535)] | None = None
 
 
+class TrainerReclamationRequest(_RunReadModel):
+    project_scope: RunScope
+    preview_token: StableImageId
+
+
 class TrainerRunRecoveryResponse(_RunReadModel):
     project_scope: RunScope
     run_id: RunId

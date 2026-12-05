@@ -39,6 +39,15 @@ class StorageResourceTests(SnapshotFixture, unittest.TestCase):
         self.assertIn("pending_preparation", snapshot_row["blocking_reasons"])
         self.assertEqual(snapshot_row["references"][0]["id"], receipt["submission_id"])
 
+    def test_scientific_baseline_references_the_registered_version(self):
+        baseline = "f" * 64
+        references, _ = storage_resources._references((), (), {
+            "active": baseline, "baseline": {"version_id": baseline, "evaluation_id": "e" * 64},
+            "versions": {}, "events": [{"revision": 2, "previous_active": baseline}],
+        })
+        self.assertEqual({edge["reason"] for edge in references[("model_version", baseline)]},
+                         {"active_selection", "scientific_baseline", "rollback_history"})
+
     def publication(self, assets=(("a.png", b"proof"), ("b.txt", b"labels"))):
         project = self.project_storage
         store = TrainingRunStore.initialize(project=project)
@@ -61,6 +70,11 @@ class StorageResourceTests(SnapshotFixture, unittest.TestCase):
         self.assertEqual((report["reservations"], report["reclaimed"], report["charged_bytes"]), (0, 1, 1))
         self.assertTrue((stage / publications.RECLAIMED).is_file())
         self.assertFalse((stage / "a.png").exists())
+        retained = next(item for item in storage_resources.inventory(self.project_storage)["items"]
+                        if item["kind"] == "provider_publication")
+        self.assertEqual(retained["state"], "reclaimed")
+        self.assertEqual(retained["retained_bytes"], retained["logical_bytes"])
+        self.assertGreater(retained["retained_bytes"], 0)
 
     def test_live_preparation_invalidates_a_previous_cleanup_preview(self):
         store, destination, id, _ = self.publication()

@@ -152,7 +152,9 @@ def _references(runs, receipts, lake):
         for evidence_id, evidence in version["evaluations"].items():
             add("workspace", evidence["result"]["run_id"], "evaluation_evidence", evidence_id, "portable_evidence", False)
     add("model_version", lake["active"], "model_lake", lake["active"], "active_selection", True)
-    add("model_version", lake["baseline"], "model_lake", lake["baseline"], "scientific_baseline", True)
+    if baseline := lake["baseline"]:
+        add("model_version", baseline["version_id"], "model_lake", baseline["evaluation_id"],
+            "scientific_baseline", True)
     for event in lake["events"]:
         previous = event.get("previous_active")
         add("model_version", previous, "model_lake_revision", str(event["revision"]), "rollback_history", True)
@@ -176,7 +178,7 @@ def inventory(project, *, store=None, lake_state=None):
         else:
             measured = {"logical_bytes": logical, "allocated_bytes": None, "files": None}
         items.append({"kind": kind, "id": id, "state": state, **measured, "reserved_bytes": reserved,
-                      "retained_bytes": measured["logical_bytes"] if state == "retained" else 0,
+                      "retained_bytes": measured["logical_bytes"] if state in {"retained", "reclaimed"} else 0,
                       "references": refs, "blocking_reasons": sorted(blocking),
                       "reclaimable": kind in {"provider_publication", "workspace"}
                                      and state in {"retained", "interrupted"} and not blocking,

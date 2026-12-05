@@ -361,15 +361,12 @@ class CustomUploadLifecycleTests(unittest.TestCase):
         descriptor = ai.find_model_descriptor("Object Detection", "YOLO11")
         self.assertIsNotNone(descriptor)
         session = SessionState()
-        captured: dict[str, object] = {}
-
-        class NoStartThread:
-            def __init__(self, *, target, args, **_kwargs):
-                captured["target"] = target
-                captured["args"] = args
+        class InlineThread:
+            def __init__(self, *, target, **_kwargs):
+                self._target = target
 
             def start(self) -> None:
-                captured["started"] = True
+                self._target()
 
         body = AIConfigRequest(
             category="Object Detection",
@@ -383,13 +380,14 @@ class CustomUploadLifecycleTests(unittest.TestCase):
             patch.object(ai, "_repo_root", return_value=Path(self.temp_dir.name)),
             patch.object(ai, "_require_session", return_value=session),
             patch.object(ai, "_HYPES_OK", False),
-            patch.object(ai.threading, "Thread", NoStartThread),
+            patch.object(ai.threading, "Thread", InlineThread),
+            patch.object(ai, "_load_model_thread") as load,
         ):
             response = ai.set_ai_config(body)
 
         self.assertTrue(response.success)
-        self.assertTrue(captured["started"])
-        self.assertEqual(captured["args"][3], str(stored.path))
+        load.assert_called_once()
+        self.assertEqual(load.call_args.args[3], str(stored.path))
         self.assertEqual(session.ai_config["custom_path"], reference)
         self.assertNotIn(str(self.temp_dir.name), session.ai_config["custom_path"])
 

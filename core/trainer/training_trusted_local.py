@@ -56,18 +56,17 @@ def validate_request(value, plan):
 def preflight(request):
     from .training_capacity import production_budget
     from .training_gpu import preflight as gpu_preflight
-    from models.ultralytics.train.checkpoint_catalog import matches
+    from .training_initialization import validate_pinned_origin
 
     value = request.to_dict()
     if not is_trusted_local(value):
         d._fail("provider_preflight_failed")
     budget = production_budget(request)
     name = value["model"]["resource_name"]
-    identity = value["plan"]["checkpoint_identity"]
+    validate_pinned_origin(value["plan"], name)
     from .evaluation import checkpoint_binding
     size, digest = checkpoint_binding(value)
-    if (not matches(name, identity["byte_count"], identity["sha256"])
-            or [name, size, digest] not in value["files"]):
+    if [name, size, digest] not in value["files"]:
         d._fail("provider_preflight_failed")
     if "accelerator" in value:
         gpu_preflight(value)

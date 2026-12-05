@@ -1,10 +1,12 @@
 import { useEffect, useState, type FormEvent } from 'react'
-import { api, type TrainerCapabilities, type TrainerSubmission } from '../api/client'
+import { api, type LakeVersion, type TrainerCapabilities, type TrainerSubmission } from '../api/client'
 import TrainingApprovalPanel from './TrainingApprovalPanel'
 
 const labelProfile = (profile: string) => profile === 'strict-linux-cpu-v1' ? 'Strict Linux CPU' : 'Trusted local'
 const active = (job: TrainerSubmission | null) =>
   job !== null && ['preparing', 'cancel_requested', 'running'].includes(job.status)
+const modelOf = (item: LakeVersion) =>
+  item.family + item.scale + (item.task === 'instance_segmentation' ? '-seg' : '') + '.pt'
 
 export default function TrainingStartForm({ onRun }: { onRun: (runId: string) => void }) {
   const [cap, setCap] = useState<TrainerCapabilities | null>(null)
@@ -13,6 +15,9 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
   const [profile, setProfile] = useState('')
   const [device, setDevice] = useState('')
   const [model, setModel] = useState('')
+  const [initialization, setInitialization] = useState('catalog')
+  const [parents, setParents] = useState<LakeVersion[]>([])
+  const [parentId, setParentId] = useState('')
   const [reference, setReference] = useState('')
   const [verifiedReference, setVerifiedReference] = useState('')
   const [workload, setWorkload] = useState('smoke')
@@ -42,6 +47,26 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
   }
 
   useEffect(() => { void refresh() }, [])
+
+  async function selectInitialization(value: string) {
+    setInitialization(value)
+    setParentId('')
+    setMessage('')
+    if (value !== 'registered') return
+    setParents([])
+    try {
+      const current = await api.getTrainerCapabilities()
+      if (current.project_scope !== cap?.project_scope) return
+      const lake = await api.getModelLake(current)
+      if (lake.scope !== current.project_scope) return
+      const eligible = lake.versions.filter(item => item.status !== 'rejected' && !item.compatibility_error &&
+        current.models.some(target => target.resource === modelOf(item) && target.checkpoint_supported))
+      setParents(eligible)
+      if (!eligible.length) setMessage('Register an eligible checkpoint in Model Lake first.')
+    } catch {
+      setMessage('Registered checkpoint inventory is unavailable.')
+    }
+  }
 
   useEffect(() => {
     if (!cap || !job || !active(job)) return
@@ -75,12 +100,16 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
   const selectedDevice = cap?.devices.find(item => item.id === device)
   const insufficientGpu = device !== 'cpu' && requirements && selectedDevice &&
     ((selectedDevice.total_mib ?? 0) < requirements[0] || (selectedDevice.free_mib ?? 0) < requirements[1])
+  const parent = parents.find(item => item.id === parentId)
+  const initializationIssue = initialization === 'registered'
+    ? (!parent || modelOf(parent) !== model ? 'Select a registered checkpoint.' : '')
+    : (!model || cap?.checkpoint_model !== model || reference !== verifiedReference
+      ? 'Select a model and verify its official checkpoint.' : '')
   const reason = active(job) ? 'A submission is active.'
     : !cap?.framework_available ? 'The pinned Trainer framework is unavailable.'
     : !options.includes(device) ? 'Choose an available execution profile and device.'
     : insufficientGpu ? `This workload needs ${requirements[0]} MiB CUDA capacity and ${requirements[1]} MiB free.`
-    : !model || cap.checkpoint_model !== model || reference !== verifiedReference
-      ? 'Select a model and verify its official checkpoint.'
+    : initializationIssue ? initializationIssue
     : !train.length || !validation.length ? 'Assign approved images to both sets.'
     : train.length + validation.length > maxImages ? `Select at most ${maxImages} images for this workload.`
     : epochs < 1 || epochs > maxEpochs || batch < 1 || batch > maxBatch ? 'Use values within the workload limits.'
@@ -123,7 +152,9 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
     try {
       const snapshot = await api.prepareTrainerSnapshot(images.inventory_token, [...train, ...validation])
       const values = { submission_id: id, snapshot_id: snapshot, model, profile, workload, device,
-        checkpoint_reference: reference, epochs, batch_size: batch, training_seed: seed,
+        ...(initialization === 'registered' && parent
+          ? { registered_parent: { version_id: parent.id, role: parent.role } }
+          : { checkpoint_reference: reference }), epochs, batch_size: batch, training_seed: seed,
         split: { kind: 'explicit', policy_version: 1, train_member_ids: train, validation_member_ids: validation } }
       const receipt = await api.submitTrainerRun(cap, values)
       setJob(receipt)
@@ -168,6 +199,25 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
               </option>)}
             </select>
           </label>
+          <label>Initialization
+            <select className="input mt-1 block w-full" aria-label="Initialization" value={initialization}
+              onChange={event => { void selectInitialization(event.target.value) }}>
+              <option value="catalog">Official pretrained checkpoint</option>
+              <option value="registered">Registered Model Lake checkpoint</option>
+            </select>
+          </label>
+          {initialization === 'registered' ? <label>Registered checkpoint
+            <select className="input mt-1 block w-full" aria-label="Registered checkpoint" value={parentId} onChange={event => {
+              const next = parents.find(item => item.id === event.target.value)
+              setParentId(next?.id ?? '')
+              setModel(next ? modelOf(next) : '')
+            }}>
+              <option value="">Select a checkpoint</option>
+              {parents.map(item => <option key={item.id} value={item.id}>
+                {item.name || modelOf(item)} · {item.role} · {item.id.slice(0, 12)}
+              </option>)}
+            </select>
+          </label> : <>
           <label>Model and task
             <select className="input mt-1 block w-full" aria-label="Model and task" value={model}
               onChange={event => setModel(event.target.value)}>
@@ -185,6 +235,7 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
           <label>Managed checkpoint reference
             <input className="input mt-1 block w-full" value={reference} onChange={event => setReference(event.target.value)} />
           </label>
+          </>}
           <label>Workload
             <select className="input mt-1 block w-full" value={workload} onChange={event => setWorkload(event.target.value)}>
               <option value="smoke">Smoke qualification</option>

@@ -98,6 +98,100 @@ class ModelLakeTests(TestCase):
         with self.assertRaises(ModelLakeError), reopened.checkpoint(item["id"]):
             self.fail("corrupted checkpoint opened")
 
+    def test_registered_initialization_checks_scope_role_and_artifact_at_read(self):
+        from core.trainer.model_lake import ModelLake, ModelLakeError
+
+        item = self.register()
+        descriptor, data = self.lake.registered_initialization(item["id"], "best", contents=True)
+        self.assertEqual((descriptor["project_scope"], descriptor["checkpoint_sha256"], data),
+                         (self.project.scope_id, self.digest, self.data))
+        with self.assertRaisesRegex(ModelLakeError, "checkpoint_role_unavailable"):
+            self.lake.registered_initialization(item["id"], "last", contents=True)
+        foreign_root = self.app.root.parent / "other-project"
+        foreign_root.mkdir()
+        foreign = ModelLake(self.app.register_project(foreign_root))
+        with self.assertRaisesRegex(ModelLakeError, "version_not_found"):
+            foreign.registered_initialization(item["id"], "best", contents=True)
+        (self.lake.root / (self.digest + ".pt")).write_bytes(b"x" * len(self.data))
+        with self.assertRaisesRegex(ModelLakeError, "artifact_invalid"):
+            self.lake.registered_initialization(item["id"], "best", contents=True)
+
+    def test_child_registration_requires_exact_parent_source_and_replays_parent_first(self):
+        from core.trainer.model_lake import ModelLakeError
+        from core.trainer.training_initialization import describe_parent
+        from tests.core.trainer.test_training_plan import checkpoint_wire, rehash_plan
+
+        parent = self.register()
+        other = self.register("last")
+        self.run_id = "00000000000040008000000000000003"
+        self.data = b"child checkpoint"
+        self.digest = hashlib.sha256(self.data).hexdigest()
+        initialization = describe_parent(self.project.scope_id, parent)
+
+        @contextmanager
+        def capture(project, run_id, role):
+            with self.capture(project, run_id, role) as (source, transfer):
+                source["plan"] = rehash_plan({
+                    **source["plan"], "initialization": initialization,
+                    "checkpoint_identity": checkpoint_wire(parent["source"]["bytes"], parent["source"]["sha256"]),
+                })
+                yield source, transfer
+
+        with patch("core.trainer.model_lake.capture_training", capture):
+            exact = initialization.copy()
+            initialization["source_plan_digest"] = "9" * 64
+            with self.assertRaisesRegex(ModelLakeError, "training_source_unverified"):
+                self.lake.register(self.run_id, "best")
+            initialization.update(exact)
+            child = self.lake.register(self.run_id, "best")
+            self.assertEqual(child["parent"], parent["id"])
+        state = self.lake.snapshot()
+        self.assertEqual(state["versions"][child["id"]]["status"], "candidate")
+        self.assertIsNone(state["active"])
+        self.assertNotEqual(child["parent"], other["id"])
+        with self.lake._locked() as directory:
+            ordered = self.lake._read(directory)
+            ordered["events"][0]["version_id"], ordered["events"][-1]["version_id"] = (
+                ordered["events"][-1]["version_id"], ordered["events"][0]["version_id"])
+            self.lake._write_registry(directory, ordered)
+        with self.assertRaisesRegex(ModelLakeError, "registry_invalid"):
+            self.lake.snapshot()
+
+    def test_registered_output_proof_requires_the_exact_parent_and_changed_parameters(self):
+        from core.trainer.training_initialization import describe_parent, validate_parent_output
+        from core.trainer.training_run import TrainingRunError
+
+        parent = describe_parent(self.project.scope_id, self.register())
+        proof = {"version_id": parent["version_id"], "sha256": parent["checkpoint_sha256"],
+                 "parameters_verified": 42, "parameters_changed": 36}
+        validate_parent_output(parent, proof)
+        for changes in ({"version_id": "8" * 64}, {"sha256": "9" * 64},
+                        {"parameters_changed": 0}, {"parameters_changed": 43}):
+            with self.subTest(changes=changes), self.assertRaises(TrainingRunError):
+                validate_parent_output(parent, {**proof, **changes})
+
+    def test_linked_retry_refuses_replaced_parent_descriptor_with_equal_bytes(self):
+        from types import SimpleNamespace
+
+        from core.trainer.training_initialization import describe_parent
+        from gui.web.backend.services import training_submissions
+        from tests.core.trainer.test_training_plan import checkpoint_wire, rehash_plan
+
+        item = self.register()
+        parent = describe_parent(self.project.scope_id, item)
+        original = rehash_plan({
+            **item["source"]["plan"], "initialization": parent,
+            "checkpoint_identity": checkpoint_wire(len(self.data), self.digest),
+        })
+        body = SimpleNamespace(model="yolov8n.pt", device="cpu", profile=training_submissions.TRUSTED,
+                               workload="smoke", epochs=1, batch_size=2,
+                               registered_parent=SimpleNamespace(version_id=item["id"], role="best"))
+        with patch.object(training_submissions, "capabilities", return_value={"profiles": {body.profile: ["cpu"]}}):
+            with patch.object(type(self.lake), "registered_initialization",
+                              return_value=({**parent, "source_plan_digest": "9" * 64}, self.data)):
+                with self.assertRaisesRegex(training_submissions.SubmissionError, "retry_initialization_changed"):
+                    training_submissions._plan_and_request(self.project, body, original={"plan": original})
+
     def test_baseline_and_active_are_independent_and_rollback_uses_history(self):
         from core.trainer.model_lake import ModelLakeError
         baseline = self.register()

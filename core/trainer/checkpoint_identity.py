@@ -110,6 +110,12 @@ def checkpoint_identity_from_json(value) -> ManagedCheckpointContentIdentity:
     return checkpoint_identity_from_dict(strict_json(value))
 
 
+def checkpoint_content_identity(byte_count: int, sha256: str) -> ManagedCheckpointContentIdentity:
+    digest = hashlib.sha256(canonical_json(_descriptor(byte_count, sha256))).hexdigest()
+    return ManagedCheckpointContentIdentity(CHECKPOINT_IDENTITY_SCHEMA_VERSION, CHECKPOINT_ARTIFACT_KIND,
+                                            byte_count, sha256, digest, digest)
+
+
 def _state(info):
     return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
             info.st_mtime_ns, info.st_ctime_ns)
@@ -191,9 +197,5 @@ def _read_managed_checkpoint(reference, *, resolve_reference, limit=None):
     except OSError as exc:
         raise CheckpointIdentityError("checkpoint_unreadable",
                                       "The managed checkpoint cannot be read safely.") from exc
-    raw_sha = digest.hexdigest()
-    content_digest = hashlib.sha256(canonical_json(_descriptor(byte_count, raw_sha))).hexdigest()
-    identity = ManagedCheckpointContentIdentity(CHECKPOINT_IDENTITY_SCHEMA_VERSION,
-                                            CHECKPOINT_ARTIFACT_KIND, byte_count, raw_sha,
-                                            content_digest, content_digest)
+    identity = checkpoint_content_identity(byte_count, digest.hexdigest())
     return identity, b"".join(chunks) if chunks is not None else None

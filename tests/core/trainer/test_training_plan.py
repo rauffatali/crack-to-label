@@ -111,7 +111,34 @@ class TrainingPlanValueTests(unittest.TestCase):
         return caught.exception
 
     def test_value_required_fields(self):
-        self.assertEqual({f.name for f in fields(plan.TrainingPlan)}, set(KEYS))
+        self.assertEqual({f.name for f in fields(plan.TrainingPlan)}, {*KEYS, "_initialization_json"})
+
+    def test_registered_initialization_binds_checkpoint_model_classes_and_version(self):
+        project = "1" * 64
+        sha256 = self.wire["checkpoint_identity"]["sha256"]
+        size = self.wire["checkpoint_identity"]["byte_count"]
+        source_run = "11111111111141118111111111111111"
+        output = "2" * 64
+        version = hashlib.sha256(canonical(["model-lake-version-v1", project, source_run, "best",
+                                           output, size, sha256]).encode()).hexdigest()
+        initialization = {
+            "schema_version": 1, "kind": "registered_parent", "project_scope": project, "version_id": version,
+            "role": "best", "checkpoint_sha256": sha256, "checkpoint_bytes": size,
+            "source_run_id": source_run, "source_store_id": "22222222222242228222222222222222",
+            "source_output_sha256": output, "source_plan_digest": "3" * 64,
+            "model_digest": self.wire["model_identity"]["model_digest"],
+            "class_map_digest": self.wire["split_plan"]["class_map_digest"],
+            "ultralytics_version": "8.4.2", "torch_version": "2.8.0+cu126",
+        }
+        wire = rehash_plan({**self.wire, "initialization": initialization})
+        parsed = plan.training_plan_from_dict(wire)
+        self.assertEqual(parsed.to_dict(), wire)
+        self.assertEqual(plan.training_plan_from_json(parsed.to_json()), parsed)
+        self.assertNotEqual(parsed.plan_digest, self.value.plan_digest)
+        for field in ("version_id", "checkpoint_sha256", "model_digest", "class_map_digest"):
+            altered = rehash_plan({**wire, "initialization": {**initialization, field: "9" * 64}})
+            with self.subTest(field=field), self.assertRaises(plan.TrainingPlanError):
+                plan.training_plan_from_dict(altered)
         with self.assertRaises(TypeError):
             plan.TrainingPlan()
         self.error("invalid_training_plan", lambda: plan.validate_training_plan_value(object.__new__(plan.TrainingPlan)))
@@ -672,6 +699,7 @@ for _ in range(3):
             "training_plan_too_large": "The training plan exceeds the v1 wire limits.",
             "invalid_training_plan_split": "The training split plan is invalid.",
             "invalid_training_plan_checkpoint": "The training checkpoint content identity is invalid.",
+            "invalid_training_plan_initialization": "The training initialization commitment is invalid.",
             "invalid_training_plan_model": "The training semantic model identity is invalid.",
             "invalid_training_plan_task": "The training task identity is invalid.",
             "invalid_training_plan_adapter": "The training adapter identity is invalid.",

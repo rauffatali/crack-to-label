@@ -57,6 +57,7 @@ def validate_execution_request(request, *, project):
     import hashlib
     from core.trainer import training_run as run
     from core.trainer import training_workspace as workspace
+    from core.trainer.training_initialization import parent_of
     from .model_support import resolve_model_target
     if type(request) is not workspace.ExecutionRequest:
         run._fail("provider_preflight_failed")
@@ -91,6 +92,14 @@ def validate_execution_request(request, *, project):
                 if preflight_pixels(value, inputs) != evaluation["max_image_pixels"]:
                     run._fail("provider_preflight_failed")
             _validate_evaluation_source(project, value)
+        elif parent := parent_of(value["plan"]):
+            from core.trainer.model_lake import ModelLake
+
+            descriptor, _ = ModelLake(project).registered_initialization(parent["version_id"], parent["role"])
+            if (descriptor != parent or value.get("artifact_policy", {}).get("schema_version") != 4
+                    or any(value.get("software", {}).get(key) != parent[key]
+                           for key in ("ultralytics_version", "torch_version"))):
+                run._fail("provider_preflight_failed")
         return target
     except (publication.PublicationError, ValueError, KeyError, TypeError, AttributeError):
         run._fail("provider_preflight_failed")
@@ -143,15 +152,14 @@ def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_
     from core.trainer import training_capacity as capacity, training_trusted_local as trusted
     from core.trainer.training_gpu import TRUSTED_PROFILE
     from .model_support import resolve_model_target
-    from .checkpoint_catalog import matches
+    from core.trainer.training_initialization import validate_pinned_origin
 
     try:
         plans.validate_training_plan_value(plan)
         target = resolve_model_target(plan.model_identity)
         wire = plan.to_dict()
         identity = wire["checkpoint_identity"]
-        if not matches(target.resource_name, identity["byte_count"], identity["sha256"]):
-            run._fail("provider_preflight_failed")
+        validate_pinned_origin(wire, target.resource_name)
         size = identity["byte_count"] if evaluation is None else evaluation["checkpoint_bytes"]
         digest = identity["sha256"] if evaluation is None else evaluation["checkpoint_sha256"]
         if type(checkpoint) is not bytes or len(checkpoint) != size or hashlib.sha256(checkpoint).hexdigest() != digest:

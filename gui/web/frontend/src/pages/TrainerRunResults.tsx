@@ -351,6 +351,12 @@ export default function TrainerRunResults({ run, scope, peers, follow }: {
       <p>Snapshot {provenance.snapshot_id}</p><p>Plan {provenance.plan_id}</p>
       <p>{provenance.split_plan.train_member_ids.length} training images · {provenance.split_plan.validation_member_ids.length} validation images</p>
       <p>{provenance.training_config.epochs} epochs · Batch {provenance.training_config.batch_size} · Seed {provenance.training_config.training_seed}</p>
+      {provenance.initialization && <p>
+        Initialized from the {provenance.initialization.role} checkpoint of{' '}
+        <Link to={`/model-lake?version=${provenance.initialization.version_id}`}>the registered parent</Link>.
+        {provenance.parent_checkpoint && <> {provenance.parent_checkpoint.parameters_changed} of{' '}
+          {provenance.parent_checkpoint.parameters_verified} parameter tensors changed during training.</>}
+      </p>}
       {provenance.software && <dl className="text-sm">{Object.entries(provenance.software).map(([name, value]) =>
         <div key={name}><dt className="inline">{name.replace(/_/g, ' ')} </dt><dd className="inline">{value ?? 'Unavailable'}</dd></div>)}</dl>}
     </details>

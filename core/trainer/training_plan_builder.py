@@ -31,13 +31,15 @@ def _admit(root, owned, wire):
 
 
 def create_training_plan(*, root, snapshot_id, split_plan, checkpoint_identity, model_identity,
-                         task_identity, adapter_identity, training_config, geometry_policy) -> _plan.TrainingPlan:
+                         task_identity, adapter_identity, training_config, geometry_policy,
+                         initialization=None) -> _plan.TrainingPlan:
     owned, wire = _plan._validate_intent({
         "schema_version": _plan.TRAINING_PLAN_SCHEMA_VERSION, "snapshot_id": snapshot_id,
         "split_plan": split_plan, "checkpoint_identity": checkpoint_identity,
         "model_identity": model_identity, "task_identity": task_identity,
         "adapter_identity": adapter_identity, "training_config": training_config,
         "geometry_policy": geometry_policy,
+        **({"initialization": initialization} if initialization is not None else {}),
     }, nominal=True)
     return _admit(root, owned, wire)
 

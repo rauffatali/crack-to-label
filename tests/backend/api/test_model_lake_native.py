@@ -22,6 +22,82 @@ class NativeModelLake(trainer_tests.ApplicationFixture, unittest.TestCase):
     def check_live_application(self, *, baseline, candidate):
         pass
 
+    def exercise_parent(self, model):
+        body, trained, store, children = self.exercise(model=model, train_only=True)
+        app = self.client.app
+        app.include_router(model_lake.router)
+        app.include_router(ai.router)
+        session = SessionState(dataset_path=self.dataset, labels=["crack"], images=self.session.images,
+                               app_state=SimpleNamespace(dataset_path=self.dataset))
+        session.settings["ai"]["confidence"] = 0.001
+        self.enterContext(patch.object(model_lake, "get_session", return_value=session))
+        self.enterContext(patch.object(ai, "get_session", return_value=session))
+        headers = {"X-Trainer-Control": self.client.get("/api/trainer/capabilities").json()["control_token"]}
+        params = {"project_scope": self.scope}
+        root = "/api/model-lake"
+
+        def lake_post(path, payload, status):
+            response = self.client.post(root + path, json=payload, params=params, headers=headers)
+            self.assertEqual(response.status_code, status, response.text)
+            return response.json()
+
+        parent = lake_post("/versions", {"run_id": trained["run_id"], "role": "best"}, 201)
+        (store._root / "work" / trained["run_id"]).rename(self.workspace / "parent-workspace-unavailable")
+        (self.weights / ("a" * 32 + ".pt")).unlink()
+        body.pop("checkpoint_reference")
+        body.update(submission_id=uuid.uuid4().hex, training_seed=9,
+                    registered_parent={"version_id": parent["id"], "role": "best"})
+        response = self.client.post("/api/trainer/submissions", json=body, headers=headers)
+        self.assertEqual(response.status_code, 202, response.text)
+        for job in self.poll(body, headers):
+            if job["status"] in ("failed", "cancelled", "finished"):
+                self.assertEqual(job["status"], "finished",
+                                 (job, [child.diagnostic.decode(errors="replace") for child in children]))
+                break
+
+        child_run = TrainingRunStore.open(project=self.project_storage).get(job["run_id"]).to_dict()
+        self.assertNotEqual(child_run["plan"]["plan_digest"], trained["plan"]["plan_digest"])
+        self.assertEqual(child_run["plan"]["initialization"]["version_id"], parent["id"])
+        response = self.client.get(f"/api/trainer/runs/{job['run_id']}/results", params=params)
+        self.assertEqual(response.status_code, 200, response.text)
+        evidence = response.json()["provenance"]["parent_checkpoint"]
+        self.assertEqual((evidence["sha256"], evidence["version_id"]), (parent["source"]["sha256"], parent["id"]))
+        self.assertGreater(evidence["parameters_changed"], 0)
+        child = lake_post("/versions", {"run_id": job["run_id"], "role": "best"}, 201)
+        self.assertNotEqual(child["source"]["sha256"], parent["source"]["sha256"])
+        from core.trainer.model_lake import ModelLake
+
+        reopened = ModelLake(self.project_storage)
+        self.assertEqual(reopened.details(child["id"])["parent"], parent["id"])
+        self.assertIsNone(reopened.snapshot()["active"])
+        self.assertIsNone(reopened.snapshot()["baseline"])
+        lake_post(f"/versions/{child['id']}/preview", {"revision": 2, "device": "cpu",
+                                                    "trust_acknowledged": True}, 202)
+        for _ in range(150):
+            response = self.client.get(root, params=params, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+            runtime = response.json()["runtime"]
+            if not runtime["loading"]:
+                break
+            time.sleep(.2)
+        self.assertIsNone(runtime["error"], runtime)
+        self.assertEqual((runtime["version_id"], runtime["sha256"]), (child["id"], child["source"]["sha256"]))
+        predicted = self.client.post("/api/ai/predict", json={"image_id": 0})
+        self.assertEqual(predicted.status_code, 200, predicted.text)
+        prediction = predicted.json()
+        self.assertEqual(prediction["provenance"]["version_id"], child["id"])
+        self.assertEqual(prediction["provenance"]["task"], "segment" if model.endswith("-seg.pt") else "detect")
+        print("APP_REGISTERED_PARENT", {"model": model, "parent": parent["id"], "child": child["id"],
+                                       "plan": child_run["plan"]["plan_digest"], "proof": evidence}, flush=True)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows CPU")
+    def test_registered_parent_detection(self):
+        self.exercise_parent("yolo11n.pt")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows CPU")
+    def test_registered_parent_segmentation(self):
+        self.exercise_parent("yolov8n-seg.pt")
+
     def exercise_model_lake(self, model, profile, device):
         self.exercise(model=model, profile=profile)
         store = TrainingRunStore.open(project=self.project_storage)

@@ -25,12 +25,21 @@ def _device(profile, device):
 def validate_intent(kind, intent):
     common = ("project_scope", "submission_id")
     if kind == "training":
+        registered = type(intent) is dict and "registered_parent" in intent
         domain._fields(intent, common + ("snapshot_id", "split", "model", "profile", "workload",
-                                          "device", "checkpoint_reference", "epochs", "batch_size", "training_seed"))
+                                          "device", "registered_parent" if registered else "checkpoint_reference",
+                                          "epochs", "batch_size", "training_seed"))
         domain._sha(intent["snapshot_id"])
-        for label, pattern in (("model", _MODEL), ("checkpoint_reference", _MANAGED)):
-            if type(intent[label]) is not str or not pattern.fullmatch(intent[label]):
+        if type(intent["model"]) is not str or not _MODEL.fullmatch(intent["model"]):
+            _fail()
+        if registered:
+            parent = intent["registered_parent"]
+            domain._fields(parent, ("version_id", "role"))
+            domain._sha(parent["version_id"])
+            if parent["role"] not in ("best", "last"):
                 _fail()
+        elif type(intent["checkpoint_reference"]) is not str or not _MANAGED.fullmatch(intent["checkpoint_reference"]):
+            _fail()
         if intent["workload"] not in ("smoke", "research"):
             _fail()
         domain._integer(intent["epochs"], 1, 20)
@@ -115,7 +124,8 @@ def admission_from_request(request, header, publication_id):
 
 def validate_plan_binding(kind, intent, header):
     from .training_capacity import RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE
-    from models.ultralytics.train import checkpoint_catalog, model_support
+    from .training_initialization import parent_of, validate_pinned_origin
+    from models.ultralytics.train import model_support
 
     if intent["project_scope"] != header["scope_id"]:
         _fail()
@@ -127,11 +137,21 @@ def validate_plan_binding(kind, intent, header):
         plan = header["plan"]
         model = domain._plan.training_plan_from_dict(plan).model_identity
         resource = model_support.resolve_model_target(model).resource_name
-        checkpoint = plan["checkpoint_identity"]
+        parent = parent_of(plan)
+        selection = intent.get("registered_parent")
+        if selection is None:
+            if parent is not None:
+                _fail()
+            try:
+                validate_pinned_origin(plan, resource)
+            except domain.TrainingRunError:
+                _fail()
+        elif (parent is None or parent["project_scope"] != header["scope_id"]
+              or any(selection[key] != parent[key] for key in ("version_id", "role"))):
+            _fail()
         split = plan["split_plan"]
         requested = intent["split"]
         if (intent["snapshot_id"] != plan["snapshot_id"] or resource != intent["model"]
-                or not checkpoint_catalog.matches(resource, checkpoint["byte_count"], checkpoint["sha256"])
                 or split["split_policy"] != {"kind": requested["kind"], "policy_version": requested["policy_version"]}
                 or any(split[key] != sorted(requested[key]) for key in ("train_member_ids", "validation_member_ids"))
                 or any(intent[key] != plan["training_config"][key] for key in ("epochs", "batch_size", "training_seed"))):

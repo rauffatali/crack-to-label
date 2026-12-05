@@ -12,6 +12,9 @@ from core.storage import ProjectStorage, ownership, paths
 from . import training_run as domain, training_runtime as native
 from . import training_run_paths as run_paths, training_workspace as workspace
 from .checkpoint_identity import canonical_json, strict_json
+from .training_initialization import (
+    describe_parent, parent_of, validate_parent_output, validate_pinned_origin, version_identity,
+)
 from .training_output_broker import PUBLISHED_NAMES
 from .training_run_store import TrainingRunStore
 from .training_verified_output import open_verified_output
@@ -110,7 +113,6 @@ def _inspect_artifact(directory, name, source):
 
 @contextmanager
 def capture_training(project, run_id, role):
-    from models.ultralytics.train.checkpoint_catalog import matches
     from models.ultralytics.train.model_support import resolve_model_target
     from .training_capacity import production_envelope
     from .training_plan import training_plan_from_dict
@@ -130,9 +132,11 @@ def capture_training(project, run_id, role):
         size, digest = identity
         plan = training_plan_from_dict(run["plan"])
         target = resolve_model_target(plan.model_identity)
-        initial = plan.to_dict()["checkpoint_identity"]
-        if (not matches(target.resource_name, initial["byte_count"], initial["sha256"])
-                or execution["model"]["resource_name"] != target.resource_name
+        try:
+            validate_pinned_origin(run["plan"], target.resource_name)
+        except domain.TrainingRunError:
+            _fail("training_source_unverified")
+        if (execution["model"]["resource_name"] != target.resource_name
                 or not 1 <= size <= production_envelope(target.resource_name).checkpoint):
             _fail("training_source_unverified")
         config = json.loads(output.read("inputs", "data.yaml", limit=1 << 20))
@@ -148,6 +152,7 @@ def capture_training(project, run_id, role):
         by_role = {item["role"] for item in output.artifacts()}
         if summary.get("schema_version") != 2 or summary.get("completed_epochs") != epochs:
             _fail("training_source_unverified")
+        validate_parent_output(parent_of(run["plan"]), summary.get("parent_checkpoint"))
         checkpoint_epochs = summary["checkpoint_epochs"]
         validate_checkpoint_epochs(checkpoint_epochs, by_role.intersection(_ROLES), epochs)
         metrics = read_epoch_metrics(output.read("artifacts", "metrics.jsonl", limit=524288), epochs)
@@ -301,9 +306,8 @@ class ModelLake:
             return {**state, "capacity": self._capacity(directory, state)}
 
     def _version_id(self, source):
-        return _digest(["model-lake-version-v1", self.project.scope_id,
-                        source["run_id"], source["role"], source["output_sha256"],
-                        source["bytes"], source["sha256"]])
+        return version_identity(self.project.scope_id, source["run_id"], source["role"],
+                                source["output_sha256"], source["bytes"], source["sha256"])
 
     def register(self, run_id, role, *, name="", description=""):
         domain._uuid(run_id)
@@ -327,6 +331,11 @@ class ModelLake:
             try:
                 capacity = self._capacity(directory)
                 with capture_training(self.project, run_id, role) as (source, transfer):
+                    parent = parent_of(source["plan"])
+                    if parent is not None:
+                        parent_item = self._version(state, parent["version_id"])
+                        if describe_parent(self.project.scope_id, parent_item) != parent:
+                            _fail("training_source_unverified")
                     artifact = _artifact_name(source)
                     if paths.inspect_path(self.root / artifact) is None:
                         if (capacity["artifact_bytes"] + source["bytes"] > MAX_PROJECT_BYTES
@@ -350,7 +359,8 @@ class ModelLake:
                         directory.publish(PENDING_CHECKPOINT, artifact, identity=native._identity(info))
                     _inspect_artifact(directory, artifact, source)
                 version_id = self._version_id(source)
-                item = {"id": version_id, "status": "candidate", "source": source, "parent": None,
+                item = {"id": version_id, "status": "candidate", "source": source,
+                        "parent": parent["version_id"] if parent is not None else None,
                         "name": name, "description": description, "evaluations": {},
                         "created_at": datetime.now(timezone.utc).isoformat()}
                 state["versions"][version_id] = item
@@ -372,20 +382,40 @@ class ModelLake:
     def checkpoint(self, version_id):
         with self._locked() as directory:
             item = self._version(self._read(directory), version_id)
-            source = item["source"]
-            name = _artifact_name(source)
-            if item["status"] == "rejected":
-                _fail("version_rejected")
-            try:
-                with directory.file(name, os.O_RDONLY) as fd:
-                    before = _verify_fd(directory, name, fd, source)
-                    with os.fdopen(os.dup(fd), "rb") as stream:
-                        yield stream
-                    after = directory.same_file(name, fd)
-                    if run_paths._file_state(before) != run_paths._file_state(after):
-                        _fail("artifact_invalid")
-            except (OSError, domain.TrainingRunError):
-                _fail("artifact_invalid")
+            with self._checkpoint(directory, item) as stream:
+                yield stream
+
+    @contextmanager
+    def _checkpoint(self, directory, item):
+        source = item["source"]
+        name = _artifact_name(source)
+        if item["status"] == "rejected":
+            _fail("version_rejected")
+        try:
+            with directory.file(name, os.O_RDONLY) as fd:
+                before = _verify_fd(directory, name, fd, source)
+                with os.fdopen(os.dup(fd), "rb") as stream:
+                    yield stream
+                after = directory.same_file(name, fd)
+                if run_paths._file_state(before) != run_paths._file_state(after):
+                    _fail("artifact_invalid")
+        except (OSError, domain.TrainingRunError):
+            _fail("artifact_invalid")
+
+    def registered_initialization(self, version_id, role, *, contents=False):
+        with self._locked() as directory:
+            item = self._version(self._read(directory), version_id)
+            parent = describe_parent(self.project.scope_id, item)
+            if parent["role"] != role:
+                _fail("checkpoint_role_unavailable")
+            with self._checkpoint(directory, item) as stream:
+                if not contents:
+                    return parent, None
+                size = parent["checkpoint_bytes"]
+                data = stream.read(size + 1)
+                if len(data) != size or hashlib.sha256(data).hexdigest() != parent["checkpoint_sha256"]:
+                    _fail("artifact_invalid")
+                return parent, data
 
     @contextmanager
     def _change(self, revision):

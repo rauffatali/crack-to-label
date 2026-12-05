@@ -130,7 +130,7 @@ def _metrics(raw, epochs, limit, *, scientific=False):
 
 
 @contextmanager
-def open_staged_output(directory, *, epochs, role_limits, trusted_local=False, task=None):
+def open_staged_output(directory, *, epochs, role_limits, trusted_local=False, task=None, parent=None):
     """Inspect fixed leaves after writer revocation, keeping the chosen file pinned.
 
     The caller owns quiescence and capacity admission. This function only reads.
@@ -177,7 +177,7 @@ def open_staged_output(directory, *, epochs, role_limits, trusted_local=False, t
             metrics = _metrics(w._read(directory, "results.csv", role_limits["metrics"]),
                                epochs, role_limits["metrics"], scientific=scientific)
             if scientific:
-                summary = _summary(directory, allowed, names, epochs, task)
+                summary = _summary(directory, allowed, names, epochs, task, parent)
                 checkpoints = tuple(StagedCheckpoint(name.removesuffix(".pt"), name, observed[name][0])
                                     for name in sorted(names))
             else:
@@ -199,13 +199,18 @@ def open_staged_output(directory, *, epochs, role_limits, trusted_local=False, t
         if w._names(weights) != names or w._names(directory) != allowed:
             d._fail("provider_output_invalid")
 
-def _summary(directory, allowed, names, epochs, task):
+def _summary(directory, allowed, names, epochs, task, parent):
+    from core.trainer.training_initialization import validate_parent_output
+
     observations = {"best": None, "last": None}
     duration = optimizer_steps = None
     settings = None
+    evidence = None
     if "training-result.json" in allowed:
         metadata = d._decode(w._read(directory, "training-result.json", 2048))
-        d._fields(metadata, ("checkpoint_epochs", "duration_ms", "optimizer_steps", "settings"))
+        fields = ("checkpoint_epochs", "duration_ms", "optimizer_steps", "settings")
+        d._fields(metadata, (*fields, "parent_checkpoint") if parent is not None else fields)
+        evidence = metadata.get("parent_checkpoint")
         duration, optimizer_steps = metadata["duration_ms"], metadata["optimizer_steps"]
         d._integer(duration, 0, 86400000)
         d._integer(optimizer_steps, 1, 10000000)
@@ -219,8 +224,10 @@ def _summary(directory, allowed, names, epochs, task):
                 d._fail("provider_output_invalid")
         observations = metadata["checkpoint_epochs"]
     validate_checkpoint_epochs(observations, {name.removesuffix(".pt") for name in names}, epochs)
+    validate_parent_output(parent, evidence)
     return {"schema_version": 2, "completed_epochs": epochs, "checkpoint_epochs": observations,
             "duration_ms": duration, "optimizer_steps": optimizer_steps, "effective_settings": settings,
+            **({"parent_checkpoint": evidence} if parent is not None else {}),
             "checkpoint_selection": {"framework": "ultralytics", "framework_version": "8.4.2",
                                      "fitness": ["box_map50_95", "mask_map50_95"] if task == "segment"
                                      else ["box_map50_95"], "ties": "latest"}}

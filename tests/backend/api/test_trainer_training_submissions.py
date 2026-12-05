@@ -457,7 +457,8 @@ store._create(plan, **execution, submission_id=sys.argv[2])
 @unittest.skipUnless(os.environ.get("CTL_QUALIFY_REAL_TRAINING") == "1", "explicit native application qualification")
 class ApplicationNativeAcceptance(ApplicationFixture, unittest.TestCase):
     def exercise(self, *, profile="trusted-local-v1", cuda=False, cancel=False, research=False,
-                 model="yolov8n.pt", images=8, check_evaluation_lifecycle=False, independent=False):
+                 model="yolov8n.pt", images=8, check_evaluation_lifecycle=False, independent=False,
+                 train_only=False):
         if sys.platform == "win32":
             from core.trainer import training_launch_windows as native
         else:
@@ -618,6 +619,8 @@ print(n)
         self.assertEqual(training_result.json()["checkpoints"]["best"]["sha256"], roles["best"]["sha256"])
         self.assertEqual(training_result.json()["checkpoints"]["last"]["sha256"], roles["last"]["sha256"])
         self.assertEqual(training_result.json()["final"], metrics[-1])
+        if train_only:
+            return body, run, store, children
 
         evaluation = {"submission_id": uuid.uuid4().hex, "project_scope": self.scope, "source_run_id": run["run_id"],
                       "checkpoint_role": "best", "dataset": "training_validation", "profile": profile, "device": device,

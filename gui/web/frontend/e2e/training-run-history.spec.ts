@@ -256,6 +256,66 @@ test('training resends the same project-bound intent after losing both responses
   expect(posts).toBe(2)
 })
 
+test('registered initialization submits only the explicitly selected version and role', async ({ page }) => {
+  await installMockBackend(page)
+  const scope = 'a'.repeat(64)
+  const parent = 'b'.repeat(64)
+  const active = 'c'.repeat(64)
+  const snapshot = 'd'.repeat(64)
+  let submissions = 0
+  await page.route('**/api/trainer/current-project', route =>
+    route.fulfill({ json: { project_scope: scope } }))
+  await page.route('**/api/trainer/runs?**', route =>
+    route.fulfill({ json: { items: [], next_after_run_id: null } }))
+  await page.route(url => url.pathname === '/api/trainer/capabilities', route => route.fulfill({ json: {
+    project_scope: scope, control_token: 'f'.repeat(64), framework_available: true,
+    profiles: { 'trusted-local-v1': ['cpu'] }, devices: [{ id: 'cpu', label: 'CPU' }],
+    models: [{ resource: 'yolov8n-seg.pt', checkpoint_supported: true }], checkpoint_assets: [],
+    limits: { smoke_epochs: 3, smoke_batch: 2 },
+  } }))
+  await page.route(url => url.pathname === '/api/model-lake', route => {
+    expect(new URL(route.request().url()).searchParams.get('project_scope')).toBe(scope)
+    const model = { family: 'yolov8', scale: 'n', task: 'instance_segmentation', compatibility_error: null }
+    return route.fulfill({ json: { scope, active, versions: [
+      { ...model, id: parent, name: 'Selected candidate', status: 'candidate', role: 'last' },
+      { ...model, id: active, name: 'Current active version', status: 'active', role: 'best' },
+    ] } })
+  })
+  await page.route('**/api/trainer/inventory?**', route => route.fulfill({ json: {
+    inventory_token: '0'.repeat(64), matched_count: 2, items: [
+      { stable_image_id: '1'.repeat(64), normalized_rel_path: 'training.png' },
+      { stable_image_id: '2'.repeat(64), normalized_rel_path: 'validation.png' },
+    ],
+  } }))
+  await page.route('**/api/trainer/snapshot-specifications', route => route.fulfill({ json: { spec_digest: snapshot } }))
+  await page.route('**/api/trainer/snapshots', route => route.fulfill({ json: { snapshot_id: snapshot } }))
+  await page.route('**/api/trainer/submissions', route => {
+    const body = route.request().postDataJSON()
+    submissions++
+    expect(body).toMatchObject({ project_scope: scope, model: 'yolov8n-seg.pt', snapshot_id: snapshot,
+      registered_parent: { version_id: parent, role: 'last' } })
+    expect(body).not.toHaveProperty('checkpoint_reference')
+    return route.fulfill({ status: 202, json: {
+      kind: 'training', scope_id: scope, submission_id: body.submission_id,
+      status: 'finished', run_id: null, error: null,
+    } })
+  })
+  await openTrainingHistory(page)
+  await page.locator('summary').getByText('Start training').click()
+  await page.getByLabel('Execution profile').selectOption('trusted-local-v1')
+  await page.getByLabel('Device', { exact: true }).selectOption('cpu')
+  await page.getByLabel('Initialization', { exact: true }).selectOption('registered')
+  await page.getByLabel('training.png').selectOption('train')
+  await page.getByLabel('validation.png').selectOption('validation')
+  const start = page.getByRole('button', { name: 'Start training' })
+  await expect(start).toBeDisabled()
+  await page.getByLabel('Registered checkpoint', { exact: true }).selectOption(parent)
+  expect(submissions).toBe(0)
+  await start.click()
+  await expect(page.getByText('Submission finished')).toBeVisible()
+  expect(submissions).toBe(1)
+})
+
 test('verified results show persisted curves and submit the selected checkpoint for evaluation', async ({ page }, testInfo) => {
   await installMockBackend(page)
   const scope = 'a'.repeat(64)

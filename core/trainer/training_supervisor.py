@@ -473,9 +473,11 @@ class TrainingRunSupervisor:
                         output = staged_evaluation(framework, execution=execution, limits=limits, task=task,
                                                    assets=dict(request.inputs))
                     else:
+                        from .training_initialization import parent_of
+
                         output = staged.enter_context(open_staged_output(
                             framework, epochs=result["completed_epochs"], role_limits=limits,
-                            trusted_local=type(namespace) is TrustedStage, task=task))
+                            trusted_local=type(namespace) is TrustedStage, task=task, parent=parent_of(execution["plan"])))
                     check_budget("staging_verification", "provider_staging_verification_timeout")
                 with (_timed_phase(run.run_id, "broker_transfer"),
                       OutputBroker(workspace, request, run, admission, capacity=capacity) as broker):

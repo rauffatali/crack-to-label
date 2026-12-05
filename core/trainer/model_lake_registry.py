@@ -9,7 +9,7 @@ from .model_lake_science import validate_rules, verify_evidence
 from .training_capacity import RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE, production_envelope
 from .training_plan import training_plan_from_dict
 from .output_identity import class_map_digest
-from models.ultralytics.train.checkpoint_catalog import matches
+from .training_initialization import describe_parent, parent_of, validate_pinned_origin
 from models.ultralytics.train.model_support import resolve_model_target
 
 
@@ -61,8 +61,7 @@ def _source(source):
     _require(type(source["role"]) is str and source["role"] in ("best", "last"))
     plan = training_plan_from_dict(source["plan"])
     target = resolve_model_target(plan.model_identity)
-    initial = source["plan"]["checkpoint_identity"]
-    _require(matches(target.resource_name, initial["byte_count"], initial["sha256"]))
+    validate_pinned_origin(source["plan"], target.resource_name)
     domain._integer(source["bytes"], 1, production_envelope(target.resource_name).checkpoint)
     if source["epoch"] is None:
         _require(source["metrics"] is None)
@@ -128,6 +127,10 @@ def _apply(lake, replay, versions, event, prior):
         version_id = event["version_id"]
         _require(version_id not in current)
         item = versions[version_id]
+        parent = parent_of(item["source"]["plan"])
+        if parent is not None:
+            _require(item["parent"] in current)
+            _same(parent, describe_parent(replay["scope"], current[item["parent"]]))
         current[version_id] = {**item, "status": "candidate", "evaluations": {}}
     elif action == "attach_evaluation":
         item = current[event["version_id"]]
@@ -188,7 +191,8 @@ def validate_state(lake, state):
         source_key = (item["source"]["run_id"], item["source"]["role"])
         _require(source_key not in seen_sources and version_id == item["id"] == lake._version_id(item["source"]))
         seen_sources.add(source_key)
-        _require(item["parent"] is None)
+        parent = parent_of(item["source"]["plan"])
+        _require(item["parent"] == (parent["version_id"] if parent is not None else None))
         _text(item["name"], 120)
         _text(item["description"], 2000)
         _time(item["created_at"])

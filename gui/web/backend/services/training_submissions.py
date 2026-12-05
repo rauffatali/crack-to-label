@@ -13,6 +13,7 @@ import threading
 from core.trainer import checkpoint_identity, dataset_split_plan, geometry_policy, task_identity, adapter_identity
 from core.trainer import training_capacity as capacity, training_gpu as gpu, training_run as domain
 from core.trainer import training_plan_builder
+from core.trainer.training_initialization import OFFICIAL
 from core.trainer import training_runtime, training_submission_store as receipts
 from core.trainer.training_workspace import broker_requires_intervention
 from core.trainer.training_linux_containment import ContainmentUnavailable
@@ -119,9 +120,19 @@ def capabilities(reference=None):
 def _plan_and_request(project, body, *, original=None):
     if body.model not in CHECKPOINTS:
         raise SubmissionError("trusted_checkpoint_unavailable")
-    identity, data = _checkpoint(body.checkpoint_reference, limit=CHECKPOINTS[body.model].byte_count)
-    if not matches(body.model, identity.byte_count, identity.sha256):
-        raise SubmissionError("untrusted_checkpoint")
+    if body.registered_parent is None:
+        identity, data = _checkpoint(body.checkpoint_reference, limit=CHECKPOINTS[body.model].byte_count)
+        if not matches(body.model, identity.byte_count, identity.sha256):
+            raise SubmissionError("untrusted_checkpoint")
+        initialization = {"schema_version": 1, "kind": OFFICIAL}
+    else:
+        from core.trainer.model_lake import ModelLake
+
+        selection = body.registered_parent
+        initialization, data = ModelLake(project).registered_initialization(
+            selection.version_id, selection.role, contents=True)
+        identity = checkpoint_identity.checkpoint_content_identity(
+            initialization["checkpoint_bytes"], initialization["checkpoint_sha256"])
     host = capabilities()
     if body.device not in host["profiles"].get(body.profile, ()):
         raise SubmissionError("host_profile_unavailable")
@@ -146,7 +157,10 @@ def _plan_and_request(project, body, *, original=None):
         from core.trainer.training_plan import training_plan_from_dict
 
         plan = training_plan_from_dict(original["plan"])
-        if identity != plan.checkpoint_identity:
+        original_initialization = original["plan"].get("initialization")
+        if (identity != plan.checkpoint_identity
+                or original_initialization != initialization
+                and (original_initialization is not None or body.registered_parent is not None)):
             raise SubmissionError("retry_initialization_changed")
         training_plan_builder.revalidate_training_plan(plan, root=root)
         publication_id = original["submission"]["publication_id"]
@@ -164,6 +178,7 @@ def _plan_and_request(project, body, *, original=None):
         "ultralytics-yolo-segmentation" if segment else "ultralytics-yolo-detection")
     plan = training_plan_builder.create_training_plan(
         root=root, snapshot_id=body.snapshot_id, split_plan=split, checkpoint_identity=identity,
+        initialization=initialization,
         model_identity=model, adapter_identity=adapter,
         task_identity=task_identity.create_training_task_identity(
             "instance_segmentation" if segment else "object_detection"),

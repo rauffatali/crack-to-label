@@ -393,6 +393,11 @@ def _validate_run(value):
     except _plan.TrainingPlanError as exc:
         _fail("plan_binding_mismatch" if exc.code == "training_plan_digest_mismatch" else "invalid_training_run")
     provider = value["execution_kind"] == PROVIDER_KIND
+    from .training_initialization import parent_of
+
+    parent = parent_of(value["plan"])
+    if parent is not None and (not provider or parent["project_scope"] != value["scope_id"]):
+        _fail("plan_binding_mismatch")
     if "submission_admission" in value:
         from .training_submission_intent import validate_admission
 

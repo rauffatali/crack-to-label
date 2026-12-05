@@ -316,6 +316,8 @@ interface TrainerResultBase {
     device?: string;
     publication_id?: string;
     software?: Record<string, string | null> | null;
+    initialization?: { kind: 'registered_parent'; version_id: string; role: 'best' | 'last' };
+    parent_checkpoint?: { parameters_verified: number; parameters_changed: number };
   };
 }
 

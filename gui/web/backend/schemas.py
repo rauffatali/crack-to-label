@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
-from pydantic import field_validator, model_validator
+from pydantic import field_validator, model_serializer, model_validator
 import math
 
 # ---------------------------------------------------------------------------
@@ -982,6 +982,11 @@ class TrainerStartSplitRequest(TrainerExplicitSplitPolicy):
     validation_member_ids: List[StableImageId] = Field(min_length=1, max_length=95)
 
 
+class TrainerRegisteredParent(_RunReadModel):
+    version_id: StableImageId
+    role: Literal["best", "last"]
+
+
 class TrainerStartRequest(_RunReadModel):
     project_scope: RunScope
     submission_id: RunId
@@ -991,10 +996,23 @@ class TrainerStartRequest(_RunReadModel):
     profile: Literal["strict-linux-cpu-v1", "trusted-local-v1"]
     workload: Literal["smoke", "research"]
     device: str = Field(pattern=r"^(cpu|GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$")
-    checkpoint_reference: str = Field(pattern=r"^managed:[0-9a-f]{32}\.(pt|pth)$")
+    checkpoint_reference: str | None = Field(default=None, pattern=r"^managed:[0-9a-f]{32}\.(pt|pth)$")
+    registered_parent: TrainerRegisteredParent | None = None
     epochs: int = Field(ge=1, le=20)
     batch_size: int = Field(ge=1, le=4)
     training_seed: int = Field(ge=0, le=2147483647)
+
+    @model_validator(mode="after")
+    def initialization(self):
+        if (self.checkpoint_reference is None) == (self.registered_parent is None):
+            raise ValueError("Select exactly one initialization source")
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize_intent(self, handler):
+        value = handler(self)
+        value.pop("registered_parent" if self.registered_parent is None else "checkpoint_reference")
+        return value
 
 
 class TrainerEvaluationSettings(_RunReadModel):

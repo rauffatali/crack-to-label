@@ -770,6 +770,13 @@ YOLOv8, YOLO11 or YOLO26 task, scale and class mapping. A failed load reports an
 error while retaining the prior runner when it is still available.
 Roll back to an eligible prior selection through the version details.
 
+To fine-tune a registered version, choose **Registered Model Lake checkpoint**
+under **Initialization** in the training form and select the exact version.
+The new dataset must use the same ordered class labels, model family, scale,
+and task. Trainer reads the selected bytes from Model Lake, so the originating
+run workspace can be offline. Each attempt starts with a fresh optimizer.
+Registering a child records its parent ID and leaves the child as a candidate.
+
 Each project can retain up to 128 versions, 2 GiB of checkpoint bytes, eight
 evaluations per version and 512 registry revisions, subject to a 16 MiB
 registry limit. Individual checkpoints use the Trainer's model-specific limit

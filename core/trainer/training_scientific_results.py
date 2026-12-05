@@ -89,6 +89,13 @@ def read_verified_result(run, verified):
     epochs = run["result"]["completed_epochs"]
     if summary["schema_version"] != 2 or summary["completed_epochs"] != epochs:
         domain._fail("provider_output_invalid")
+    from .training_initialization import parent_of, validate_parent_output
+
+    parent = parent_of(plan)
+    validate_parent_output(parent, summary.get("parent_checkpoint"))
+    if parent is not None:
+        value["provenance"]["initialization"] = parent
+        value["provenance"]["parent_checkpoint"] = summary["parent_checkpoint"]
     observations = read_epoch_metrics(raw, epochs)
     by_role = {item["role"]: item for item in artifacts}
     checkpoint_epochs = summary["checkpoint_epochs"]

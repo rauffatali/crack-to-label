@@ -8,6 +8,7 @@ from .training_run_paths import _file_state
 
 from . import training_run as domain, training_runtime as native, training_workspace as workspace
 from .training_output_broker import JOURNAL, METADATA_RESERVATION, PUBLISHED_NAMES
+from .training_initialization import parent_of, validate_parent_output
 
 
 class VerifiedRunOutput:
@@ -107,4 +108,13 @@ def open_verified_output(store, run):
         digest = hashlib.sha256(domain._canonical([list(row) for row in rows])).hexdigest()
         if digest != run["result"]["output_sha256"]:
             domain._fail("provider_output_invalid")
-        yield VerifiedRunOutput(directory, rows)
+        output = VerifiedRunOutput(directory, rows)
+        parent = parent_of(run["plan"])
+        if parent is not None and "evaluation" not in run:
+            execution = output.execution(run)
+            if (execution is None or any(execution.get("software", {}).get(key) != parent[key]
+                                         for key in ("ultralytics_version", "torch_version"))):
+                domain._fail("provider_output_invalid")
+            summary = domain._decode(output.read("artifacts", "summary.json", limit=16384))
+            validate_parent_output(parent, summary.get("parent_checkpoint"))
+        yield output

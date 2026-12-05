@@ -14,7 +14,7 @@ import subprocess
 import time
 import uuid as identifiers
 
-from models.ultralytics.train.checkpoint_catalog import CHECKPOINTS, matches
+from models.ultralytics.train.checkpoint_catalog import CHECKPOINTS
 
 from . import training_run as d
 from .training_capacity import SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE, TRUSTED_RESEARCH_EPOCHS
@@ -213,11 +213,11 @@ def validate_request(value, plan):
 def preflight(value):
     """Reject untrusted weights and unavailable devices before allocating a worker."""
     name = value["model"]["resource_name"]
-    checkpoint = value["plan"]["checkpoint_identity"]
+    from .training_initialization import validate_pinned_origin
+    validate_pinned_origin(value["plan"], name)
     from .evaluation import checkpoint_binding
     size, digest = checkpoint_binding(value)
-    if (not matches(name, checkpoint["byte_count"], checkpoint["sha256"])
-            or [name, size, digest] not in value["files"]):
+    if [name, size, digest] not in value["files"]:
         d._fail("provider_preflight_failed")
     evaluation = value.get("evaluation")
     if evaluation is None:

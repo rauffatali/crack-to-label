@@ -255,6 +255,7 @@ function SelectedVersion({ version, detail, state, capability, busy, perform, in
       <div><dt>Size</dt><dd>{bytes(version.bytes)} bytes</dd></div>
       <div><dt>Registered</dt><dd>{new Date(version.created_at).toLocaleString()}</dd></div>
       <div><dt>Classes</dt><dd>{detail.source.classes.join(', ')}</dd></div>
+      {detail.parent && <div><dt>Registered parent</dt><dd><code className="break-all">{detail.parent}</code></dd></div>}
       <div className="break-all"><dt>Source training run</dt><dd>{version.run_id}</dd></div>
       <div className="break-all"><dt>Checkpoint SHA-256</dt><dd>{version.sha256}</dd></div>
     </dl>

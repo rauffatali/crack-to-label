@@ -13,7 +13,7 @@ const deviceId = /^(cpu|GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/
 const prefix = 'ctl:trainer:pending:v1:'
 const allowed: Record<TrainerOperationKind, readonly string[]> = {
   training: ['snapshot_id', 'split', 'model', 'profile', 'workload', 'device', 'checkpoint_reference',
-    'epochs', 'batch_size', 'training_seed'],
+    'registered_parent', 'epochs', 'batch_size', 'training_seed'],
   evaluation: ['source_run_id', 'checkpoint_role', 'model_version_id', 'dataset', 'snapshot_id', 'profile', 'device', 'settings'],
   retry: ['source_run_id', 'expected_revision'],
 }
@@ -67,9 +67,14 @@ function valid(value: unknown, scope: string): value is PendingTrainerOperation 
   if (typeof intent.device !== 'string' || !deviceId.test(intent.device) ||
       (intent.profile === 'strict-linux-cpu-v1' && intent.device !== 'cpu')) return false
   if (kind === 'training') {
+    const parent = intent.registered_parent
+    const initializationValid = parent === undefined
+      ? typeof intent.checkpoint_reference === 'string' && /^managed:[0-9a-f]{32}\.(pt|pth)$/.test(intent.checkpoint_reference)
+      : intent.checkpoint_reference === undefined && isRecord(parent) && Object.keys(parent).length === 2 &&
+        isSha(parent.version_id) && (parent.role === 'best' || parent.role === 'last')
     return isSha(intent.snapshot_id) && validSplit(intent.split) &&
       typeof intent.model === 'string' && /^[a-z0-9-]{1,61}\.pt$/.test(intent.model) &&
-      typeof intent.checkpoint_reference === 'string' && /^managed:[0-9a-f]{32}\.(pt|pth)$/.test(intent.checkpoint_reference) &&
+      initializationValid &&
       (intent.workload === 'smoke' || intent.workload === 'research') &&
       bounded(intent.epochs, 1, 20) && bounded(intent.batch_size, 1, 4) && bounded(intent.training_seed, 0, 2147483647)
   }

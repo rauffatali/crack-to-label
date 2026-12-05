@@ -260,15 +260,17 @@ def execute(request, progress, cancelled, output, *, _framework=None):
     inputs = Path(request["workspace"]["path"]) / "inputs"
     checkpoint = inputs / plan.checkpoint_input
     from core.trainer.evaluation import checkpoint_binding
+    from core.trainer.training_initialization import parent_of
     execution = request["execution"]
     evaluation = execution.get("evaluation")
+    parent = parent_of(execution["plan"]) if evaluation is None else None
     expected_bytes, _ = checkpoint_binding(execution)
     pinned_official = matches(plan.model_resource, expected_bytes, plan.checkpoint_sha256)
-    if trusted and not pinned_official and evaluation is None:
+    if trusted and not pinned_official and evaluation is None and parent is None:
         training_run._fail("provider_preflight_failed")
     verified_checkpoint = None
     with checkpoint.open("rb") as stream:
-        if pinned_official or evaluation is not None:
+        if pinned_official or evaluation is not None or parent is not None:
             if expected_bytes > production_envelope(plan.model_resource).checkpoint:
                 training_run._fail("provider_preflight_failed")
             verified_checkpoint = stream.read(expected_bytes + 1)
@@ -310,6 +312,26 @@ def execute(request, progress, cancelled, output, *, _framework=None):
         execute_evaluation(model, execution=execution, inputs=inputs, stage_root=stage_root, torch=torch,
                            accelerator=accelerator, cancelled=cancelled, progress=progress)
         return {"completed_epochs": request["epochs"], "request_sha256": plan.request_sha256}
+    initial_parameters = None
+    parameters_changed = 0
+
+    def parameter_digests(network):
+        return {name: hashlib.sha256(parameter.detach().cpu().contiguous().numpy()).hexdigest()
+                for name, parameter in network.named_parameters()}
+
+    if parent is not None:
+        from core.trainer.output_identity import class_map_digest
+
+        labels = json.loads((inputs / plan.data_input).read_bytes())["names"]
+        names = model.model.names
+        if (type(names) is not dict or names != dict(enumerate(labels))
+                or class_map_digest(labels) != parent["class_map_digest"]
+                or (framework.__version__, torch.__version__) != (parent["ultralytics_version"], parent["torch_version"])):
+            training_run._fail("provider_preflight_failed")
+        initial_parameters = parameter_digests(model.model)
+        if not initial_parameters:
+            training_run._fail("provider_preflight_failed")
+        model.overrides = {"model": str(checkpoint), "task": plan.task}
     model.add_callback("on_train_batch_end", lambda _trainer: cancelled())
     completed = 0
     steps = 0
@@ -325,6 +347,8 @@ def execute(request, progress, cancelled, output, *, _framework=None):
     def observe_optimizer(trainer):
         if initial_backbone is not None and not torch.equal(
                 initial_backbone, trainer.model.get_parameter("model.0.conv.weight").detach().to(initial_backbone.device)):
+            training_run._fail("provider_preflight_failed")
+        if initial_parameters is not None and parameter_digests(trainer.model) != initial_parameters:
             training_run._fail("provider_preflight_failed")
         if accelerator is not None and next(trainer.model.parameters()).device != torch.device("cuda:0"):
             training_run._fail("provider_preflight_failed")
@@ -351,10 +375,13 @@ def execute(request, progress, cancelled, output, *, _framework=None):
                 checkpoint_epochs["best"] = trainer.epoch + 1
 
     def finished_epoch(trainer):
-        nonlocal completed
+        nonlocal completed, parameters_changed
         if trainer.epoch + 1 != completed + 1 or completed >= request["epochs"]:
             training_run._fail("provider_output_invalid")
         completed += 1
+        if initial_parameters is not None and completed == request["epochs"]:
+            current = parameter_digests(trainer.model)
+            parameters_changed = sum(digest != current[name] for name, digest in initial_parameters.items())
         progress(completed)
 
     model.add_callback("on_train_epoch_end", finished_epoch)
@@ -375,10 +402,10 @@ def execute(request, progress, cancelled, output, *, _framework=None):
     with _sealed_dataset_scan(cancelled):
         model.train(**dict(plan.training_arguments), data=str(inputs / plan.data_input),
                     device=torch.device("cuda:0") if accelerator is not None else "cpu", workers=0,
-                    amp=False, cache=False, plots=False, verbose=False, patience=0, **settings,
+                    amp=False, cache=False, plots=False, verbose=False, patience=0, resume=False, **settings,
                     project=str(stage_root), name="framework", exist_ok=False, save=True, save_period=-1)
     cancelled()
-    if completed != request["epochs"] or steps == 0:
+    if completed != request["epochs"] or steps == 0 or parent is not None and parameters_changed == 0:
         training_run._fail("provider_output_invalid")
     stage = stage_root / "framework"
     if scientific:
@@ -392,6 +419,10 @@ def execute(request, progress, cancelled, output, *, _framework=None):
                 "duration_ms": round((time.monotonic() - began) * 1000),
                 "optimizer_steps": steps,
                 "settings": {key: str(value) for key, value in settings.items()},
+                **({"parent_checkpoint": {"version_id": parent["version_id"],
+                                          "sha256": parent["checkpoint_sha256"],
+                                          "parameters_verified": len(initial_parameters),
+                                          "parameters_changed": parameters_changed}} if parent is not None else {}),
             }))
     if sys.platform == "win32":
         import psutil

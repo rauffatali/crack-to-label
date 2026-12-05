@@ -245,7 +245,7 @@ def execute(request, progress, cancelled, output, *, _framework=None):
     import sys
     import time
     from core.trainer.training_capacity import (
-        PRODUCTION_PROFILES, RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE, production_envelope,
+        PRODUCTION_PROFILES, RESEARCH_RECIPE, RESEARCH_RECIPES, SMOKE_RECIPE, production_envelope,
     )
     from core.trainer.training_namespace_owner import STAGING_PATH
     from core.trainer.training_trusted_local import is_trusted_local
@@ -314,6 +314,8 @@ def execute(request, progress, cancelled, output, *, _framework=None):
         return {"completed_epochs": request["epochs"], "request_sha256": plan.request_sha256}
     initial_parameters = None
     parameters_changed = 0
+    requested_settings = execution["plan"].get("research_settings")
+    effective_settings = None
 
     def parameter_digests(network):
         return {name: hashlib.sha256(parameter.detach().cpu().contiguous().numpy()).hexdigest()
@@ -345,11 +347,14 @@ def execute(request, progress, cancelled, output, *, _framework=None):
         steps += 1
 
     def observe_optimizer(trainer):
+        nonlocal effective_settings
         if initial_backbone is not None and not torch.equal(
                 initial_backbone, trainer.model.get_parameter("model.0.conv.weight").detach().to(initial_backbone.device)):
             training_run._fail("provider_preflight_failed")
         if initial_parameters is not None and parameter_digests(trainer.model) != initial_parameters:
             training_run._fail("provider_preflight_failed")
+        if requested_settings is not None:
+            effective_settings = {key: getattr(trainer.args, key) for key in settings}
         if accelerator is not None and next(trainer.model.parameters()).device != torch.device("cuda:0"):
             training_run._fail("provider_preflight_failed")
         if accelerator is not None:
@@ -390,7 +395,7 @@ def execute(request, progress, cancelled, output, *, _framework=None):
     began = time.monotonic()
     initial_cpu = time.process_time()
     recipe = request["execution"].get("recipe_profile", SMOKE_RECIPE)
-    if recipe in (RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE):
+    if recipe in RESEARCH_RECIPES:
         settings = {"imgsz": 160, "optimizer": "AdamW", "nbs": 16, "warmup_epochs": 1.0, "close_mosaic": 0}
     elif recipe == SMOKE_RECIPE:
         settings = {"imgsz": 96, "optimizer": "SGD", "nbs": dict(plan.training_arguments)["batch"],
@@ -399,6 +404,12 @@ def execute(request, progress, cancelled, output, *, _framework=None):
         training_run._fail("provider_preflight_failed")
     if initial_backbone is not None and (recipe == RESEARCH_RECIPE or trusted):
         settings.update(lr0=0.0001, warmup_bias_lr=0.0)
+    if requested_settings is not None:
+        from core.trainer.training_research_settings import framework_arguments
+
+        if recipe not in RESEARCH_RECIPES:
+            training_run._fail("provider_preflight_failed")
+        settings.update(warmup_bias_lr=0.0, **framework_arguments(requested_settings))
     with _sealed_dataset_scan(cancelled):
         model.train(**dict(plan.training_arguments), data=str(inputs / plan.data_input),
                     device=torch.device("cuda:0") if accelerator is not None else "cpu", workers=0,
@@ -418,7 +429,8 @@ def execute(request, progress, cancelled, output, *, _framework=None):
                 "checkpoint_epochs": checkpoint_epochs,
                 "duration_ms": round((time.monotonic() - began) * 1000),
                 "optimizer_steps": steps,
-                "settings": {key: str(value) for key, value in settings.items()},
+                "settings": {key: (f"{value:.10f}".rstrip("0").rstrip(".") if key in ("lr0", "fliplr") else str(value))
+                             for key, value in (effective_settings or settings).items()},
                 **({"parent_checkpoint": {"version_id": parent["version_id"],
                                           "sha256": parent["checkpoint_sha256"],
                                           "parameters_verified": len(initial_parameters),

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -120,13 +121,37 @@ def _write_file(path: Path, encoded: bytes):
 
 
 def _copy_image(binding, member, evidence, destination):
-    context = InventoryReadContext(binding.dataset_root)
     source = binding.dataset_root / member.normalized_rel_path
-    encoded = context.read_bytes(source, binding.dataset_root)
-    if sha256(encoded) != evidence.image_sha256:
+    before = inspect_path(source)
+    if before is None or not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
         raise MaterializationError("source_changed", "Selected image changed before copying.")
-    _write_file(destination, encoded)
-    context.verify_cached_inputs()
+    signature = InventoryReadContext._stat_signature
+    expected = signature(before)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    digest = hashlib.sha256()
+    ensure_directory(destination.parent)
+    if inspect_path(destination) is not None:
+        raise MaterializationError("snapshot_write_failed", "Staged image unexpectedly exists.")
+    with os.fdopen(os.open(source, flags), "rb") as incoming:
+        opened = os.fstat(incoming.fileno())
+        if signature(opened)[:5] != expected[:5] or opened.st_nlink != 1:
+            raise MaterializationError("source_changed", "Selected image changed before copying.")
+        remaining = opened.st_size
+        with destination.open("xb") as outgoing:
+            while remaining:
+                block = incoming.read(min(remaining, 65536))
+                if not block:
+                    raise MaterializationError("source_changed", "Selected image changed during copying.")
+                digest.update(block)
+                outgoing.write(block)
+                remaining -= len(block)
+            if incoming.read(1) or signature(os.fstat(incoming.fileno())) != signature(opened):
+                raise MaterializationError("source_changed", "Selected image changed during copying.")
+            outgoing.flush()
+            os.fsync(outgoing.fileno())
+    after = inspect_path(source)
+    if after is None or signature(after) != expected or digest.hexdigest() != evidence.image_sha256:
+        raise MaterializationError("source_changed", "Selected image changed before copying.")
 
 
 def _descriptor(stage, relative):

@@ -111,7 +111,8 @@ class TrainingPlanValueTests(unittest.TestCase):
         return caught.exception
 
     def test_value_required_fields(self):
-        self.assertEqual({f.name for f in fields(plan.TrainingPlan)}, {*KEYS, "_initialization_json"})
+        self.assertEqual({f.name for f in fields(plan.TrainingPlan)},
+                         {*KEYS, "_initialization_json", "_research_settings_json"})
 
     def test_registered_initialization_binds_checkpoint_model_classes_and_version(self):
         project = "1" * 64
@@ -139,6 +140,20 @@ class TrainingPlanValueTests(unittest.TestCase):
             altered = rehash_plan({**wire, "initialization": {**initialization, field: "9" * 64}})
             with self.subTest(field=field), self.assertRaises(plan.TrainingPlanError):
                 plan.training_plan_from_dict(altered)
+
+    def test_research_settings_bind_supported_scientific_arguments(self):
+        settings = {"schema_version": 1, "image_size": 128, "optimizer": "SGD",
+                    "learning_rate_ppm": 2000, "horizontal_flip_ppm": 250000}
+        wire = rehash_plan({**self.wire, "research_settings": settings})
+        parsed = plan.training_plan_from_dict(wire)
+        self.assertEqual(parsed.to_dict()["research_settings"], settings)
+        self.assertNotEqual(parsed.plan_digest, self.value.plan_digest)
+        for changes in ({"optimizer": "auto"}, {"image_size": 115}, {"learning_rate_ppm": True},
+                        {"horizontal_flip_ppm": 1000001}, {"callbacks": "untrusted.py"}):
+            with self.subTest(changes=changes):
+                bad = rehash_plan({**wire, "research_settings": {**settings, **changes}})
+                with self.assertRaises(plan.TrainingPlanError):
+                    plan.training_plan_from_dict(bad)
         with self.assertRaises(TypeError):
             plan.TrainingPlan()
         self.error("invalid_training_plan", lambda: plan.validate_training_plan_value(object.__new__(plan.TrainingPlan)))
@@ -700,6 +715,7 @@ for _ in range(3):
             "invalid_training_plan_split": "The training split plan is invalid.",
             "invalid_training_plan_checkpoint": "The training checkpoint content identity is invalid.",
             "invalid_training_plan_initialization": "The training initialization commitment is invalid.",
+            "invalid_training_plan_research_settings": "The requested training settings are invalid.",
             "invalid_training_plan_model": "The training semantic model identity is invalid.",
             "invalid_training_plan_task": "The training task identity is invalid.",
             "invalid_training_plan_adapter": "The training adapter identity is invalid.",

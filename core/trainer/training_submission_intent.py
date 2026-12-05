@@ -26,9 +26,11 @@ def validate_intent(kind, intent):
     common = ("project_scope", "submission_id")
     if kind == "training":
         registered = type(intent) is dict and "registered_parent" in intent
+        custom = type(intent) is dict and "research_settings" in intent
         domain._fields(intent, common + ("snapshot_id", "split", "model", "profile", "workload",
                                           "device", "registered_parent" if registered else "checkpoint_reference",
-                                          "epochs", "batch_size", "training_seed"))
+                                          "epochs", "batch_size", "training_seed")
+                                          + (("research_settings",) if custom else ()))
         domain._sha(intent["snapshot_id"])
         if type(intent["model"]) is not str or not _MODEL.fullmatch(intent["model"]):
             _fail()
@@ -40,9 +42,20 @@ def validate_intent(kind, intent):
                 _fail()
         elif type(intent["checkpoint_reference"]) is not str or not _MANAGED.fullmatch(intent["checkpoint_reference"]):
             _fail()
-        if intent["workload"] not in ("smoke", "research"):
+        from .training_capacity import EXTENDED_RESEARCH_EPOCHS, EXTENDED_RESEARCH_IMAGES
+
+        extended = intent["workload"] == "extended_research"
+        if intent["workload"] not in ("smoke", "research", "extended_research"):
             _fail()
-        domain._integer(intent["epochs"], 1, 20)
+        if custom:
+            from .training_research_settings import validate
+
+            if intent["workload"] == "smoke":
+                _fail()
+            validate(intent["research_settings"])
+        if extended and (intent["profile"], intent["device"]) != (TRUSTED, "cpu"):
+            _fail()
+        domain._integer(intent["epochs"], 1, EXTENDED_RESEARCH_EPOCHS if extended else 20)
         domain._integer(intent["batch_size"], 1, 4)
         domain._integer(intent["training_seed"], 0, 2147483647)
         split = intent["split"]
@@ -54,13 +67,15 @@ def validate_intent(kind, intent):
         members = set()
         for key in keys:
             ids = split[key]
-            if type(ids) is not list or not 1 <= len(ids) <= 95:
+            if type(ids) is not list or not 1 <= len(ids) <= (EXTENDED_RESEARCH_IMAGES - 1 if extended else 95):
                 _fail()
             for value in ids:
                 domain._sha(value)
                 if value in members:
                     _fail()
                 members.add(value)
+        if extended and len(members) > EXTENDED_RESEARCH_IMAGES:
+            _fail()
     elif kind == "evaluation":
         from .evaluation import validate_settings
 
@@ -89,13 +104,19 @@ def validate_intent(kind, intent):
 
 
 def validate_admission(value):
-    from .training_capacity import RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE
+    from .training_capacity import RESEARCH_RECIPES, SMOKE_RECIPE
 
-    domain._fields(value, ("schema_version", "profile", "device", "recipe", "manifest_sha256"))
+    fields = ("schema_version", "profile", "device", "recipe", "manifest_sha256")
+    if type(value) is dict and "cpu_policy" in value:
+        from .training_cpu_policy import validate
+
+        fields += ("cpu_policy",)
+        validate(value["cpu_policy"])
+    domain._fields(value, fields)
     domain._integer(value["schema_version"], 1, 1)
     _device(value["profile"], value["device"])
     domain._sha(value["manifest_sha256"])
-    if value["recipe"] not in (SMOKE_RECIPE, RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE):
+    if value["recipe"] not in (SMOKE_RECIPE, *RESEARCH_RECIPES):
         _fail()
 
 
@@ -118,12 +139,14 @@ def admission_from_request(request, header, publication_id):
     accelerator = execution.get("accelerator")
     result = {"schema_version": 1, "profile": profile, "device": accelerator["device_uuid"] if accelerator else "cpu",
               "recipe": execution.get("recipe_profile", SMOKE_RECIPE), "manifest_sha256": execution["manifest_sha256"]}
+    if "cpu_policy" in execution:
+        result["cpu_policy"] = execution["cpu_policy"]
     validate_admission(result)
     return result
 
 
 def validate_plan_binding(kind, intent, header):
-    from .training_capacity import RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE
+    from .training_capacity import EXTENDED_RESEARCH_RECIPE, RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE
     from .training_initialization import parent_of, validate_pinned_origin
     from models.ultralytics.train import model_support
 
@@ -152,11 +175,13 @@ def validate_plan_binding(kind, intent, header):
         split = plan["split_plan"]
         requested = intent["split"]
         if (intent["snapshot_id"] != plan["snapshot_id"] or resource != intent["model"]
+                or intent.get("research_settings") != plan.get("research_settings")
                 or split["split_policy"] != {"kind": requested["kind"], "policy_version": requested["policy_version"]}
                 or any(split[key] != sorted(requested[key]) for key in ("train_member_ids", "validation_member_ids"))
                 or any(intent[key] != plan["training_config"][key] for key in ("epochs", "batch_size", "training_seed"))):
             _fail()
         recipe = (SMOKE_RECIPE if intent["workload"] == "smoke"
+                  else EXTENDED_RESEARCH_RECIPE if intent["workload"] == "extended_research"
                   else TRUSTED_RESEARCH_RECIPE if intent["profile"] == TRUSTED else RESEARCH_RECIPE)
         if admission and admission["recipe"] != recipe:
             _fail()

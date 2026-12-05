@@ -777,6 +777,26 @@ and task. Trainer reads the selected bytes from Model Lake, so the originating
 run workspace can be offline. Each attempt starts with a fresh optimizer.
 Registering a child records its parent ID and leaves the child as a candidate.
 
+### Research preparation and execution
+
+Research recipes can customize image size, optimizer, learning rate, and
+horizontal flipping. Trainer records requested settings in the immutable
+plan and verifies the effective settings before publishing results. Smoke
+uses fixed settings. Extended CPU research supports up to 112 selected images
+and 24 epochs within the published byte, batch, and time limits. It requires
+the trusted local CPU profile. The strict Linux CPU profile bounds the
+worker to at most two available logical CPUs with one framework thread and
+retains the aggregate CPU-time limit.
+
+Submission history shows the number of dataset files processed. Use
+**Resume dataset preparation** after an interruption. Trainer verifies the
+original preparation request and the previously written files before
+reusing them. After preparation completes, use **Start prepared training**
+to launch the run. A changed or unverifiable preparation requires attention
+before Trainer can continue.
+A newly submitted attempt can reuse verified files left by a cancelled
+preparation when its immutable dataset and scientific settings match.
+
 Each project can retain up to 128 versions, 2 GiB of checkpoint bytes, eight
 evaluations per version and 512 registry revisions, subject to a 16 MiB
 registry limit. Individual checkpoints use the Trainer's model-specific limit

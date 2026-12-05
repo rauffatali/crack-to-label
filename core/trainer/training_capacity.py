@@ -47,7 +47,11 @@ PRODUCTION_TIMING = ProductionTiming()
 SMOKE_RECIPE = "cpu-smoke-v1"
 RESEARCH_RECIPE = "cpu-research-v1"
 TRUSTED_RESEARCH_RECIPE = "trusted-research-v1"
+EXTENDED_RESEARCH_RECIPE = "trusted-cpu-research-v2"
+RESEARCH_RECIPES = (RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE, EXTENDED_RESEARCH_RECIPE)
 TRUSTED_RESEARCH_EPOCHS = 20
+EXTENDED_RESEARCH_EPOCHS = 24
+EXTENDED_RESEARCH_IMAGES = 112
 TRUSTED_RESEARCH_BATCH = 4
 EXTENDED_STAGING = frozenset((400 * 1024**2, 608 * 1024**2))
 MAX_STAGING_BYTES = max(EXTENDED_STAGING)
@@ -83,10 +87,19 @@ def production_envelope(resource_name):
 
 def production_timing(execution):
     recipe = execution.get("recipe_profile", SMOKE_RECIPE)
-    if recipe == TRUSTED_RESEARCH_RECIPE:
+    if recipe in (TRUSTED_RESEARCH_RECIPE, EXTENDED_RESEARCH_RECIPE):
         from .training_trusted_local import is_trusted_local
         if not is_trusted_local(execution):
             d._fail("provider_preflight_failed")
+        if recipe == EXTENDED_RESEARCH_RECIPE:
+            if "accelerator" in execution:
+                d._fail("provider_preflight_failed")
+            files = len(execution["files"])
+            epochs = execution["plan"]["training_config"]["epochs"]
+            envelope = production_envelope(execution["model"]["resource_name"])
+            # File verification and durable run replay consume deadline alongside checkpoint I/O.
+            transfer = min(300, 60 + 4 * ((files + 7) // 8) + 4 * epochs + envelope.checkpoint // (8 << 20))
+            return ProductionTiming(heartbeat=60, training=1200, cpu=1080, transfer=transfer)
         return ProductionTiming(heartbeat=60, training=600, cpu=540, transfer=60)
     if recipe == RESEARCH_RECIPE:
         return ProductionTiming(heartbeat=60, training=240, cpu=180, transfer=60)
@@ -147,6 +160,9 @@ def production_budget(request):
             or policy["required_roles"] != required_roles
             or any(limit == 0 for limit in policy["roles"].values())):
         d._fail("provider_preflight_failed")
+    if (execution.get("recipe_profile") == EXTENDED_RESEARCH_RECIPE
+            and len(plan.split_plan.train_member_ids) + len(plan.split_plan.validation_member_ids) > EXTENDED_RESEARCH_IMAGES):
+        d._fail("provider_quota_exceeded")
 
     # Best, last and one temporary checkpoint may coexist with framework state.
     envelope = production_envelope(target.resource_name)

@@ -85,6 +85,13 @@ def _serve(channel, identity, execute, *, namespace_staging=False, trusted_local
                         _framework_memory=envelope.memory)
     if accelerator is not None:
         keywords["_gpu"] = True
+    if policy := request["execution"].get("cpu_policy"):
+        from .training_cpu_policy import constrain
+
+        if not namespace_staging or trusted_local or accelerator is not None:
+            d._fail("provider_preflight_failed")
+        affinity_count = constrain(policy)
+        os.write(2, f"strict-cpu-affinity {affinity_count}\n".encode("ascii"))
     if trusted_local:
         from core.trainer.training_capacity import production_timing, production_envelope
         timing = production_timing(request["execution"])

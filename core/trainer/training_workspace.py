@@ -128,6 +128,13 @@ class ExecutionRequest:
             fields += ("accelerator",)
         if type(value) is dict and "execution_profile" in value:
             fields += ("execution_profile",)
+        if type(value) is dict and "cpu_policy" in value:
+            from .training_cpu_policy import validate
+
+            fields += ("cpu_policy",)
+            validate(value["cpu_policy"])
+            if "execution_profile" in value or "accelerator" in value:
+                d._fail("provider_preflight_failed")
         if type(value) is dict and "software" in value:
             fields += ("software",)
             software = value["software"]
@@ -162,9 +169,12 @@ class ExecutionRequest:
             names.append(name)
             total += len(data)
             rows.append([name, len(data), hashlib.sha256(data).hexdigest()])
-        from .training_capacity import RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE
-        research = value.get("recipe_profile") in (RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE)
-        input_limit = RESEARCH_INPUT_FILES if research else MAX_FILES // 2
+        from .training_capacity import EXTENDED_RESEARCH_IMAGES, EXTENDED_RESEARCH_RECIPE, RESEARCH_RECIPES
+        recipe = value.get("recipe_profile")
+        if "research_settings" in value["plan"] and recipe not in RESEARCH_RECIPES:
+            d._fail("provider_preflight_failed")
+        input_limit = (2 * EXTENDED_RESEARCH_IMAGES + 4 if recipe == EXTENDED_RESEARCH_RECIPE
+                       else RESEARCH_INPUT_FILES if recipe in RESEARCH_RECIPES else MAX_FILES // 2)
         if (len(names) > input_limit or total > MAX_BYTES // 2 or len(set(names)) != len(names)
                 or rows != sorted(rows) or value["files"] != rows):
             d._fail("provider_preflight_failed")
@@ -196,10 +206,10 @@ class ExecutionRequest:
             if total + intent.capacity_bytes > combined or intent.inode_limit > MAX_OBJECTS:
                 d._fail("provider_quota_exceeded")
         if "recipe_profile" in value:
-            from .training_capacity import RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE
+            from .training_capacity import SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE
             if (value.get("artifact_policy", {}).get("schema_version") not in RETAINED_POLICY_VERSIONS
-                    or value["recipe_profile"] not in (SMOKE_RECIPE, RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE)
-                    or (value["recipe_profile"] == TRUSTED_RESEARCH_RECIPE and schema != 3)):
+                    or value["recipe_profile"] not in (SMOKE_RECIPE, *RESEARCH_RECIPES)
+                    or (value["recipe_profile"] in (TRUSTED_RESEARCH_RECIPE, EXTENDED_RESEARCH_RECIPE) and schema != 3)):
                 d._fail("provider_preflight_failed")
         if schema == 3:
             from .training_trusted_local import validate_request
@@ -348,7 +358,8 @@ def provision(runtime, *, request_sha256, inputs, research=False):
             d._fail("provider_preflight_failed")
         names.append(name)
         used += len(value)
-    input_limit = RESEARCH_INPUT_FILES if research else MAX_FILES // 2
+    from .training_capacity import EXTENDED_RESEARCH_IMAGES
+    input_limit = 2 * EXTENDED_RESEARCH_IMAGES + 4 if research else MAX_FILES // 2
     if len(set(names)) != len(names) or len(names) > input_limit or used > MAX_BYTES // 2:
         d._fail("provider_quota_exceeded")
     with ExitStack() as stack, native._guard_errors():

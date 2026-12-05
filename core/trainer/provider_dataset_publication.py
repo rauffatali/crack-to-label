@@ -1,12 +1,13 @@
 """Project-bound immutable dataset publications; a commit marker controls visibility.
 
 An exclusively created ID directory is an uncommitted reservation until owner.json
-is atomically published. Collisions and crash leftovers are never reused or repaired.
+is atomically published. An explicit resume can reuse verified bytes from a matching
+resumable reservation.
 Readers verify every asset through retained directory handles. No run authority is
 created here, and no cleanup operation accepts an arbitrary filesystem root.
 """
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import hashlib
 import json
@@ -14,11 +15,13 @@ import os
 import re
 import uuid
 from functools import wraps
+from typing import Callable
 
 from core.storage import ProjectStorage
 from core.storage import paths, ownership, StorageError
 from core.trainer import training_runtime as native
 from core.trainer.training_run import TrainingRunError
+from core.trainer.training_capacity import EXTENDED_RESEARCH_IMAGES
 
 
 _TOKEN = object()
@@ -29,12 +32,14 @@ _LEAF = re.compile(r"[a-z0-9][a-z0-9_.-]{0,100}\Z")
 MAX_BYTES = 16 * 1024 * 1024
 RESEARCH_BYTES = 48 * 1024 * 1024
 RESEARCH_IMAGES = 96
-RESEARCH_FILES = 2 * RESEARCH_IMAGES + 3
+RESEARCH_FILES = 2 * EXTENDED_RESEARCH_IMAGES + 3
 MAX_RESERVATIONS = 4
 MAX_TOTAL_BYTES = MAX_RESERVATIONS * MAX_BYTES + 1
 RESEARCH_TOTAL_BYTES = MAX_RESERVATIONS * RESEARCH_BYTES + 1
 MAX_FILES = 128
 MAX_METADATA_BYTES = 64 * 1024
+_STAGE_LOCK = ".storage.lock"
+_ASSET_PENDING = ".asset.pending"
 
 
 class PublicationError(ValueError):
@@ -175,16 +180,26 @@ def _entries(directory):
 def _record(directory, publication_id, scope_id):
     encoded = read_file(directory, "reservation.json", limit=MAX_METADATA_BYTES)
     value = json.loads(encoded)
-    if (canonical(value) != encoded or set(value) != {
-            "schema_version", "scope_id", "publication_id", "charge", "files"}
-            or value["schema_version"] != 1 or value["scope_id"] != scope_id
+    fields = {"schema_version", "scope_id", "publication_id", "charge", "files"}
+    resumable = value.get("schema_version") == 2
+    if resumable:
+        fields.add("manifest_sha256")
+    if (canonical(value) != encoded or set(value) != fields
+            or type(value["schema_version"]) is not int or value["schema_version"] not in (1, 2)
+            or value["scope_id"] != scope_id
             or value["publication_id"] != publication_id
             or type(value["charge"]) is not int or value["charge"] not in (MAX_BYTES, RESEARCH_BYTES)
             or type(value["files"]) is not list
-            or len(value["files"]) > (RESEARCH_FILES if value["charge"] == RESEARCH_BYTES else MAX_FILES) + 3
+            or len(value["files"]) > (RESEARCH_FILES if value["charge"] == RESEARCH_BYTES else MAX_FILES) + 3 + 2 * resumable
             or len(set(value["files"])) != len(value["files"])):
         _fail("budget_unknown")
+    if resumable and (type(value["manifest_sha256"]) is not str
+                      or not _SHA.fullmatch(value["manifest_sha256"])
+                      or not {_STAGE_LOCK, _ASSET_PENDING} <= set(value["files"])):
+        _fail("budget_unknown")
     for name in value["files"]:
+        if resumable and name in (_STAGE_LOCK, _ASSET_PENDING):
+            continue
         if type(name) is not str or not _LEAF.fullmatch(name):
             # A pending marker is a single strictly formed UUID leaf.
             if (type(name) is not str or not re.fullmatch(
@@ -199,7 +214,7 @@ def _record(directory, publication_id, scope_id):
             size += os.fstat(fd).st_size
     if size > value["charge"]:
         _fail("budget_unknown")
-    return size, value["charge"]
+    return size, value
 
 
 def _account(parent, scope_id):
@@ -217,7 +232,8 @@ def _account(parent, scope_id):
     for publication_id in ids:
         _id(publication_id)
         with parent.child(publication_id) as directory:
-            size, charge = _record(directory, publication_id, scope_id)
+            size, reservation = _record(directory, publication_id, scope_id)
+            charge = reservation["charge"]
             used += size
             charged += charge
             expanded |= charge == RESEARCH_BYTES
@@ -249,41 +265,90 @@ class PublishedDataset:
     assets: tuple
 
 
+@dataclass(frozen=True, slots=True)
+class AssetSource:
+    byte_count: int
+    sha256: str
+    read: Callable[[], bytes]
+
+
+def asset_fact(asset):
+    if type(asset) is bytes:
+        return len(asset), digest(asset)
+    if (type(asset) is not AssetSource or type(asset.byte_count) is not int
+            or not 0 <= asset.byte_count <= RESEARCH_BYTES or type(asset.sha256) is not str
+            or not _SHA.fullmatch(asset.sha256) or not callable(asset.read)):
+        _fail("invalid_assets")
+    return asset.byte_count, asset.sha256
+
+
+def _publish_staged_asset(stage, name, asset, fact, owned, pending):
+    if pending:
+        data = read_file(stage, _ASSET_PENDING, limit=fact[0])
+        if (len(data), digest(data)) != fact:
+            _fail("publication_changed")
+        with stage.file(_ASSET_PENDING, os.O_RDONLY) as fd:
+            identity = native._identity(os.fstat(fd))
+    else:
+        data = asset.read() if type(asset) is AssetSource else asset
+        if type(data) is not bytes or (len(data), digest(data)) != fact:
+            _fail("publication_changed")
+        identity = _write(stage, _ASSET_PENDING, data, owned)
+    if stage.fd is not None:
+        stage.publish(_ASSET_PENDING, name, identity=identity)
+    else:
+        from .training_process_windows import _open_relative_file, _rename_open_file
+
+        fd = _open_relative_file(stage.windows_handle, _ASSET_PENDING, os.O_RDONLY, delete=True)
+        _rename_open_file(fd, name, (int(identity["device"]), int(identity["inode"])))
+        stage.check()
+
+
 @_errors
-def publish(destination, publication_id, *, provenance, assets, research=False):
-    """Publish bounded immutable bytes. Repeated IDs always conflict."""
+def publish(destination, publication_id, *, provenance, assets, research=False, include_assets=True,
+            resumable=False, resume=False, progress=None):
+    """Seal bounded immutable bytes, with explicit verified reuse of incomplete reservations."""
     project = validate_destination(destination)
     _id(publication_id)
     charge, file_limit = (RESEARCH_BYTES, RESEARCH_FILES) if research else (MAX_BYTES, MAX_FILES)
     if type(assets) is not tuple or not 1 <= len(assets) <= file_limit:
         _fail("invalid_assets")
-    names = []
+    facts = {}
     total = 0
     for pair in assets:
         if type(pair) is not tuple or len(pair) != 2:
             _fail("invalid_assets")
-        name, encoded = pair
+        name, asset = pair
         if (type(name) is not str or not _LEAF.fullmatch(name) or
                 name in {"owner.json", "manifest.json", "reservation.json"}
-                or name.startswith(".") or type(encoded) is not bytes):
+                or name.startswith(".") or name in facts):
             _fail("invalid_assets")
-        names.append(name)
-        total += len(encoded)
-    if len(set(names)) != len(names) or total > charge:
+        facts[name] = asset_fact(asset)
+        total += facts[name][0]
+    if total > charge:
         _fail("invalid_assets")
     metadata = canonical({"schema_version": 1, "provider": "ultralytics",
         "scope_id": project.scope_id, "publication_id": publication_id,
         "provenance": provenance, "files": [
-            {"name": name, "size": len(data), "sha256": digest(data)}
-            for name, data in sorted(assets)]})
-    pending = ".owner." + uuid.uuid4().hex + ".pending"
+            {"name": name, "size": size, "sha256": sha}
+            for name, (size, sha) in sorted(facts.items())]})
+    if resume and not resumable:
+        _fail("invalid_assets")
+    pending_id = uuid.UUID(hex=publication_id[:32], version=4) if resumable else uuid.uuid4()
+    pending = f".owner.{pending_id.hex}.pending"
+    manifest_sha256 = digest(metadata)
     marker = canonical({"schema_version": 1, "scope_id": project.scope_id,
-        "publication_id": publication_id, "manifest_sha256": digest(metadata)})
-    reservation = canonical({"schema_version": 1, "scope_id": project.scope_id,
+        "publication_id": publication_id, "manifest_sha256": manifest_sha256})
+    reservation_value = {"schema_version": 2 if resumable else 1, "scope_id": project.scope_id,
         "publication_id": publication_id, "charge": charge,
-        "files": sorted([*names, "manifest.json", "owner.json", pending])})
+        "files": [*facts, "manifest.json", "owner.json", pending]}
+    if resumable:
+        reservation_value["files"].extend((_STAGE_LOCK, _ASSET_PENDING))
+        reservation_value["manifest_sha256"] = manifest_sha256
+    reservation_value["files"].sort()
+    reservation = canonical(reservation_value)
     if (len(metadata) > MAX_METADATA_BYTES or len(reservation) > MAX_METADATA_BYTES
-            or total + len(metadata) + len(marker) + len(reservation) > charge):
+            or total + len(metadata) + len(marker) + len(reservation) + resumable > charge):
         _fail("publication_too_large")
     with _namespace(destination, create=True) as parent:
         # The shared native lock serializes admission and durable charging across
@@ -292,31 +357,76 @@ def publish(destination, publication_id, *, provenance, assets, research=False):
             with ExitStack() as pins:
                 with ownership.initialization_lock(parent.path, create=True):
                     budget = _account(parent, project.scope_id)
-                    if publication_id in _entries(parent):
-                        _fail("publication_conflict")
-                    if (budget["reservations"] >= MAX_RESERVATIONS
-                            or budget["charged_bytes"] + charge >
-                            (RESEARCH_TOTAL_BYTES if research else budget["byte_limit"])):
-                        _fail("publication_capacity")
-                    stage = pins.enter_context(parent.child(publication_id, create=True))
                     owned = {}
-                    _write(stage, "reservation.json", reservation, owned)
-                    if parent.fd is not None:
-                        os.fsync(parent.fd)
-                # Copying does not hold the admission lock.
-                # Every write was included in this reservation's upfront charge.
-                try:
-                    for name, encoded in sorted(assets):
-                        _write(stage, name, encoded, owned)
-                    _write(stage, "manifest.json", metadata, owned)
-                    for name, encoded in assets:
-                        if read_file(stage, name, limit=len(encoded)) != encoded:
+                    if publication_id in _entries(parent):
+                        if not resume:
+                            _fail("publication_conflict")
+                        stage = pins.enter_context(parent.child(publication_id))
+                        if "owner.json" in _entries(stage):
+                            _fail("publication_conflict")
+                        if read_file(stage, "reservation.json", limit=MAX_METADATA_BYTES) != reservation:
+                            _fail("publication_changed")
+                    else:
+                        if (budget["reservations"] >= MAX_RESERVATIONS
+                                or budget["charged_bytes"] + charge >
+                                (RESEARCH_TOTAL_BYTES if research else budget["byte_limit"])):
+                            _fail("publication_capacity")
+                        stage = pins.enter_context(parent.child(publication_id, create=True))
+                        _write(stage, "reservation.json", reservation, owned)
+                        if parent.fd is not None:
+                            os.fsync(parent.fd)
+                lock = ownership.initialization_lock(stage.path, create=True) if resumable else nullcontext()
+                with lock:
+                    present = _entries(stage)
+                    pending_asset = _ASSET_PENDING in present
+                    if "owner.json" in present:
+                        _fail("publication_conflict")
+                    if resumable:
+                        if read_file(stage, "reservation.json", limit=MAX_METADATA_BYTES) != reservation:
+                            _fail("publication_changed")
+                        if "manifest.json" in present:
+                            if read_file(stage, "manifest.json", limit=MAX_METADATA_BYTES) != metadata:
+                                _fail("publication_changed")
+                        else:
+                            _publish_staged_asset(stage, "manifest.json", metadata,
+                                                  (len(metadata), manifest_sha256), owned, pending_asset)
+                            pending_asset = False
+                    for completed, (name, asset) in enumerate(sorted(assets), 1):
+                        if name in present:
+                            data = read_file(stage, name, limit=facts[name][0])
+                            if (len(data), digest(data)) != facts[name]:
+                                _fail("publication_changed")
+                        elif resumable:
+                            _publish_staged_asset(stage, name, asset, facts[name], owned, pending_asset)
+                            pending_asset = False
+                        else:
+                            encoded = asset.read() if type(asset) is AssetSource else asset
+                            if type(asset) is AssetSource and (
+                                    type(encoded) is not bytes or (len(encoded), digest(encoded)) != facts[name]):
+                                _fail("publication_changed")
+                            _write(stage, name, encoded, owned)
+                        if progress is not None:
+                            progress(completed, len(facts))
+                    if not resumable:
+                        _write(stage, "manifest.json", metadata, owned)
+                    for name, (size, sha) in facts.items():
+                        data = read_file(stage, name, limit=size)
+                        if len(data) != size or digest(data) != sha:
                             _fail("publication_changed")
                     if read_file(stage, "manifest.json", limit=MAX_METADATA_BYTES) != metadata:
                         _fail("publication_changed")
-                    identity = _write(stage, pending, marker, owned)
+                    if pending in present:
+                        if read_file(stage, pending, limit=len(marker)) != marker:
+                            _fail("publication_changed")
+                        with stage.file(pending, os.O_RDONLY) as fd:
+                            identity = native._identity(os.fstat(fd))
+                    else:
+                        identity = _write(stage, pending, marker, owned)
                     validate_destination(destination)
-                    if _entries(stage) != set(owned):
+                    expected = {"reservation.json", "manifest.json", pending, *facts}
+                    if resumable:
+                        expected.add(_STAGE_LOCK)
+                    if _entries(stage) != expected:
                         _fail("publication_changed")
                     # Accounting enumerates pending names under this same lock;
                     # their rename must not race its pinned file opens.
@@ -328,18 +438,15 @@ def publish(destination, publication_id, *, provenance, assets, research=False):
                             # nonmutating readback proves our already committed bytes.
                             if read_file(stage, "owner.json", limit=8192) != marker:
                                 raise
-                finally:
-                    # No name-based deletion, retry, repair or quota release.
-                    pass
         except TrainingRunError as error:
             if error.code == "runtime_conflict":
                 _fail("publication_conflict")
             raise
-    return read_publication(destination, publication_id, expected_assets=assets)
+    return read_publication(destination, publication_id, expected_assets=assets, include_assets=include_assets)
 
 
 @_errors
-def read_publication(destination, publication_id, *, expected_assets=None):
+def read_publication(destination, publication_id, *, expected_assets=None, include_assets=True):
     """Incomplete reservations are absent; committed corruption is an error."""
     project = validate_destination(destination)
     _id(publication_id)
@@ -349,37 +456,54 @@ def read_publication(destination, publication_id, *, expected_assets=None):
                 return None
             marker_bytes = read_file(directory, "owner.json", limit=8192)
             marker = json.loads(marker_bytes)
-            _, charge = _record(directory, publication_id, project.scope_id)
+            _, reservation = _record(directory, publication_id, project.scope_id)
+            charge = reservation["charge"]
             metadata = read_file(directory, "manifest.json", limit=MAX_METADATA_BYTES)
             if marker != {"schema_version": 1, "scope_id": project.scope_id,
                           "publication_id": publication_id, "manifest_sha256": digest(metadata)}:
+                _fail("publication_corrupt")
+            resumable = reservation["schema_version"] == 2
+            if resumable and reservation["manifest_sha256"] != marker["manifest_sha256"]:
                 _fail("publication_corrupt")
             manifest = json.loads(metadata)
             if (canonical(manifest) != metadata or manifest["scope_id"] != project.scope_id
                     or manifest["publication_id"] != publication_id):
                 _fail("publication_corrupt")
-            assets = []
+            assets, names = [], set()
             total = 0
             expected = dict(expected_assets) if expected_assets is not None else None
             if not 1 <= len(manifest["files"]) <= (RESEARCH_FILES if charge == RESEARCH_BYTES else MAX_FILES):
                 _fail("publication_corrupt")
             for item in manifest["files"]:
                 name = item["name"]
-                if type(name) is not str or not _LEAF.fullmatch(name):
+                if type(name) is not str or not _LEAF.fullmatch(name) or name in names:
                     _fail("publication_corrupt")
+                names.add(name)
                 data = read_file(directory, name, limit=charge)
                 total += len(data)
-                if total > charge or len(data) != item["size"] or digest(data) != item["sha256"]:
+                identity = (len(data), digest(data))
+                if total > charge or identity != (item["size"], item["sha256"]):
                     _fail("publication_corrupt")
                 if expected is not None:
                     original = expected.get(name)
-                    if original != data:
+                    if type(original) is bytes:
+                        if original != data:
+                            _fail("publication_changed")
+                        data = original
+                    elif original is None or asset_fact(original) != identity:
                         _fail("publication_changed")
-                    data = original
-                assets.append((name, data))
-            if (_entries(directory) != {"owner.json", "manifest.json", "reservation.json", *(n for n, _ in assets)}
-                    or len({n for n, _ in assets}) != len(assets)
-                    or expected is not None and len(expected) != len(assets)):
+                if include_assets:
+                    assets.append((name, data))
+            actual = _entries(directory)
+            if resumable:
+                if _STAGE_LOCK not in actual:
+                    _fail("publication_corrupt")
+                with directory.file(_STAGE_LOCK, os.O_RDONLY) as fd:
+                    if os.fstat(fd).st_size != 1:
+                        _fail("publication_corrupt")
+                actual.remove(_STAGE_LOCK)
+            if (actual != {"owner.json", "manifest.json", "reservation.json", *names}
+                    or expected is not None and len(expected) != len(names)):
                 _fail("publication_corrupt")
             return PublishedDataset(publication_id, metadata, tuple(assets))
     except FileNotFoundError:

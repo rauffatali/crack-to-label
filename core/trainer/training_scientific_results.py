@@ -44,6 +44,8 @@ def read_verified_result(run, verified):
             software=execution.get("software"), platform=run["launch"]["worker_identity"]["platform"],
             framework_version="8.4.2" if execution.get("software") else None,
             torch_version="2.8.0+cu126" if execution.get("software") else None)
+        if "cpu_policy" in execution:
+            value["provenance"]["cpu_policy"] = execution["cpu_policy"]
     policy = (execution or {}).get("artifact_policy", {}).get("schema_version")
     if policy != 4:
         if policy == 3 and "artifacts/metrics.jsonl" in verified.rows:
@@ -96,6 +98,11 @@ def read_verified_result(run, verified):
     if parent is not None:
         value["provenance"]["initialization"] = parent
         value["provenance"]["parent_checkpoint"] = summary["parent_checkpoint"]
+    if requested := plan.get("research_settings"):
+        from .training_research_settings import validate_effective
+
+        validate_effective(summary.get("effective_settings"), requested)
+        value["provenance"]["research_settings"] = requested
     observations = read_epoch_metrics(raw, epochs)
     by_role = {item["role"]: item for item in artifacts}
     checkpoint_epochs = summary["checkpoint_epochs"]

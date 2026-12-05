@@ -219,10 +219,11 @@ class OutputBroker:
                 next_poll = time.monotonic()
                 while offset < size:
                     if time.monotonic() >= next_poll:
-                        if check is not None:
-                            check()
                         self.runtime._check()
-                        if store.get(run_id).revision != current["revision"]:
+                        observed = store.get(run_id)
+                        if check is not None:
+                            check(observed)
+                        if observed.run_id != run_id or observed.revision != current["revision"]:
                             d._fail("run_conflict")
                         next_poll = time.monotonic() + .1
                     if sys.platform == "win32":

@@ -6,10 +6,11 @@ import re
 from . import training_run as domain
 from .model_lake import MAX_VERSIONS, _digest, _fail, canonical_json
 from .model_lake_science import validate_rules, verify_evidence
-from .training_capacity import RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE, production_envelope
+from .training_capacity import RESEARCH_RECIPES, SMOKE_RECIPE, production_envelope
 from .training_plan import training_plan_from_dict
 from .output_identity import class_map_digest
 from .training_initialization import describe_parent, parent_of, validate_pinned_origin
+from .training_research_settings import validate_effective
 from models.ultralytics.train.model_support import resolve_model_target
 
 
@@ -75,13 +76,9 @@ def _source(source):
             _text(name, 100)
             _require(value is None or (type(value) in (float, int) and math.isfinite(value)))
     settings = source["effective_settings"]
-    if settings is not None:
-        _require(type(settings) is dict and set(settings) in (
-            {"imgsz", "optimizer", "nbs", "warmup_epochs", "close_mosaic"},
-            {"imgsz", "optimizer", "nbs", "warmup_epochs", "close_mosaic", "lr0", "warmup_bias_lr"}))
-        for key, value in settings.items():
-            _require(type(value) is str and (value in ("SGD", "AdamW") if key == "optimizer" else
-                re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,10})?", value) is not None))
+    requested = source["plan"].get("research_settings")
+    if settings is not None or requested is not None:
+        validate_effective(settings, requested)
     labels = source["classes"]
     _require(type(labels) is list and 1 <= len(labels) <= 1000)
     for name in labels:
@@ -100,7 +97,7 @@ def _source(source):
     _require(profile in ("trusted-local-v1", "strict-linux-cpu-v1") and source["platform"] in ("linux", "windows"))
     _require(type(source["device"]) is str and _DEVICE.fullmatch(source["device"]) is not None)
     _require(profile != "strict-linux-cpu-v1" or (source["platform"], source["device"]) == ("linux", "cpu"))
-    _require(source["recipe_profile"] in (RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE))
+    _require(source["recipe_profile"] in (SMOKE_RECIPE, *RESEARCH_RECIPES))
     images = source["train_images"]
     _require(type(images) is dict and set(images) == set(source["plan"]["split_plan"]["train_member_ids"]))
     for digest in images.values():

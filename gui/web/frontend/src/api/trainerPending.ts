@@ -13,7 +13,7 @@ const deviceId = /^(cpu|GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/
 const prefix = 'ctl:trainer:pending:v1:'
 const allowed: Record<TrainerOperationKind, readonly string[]> = {
   training: ['snapshot_id', 'split', 'model', 'profile', 'workload', 'device', 'checkpoint_reference',
-    'registered_parent', 'epochs', 'batch_size', 'training_seed'],
+    'registered_parent', 'research_settings', 'epochs', 'batch_size', 'training_seed'],
   evaluation: ['source_run_id', 'checkpoint_role', 'model_version_id', 'dataset', 'snapshot_id', 'profile', 'device', 'settings'],
   retry: ['source_run_id', 'expected_revision'],
 }
@@ -30,11 +30,13 @@ function isSha(value: unknown): value is string {
   return typeof value === 'string' && sha.test(value)
 }
 
-function validSplit(value: unknown) {
+function validSplit(value: unknown, extended: boolean) {
   if (!isRecord(value) || Object.keys(value).length !== 4 || value.kind !== 'explicit' || value.policy_version !== 1) return false
   const { train_member_ids: train, validation_member_ids: validation } = value
+  const subsetLimit = extended ? 111 : 95
   if (!Array.isArray(train) || !Array.isArray(validation) ||
-      train.length < 1 || train.length > 95 || validation.length < 1 || validation.length > 95) return false
+      train.length < 1 || train.length > subsetLimit || validation.length < 1 ||
+      validation.length > subsetLimit || extended && train.length + validation.length > 112) return false
   const members: unknown[] = [...train, ...validation]
   return members.every(isSha) && new Set(members).size === members.length
 }
@@ -54,6 +56,13 @@ function validEvaluationSettings(value: unknown) {
   })
 }
 
+function validResearchSettings(value: unknown) {
+  return isRecord(value) && Object.keys(value).length === 5 && value.schema_version === 1 &&
+    bounded(value.image_size, 96, 160) && Number(value.image_size) % 32 === 0 &&
+    (value.optimizer === 'SGD' || value.optimizer === 'AdamW') &&
+    bounded(value.learning_rate_ppm, 100, 20000) && bounded(value.horizontal_flip_ppm, 0, 1000000)
+}
+
 function valid(value: unknown, scope: string): value is PendingTrainerOperation {
   if (!isRecord(value) || Object.keys(value).length !== 4 || value.schema !== 1 || value.scope !== scope ||
       !sha.test(scope) || !isRecord(value.intent)) return false
@@ -68,15 +77,20 @@ function valid(value: unknown, scope: string): value is PendingTrainerOperation 
       (intent.profile === 'strict-linux-cpu-v1' && intent.device !== 'cpu')) return false
   if (kind === 'training') {
     const parent = intent.registered_parent
+    const extended = intent.workload === 'extended_research'
     const initializationValid = parent === undefined
       ? typeof intent.checkpoint_reference === 'string' && /^managed:[0-9a-f]{32}\.(pt|pth)$/.test(intent.checkpoint_reference)
       : intent.checkpoint_reference === undefined && isRecord(parent) && Object.keys(parent).length === 2 &&
         isSha(parent.version_id) && (parent.role === 'best' || parent.role === 'last')
-    return isSha(intent.snapshot_id) && validSplit(intent.split) &&
+    return isSha(intent.snapshot_id) && validSplit(intent.split, extended) &&
       typeof intent.model === 'string' && /^[a-z0-9-]{1,61}\.pt$/.test(intent.model) &&
       initializationValid &&
-      (intent.workload === 'smoke' || intent.workload === 'research') &&
-      bounded(intent.epochs, 1, 20) && bounded(intent.batch_size, 1, 4) && bounded(intent.training_seed, 0, 2147483647)
+      (intent.workload === 'smoke' || intent.workload === 'research' ||
+        (extended && intent.profile === 'trusted-local-v1' && intent.device === 'cpu')) &&
+      (intent.research_settings === undefined ||
+        intent.workload !== 'smoke' && validResearchSettings(intent.research_settings)) &&
+      bounded(intent.epochs, 1, extended ? 24 : 20) &&
+      bounded(intent.batch_size, 1, 4) && bounded(intent.training_seed, 0, 2147483647)
   }
   return (intent.checkpoint_role === 'best' || intent.checkpoint_role === 'last') &&
     (intent.model_version_id == null || isSha(intent.model_version_id)) &&

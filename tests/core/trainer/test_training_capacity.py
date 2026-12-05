@@ -35,6 +35,35 @@ def synthetic_payloads():
 
 
 class SchemaTests(unittest.TestCase):
+    def test_extended_transfer_budget_is_request_bound_and_caps_metadata_work(self):
+        from core.trainer import training_capacity as c
+
+        def execution(files, epochs, model="yolov8n.pt"):
+            return {"recipe_profile": c.EXTENDED_RESEARCH_RECIPE, "execution_profile": "trusted-local-v1",
+                    "plan": {"training_config": {"epochs": epochs}},
+                    "model": {"resource_name": model}, "files": [None] * files}
+
+        small = c.production_timing(execution(20, 1))
+        large = c.production_timing(execution(212, 24))
+        self.assertGreater(large.transfer, small.transfer)
+        self.assertEqual((large.training, large.cpu), (1200, 1080))
+        self.assertLessEqual(c.production_timing(execution(228, 24, "yolo26x.pt")).transfer, 300)
+        with self.assertRaises(d.TrainingRunError):
+            c.production_timing({**execution(20, 1), "accelerator": {}})
+
+    def test_strict_cpu_policy_selects_only_allowed_logical_cpus(self):
+        from core.trainer import training_cpu_policy as c
+
+        with (
+            patch.object(c.sys, "platform", "linux"),
+            patch.object(c.os, "sched_getaffinity", create=True, side_effect=[{1, 3, 5, 7}, {1, 3}]),
+            patch.object(c.os, "sched_setaffinity", create=True) as apply,
+            patch.dict(c.os.environ),
+        ):
+            self.assertEqual(c.constrain(c.cpu_policy()), 2)
+            apply.assert_called_once_with(0, {1, 3})
+            self.assertEqual(c.os.environ["NUMEXPR_NUM_THREADS"], "1")
+
     def test_expanded_profile_keeps_two_serializations_and_retained_checkpoint_bounded(self):
         from core.trainer import training_capacity as c
 

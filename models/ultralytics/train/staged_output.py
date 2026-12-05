@@ -130,7 +130,8 @@ def _metrics(raw, epochs, limit, *, scientific=False):
 
 
 @contextmanager
-def open_staged_output(directory, *, epochs, role_limits, trusted_local=False, task=None, parent=None):
+def open_staged_output(directory, *, epochs, role_limits, trusted_local=False, task=None, parent=None,
+                       research_settings=None):
     """Inspect fixed leaves after writer revocation, keeping the chosen file pinned.
 
     The caller owns quiescence and capacity admission. This function only reads.
@@ -177,7 +178,7 @@ def open_staged_output(directory, *, epochs, role_limits, trusted_local=False, t
             metrics = _metrics(w._read(directory, "results.csv", role_limits["metrics"]),
                                epochs, role_limits["metrics"], scientific=scientific)
             if scientific:
-                summary = _summary(directory, allowed, names, epochs, task, parent)
+                summary = _summary(directory, allowed, names, epochs, task, parent, research_settings)
                 checkpoints = tuple(StagedCheckpoint(name.removesuffix(".pt"), name, observed[name][0])
                                     for name in sorted(names))
             else:
@@ -199,8 +200,9 @@ def open_staged_output(directory, *, epochs, role_limits, trusted_local=False, t
         if w._names(weights) != names or w._names(directory) != allowed:
             d._fail("provider_output_invalid")
 
-def _summary(directory, allowed, names, epochs, task, parent):
+def _summary(directory, allowed, names, epochs, task, parent, research_settings):
     from core.trainer.training_initialization import validate_parent_output
+    from core.trainer.training_research_settings import validate_effective
 
     observations = {"best": None, "last": None}
     duration = optimizer_steps = None
@@ -215,14 +217,9 @@ def _summary(directory, allowed, names, epochs, task, parent):
         d._integer(duration, 0, 86400000)
         d._integer(optimizer_steps, 1, 10000000)
         settings = metadata["settings"]
-        expected = {"imgsz", "optimizer", "nbs", "warmup_epochs", "close_mosaic"}
-        if type(settings) is not dict or set(settings) not in (expected, expected | {"lr0", "warmup_bias_lr"}):
-            d._fail("provider_output_invalid")
-        for key, value in settings.items():
-            if type(value) is not str or (key == "optimizer" and value not in ("SGD", "AdamW")
-                    or key != "optimizer" and re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,10})?", value) is None):
-                d._fail("provider_output_invalid")
         observations = metadata["checkpoint_epochs"]
+    if settings is not None or research_settings is not None:
+        validate_effective(settings, research_settings)
     validate_checkpoint_epochs(observations, {name.removesuffix(".pt") for name in names}, epochs)
     validate_parent_output(parent, evidence)
     return {"schema_version": 2, "completed_epochs": epochs, "checkpoint_epochs": observations,

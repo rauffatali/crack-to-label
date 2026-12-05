@@ -73,15 +73,14 @@ def validate_execution_request(request, *, project):
         inputs = dict(request.inputs)
         checkpoint = inputs.pop(target.resource_name, None)
         dataset = publication.read_publication(project.provider_dataset_destination(), value["publication_id"],
-                                               expected_assets=tuple(inputs.items()))
+                                               expected_assets=tuple(inputs.items()), include_assets=False)
         if (dataset is None or publication.digest(dataset.manifest) != value["manifest_sha256"]
                 or json.loads(dataset.manifest)["provenance"]["plan"] != value["plan"]):
             run._fail("provider_preflight_failed")
         from core.trainer.evaluation import checkpoint_binding
         size, digest = checkpoint_binding(value)
         if (type(checkpoint) is not bytes or len(checkpoint) != size
-                or hashlib.sha256(checkpoint).hexdigest() != digest
-                or tuple(sorted(inputs.items())) != tuple(sorted(dataset.assets))):
+                or hashlib.sha256(checkpoint).hexdigest() != digest):
             run._fail("provider_preflight_failed")
         if "evaluation" in value:
             evaluation = value["evaluation"]
@@ -138,15 +137,16 @@ def create_trusted_local_request(plan, *, project, publication_id, checkpoint, r
                                   trusted_local=True, device_uuid=device_uuid, scientific_results=scientific_results)
 
 
-def create_strict_cpu_request(plan, *, project, publication_id, checkpoint, recipe_profile, scientific_results=False):
+def create_strict_cpu_request(plan, *, project, publication_id, checkpoint, recipe_profile, scientific_results=False,
+                              cpu_policy=None):
     """Construct a strict CPU request with the application's trusted checkpoint pins."""
     return _create_pinned_request(plan, project=project, publication_id=publication_id,
                                   checkpoint=checkpoint, recipe_profile=recipe_profile,
-                                  trusted_local=False, scientific_results=scientific_results)
+                                  trusted_local=False, scientific_results=scientific_results, cpu_policy=cpu_policy)
 
 
 def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_profile,
-                           trusted_local, device_uuid=None, scientific_results=False, evaluation=None):
+                           trusted_local, device_uuid=None, scientific_results=False, evaluation=None, cpu_policy=None):
     import hashlib
     from core.trainer import training_run as run, training_workspace as workspace
     from core.trainer import training_capacity as capacity, training_trusted_local as trusted
@@ -200,6 +200,8 @@ def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_
             evaluation["max_image_pixels"] = preflight_pixels(value, dict(dataset.assets))
         if trusted_local:
             value["execution_profile"] = trusted.PROFILE
+        if cpu_policy is not None:
+            value["cpu_policy"] = cpu_policy
         if device_uuid is not None:
             value["accelerator"] = {"kind": "cuda", "device_uuid": device_uuid, "profile": TRUSTED_PROFILE}
         request = workspace.ExecutionRequest(run._canonical(value), inputs)
@@ -260,18 +262,18 @@ def _validate_evaluation_population(project, value, execution):
 
 def _independent_dataset(project, plan, source, snapshot_id):
     from .dataset_preparation import prepare_independent_dataset
-    from core.trainer.training_capacity import RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE
+    from core.trainer.training_capacity import RESEARCH_RECIPES
     from core.trainer import training_run as run
 
     source_dataset = publication.read_publication(project.provider_dataset_destination(), source["publication_id"])
     if source_dataset is None or publication.digest(source_dataset.manifest) != source["manifest_sha256"]:
         run._fail("provider_preflight_failed")
     return prepare_independent_dataset(plan, project=project, snapshot_id=snapshot_id, source_dataset=source_dataset,
-        research=source["recipe_profile"] in (RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE))
+        research=source["recipe_profile"] in RESEARCH_RECIPES)
 
 
 def create_evaluation_request(*, project, source_run_id, role, dataset, settings, profile, device,
-                              snapshot_id=None, model_version_id=None):
+                              snapshot_id=None, model_version_id=None, cpu_policy=None):
     from core.trainer import evaluation, training_run as run
     from core.trainer.training_run_store import TrainingRunStore
     from core.trainer.training_output_broker import PUBLISHED_NAMES
@@ -331,4 +333,4 @@ def create_evaluation_request(*, project, source_run_id, role, dataset, settings
     return plan, _create_pinned_request(plan, project=project, publication_id=publication_id,
                                         checkpoint=checkpoint, recipe_profile=execution["recipe_profile"],
                                         trusted_local=trusted, device_uuid=None if device == "cpu" else device,
-                                        scientific_results=True, evaluation=intent)
+                                        scientific_results=True, evaluation=intent, cpu_policy=cpu_policy)

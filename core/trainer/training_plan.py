@@ -29,6 +29,7 @@ _INTENT_FIELDS = ("schema_version", "snapshot_id", "split_plan", "checkpoint_ide
                   "model_identity", "task_identity", "adapter_identity", "training_config",
                   "geometry_policy")
 _FIELDS = (*_INTENT_FIELDS, "plan_id", "plan_digest")
+_OPTIONAL_INTENT = ("initialization", "research_settings")
 _MESSAGES = MappingProxyType({
     "invalid_training_plan": "The training plan is invalid.",
     "unsupported_training_plan_schema": "The training plan schema is unsupported.",
@@ -36,6 +37,7 @@ _MESSAGES = MappingProxyType({
     "invalid_training_plan_split": "The training split plan is invalid.",
     "invalid_training_plan_checkpoint": "The training checkpoint content identity is invalid.",
     "invalid_training_plan_initialization": "The training initialization commitment is invalid.",
+    "invalid_training_plan_research_settings": "The requested training settings are invalid.",
     "invalid_training_plan_model": "The training semantic model identity is invalid.",
     "invalid_training_plan_task": "The training task identity is invalid.",
     "invalid_training_plan_adapter": "The training adapter identity is invalid.",
@@ -228,8 +230,10 @@ def _extract(value, cls, names, code):
 
 
 def _validate_intent(value, *, nominal=False):
-    fields = (*_INTENT_FIELDS, "initialization") if type(value) is dict and "initialization" in value else _INTENT_FIELDS
-    if type(value) is not dict or any(type(k) is not str for k in value) or set(value) != set(fields):
+    if type(value) is not dict or any(type(k) is not str for k in value):
+        _fail()
+    extra = {key: value[key] for key in _OPTIONAL_INTENT if key in value}
+    if set(value) != {*_INTENT_FIELDS, *extra}:
         _fail()
     # Resource checks precede schema and ordered owner failures.
     children, invalid = {}, {}
@@ -245,7 +249,7 @@ def _validate_intent(value, *, nominal=False):
                 invalid[name] = code
                 children[name] = {}
         _wire_guard({"schema_version": value["schema_version"], "snapshot_id": value["snapshot_id"],
-                     **children, **({"initialization": value["initialization"]} if "initialization" in value else {}),
+                     **children, **extra,
                      "plan_id": "0" * 64, "plan_digest": "0" * 64})
     else:
         _guard_memberships(value["split_plan"])
@@ -298,6 +302,14 @@ def _validate_intent(value, *, nominal=False):
         except ValueError:
             _fail("invalid_training_plan_initialization")
         wire["initialization"] = value["initialization"]
+    if "research_settings" in value:
+        from .training_research_settings import validate
+
+        try:
+            validate(value["research_settings"])
+        except ValueError:
+            _fail("invalid_training_plan_research_settings")
+        wire["research_settings"] = value["research_settings"]
     return owned, wire
 
 
@@ -315,8 +327,8 @@ def _make(owned, wire):
     for name, item in {**owned, "schema_version": wire["schema_version"],
                        "snapshot_id": wire["snapshot_id"], "plan_id": digest, "plan_digest": digest}.items():
         object.__setattr__(value, name, item)
-    object.__setattr__(value, "_initialization_json",
-                       _canonical(wire["initialization"]) if "initialization" in wire else None)
+    for key in _OPTIONAL_INTENT:
+        object.__setattr__(value, f"_{key}_json", _canonical(wire[key]) if key in wire else None)
     return value
 
 
@@ -325,14 +337,16 @@ def _validated_value(value):
         _fail()
     _nominal_resource_guard({name: getattr(value, name, None) for name in _FIELDS})
     intent = {name: getattr(value, name, None) for name in _INTENT_FIELDS}
-    encoded = getattr(value, "_initialization_json", None)
-    if encoded is not None:
+    for key in _OPTIONAL_INTENT:
+        encoded = getattr(value, f"_{key}_json", None)
+        if encoded is None:
+            continue
         if type(encoded) is not str or len(encoded) > 4096:
-            _fail("invalid_training_plan_initialization")
+            _fail(f"invalid_training_plan_{key}")
         try:
-            intent["initialization"] = json.loads(encoded, object_pairs_hook=_json_pairs)
+            intent[key] = json.loads(encoded, object_pairs_hook=_json_pairs)
         except (ValueError, RecursionError):
-            _fail("invalid_training_plan_initialization")
+            _fail(f"invalid_training_plan_{key}")
     owned, wire = _validate_intent(intent, nominal=True)
     _check_digest(wire, getattr(value, "plan_id", None), getattr(value, "plan_digest", None))
     return owned, wire
@@ -358,6 +372,7 @@ class TrainingPlan:
     plan_id: str
     plan_digest: str
     _initialization_json: str | None
+    _research_settings_json: str | None
 
     def __new__(cls, *args, **kwargs):
         raise TypeError("Use the training plan owner factories.")
@@ -382,7 +397,7 @@ def validate_training_plan_value(plan):
 
 
 def training_plan_from_dict(value):
-    fields = (*_FIELDS, "initialization") if type(value) is dict and "initialization" in value else _FIELDS
+    fields = (*_FIELDS, *(key for key in _OPTIONAL_INTENT if type(value) is dict and key in value))
     if type(value) is not dict or any(type(k) is not str for k in value) or set(value) != set(fields):
         _fail()
     _guard_memberships(value["split_plan"])

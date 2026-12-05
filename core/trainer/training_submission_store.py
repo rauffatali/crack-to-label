@@ -31,9 +31,9 @@ def _digest(value):
 
 
 def _validate(record, marker):
-    domain._fields(record, _FIELDS)
-    if record["schema_version"] != 1 or type(record["schema_version"]) is not int:
-        domain._fail("submission_corrupt")
+    schema = record.get("schema_version") if type(record) is dict else None
+    domain._integer(schema, 1, 2)
+    domain._fields(record, (*_FIELDS, "preparation") if schema == 2 else _FIELDS)
     owner = paths._decode_marker(marker)
     if (record["scope_id"], record["store_id"]) != (owner["scope_id"], owner["store_id"]):
         domain._fail("submission_corrupt")
@@ -60,6 +60,18 @@ def _validate(record, marker):
         domain._sha(record["publication_id"])
     elif record["run_id"] is not None or record["publication_id"] is not None:
         domain._fail("submission_corrupt")
+    if schema == 2:
+        preparation = record["preparation"]
+        domain._fields(preparation, ("publication_id", "phase", "total", "completed"))
+        domain._sha(preparation["publication_id"])
+        domain._integer(preparation["total"], 1, 256)
+        domain._integer(preparation["completed"], 0, preparation["total"])
+        if (record["kind"] != "training" or phase == "accepted"
+                or preparation["phase"] not in ("publishing", "ready")
+                or preparation["phase"] == "ready" and preparation["completed"] != preparation["total"]
+                or phase == "associated" and (preparation["phase"] != "ready"
+                    or preparation["publication_id"] != record["publication_id"])):
+            domain._fail("submission_corrupt")
     if phase in {"failed", "interrupted"}:
         if type(record["error"]) is not str or not re.fullmatch(r"[a-z0-9_]{1,80}", record["error"]):
             domain._fail("submission_corrupt")
@@ -284,6 +296,33 @@ def transition(store, submission_id, expected_revision, phase, *, error=None):
         result = _transition(connection, store, record, phase, error=error)
         _commit(connection)
         return result
+
+
+def record_preparation(store, submission_id, publication_id, completed, total, *, ready=False):
+    from .training_run_store import _commit, _now
+
+    with store._session(write=True) as connection:
+        record = _read(connection, store._marker, submission_id)
+        if record is None or record["kind"] != "training" or record["phase"] != "preparing":
+            domain._fail("submission_conflict")
+        previous = record.get("preparation")
+        if previous is not None:
+            if (previous["publication_id"], previous["total"]) != (publication_id, total):
+                domain._fail("submission_conflict")
+            if previous["phase"] == "ready" or (previous["completed"] >= completed and not ready):
+                return previous
+        progress = {"publication_id": publication_id, "total": total, "completed": completed,
+                    "phase": "ready" if ready else "publishing"}
+        new_record = {**record, "schema_version": 2, "preparation": progress,
+                      "updated_at": _now(store._clock, record["updated_at"])}
+        _validate(new_record, store._marker)
+        encoded = domain._canonical(new_record)
+        if len(encoded) > MAX_RECORD_BYTES:
+            domain._fail("submission_capacity_exhausted")
+        connection.execute("UPDATE submissions SET record=?, record_sha256=? WHERE submission_id=?",
+                           (encoded, hashlib.sha256(encoded).hexdigest(), submission_id))
+        _commit(connection)
+        return progress
 
 
 @contextmanager

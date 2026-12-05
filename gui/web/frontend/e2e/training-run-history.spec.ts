@@ -170,6 +170,49 @@ test('submission history refreshes the backend token and retry creates a linked 
   expect(requests).toBe(1)
 })
 
+test('resuming a reopened preparation requires a separate training action', async ({ page }) => {
+  await installMockBackend(page)
+  const scope = 'a'.repeat(64)
+  const submissionId = '22222222222242228222222222222222'
+  let state = 'preparation_unverified'
+  let starts = 0
+  await page.route('**/api/trainer/current-project', route =>
+    route.fulfill({ json: { project_scope: scope } }))
+  await page.route('**/api/trainer/runs?**', route =>
+    route.fulfill({ json: { items: [], next_after_run_id: null } }))
+  await page.route(url => url.pathname === '/api/trainer/capabilities', route =>
+    route.fulfill({ json: { project_scope: scope, control_token: 'f'.repeat(64), framework_available: false,
+      models: [], profiles: {}, limits: {}, devices: [] } }))
+  const receipt = () => ({
+    scope_id: scope, kind: 'training', status: state, submission_id: submissionId,
+    created_at: '2026-12-04T01:00:00Z', updated_at: '2026-12-04T01:00:00Z',
+    run_id: null, revision: 2, run_revision: null, error: null, retry_of: null,
+    preparation: { publication_id: 'b'.repeat(64), total: 14, completed: state === 'preparation_unverified' ? 8 : 14 },
+  })
+  await page.route(url => url.pathname === '/api/trainer/submissions', route => route.fulfill({ json: {
+    project_scope: scope, items: [receipt()], next_after_submission_id: null,
+  } }))
+  await page.route(`**/api/trainer/submissions/${submissionId}/resume-preparation`, route => {
+    expect(route.request().postDataJSON()).toEqual({ project_scope: scope, expected_revision: 2 })
+    state = 'preparation_ready'
+    return route.fulfill({ status: 202, json: receipt() })
+  })
+  await page.route(`**/api/trainer/submissions/${submissionId}/launch-prepared`, route => {
+    expect(route.request().postDataJSON()).toEqual({ project_scope: scope, expected_revision: 2 })
+    starts++
+    state = 'preparing'
+    return route.fulfill({ status: 202, json: receipt() })
+  })
+  await openTrainingHistory(page)
+  await expect(page.getByText('8 of 14 dataset files processed')).toBeVisible()
+  await page.getByRole('button', { name: 'Resume dataset preparation' }).click()
+  await expect(page.getByText('14 of 14 dataset files processed')).toBeVisible()
+  expect(starts).toBe(0)
+  await openTrainingHistory(page)
+  await page.getByRole('button', { name: 'Start prepared training' }).click()
+  await expect.poll(() => starts).toBe(1)
+})
+
 test('training resends the same project-bound intent after losing both responses and reopening', async ({ page }) => {
   await installMockBackend(page)
   const scope = 'a'.repeat(64)

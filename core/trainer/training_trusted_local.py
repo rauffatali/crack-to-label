@@ -28,8 +28,8 @@ def is_trusted_local(value):
 def validate_request(value, plan):
     from .training_workspace import RETAINED_POLICY_VERSIONS
     from .training_capacity import (
-        SMOKE_RECIPE, RESEARCH_RECIPE, PRODUCTION_STAGING_INODES, TRUSTED_RESEARCH_RECIPE,
-        TRUSTED_RESEARCH_EPOCHS, TRUSTED_RESEARCH_BATCH,
+        SMOKE_RECIPE, RESEARCH_RECIPES, PRODUCTION_STAGING_INODES, TRUSTED_RESEARCH_RECIPE,
+        TRUSTED_RESEARCH_EPOCHS, TRUSTED_RESEARCH_BATCH, EXTENDED_RESEARCH_RECIPE, EXTENDED_RESEARCH_EPOCHS,
     )
     from .training_gpu import validate_request as validate_gpu
     from models.ultralytics.train.model_support import resolve_model_target
@@ -39,15 +39,19 @@ def validate_request(value, plan):
     if (not is_trusted_local(value) or value["schema_version"] != 3
             or value.get("artifact_policy", {}).get("schema_version") not in RETAINED_POLICY_VERSIONS
             or value.get("producer_staging", {}).get("inode_limit") != PRODUCTION_STAGING_INODES
-            or value.get("recipe_profile") not in (SMOKE_RECIPE, RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE)
+            or value.get("recipe_profile") not in (SMOKE_RECIPE, *RESEARCH_RECIPES)
             or target.resource_name not in CHECKPOINTS
             or value["model"] != {"resource_name": target.resource_name,
                                   "checkpoint_input": target.resource_name}
             or value["recipe"] != plan.training_config.to_dict()):
         d._fail("provider_preflight_failed")
     research = value["recipe_profile"] == TRUSTED_RESEARCH_RECIPE
-    if (plan.training_config.epochs > (TRUSTED_RESEARCH_EPOCHS if research else 3)
-            or plan.training_config.batch_size > (TRUSTED_RESEARCH_BATCH if research else 2)):
+    extended = value["recipe_profile"] == EXTENDED_RESEARCH_RECIPE
+    if extended and "accelerator" in value:
+        d._fail("provider_preflight_failed")
+    max_epochs = EXTENDED_RESEARCH_EPOCHS if extended else TRUSTED_RESEARCH_EPOCHS if research else 3
+    if (plan.training_config.epochs > max_epochs
+            or plan.training_config.batch_size > (TRUSTED_RESEARCH_BATCH if research or extended else 2)):
         d._fail("provider_quota_exceeded")
     if "accelerator" in value:
         validate_gpu(value, plan)

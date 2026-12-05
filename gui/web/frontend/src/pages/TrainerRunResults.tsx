@@ -351,6 +351,11 @@ export default function TrainerRunResults({ run, scope, peers, follow }: {
       <p>Snapshot {provenance.snapshot_id}</p><p>Plan {provenance.plan_id}</p>
       <p>{provenance.split_plan.train_member_ids.length} training images · {provenance.split_plan.validation_member_ids.length} validation images</p>
       <p>{provenance.training_config.epochs} epochs · Batch {provenance.training_config.batch_size} · Seed {provenance.training_config.training_seed}</p>
+      {provenance.cpu_policy && <p>CPU limit {provenance.cpu_policy.max_logical_cpus} logical CPUs ·{' '}
+        {provenance.cpu_policy.framework_threads} framework thread</p>}
+      {provenance.research_settings && <p>Requested {provenance.research_settings.image_size}px ·{' '}
+        {provenance.research_settings.optimizer} · learning rate {provenance.research_settings.learning_rate_ppm / 1000000} ·{' '}
+        horizontal flip {provenance.research_settings.horizontal_flip_ppm / 10000}%</p>}
       {provenance.initialization && <p>
         Initialized from the {provenance.initialization.role} checkpoint of{' '}
         <Link to={`/model-lake?version=${provenance.initialization.version_id}`}>the registered parent</Link>.

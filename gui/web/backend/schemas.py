@@ -978,13 +978,21 @@ class TrainerRunRecoveryResponse(_RunReadModel):
 
 
 class TrainerStartSplitRequest(TrainerExplicitSplitPolicy):
-    train_member_ids: List[StableImageId] = Field(min_length=1, max_length=95)
-    validation_member_ids: List[StableImageId] = Field(min_length=1, max_length=95)
+    train_member_ids: List[StableImageId] = Field(min_length=1, max_length=111)
+    validation_member_ids: List[StableImageId] = Field(min_length=1, max_length=111)
 
 
 class TrainerRegisteredParent(_RunReadModel):
     version_id: StableImageId
     role: Literal["best", "last"]
+
+
+class TrainerResearchSettings(_RunReadModel):
+    schema_version: Literal[1] = 1
+    image_size: int = Field(ge=96, le=160, multiple_of=32)
+    optimizer: Literal["SGD", "AdamW"]
+    learning_rate_ppm: int = Field(ge=100, le=20000)
+    horizontal_flip_ppm: int = Field(ge=0, le=1000000)
 
 
 class TrainerStartRequest(_RunReadModel):
@@ -994,11 +1002,12 @@ class TrainerStartRequest(_RunReadModel):
     split: TrainerStartSplitRequest
     model: str = Field(max_length=64, pattern=r"^[a-z0-9-]+\.pt$")
     profile: Literal["strict-linux-cpu-v1", "trusted-local-v1"]
-    workload: Literal["smoke", "research"]
+    workload: Literal["smoke", "research", "extended_research"]
     device: str = Field(pattern=r"^(cpu|GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$")
     checkpoint_reference: str | None = Field(default=None, pattern=r"^managed:[0-9a-f]{32}\.(pt|pth)$")
     registered_parent: TrainerRegisteredParent | None = None
-    epochs: int = Field(ge=1, le=20)
+    research_settings: TrainerResearchSettings | None = None
+    epochs: int = Field(ge=1, le=24)
     batch_size: int = Field(ge=1, le=4)
     training_seed: int = Field(ge=0, le=2147483647)
 
@@ -1006,12 +1015,24 @@ class TrainerStartRequest(_RunReadModel):
     def initialization(self):
         if (self.checkpoint_reference is None) == (self.registered_parent is None):
             raise ValueError("Select exactly one initialization source")
+        extended = self.workload == "extended_research"
+        if extended and (self.profile, self.device) != ("trusted-local-v1", "cpu"):
+            raise ValueError("Extended research requires trusted local CPU")
+        if not extended and (self.epochs > 20 or
+                max(len(self.split.train_member_ids), len(self.split.validation_member_ids)) > 95):
+            raise ValueError("Requested workload exceeds its limits")
+        if extended and len(self.split.train_member_ids) + len(self.split.validation_member_ids) > 112:
+            raise ValueError("Extended research supports at most 112 images")
+        if self.workload == "smoke" and self.research_settings is not None:
+            raise ValueError("Smoke uses a fixed scientific recipe")
         return self
 
     @model_serializer(mode="wrap")
     def serialize_intent(self, handler):
         value = handler(self)
         value.pop("registered_parent" if self.registered_parent is None else "checkpoint_reference")
+        if self.research_settings is None:
+            value.pop("research_settings")
         return value
 
 

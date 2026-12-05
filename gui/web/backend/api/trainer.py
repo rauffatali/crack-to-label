@@ -538,6 +538,26 @@ def acknowledge_abandoned_training_submission(submission_id: str, body: TrainerS
         raise HTTPException(404 if exc.code == "submission_not_found" else 409, detail={"code": exc.code}) from exc
 
 
+@router.post("/submissions/{submission_id}/resume-preparation", status_code=202)
+@router.post("/submissions/{submission_id}/launch-prepared", status_code=202)
+def continue_training_preparation(submission_id: str, body: TrainerRunCancelRequest,
+                                  request: Request, response: Response,
+                                  x_trainer_control: str = Header(default="")):
+    from core.trainer.training_run import TrainingRunError
+
+    validate_run_read(body.project_scope, submission_id)
+    owner = _submission_control(request, x_trainer_control, body.project_scope)
+    response.headers["Cache-Control"] = "no-store"
+    try:
+        return owner.continue_preparation(_submission_project(body.project_scope), submission_id,
+                                          expected_revision=body.expected_revision,
+                                          launch=request.url.path.endswith("/launch-prepared"))
+    except StorageError as exc:
+        _raise_storage_error(exc)
+    except (SubmissionError, TrainingRunError) as exc:
+        raise HTTPException(404 if exc.code == "submission_not_found" else 409, detail={"code": exc.code}) from exc
+
+
 @router.get("/submissions/{submission_id}")
 @router.post("/submissions/{submission_id}/cancel")
 def get_training_submission(submission_id: str, request: Request, response: Response, project_scope: str = Query(...),

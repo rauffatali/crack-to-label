@@ -196,11 +196,12 @@ class TrainingRunSupervisor:
         except plans.TrainingPlanError:
             d._fail("plan_revalidation_failed")
 
-    def _current(self, owner, *, check_cancel=True):
+    def _current(self, owner, *, check_cancel=True, observed=None):
         owner.check_thread()
-        current = self._store.get(owner.run_id)
+        current = self._store.get(owner.run_id) if observed is None else observed
         launch = current.to_dict()["launch"]
-        if launch is None or (launch["nonce"], launch["controller_id"]) != (owner.nonce, owner.controller):
+        if (current.run_id != owner.run_id or launch is None
+                or (launch["nonce"], launch["controller_id"]) != (owner.nonce, owner.controller)):
             d._fail("run_conflict")
         if owner.shutdown.is_set() and current.state not in d.TERMINAL | {"CANCEL_REQUESTED"}:
             current, _ = _mutate(self._store, current, "request_cancel", "cancel_requested", {})
@@ -293,8 +294,8 @@ class TrainingRunSupervisor:
                    "run_id": run.run_id, "launch_nonce": owner.nonce, "controller_id": owner.controller}
         if provider:
             validate_execution_request(owner.request, project=self._store._project)
-            from .training_capacity import RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE
-            research = execution.get("recipe_profile") in (RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE)
+            from .training_capacity import RESEARCH_RECIPES
+            research = execution.get("recipe_profile") in RESEARCH_RECIPES
             owner.workspace = owner.stack.enter_context(workspace.provision(owner.capability,
                 request_sha256=owner.request.sha256, inputs=owner.request.inputs, research=research))
             stage = {}
@@ -443,15 +444,16 @@ class TrainingRunSupervisor:
             namespace.revoke()
         deadline = time.monotonic() + owner.timing.transfer
 
-        def check_budget(phase, code):
-            if self._current(owner) != run:
+        def check_budget(phase, code, observed=None):
+            current = self._current(owner, observed=observed)
+            if current != run:
                 d._fail("run_conflict")
             if time.monotonic() >= deadline:
                 _LOG.warning("Trainer deadline run=%s phase=%s", run.run_id, phase)
                 d._fail(code)
 
-        def check_transfer():
-            check_budget("broker_transfer", "cancellation_requires_intervention")
+        def check_transfer(observed=None):
+            check_budget("broker_transfer", "cancellation_requires_intervention", observed)
 
         with _timed_phase(run.run_id, "staging_seal"):
             capacity = authorize_retained_production(namespace, request, run, workspace, admission)
@@ -477,7 +479,8 @@ class TrainingRunSupervisor:
 
                         output = staged.enter_context(open_staged_output(
                             framework, epochs=result["completed_epochs"], role_limits=limits,
-                            trusted_local=type(namespace) is TrustedStage, task=task, parent=parent_of(execution["plan"])))
+                            trusted_local=type(namespace) is TrustedStage, task=task, parent=parent_of(execution["plan"]),
+                            research_settings=execution["plan"].get("research_settings")))
                     check_budget("staging_verification", "provider_staging_verification_timeout")
                 with (_timed_phase(run.run_id, "broker_transfer"),
                       OutputBroker(workspace, request, run, admission, capacity=capacity) as broker):

@@ -11,6 +11,7 @@ const labels: Record<TrainerSubmission['status'], string> = {
   failed: 'Failed',
   cancelled: 'Cancelled',
   preparation_unverified: 'Preparation ownership unverified',
+  preparation_ready: 'Preparation complete',
   run_associated: 'Run created before launch',
   interrupted: 'Preparation interrupted',
   requires_intervention: 'Manual intervention required',
@@ -92,6 +93,21 @@ export function TrainerSubmissionHistory({ scope, follow }: { scope: string; fol
     }
   }
 
+  async function continuePreparation(receipt: TrainerSubmission, launch: boolean) {
+    setPending(receipt.submission_id)
+    setActionError('')
+    try {
+      const current = await api.getTrainerCapabilities()
+      if (current.project_scope !== scope) return
+      await api.continueTrainerPreparation(current, receipt, launch)
+    } catch (error) {
+      setActionError(failureMessage(error) || 'The preparation action could not be confirmed.')
+    } finally {
+      setPending(null)
+      setRefresh(value => value + 1)
+    }
+  }
+
   function page(cursor: string | null) {
     setItems([])
     setLoaded(false)
@@ -134,6 +150,7 @@ export function TrainerSubmissionHistory({ scope, follow }: { scope: string; fol
           receipt.kind === 'training' ? 'Training' : 'Evaluation'} · {labels[receipt.status]}</div>
         <code className="text-xs">{receipt.submission_id}</code>
         <p>Created {new Date(receipt.created_at).toLocaleString()} · Updated {new Date(receipt.updated_at).toLocaleString()}</p>
+        {receipt.preparation && <p>{receipt.preparation.completed} of {receipt.preparation.total} dataset files processed</p>}
         {receipt.error && <p className="text-amber-300">{describe(receipt.error)}</p>}
         {receipt.run_id && <button className="btn-secondary mt-2" onClick={() => follow(receipt.run_id!)}>
           Find associated run
@@ -141,6 +158,11 @@ export function TrainerSubmissionHistory({ scope, follow }: { scope: string; fol
         {receipt.retry_of && <button className="btn-secondary ml-2" onClick={() => follow(receipt.retry_of!)}>
           Find previous attempt
         </button>}
+        {receipt.kind === 'training' && (receipt.status === 'preparation_unverified' || receipt.status === 'preparation_ready') &&
+          <button type="button" className="btn-secondary mt-2" disabled={pending !== null}
+            onClick={() => { void continuePreparation(receipt, receipt.status === 'preparation_ready') }}>
+            {receipt.status === 'preparation_ready' ? 'Start prepared training' : 'Resume dataset preparation'}
+          </button>}
         {(receipt.status === 'preparation_unverified' || receipt.status === 'run_associated') &&
           <div className="mt-2">
             <p>Trainer checks whether the project owner has stopped before recording prelaunch recovery.</p>

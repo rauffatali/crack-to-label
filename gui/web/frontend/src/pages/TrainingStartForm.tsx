@@ -24,6 +24,9 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
   const [epochs, setEpochs] = useState(1)
   const [batch, setBatch] = useState(2)
   const [seed, setSeed] = useState(7)
+  const [customRecipe, setCustomRecipe] = useState(false)
+  const [recipe, setRecipe] = useState({ schema_version: 1, image_size: 160, optimizer: 'AdamW',
+    learning_rate_ppm: 1000, horizontal_flip_ppm: 500000 })
   const [job, setJob] = useState<TrainerSubmission | null>(null)
   const [working, setWorking] = useState(false)
   const [message, setMessage] = useState('')
@@ -32,7 +35,7 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
     try {
       const candidate = /^managed:[0-9a-f]{32}\.(pt|pth)$/.test(reference) ? reference : undefined
       const [capabilities, approved] = await Promise.all([
-        api.getTrainerCapabilities(candidate), api.getTrainerApprovedImages(),
+        api.getTrainerCapabilities(candidate), api.getTrainerApprovedImages(112),
       ])
       setCap(capabilities)
       setVerifiedReference(capabilities.checkpoint_model ? candidate ?? '' : '')
@@ -91,11 +94,13 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
   const validation = Object.keys(split).filter(id => split[id] === 'validation')
   const options = cap?.profiles[profile] ?? []
   const limits = cap?.limits
-  const maxEpochs = (workload === 'smoke' ? limits?.smoke_epochs : profile === 'strict-linux-cpu-v1'
+  const extended = workload === 'extended_research'
+  const maxEpochs = (extended ? limits?.extended_research_epochs : workload === 'smoke' ? limits?.smoke_epochs : profile === 'strict-linux-cpu-v1'
     ? limits?.strict_research_epochs : limits?.trusted_research_epochs) ?? 1
   const maxBatch = (workload === 'smoke' ? limits?.smoke_batch : profile === 'strict-linux-cpu-v1'
     ? limits?.strict_research_batch : device === 'cpu' ? limits?.cpu_research_batch : limits?.cuda_research_batch) ?? 2
-  const maxImages = (workload === 'research' ? limits?.research_max_images : limits?.max_images) ?? 62
+  const maxImages = (extended ? limits?.extended_research_images : workload === 'research'
+    ? limits?.research_max_images : limits?.max_images) ?? 62
   const requirements = cap?.models.find(item => item.resource === model)?.gpu_requirements?.[workload]?.[batch - 1]
   const selectedDevice = cap?.devices.find(item => item.id === device)
   const insufficientGpu = device !== 'cpu' && requirements && selectedDevice &&
@@ -108,6 +113,8 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
   const reason = active(job) ? 'A submission is active.'
     : !cap?.framework_available ? 'The pinned Trainer framework is unavailable.'
     : !options.includes(device) ? 'Choose an available execution profile and device.'
+    : extended && (profile !== 'trusted-local-v1' || device !== 'cpu' || !limits?.extended_research_epochs)
+      ? 'Extended research requires trusted local CPU.'
     : insufficientGpu ? `This workload needs ${requirements[0]} MiB CUDA capacity and ${requirements[1]} MiB free.`
     : initializationIssue ? initializationIssue
     : !train.length || !validation.length ? 'Assign approved images to both sets.'
@@ -155,6 +162,7 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
         ...(initialization === 'registered' && parent
           ? { registered_parent: { version_id: parent.id, role: parent.role } }
           : { checkpoint_reference: reference }), epochs, batch_size: batch, training_seed: seed,
+        ...(workload !== 'smoke' && customRecipe ? { research_settings: recipe } : {}),
         split: { kind: 'explicit', policy_version: 1, train_member_ids: train, validation_member_ids: validation } }
       const receipt = await api.submitTrainerRun(cap, values)
       setJob(receipt)
@@ -240,6 +248,8 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
             <select className="input mt-1 block w-full" value={workload} onChange={event => setWorkload(event.target.value)}>
               <option value="smoke">Smoke qualification</option>
               <option value="research">Bounded research</option>
+              {limits?.extended_research_epochs && <option value="extended_research"
+                disabled={profile !== 'trusted-local-v1' || device !== 'cpu'}>Extended CPU research</option>}
             </select>
           </label>
           <div className="grid grid-cols-3 gap-2">
@@ -251,6 +261,26 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
               onChange={event => setSeed(event.target.valueAsNumber)} /></label>
           </div>
         </div>
+        {workload !== 'smoke' && <fieldset className="space-y-2 rounded border border-gray-700 p-3">
+          <label><input type="checkbox" checked={customRecipe} onChange={event => setCustomRecipe(event.target.checked)} />
+            {' '}Customize research settings</label>
+          {customRecipe && <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+            <label>Image size<select className="input block w-full" value={recipe.image_size}
+              onChange={event => setRecipe({ ...recipe, image_size: Number(event.target.value) })}>
+              {[96, 128, 160].map(size => <option key={size}>{size}</option>)}
+            </select></label>
+            <label>Optimizer<select className="input block w-full" value={recipe.optimizer}
+              onChange={event => setRecipe({ ...recipe, optimizer: event.target.value })}>
+              <option>SGD</option><option>AdamW</option>
+            </select></label>
+            <label>Learning rate<input className="input block w-full" type="number" step="0.000001"
+              min="0.0001" max="0.02" required value={Number.isFinite(recipe.learning_rate_ppm) ? recipe.learning_rate_ppm / 1000000 : ''}
+              onChange={event => setRecipe({ ...recipe, learning_rate_ppm: Math.round(event.target.valueAsNumber * 1000000) })} /></label>
+            <label>Horizontal flip probability<input className="input block w-full" type="number" step="0.000001"
+              min="0" max="1" required value={Number.isFinite(recipe.horizontal_flip_ppm) ? recipe.horizontal_flip_ppm / 1000000 : ''}
+              onChange={event => setRecipe({ ...recipe, horizontal_flip_ppm: Math.round(event.target.valueAsNumber * 1000000) })} /></label>
+          </div>}
+        </fieldset>}
         {cap && <TrainingApprovalPanel scope={cap.project_scope} onApproval={refresh} />}
         <fieldset className="max-h-52 overflow-y-auto rounded border border-gray-700 px-2">
           <legend>Approved dataset split</legend>
@@ -279,6 +309,7 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
         </p>}
         {reason && <p className="text-sm text-gray-400">{reason}</p>}
         {job && <p role="status">Submission {job.status.replace(/_/g, ' ')}{job.error ? ` · ${job.error}` : ''}</p>}
+        {job?.preparation && <p>{job.preparation.completed} of {job.preparation.total} dataset files processed</p>}
         {message && <p role="status">{message}</p>}
       </form>
     </details>

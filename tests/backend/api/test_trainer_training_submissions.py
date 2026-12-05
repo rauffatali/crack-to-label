@@ -51,7 +51,7 @@ class ApplicationFixture(SnapshotFixture):
         return self.enterContext(TestClient(app, base_url="http://127.0.0.1:7878", client=(peer, 45000)))
 
     def proposal(self, members, *, device="cpu", profile="trusted-local-v1", epochs=1, research=False):
-        inventory = self.client.get("/api/trainer/inventory", params={"eligible": True, "page_size": 96}).json()
+        inventory = self.client.get("/api/trainer/inventory", params={"eligible": True, "page_size": 112}).json()
         ids = [item["stable_image_id"] for item in inventory["items"] if item["normalized_rel_path"] in members]
         self.assertEqual(len(ids), len(members))
         spec = self.client.post("/api/trainer/snapshot-specifications",
@@ -66,8 +66,8 @@ class ApplicationFixture(SnapshotFixture):
                 "split": {"kind": "explicit", "policy_version": 1, "train_member_ids": ids[:-2],
                           "validation_member_ids": ids[-2:]}}
 
-    def poll(self, body, headers):
-        for _ in range(300):
+    def poll(self, body, headers, *, attempts=300):
+        for _ in range(attempts):
             response = self.client.get("/api/trainer/submissions/" + body["submission_id"],
                                        params={"project_scope": self.scope}, headers=headers)
             self.assertEqual(response.status_code, 200, response.text)
@@ -104,6 +104,48 @@ def association_fixture(scope, submission_id=None, *, epochs=1):
 
 
 class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
+    def test_explicit_reopened_preparation_does_not_launch_training(self):
+        body, plan, execution = association_fixture(self.scope)
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        accepted, _, _ = receipts.accept(store, kind="training", intent=body)
+        preparing = receipts.transition(store, body["submission_id"], accepted["revision"], "preparing")
+        publication = execution["publication_id"]
+        receipts.record_preparation(store, body["submission_id"], publication, 8, 12)
+        owner = training_submissions.TrainingSubmissions()
+        self.addCleanup(owner.close)
+        client = self.client_for(owner)
+        token = client.get("/api/trainer/capabilities").json()["control_token"]
+        headers = {"X-Trainer-Control": token}
+        url = "/api/trainer/submissions/" + body["submission_id"]
+        action = {"project_scope": self.scope, "expected_revision": preparing["revision"]}
+
+        def verify_preparation(project, request, *, preparation, mode):
+            self.assertEqual(request.submission_id, body["submission_id"])
+            preparation(publication, 0, 12)
+            preparation(publication, 12, 12, ready=True)
+            return plan, None if mode == "resume" else execution["execution_request"]
+
+        with patch.object(training_submissions, "_plan_and_request", side_effect=verify_preparation), patch.object(
+                training_submissions, "create_provider_training_run",
+                side_effect=training_submissions.SubmissionError("test_launch_boundary")) as launch:
+            response = client.get(url, params={"project_scope": self.scope}, headers=headers)
+            self.assertEqual(response.json()["status"], "preparation_unverified")
+            self.assertEqual(response.json()["preparation"]["completed"], 8)
+            self.assertEqual(client.post(url + "/launch-prepared", json=action, headers=headers).status_code, 409)
+            self.assertEqual(client.post(url + "/resume-preparation", json=action, headers=headers).status_code, 202)
+            owner._thread.join(timeout=10)
+            self.assertFalse(owner._thread.is_alive())
+            ready = client.get(url, params={"project_scope": self.scope}, headers=headers).json()
+            self.assertEqual(ready["status"], "preparation_ready", ready)
+            self.assertEqual(ready["preparation"]["completed"], 12)
+            self.assertIsNone(ready["run_id"])
+            launch.assert_not_called()
+            self.assertEqual(client.post(url + "/launch-prepared", json=action, headers=headers).status_code, 202)
+            owner._thread.join(timeout=10)
+            self.assertFalse(owner._thread.is_alive())
+            launch.assert_called_once()
+            self.assertEqual(store.list_runs(), ())
+
     def test_existing_v1_run_survives_submission_migration_unchanged(self):
         body, plan, _ = association_fixture(self.scope)
         store = TrainingRunStore.initialize(project=self.project_storage)
@@ -433,7 +475,7 @@ store._create(plan, **execution, submission_id=sys.argv[2])
         body = self.proposal(self.images)
         entered, release = threading.Event(), threading.Event()
 
-        def prepare(*args):
+        def prepare(*args, **kwargs):
             entered.set()
             self.assertTrue(release.wait(5))
             return None, None
@@ -458,7 +500,7 @@ store._create(plan, **execution, submission_id=sys.argv[2])
 class ApplicationNativeAcceptance(ApplicationFixture, unittest.TestCase):
     def exercise(self, *, profile="trusted-local-v1", cuda=False, cancel=False, research=False,
                  model="yolov8n.pt", images=8, check_evaluation_lifecycle=False, independent=False,
-                 train_only=False):
+                 train_only=False, extended_epochs=None, research_settings=None):
         if sys.platform == "win32":
             from core.trainer import training_launch_windows as native
         else:
@@ -518,8 +560,13 @@ class ApplicationNativeAcceptance(ApplicationFixture, unittest.TestCase):
         for name in members:
             self.approve(name)
         device = os.environ["CTL_QUALIFICATION_CUDA_UUID"] if cuda else "cpu"
-        body = self.proposal(members, device=device, profile=profile, epochs=4 if research else 2 if cancel else 1,
+        body = self.proposal(members, device=device, profile=profile,
+                             epochs=extended_epochs if extended_epochs is not None else 4 if research else 2 if cancel else 1,
                              research=research)
+        if extended_epochs is not None:
+            body["workload"] = "extended_research"
+        if research_settings is not None:
+            body["research_settings"] = research_settings
         body["model"] = model
         cap = self.client.get("/api/trainer/capabilities", params={"checkpoint_reference": self.reference})
         self.assertEqual(cap.status_code, 200, cap.text)
@@ -534,7 +581,7 @@ class ApplicationNativeAcceptance(ApplicationFixture, unittest.TestCase):
         self.assertEqual(competing.status_code, 409, competing.text)
         states = set()
         requested = False
-        for job in self.poll(body, headers):
+        for job in self.poll(body, headers, attempts=2200 if extended_epochs is not None else 300):
             if job["run_id"]:
                 detail = f"/api/trainer/runs/{job['run_id']}"
                 result = self.client.get(detail, params={"project_scope": self.scope})
@@ -550,7 +597,7 @@ class ApplicationNativeAcceptance(ApplicationFixture, unittest.TestCase):
                         self.assertEqual(history.result(timeout=10).status_code, 200)
                     self.assertIn(outcome.status_code, (200, 409), outcome.text)
                     requested = outcome.status_code == 200
-            if job["status"] in ("failed", "cancelled", "finished"):
+            if job["status"] in ("failed", "cancelled", "finished", "requires_intervention"):
                 self.assertIn(job["status"], ("finished", "cancelled"), job)
                 break
         store = TrainingRunStore.open(project=self.project_storage)
@@ -619,6 +666,20 @@ print(n)
         self.assertEqual(training_result.json()["checkpoints"]["best"]["sha256"], roles["best"]["sha256"])
         self.assertEqual(training_result.json()["checkpoints"]["last"]["sha256"], roles["last"]["sha256"])
         self.assertEqual(training_result.json()["final"], metrics[-1])
+        if profile == "strict-linux-cpu-v1":
+            from core.trainer.training_cpu_policy import cpu_policy
+
+            self.assertEqual(training_result.json()["provenance"]["cpu_policy"], cpu_policy())
+            affinity, = [line for line in children[0].diagnostic.decode().splitlines()
+                         if line.startswith("strict-cpu-affinity ")]
+            self.assertIn(int(affinity.rsplit(" ", 1)[1]), (1, 2))
+            print("APP_CPU_AFFINITY", affinity, flush=True)
+        if research_settings is not None:
+            from core.trainer.training_research_settings import validate_effective
+
+            scientific = training_result.json()
+            self.assertEqual(scientific["provenance"]["research_settings"], research_settings)
+            validate_effective(scientific["effective_training_settings"], research_settings)
         if train_only:
             return body, run, store, children
 
@@ -775,6 +836,22 @@ print(n)
     @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
     def test_windows_cpu_yolo11n_research_dataset(self):
         self.exercise(research=True, model="yolo11n.pt", images=72)
+
+    @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
+    def test_windows_extended_cpu_dataset(self):
+        self.exercise(model="yolo11n.pt", images=104, extended_epochs=1, train_only=True)
+
+    @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
+    def test_windows_extended_cpu_epochs(self):
+        settings = {"schema_version": 1, "image_size": 96, "optimizer": "SGD", "learning_rate_ppm": 1000,
+                    "horizontal_flip_ppm": 250000}
+        self.exercise(model="yolo11n.pt", images=8, extended_epochs=24, train_only=True, research_settings=settings)
+
+    @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
+    def test_windows_extended_cpu_combined(self):
+        settings = {"schema_version": 1, "image_size": 96, "optimizer": "SGD", "learning_rate_ppm": 1000,
+                    "horizontal_flip_ppm": 250000}
+        self.exercise(model="yolo11n.pt", images=104, extended_epochs=24, train_only=True, research_settings=settings)
 
     @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
     def test_windows_cpu_yolov8n_segmentation(self):

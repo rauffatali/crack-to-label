@@ -27,12 +27,12 @@ def _admit(root, owned, wire):
         _split.validate_dataset_split_plan(owned["split_plan"], snapshot)
     except _split.DatasetSplitPlanError:
         _plan._fail("training_plan_split_mismatch")
-    return _plan._make(owned, wire)
+    return _plan._make(owned, wire), snapshot
 
 
 def create_training_plan(*, root, snapshot_id, split_plan, checkpoint_identity, model_identity,
                          task_identity, adapter_identity, training_config, geometry_policy,
-                         initialization=None) -> _plan.TrainingPlan:
+                         initialization=None, research_settings=None) -> _plan.TrainingPlan:
     owned, wire = _plan._validate_intent({
         "schema_version": _plan.TRAINING_PLAN_SCHEMA_VERSION, "snapshot_id": snapshot_id,
         "split_plan": split_plan, "checkpoint_identity": checkpoint_identity,
@@ -40,10 +40,15 @@ def create_training_plan(*, root, snapshot_id, split_plan, checkpoint_identity, 
         "adapter_identity": adapter_identity, "training_config": training_config,
         "geometry_policy": geometry_policy,
         **({"initialization": initialization} if initialization is not None else {}),
+        **({"research_settings": research_settings} if research_settings is not None else {}),
     }, nominal=True)
-    return _admit(root, owned, wire)
+    return _admit(root, owned, wire)[0]
 
 
 def revalidate_training_plan(plan, *, root) -> _plan.TrainingPlan:
+    return _revalidate_with_snapshot(plan, root=root)[0]
+
+
+def _revalidate_with_snapshot(plan, *, root):
     owned, wire = _plan._validated_value(plan)
     return _admit(root, owned, wire)

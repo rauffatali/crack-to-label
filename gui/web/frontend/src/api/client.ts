@@ -134,7 +134,8 @@ export interface TrainerCapabilities {
   checkpoint_assets: { model: string; bytes: number; sha256: string }[];
   limits: { smoke_epochs: number; smoke_batch: number; strict_research_epochs: number;
     strict_research_batch: number; trusted_research_epochs: number; cpu_research_batch: number;
-    cuda_research_batch: number; max_images: number; research_max_images?: number };
+    cuda_research_batch: number; max_images: number; research_max_images?: number;
+    extended_research_epochs?: number; extended_research_images?: number; extended_research_seconds?: number };
 }
 
 export interface TrainerSubmission {
@@ -142,13 +143,14 @@ export interface TrainerSubmission {
   scope_id: string;
   kind: 'training' | 'evaluation' | 'retry';
   status: 'preparing' | 'running' | 'cancel_requested' | 'finished' | 'failed' | 'cancelled' |
-    'preparation_unverified' | 'run_associated' | 'interrupted' | 'requires_intervention';
+    'preparation_unverified' | 'preparation_ready' | 'run_associated' | 'interrupted' | 'requires_intervention';
   created_at: string;
   updated_at: string;
   revision: number;
   run_revision: number | null;
   retry_of: string | null;
   model_version_id?: string | null;
+  preparation?: { publication_id: string; phase: 'publishing' | 'ready'; total: number; completed: number } | null;
   run_id: string | null;
   error: string | null;
 }
@@ -175,6 +177,14 @@ async function retryTrainerRun(cap: TrainerCapabilities, run: TrainerRun, submis
     source_run_id: run.run_id, expected_revision: run.revision,
     submission_id: submissionId,
   }));
+}
+
+async function continueTrainerPreparation(cap: TrainerCapabilities, receipt: TrainerSubmission, launch: boolean) {
+  const action = launch ? 'launch-prepared' : 'resume-preparation'
+  const { data } = await http.post<TrainerSubmission>(`/trainer/submissions/${receipt.submission_id}/${action}`, {
+    project_scope: cap.project_scope, expected_revision: receipt.revision,
+  }, { headers: { 'X-Trainer-Control': cap.control_token } })
+  return data
 }
 
 function confirmTrainerOperation(operation: PendingTrainerOperation, receipt: TrainerSubmission) {
@@ -219,10 +229,10 @@ async function getTrainerCapabilities(reference?: string) {
   return data;
 }
 
-async function getTrainerApprovedImages() {
+async function getTrainerApprovedImages(pageSize = 96) {
   const { data } = await http.get<{ inventory_token: string; matched_count: number;
     items: { stable_image_id: string; normalized_rel_path: string }[] }>('/trainer/inventory', {
-    params: { eligible: true, page_size: 96 },
+    params: { eligible: true, page_size: pageSize },
   });
   return data;
 }
@@ -318,6 +328,8 @@ interface TrainerResultBase {
     software?: Record<string, string | null> | null;
     initialization?: { kind: 'registered_parent'; version_id: string; role: 'best' | 'last' };
     parent_checkpoint?: { parameters_verified: number; parameters_changed: number };
+    cpu_policy?: { max_logical_cpus: number; framework_threads: number };
+    research_settings?: { image_size: number; optimizer: string; learning_rate_ppm: number; horizontal_flip_ppm: number };
   };
 }
 
@@ -1020,6 +1032,7 @@ export const api = {
   getTrainerSubmissions,
   acknowledgeTrainerSubmission,
   retryTrainerRun,
+  continueTrainerPreparation,
   recoverTrainerOperation,
   getTrainerArtifacts,
   getTrainerResults,

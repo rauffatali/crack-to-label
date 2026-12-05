@@ -14,6 +14,7 @@ from core.trainer import checkpoint_identity, dataset_split_plan, geometry_polic
 from core.trainer import training_capacity as capacity, training_gpu as gpu, training_run as domain
 from core.trainer import training_plan_builder
 from core.trainer.training_initialization import OFFICIAL
+from core.trainer.training_cpu_policy import cpu_policy
 from core.trainer import training_runtime, training_submission_store as receipts
 from core.trainer.training_workspace import broker_requires_intervention
 from core.trainer.training_linux_containment import ContainmentUnavailable
@@ -113,11 +114,14 @@ def capabilities(reference=None):
                    "cpu_research_batch": capacity.TRUSTED_RESEARCH_BATCH, "cuda_research_batch": gpu.MAX_BATCH,
                    "strict_research_epochs": 3, "strict_research_batch": 2,
                    "trusted_research_seconds": 600, "publication_bytes": MAX_BYTES, "max_images": SMOKE_IMAGES,
-                   "research_publication_bytes": RESEARCH_BYTES, "research_max_images": RESEARCH_IMAGES},
+                   "research_publication_bytes": RESEARCH_BYTES, "research_max_images": RESEARCH_IMAGES,
+                   "extended_research_epochs": capacity.EXTENDED_RESEARCH_EPOCHS,
+                   "extended_research_images": capacity.EXTENDED_RESEARCH_IMAGES,
+                   "extended_research_seconds": 1200},
     }
 
 
-def _plan_and_request(project, body, *, original=None):
+def _plan_and_request(project, body, *, original=None, preparation=None, mode="start"):
     if body.model not in CHECKPOINTS:
         raise SubmissionError("trusted_checkpoint_unavailable")
     if body.registered_parent is None:
@@ -138,7 +142,12 @@ def _plan_and_request(project, body, *, original=None):
         raise SubmissionError("host_profile_unavailable")
     recipe = capacity.SMOKE_RECIPE
     max_epochs, max_batch = 3, 2
-    if body.workload == "research":
+    if body.workload == "extended_research":
+        if (body.profile, body.device) != (TRUSTED, "cpu"):
+            domain._fail("provider_preflight_failed")
+        recipe = capacity.EXTENDED_RESEARCH_RECIPE
+        max_epochs, max_batch = capacity.EXTENDED_RESEARCH_EPOCHS, capacity.TRUSTED_RESEARCH_BATCH
+    elif body.workload == "research":
         recipe = capacity.RESEARCH_RECIPE
         if body.profile == TRUSTED:
             recipe = capacity.TRUSTED_RESEARCH_RECIPE
@@ -164,12 +173,14 @@ def _plan_and_request(project, body, *, original=None):
             raise SubmissionError("retry_initialization_changed")
         training_plan_builder.revalidate_training_plan(plan, root=root)
         publication_id = original["submission"]["publication_id"]
-        return _execution_request(project, body, plan, publication_id, data, recipe)
+        policy = original.get("submission_admission", {}).get("cpu_policy")
+        return _execution_request(project, body, plan, publication_id, data, recipe, policy=policy)
     split = dataset_split_plan.create_dataset_split_plan(body.snapshot_id, body.split.model_dump(), root=root)
     split = dataset_split_plan.dataset_split_plan_from_dict(split["split_plan"])
     split_wire = split.to_dict()
-    research = body.workload == "research"
-    image_limit = RESEARCH_IMAGES if research else SMOKE_IMAGES
+    research = body.workload != "smoke"
+    image_limit = (capacity.EXTENDED_RESEARCH_IMAGES if body.workload == "extended_research"
+                   else RESEARCH_IMAGES if research else SMOKE_IMAGES)
     if len(split_wire["train_member_ids"]) + len(split_wire["validation_member_ids"]) > image_limit:
         domain._fail("provider_quota_exceeded")
     model = _supported_models()[body.model]
@@ -179,6 +190,7 @@ def _plan_and_request(project, body, *, original=None):
     plan = training_plan_builder.create_training_plan(
         root=root, snapshot_id=body.snapshot_id, split_plan=split, checkpoint_identity=identity,
         initialization=initialization,
+        research_settings=body.research_settings.model_dump() if body.research_settings is not None else None,
         model_identity=model, adapter_identity=adapter,
         task_identity=task_identity.create_training_task_identity(
             "instance_segmentation" if segment else "object_detection"),
@@ -189,15 +201,19 @@ def _plan_and_request(project, body, *, original=None):
     )
     prepare = dataset_preparation.prepare_segmentation_dataset if segment else dataset_preparation.prepare_detection_dataset
     publication_id = prepare(plan, destination=project.provider_dataset_destination(),
-                             reuse=True, research=research).publication_id
-    return _execution_request(project, body, plan, publication_id, data, recipe)
+                             reuse=True, research=research, include_assets=False, progress=preparation,
+                             resume=preparation is not None).publication_id
+    if mode == "resume":
+        return plan, None
+    return _execution_request(project, body, plan, publication_id, data, recipe,
+                              policy=cpu_policy() if body.profile == STRICT else None)
 
 
-def _execution_request(project, body, plan, publication_id, data, recipe):
+def _execution_request(project, body, plan, publication_id, data, recipe, *, policy):
     options = {"project": project, "publication_id": publication_id,
                "checkpoint": data, "recipe_profile": recipe, "scientific_results": True}
     if body.profile == STRICT:
-        return plan, execution_adapter.create_strict_cpu_request(plan, **options)
+        return plan, execution_adapter.create_strict_cpu_request(plan, **options, cpu_policy=policy)
     return plan, execution_adapter.create_trusted_local_request(
         plan, **options, device_uuid=None if body.device == "cpu" else body.device)
 
@@ -206,6 +222,7 @@ def _execution_request(project, body, plan, publication_id, data, recipe):
 class _Submission:
     body: object
     store: TrainingRunStore
+    mode: str = "start"
 
     @property
     def key(self):
@@ -295,11 +312,13 @@ def _project(record, run, *, active=False):
         if status == "requires_intervention" and error is None:
             error = "ownership_unverified"
     elif phase in {"accepted", "preparing"}:
-        status = "preparing" if active else "preparation_unverified"
+        preparation = record.get("preparation")
+        status = ("preparing" if active else "preparation_ready" if preparation and preparation["phase"] == "ready"
+                  else "preparation_unverified")
     return {key: record[key] for key in ("schema_version", "submission_id", "scope_id", "kind", "created_at",
                                          "phase", "revision", "run_id", "retry_of")} | {
         "status": status, "error": error, "updated_at": updated, "run_revision": run_revision,
-        "model_version_id": intent.get("model_version_id")}
+        "model_version_id": intent.get("model_version_id"), "preparation": record.get("preparation")}
 
 
 class TrainingSubmissions:
@@ -322,6 +341,16 @@ class TrainingSubmissions:
 
     def _active_key(self):
         return None if self._active is None else self._active.key
+
+    def _schedule(self, project, job):
+        self._active = job
+        self._thread = threading.Thread(target=self._execute, args=(project, job),
+                                        name="ctl-training-owner", daemon=True)
+        try:
+            self._thread.start()
+        except RuntimeError:
+            self._active = self._thread = None
+            domain._fail("executor_unavailable")
 
     def submit(self, project, body):
         intent = body.model_dump(mode="json")
@@ -354,16 +383,33 @@ class TrainingSubmissions:
             if not created:
                 return _project(record, run)
             job = _Submission(body, store)
-            self._active = job
-            self._thread = threading.Thread(target=self._execute, args=(project, job),
-                                            name="ctl-training-owner", daemon=True)
             try:
-                self._thread.start()
-            except RuntimeError:
-                self._active = self._thread = None
+                self._schedule(project, job)
+            except domain.TrainingRunError:
                 receipts.transition(store, body.submission_id, record["revision"], "failed",
                                     error="executor_unavailable")
+                raise
+            return _project(record, None, active=True)
+
+    def continue_preparation(self, project, submission_id, *, expected_revision, launch=False):
+        with self._lock:
+            if self._closed or self._uncertain:
                 domain._fail("executor_unavailable")
+            if self._active is not None:
+                raise SubmissionError("trainer_busy")
+            store = _open(project, writable=True)
+            with receipts.lease(store):
+                record, run = receipts.get(store, submission_id)
+                if record is None:
+                    raise SubmissionError("submission_not_found")
+                if (record["revision"] != expected_revision or record["kind"] != "training" or run is not None
+                        or record["phase"] not in {"accepted", "preparing"}):
+                    raise SubmissionError("submission_conflict")
+                ready = (record.get("preparation") or {}).get("phase") == "ready"
+                if ready != launch:
+                    raise SubmissionError("submission_conflict")
+                body = TrainerStartRequest.model_validate(record["intent"])
+            self._schedule(project, _Submission(body, store, "launch" if launch else "resume"))
             return _project(record, None, active=True)
 
     def get(self, project, submission_id, *, cancel=False):
@@ -421,24 +467,39 @@ class TrainingSubmissions:
             return execution_adapter.create_evaluation_request(
                 project=project, source_run_id=body.source_run_id, role=body.checkpoint_role,
                 dataset=body.dataset, settings=body.settings.model_dump(), profile=body.profile,
-                device=body.device, snapshot_id=body.snapshot_id, model_version_id=body.model_version_id)
+                device=body.device, snapshot_id=body.snapshot_id, model_version_id=body.model_version_id,
+                cpu_policy=cpu_policy() if body.profile == STRICT else None)
         if isinstance(body, TrainerRetryRequest):
             original_body, original = _retry_source(job.store, body)
             plan, request = _plan_and_request(project, original_body, original=original)
             if request.sha256 != original["executor_identity"]["request_sha256"]:
                 raise SubmissionError("retry_execution_changed")
             return plan, request
-        return _plan_and_request(project, body)
+        def progress(publication_id, completed, total, *, ready=False):
+            if self._closed:
+                current, _ = receipts.get(job.store, body.submission_id)
+                if current is not None and current["phase"] == "preparing":
+                    receipts.transition(job.store, body.submission_id, current["revision"], "cancelled")
+                raise SubmissionError("preparation_cancelled")
+            if ready or completed in (0, total) or completed % 8 == 0:
+                receipts.record_preparation(job.store, body.submission_id, publication_id, completed, total, ready=ready)
+
+        return _plan_and_request(project, body, preparation=progress, mode=job.mode)
 
     def _execute(self, project, job):
         store, submission_id = job.store, job.body.submission_id
+        owned = False
         try:
             with receipts.lease(store):
+                owned = True
                 record, _ = receipts.get(store, submission_id)
-                if record["phase"] != "accepted":
+                if record["phase"] == "accepted":
+                    receipts.transition(store, submission_id, record["revision"], "preparing")
+                elif record["phase"] != "preparing" or job.mode == "start":
                     return
-                receipts.transition(store, submission_id, record["revision"], "preparing")
                 plan, request = self._prepare(project, job)
+                if job.mode == "resume":
+                    return
                 with self._lock:
                     if self._closed:
                         current, _ = receipts.get(store, submission_id)
@@ -457,6 +518,8 @@ class TrainingSubmissions:
                         self._uncertain = True
         except Exception as error:
             code = _failure(error)
+            if not owned:
+                return
             if code == "cancellation_requires_intervention":
                 with self._lock:
                     self._uncertain = True

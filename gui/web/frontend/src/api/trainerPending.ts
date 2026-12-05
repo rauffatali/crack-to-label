@@ -1,0 +1,128 @@
+export type TrainerOperationKind = 'training' | 'evaluation' | 'retry'
+
+export interface PendingTrainerOperation {
+  schema: 1;
+  scope: string;
+  kind: TrainerOperationKind;
+  intent: Record<string, unknown> & { submission_id: string; project_scope: string };
+}
+
+const uuid = /^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/
+const sha = /^[0-9a-f]{64}$/
+const deviceId = /^(cpu|GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/
+const prefix = 'ctl:trainer:pending:v1:'
+const allowed: Record<TrainerOperationKind, readonly string[]> = {
+  training: ['snapshot_id', 'split', 'model', 'profile', 'workload', 'device', 'checkpoint_reference',
+    'epochs', 'batch_size', 'training_seed'],
+  evaluation: ['source_run_id', 'checkpoint_role', 'model_version_id', 'dataset', 'snapshot_id', 'profile', 'device', 'settings'],
+  retry: ['source_run_id', 'expected_revision'],
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
+
+function bounded(value: unknown, min: number, max: number) {
+  return typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max
+}
+
+function isSha(value: unknown): value is string {
+  return typeof value === 'string' && sha.test(value)
+}
+
+function validSplit(value: unknown) {
+  if (!isRecord(value) || Object.keys(value).length !== 4 || value.kind !== 'explicit' || value.policy_version !== 1) return false
+  const { train_member_ids: train, validation_member_ids: validation } = value
+  if (!Array.isArray(train) || !Array.isArray(validation) ||
+      train.length < 1 || train.length > 95 || validation.length < 1 || validation.length > 95) return false
+  const members: unknown[] = [...train, ...validation]
+  return members.every(isSha) && new Set(members).size === members.length
+}
+
+function validEvaluationSettings(value: unknown) {
+  if (value === undefined) return true
+  if (!isRecord(value)) return false
+  const ranges: Record<string, [number, number]> = {
+    image_size: [96, 320], batch_size: [1, 2], confidence_ppm: [1, 1000000],
+    iou_ppm: [1, 1000000], max_detections: [1, 300], seed: [0, 4294967295],
+  }
+  return Object.entries(value).every(([key, setting]) => {
+    if (key === 'precision') return setting === 'fp32'
+    const range = Object.prototype.hasOwnProperty.call(ranges, key) ? ranges[key] : undefined
+    return range !== undefined && bounded(setting, ...range) &&
+      (key !== 'image_size' || Number(setting) % 32 === 0)
+  })
+}
+
+function valid(value: unknown, scope: string): value is PendingTrainerOperation {
+  if (!isRecord(value) || Object.keys(value).length !== 4 || value.schema !== 1 || value.scope !== scope ||
+      !sha.test(scope) || !isRecord(value.intent)) return false
+  const { kind, intent } = value
+  if (kind !== 'training' && kind !== 'evaluation' && kind !== 'retry') return false
+  if (intent.project_scope !== scope || typeof intent.submission_id !== 'string' || !uuid.test(intent.submission_id) ||
+      Object.keys(intent).some(key => key !== 'submission_id' && key !== 'project_scope' && !allowed[kind].includes(key))) return false
+  if (kind !== 'training' && (typeof intent.source_run_id !== 'string' || !uuid.test(intent.source_run_id))) return false
+  if (kind === 'retry') return bounded(intent.expected_revision, 1, 65535)
+  if (intent.profile !== 'strict-linux-cpu-v1' && intent.profile !== 'trusted-local-v1') return false
+  if (typeof intent.device !== 'string' || !deviceId.test(intent.device) ||
+      (intent.profile === 'strict-linux-cpu-v1' && intent.device !== 'cpu')) return false
+  if (kind === 'training') {
+    return isSha(intent.snapshot_id) && validSplit(intent.split) &&
+      typeof intent.model === 'string' && /^[a-z0-9-]{1,61}\.pt$/.test(intent.model) &&
+      typeof intent.checkpoint_reference === 'string' && /^managed:[0-9a-f]{32}\.(pt|pth)$/.test(intent.checkpoint_reference) &&
+      (intent.workload === 'smoke' || intent.workload === 'research') &&
+      bounded(intent.epochs, 1, 20) && bounded(intent.batch_size, 1, 4) && bounded(intent.training_seed, 0, 2147483647)
+  }
+  return (intent.checkpoint_role === 'best' || intent.checkpoint_role === 'last') &&
+    (intent.model_version_id == null || isSha(intent.model_version_id)) &&
+    (intent.dataset === 'independent_test' ? isSha(intent.snapshot_id) :
+      intent.dataset === 'training_validation' && intent.snapshot_id == null) &&
+    validEvaluationSettings(intent.settings)
+}
+
+export function pendingTrainerOperations(scope: string): PendingTrainerOperation[] {
+  try {
+    const encoded = localStorage.getItem(prefix + scope)
+    if (!encoded || encoded.length > 262144) return []
+    const records: unknown = JSON.parse(encoded)
+    if (!Array.isArray(records) || records.length > 8) return []
+    return records.filter(value => valid(value, scope))
+  } catch {
+    return []
+  }
+}
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(canonical).join(',') + ']'
+  if (isRecord(value)) return '{' + Object.keys(value).filter(key => value[key] !== undefined).sort()
+    .map(key => JSON.stringify(key) + ':' + canonical(value[key])).join(',') + '}'
+  return JSON.stringify(value) ?? 'null'
+}
+
+export function reserveTrainerOperation(scope: string, kind: TrainerOperationKind, wire: object) {
+  const operation = { schema: 1, scope, kind, intent: { ...wire, project_scope: scope } }
+  if (!valid(operation, scope)) throw new Error('Invalid Trainer request.')
+  const queued = pendingTrainerOperations(scope)
+  const match = queued.find(entry => entry.kind === kind &&
+    entry.intent.source_run_id === operation.intent.source_run_id &&
+    entry.intent.model_version_id === operation.intent.model_version_id)
+  if (match) {
+    const withoutId = (entry: PendingTrainerOperation) => ({ ...entry.intent, submission_id: null })
+    if (canonical(withoutId(match)) !== canonical(withoutId(operation))) {
+      throw new Error('Resolve the unconfirmed request in Trainer submission history before changing its settings.')
+    }
+    return match
+  }
+  const encoded = JSON.stringify([...queued, operation])
+  if (queued.length >= 8 || encoded.length > 262144) throw new Error('Trainer has too many unconfirmed requests.')
+  localStorage.setItem(prefix + scope, encoded)
+  return operation
+}
+
+export function clearTrainerOperation(operation: PendingTrainerOperation) {
+  const key = prefix + operation.scope
+  const remaining = pendingTrainerOperations(operation.scope)
+    .filter(entry => entry.intent.submission_id !== operation.intent.submission_id)
+  if (remaining.length) localStorage.setItem(key, JSON.stringify(remaining))
+  else localStorage.removeItem(key)
+}

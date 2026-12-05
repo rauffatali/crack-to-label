@@ -1,4 +1,5 @@
 import axios from 'axios';
+import { clearTrainerOperation, reserveTrainerOperation, type PendingTrainerOperation } from './trainerPending';
 import type {
   DatasetLoadResponse,
   DatasetValidateResponse,
@@ -170,11 +171,45 @@ async function acknowledgeTrainerSubmission(cap: TrainerCapabilities, receipt: T
 }
 
 async function retryTrainerRun(cap: TrainerCapabilities, run: TrainerRun, submissionId: string) {
-  const { data } = await http.post<TrainerSubmission>(`/trainer/runs/${run.run_id}/retry`, {
-    project_scope: cap.project_scope, source_run_id: run.run_id, expected_revision: run.revision,
+  return sendTrainerOperation(cap, reserveTrainerOperation(cap.project_scope, 'retry', {
+    source_run_id: run.run_id, expected_revision: run.revision,
     submission_id: submissionId,
-  }, { headers: { 'X-Trainer-Control': cap.control_token } });
-  return data;
+  }));
+}
+
+function confirmTrainerOperation(operation: PendingTrainerOperation, receipt: TrainerSubmission) {
+  if (receipt.scope_id !== operation.scope || receipt.kind !== operation.kind ||
+      receipt.submission_id !== operation.intent.submission_id ||
+      operation.kind === 'retry' && receipt.retry_of !== operation.intent.source_run_id ||
+      operation.kind === 'evaluation' && (receipt.model_version_id ?? null) !== (operation.intent.model_version_id ?? null)) {
+    throw new Error('The response does not match the saved Trainer request.')
+  }
+  clearTrainerOperation(operation)
+  return receipt
+}
+
+async function recoverTrainerOperation(cap: TrainerCapabilities, operation: PendingTrainerOperation, submit = false): Promise<TrainerSubmission> {
+  if (cap.project_scope !== operation.scope) throw new Error('Trainer project changed.')
+  if (submit) return sendTrainerOperation(cap, operation)
+  return confirmTrainerOperation(operation, await getTrainerSubmission(cap, operation.intent.submission_id))
+}
+
+async function sendTrainerOperation(cap: TrainerCapabilities, operation: PendingTrainerOperation): Promise<TrainerSubmission> {
+  const path = operation.kind === 'training' ? '/trainer/submissions' : operation.kind === 'evaluation'
+    ? '/trainer/evaluations' : `/trainer/runs/${operation.intent.source_run_id}/retry`
+  try {
+    const { data } = await http.post<TrainerSubmission>(path, operation.intent, {
+      headers: { 'X-Trainer-Control': cap.control_token },
+    })
+    return confirmTrainerOperation(operation, data)
+  } catch (issue) {
+    if (axios.isAxiosError(issue) && issue.response?.status === 422) clearTrainerOperation(operation)
+    try {
+      const current = axios.isAxiosError(issue) && issue.response?.status === 403
+        ? await getTrainerCapabilities() : cap
+      return await recoverTrainerOperation(current, operation)
+    } catch { throw issue }
+  }
 }
 
 async function getTrainerCapabilities(reference?: string) {
@@ -219,10 +254,7 @@ async function prepareTrainerSnapshot(inventoryToken: string, members: string[])
 }
 
 async function submitTrainerRun(capabilities: TrainerCapabilities, values: object) {
-  const { data } = await http.post<TrainerSubmission>('/trainer/submissions', {
-    ...values, project_scope: capabilities.project_scope,
-  }, { headers: { 'X-Trainer-Control': capabilities.control_token } });
-  return data;
+  return sendTrainerOperation(capabilities, reserveTrainerOperation(capabilities.project_scope, 'training', values))
 }
 
 async function getTrainerSubmission(capabilities: TrainerCapabilities, id: string, cancel = false) {
@@ -360,10 +392,7 @@ async function getTrainerResultCsv(projectScope: string, runId: string) {
 }
 
 async function submitTrainerEvaluation(capabilities: TrainerCapabilities, values: object) {
-  const { data } = await http.post<TrainerSubmission>('/trainer/evaluations', {
-    ...values, project_scope: capabilities.project_scope,
-  }, { headers: { 'X-Trainer-Control': capabilities.control_token } });
-  return data;
+  return sendTrainerOperation(capabilities, reserveTrainerOperation(capabilities.project_scope, 'evaluation', values))
 }
 
 export interface LakeVersion {
@@ -989,6 +1018,7 @@ export const api = {
   getTrainerSubmissions,
   acknowledgeTrainerSubmission,
   retryTrainerRun,
+  recoverTrainerOperation,
   getTrainerArtifacts,
   getTrainerResults,
   getTrainerComparison,

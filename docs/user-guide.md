@@ -778,3 +778,19 @@ Interrupted staging files are recovered under the project lock. Any published
 bytes left without a version count toward capacity and can be reused by an
 identical retry. Automatic deletion and legacy MIIRAG migration are outside
 this workflow.
+
+### Trainer store upgrades and rollback
+
+The current Trainer reads historical v0.2.16 run stores. The first accepted
+durable submission upgrades that project's owned run store to SQLite schema
+v2 in the same transaction. v0.2.16 cannot read a v2 run store. Before upgrading
+a project you may need to reopen with v0.2.16, stop all Trainer processes and
+retain a verified copy of the complete project, including its owned Trainer
+store and any SQLite sidecars. Keep the copy separate from the live project.
+
+To roll back, keep the upgraded project and use the verified pre-upgrade copy
+in the prior application. Runs and submission receipts created since the copy
+are available only in the upgraded project. Downgrading the application does
+not rewrite the project's database. A pre-upgrade copy verified for the prior
+app is the rollback boundary, including when a later build adds fields to v2
+run commitments.

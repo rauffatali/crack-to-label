@@ -363,7 +363,7 @@ class TrainingRun:
 
 
 def header_fields(value):
-    return HEADER_FIELDS + tuple(field for field in ("evaluation", "submission") if field in value)
+    return HEADER_FIELDS + tuple(field for field in ("evaluation", "submission", "submission_admission") if field in value)
 
 
 def provider_total(value):
@@ -393,6 +393,12 @@ def _validate_run(value):
     except _plan.TrainingPlanError as exc:
         _fail("plan_binding_mismatch" if exc.code == "training_plan_digest_mismatch" else "invalid_training_run")
     provider = value["execution_kind"] == PROVIDER_KIND
+    if "submission_admission" in value:
+        from .training_submission_intent import validate_admission
+
+        if "submission" not in value:
+            _fail()
+        validate_admission(value["submission_admission"])
     if "submission" in value:
         commitment = value["submission"]
         _fields(commitment, ("submission_id", "intent_sha256", "publication_id", "retry_of"))

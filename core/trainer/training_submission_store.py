@@ -7,6 +7,7 @@ import os
 import re
 
 from . import training_run as domain, training_run_paths as paths
+from .training_submission_intent import validate_intent, validate_plan_binding
 
 
 MAX_RECORDS = 256
@@ -48,6 +49,7 @@ def _validate(record, marker):
             or phase not in _PHASES or record["updated_at"] < record["created_at"]):
         domain._fail("submission_corrupt")
     revision = record["revision"]
+    validate_intent(record["kind"], intent)
     if ((phase == "accepted" and (revision != 1 or record["created_at"] != record["updated_at"]))
             or (phase == "preparing" and revision != 2)
             or (phase == "associated" and revision != 3)
@@ -80,6 +82,35 @@ def _version(connection):
 def binding(record):
     return {"submission_id": record["submission_id"], "intent_sha256": record["intent_sha256"],
             "publication_id": record["publication_id"], "retry_of": record["retry_of"]}
+
+
+def validate_reciprocal_index(connection):
+    """Check links in SQL without replaying every run's event history."""
+    header = "CAST(r.header AS TEXT)"
+    bound = "instr(r.header, X'227375626D697373696F6E223A') > 0"
+    if _version(connection) == 1:
+        if connection.execute(f"SELECT 1 FROM runs r WHERE {bound} LIMIT 1").fetchone():
+            domain._fail("submission_corrupt")
+        return
+    defect = connection.execute(f"""
+        SELECT 1 FROM runs r LEFT JOIN submissions s ON s.run_id = r.run_id
+        LEFT JOIN runs original ON original.run_id = CASE WHEN {bound}
+            THEN json_extract({header}, '$.submission.retry_of') END
+        WHERE ({bound} OR s.run_id IS NOT NULL)
+          AND (s.submission_id IS NULL
+               OR json_extract({header}, '$.submission.submission_id') IS NOT s.submission_id
+               OR json_extract({header}, '$.submission.intent_sha256') IS NOT
+                  json_extract(CAST(s.record AS TEXT), '$.intent_sha256')
+               OR json_extract({header}, '$.submission.publication_id') IS NOT
+                  json_extract(CAST(s.record AS TEXT), '$.publication_id')
+               OR json_extract({header}, '$.submission.retry_of') IS NOT
+                  json_extract(CAST(s.record AS TEXT), '$.retry_of')
+               OR (json_extract({header}, '$.submission.retry_of') IS NOT NULL
+                   AND (original.rowid IS NULL OR original.rowid >= r.rowid)))
+        LIMIT 1
+    """).fetchone()
+    if defect:
+        domain._fail("submission_corrupt")
 
 
 def _read(connection, marker, submission_id):
@@ -116,26 +147,42 @@ def _pair(connection, marker, record):
         run = _load(connection, record["run_id"], marker)
     except domain.TrainingRunError:
         domain._fail("submission_corrupt")
-    wire = run.to_dict()
-    if (wire.get("submission") != binding(record) or wire["created_at"] < record["created_at"]
-            or ("evaluation" in wire) != (record["kind"] == "evaluation")):
-        domain._fail("submission_corrupt")
-    if record["retry_of"] is not None:
-        original = _load(connection, record["retry_of"], marker).to_dict()
+    return record, run
+
+
+def validate_retry_lineage(connection, marker, wire):
+    from .training_run_store import _load
+
+    for _ in range(MAX_RECORDS):
+        record = _read(connection, marker, wire["submission"]["submission_id"])
+        if record["retry_of"] is None:
+            return
+        original = _load(connection, record["retry_of"], marker, verify_retry=False).to_dict()
         prior = original.get("submission")
-        previous = _read(connection, marker, prior["submission_id"]) if prior else None
         order = connection.execute(
             "SELECT src.rowid < attempt.rowid FROM runs src, runs attempt "
-            "WHERE src.run_id=? AND attempt.run_id=?", (record["retry_of"], run.run_id)).fetchone()
+            "WHERE src.run_id=? AND attempt.run_id=?", (record["retry_of"], wire["run_id"])).fetchone()
         if ("evaluation" in original or original["state"] not in {"FAILED", "CANCELLED"}
                 or original["revision"] != record["intent"]["expected_revision"]
                 or original["plan"] != wire["plan"]
                 or original["executor_identity"] != wire["executor_identity"]
-                or previous is None or previous["run_id"] != record["retry_of"]
-                or prior != binding(previous) or prior["publication_id"] != record["publication_id"]
+                or prior is None or prior["publication_id"] != record["publication_id"]
                 or order != (1,)):
             domain._fail("submission_corrupt")
-    return record, run
+        wire = original
+    domain._fail("submission_corrupt")
+
+
+def validate_run_binding(connection, marker, wire):
+    commitment = wire.get("submission")
+    if commitment is None:
+        return
+    record = _read(connection, marker, commitment["submission_id"])
+    if (record is None or record["run_id"] != wire["run_id"] or commitment != binding(record)
+            or wire["created_at"] < record["created_at"]
+            or ("evaluation" in wire) != (record["kind"] == "evaluation")):
+        domain._fail("submission_corrupt")
+    validate_plan_binding(record["kind"], record["intent"], wire)
 
 
 def validate_recovery_image(connection, marker):
@@ -178,6 +225,7 @@ def list_recent(store, *, after=None, limit=32):
 def accept(store, *, kind, intent, retry_of=None):
     from .training_run_store import _commit, _now
 
+    validate_intent(kind, intent)
     submission_id = intent["submission_id"]
     digest = _digest({"kind": kind, "intent": intent})
     with store._session(write=True) as connection:

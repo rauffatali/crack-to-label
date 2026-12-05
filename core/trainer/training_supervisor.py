@@ -234,10 +234,16 @@ class TrainingRunSupervisor:
             if type(owner.request) is not workspace.ExecutionRequest:
                 d._fail("provider_preflight_failed")
             execution = owner.request.to_dict()
-            if (owner.request.sha256 != run.to_dict()["executor_identity"]["request_sha256"]
-                    or execution["plan"] != run.to_dict()["plan"]
-                    or execution.get("evaluation") != run.to_dict().get("evaluation")):
+            wire = run.to_dict()
+            if (owner.request.sha256 != wire["executor_identity"]["request_sha256"]
+                    or execution["plan"] != wire["plan"] or execution.get("evaluation") != wire.get("evaluation")):
                 d._fail("provider_preflight_failed")
+            if "submission_admission" in wire:
+                from .training_submission_intent import admission_from_request
+
+                admission = admission_from_request(owner.request, wire, wire["submission"]["publication_id"])
+                if admission != wire["submission_admission"]:
+                    d._fail("provider_preflight_failed")
             from .training_trusted_local import is_trusted_local, preflight as trusted_preflight
             trusted = is_trusted_local(execution)
             if sys.platform != "linux" and not (trusted and sys.platform == "win32"):

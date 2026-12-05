@@ -433,7 +433,7 @@ class TrainingSubmissions:
                     execution = request.to_dict()
                     run = create_provider_training_run(plan, store=store, request_sha256=request.sha256,
                         evaluation=execution.get("evaluation"), submission_id=submission_id,
-                        publication_id=execution["publication_id"])
+                        publication_id=execution["publication_id"], execution_request=request)
                     controller = TrainingRunSupervisor(store)
                     self._supervisor = controller
                 outcome = controller.start(run.run_id, expected_revision=run.revision, request=request)

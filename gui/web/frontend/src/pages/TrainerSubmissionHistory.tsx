@@ -1,6 +1,7 @@
 import axios from 'axios'
 import { useEffect, useRef, useState } from 'react'
 import { api, type TrainerCapabilities, type TrainerRun, type TrainerSubmission } from '../api/client'
+import { pendingTrainerOperations, type PendingTrainerOperation } from '../api/trainerPending'
 
 const labels: Record<TrainerSubmission['status'], string> = {
   preparing: 'Preparing',
@@ -48,11 +49,13 @@ export function TrainerSubmissionHistory({ scope, follow }: { scope: string; fol
   const [refresh, setRefresh] = useState(0)
   const [after, setAfter] = useState<string | null>(null)
   const [next, setNext] = useState<string | null>(null)
+  const [unconfirmed, setUnconfirmed] = useState(() => pendingTrainerOperations(scope))
 
   useEffect(() => {
     const controller = new AbortController()
     let timer: ReturnType<typeof setTimeout>
     async function read() {
+      setUnconfirmed(pendingTrainerOperations(scope))
       try {
         const credentials = cap.current ?? await api.getTrainerCapabilities()
         if (controller.signal.aborted || credentials.project_scope !== scope) return
@@ -96,10 +99,34 @@ export function TrainerSubmissionHistory({ scope, follow }: { scope: string; fol
     setAfter(cursor)
   }
 
+  async function resolve(operation: PendingTrainerOperation, submit: boolean) {
+    setPending(operation.intent.submission_id)
+    setActionError('')
+    try {
+      const credentials = await api.getTrainerCapabilities()
+      if (credentials.project_scope !== scope) return
+      const receipt = await api.recoverTrainerOperation(credentials, operation, submit)
+      if (receipt.run_id) follow(receipt.run_id)
+    } catch {
+      setActionError('The request remains unconfirmed. Its saved operation ID can be used again.')
+    } finally {
+      setPending(null)
+      setRefresh(value => value + 1)
+    }
+  }
+
   return <section aria-label="Trainer submissions" className="space-y-2">
     <h2 className="text-xl font-semibold">Submission history</h2>
     {loadError && <p role="status">{loadError}</p>}
     {actionError && <p role="status">{actionError}</p>}
+    {unconfirmed.map(operation => <article key={operation.intent.submission_id}
+      className="rounded border border-gray-700 p-3 text-sm">
+      <p>Unconfirmed {operation.kind} request <code>{operation.intent.submission_id}</code></p>
+      <button className="btn-secondary mt-2" disabled={pending !== null}
+        onClick={() => { void resolve(operation, false) }}>Check saved receipt</button>
+      <button className="btn-secondary ml-2" disabled={pending !== null}
+        onClick={() => { void resolve(operation, true) }}>Resend original request</button>
+    </article>)}
     {loaded && items.length === 0 && <p>No durable submissions for this project.</p>}
     {items.map(receipt => (
       <article key={receipt.submission_id} className="rounded border border-gray-700 p-3 text-sm">
@@ -146,12 +173,7 @@ export function TrainerRetry({ scope, run, follow }: { scope: string; run: Train
     try {
       const cap = await api.getTrainerCapabilities()
       if (cap.project_scope !== scope) return
-      let receipt
-      try {
-        receipt = await api.retryTrainerRun(cap, run, submissionId)
-      } catch (error) {
-        try { receipt = await api.getTrainerSubmission(cap, submissionId) } catch { throw error }
-      }
+      const receipt = await api.retryTrainerRun(cap, run, submissionId)
       if (receipt.scope_id !== scope || receipt.retry_of !== run.run_id) return
       if (receipt.run_id) follow(receipt.run_id)
       setId(null)

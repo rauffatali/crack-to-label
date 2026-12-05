@@ -181,9 +181,9 @@ function EvaluateVersion({ capability, detail, comparison, attach, disabled }: {
         dataset, ...(dataset === 'independent_test' ? { snapshot_id: snapshotId } : {}), profile, device,
         ...(reuse && comparison ? { settings: comparison.settings } : {}) })
       sessionStorage.removeItem(historyKey + ':run')
-      sessionStorage.setItem(historyKey, id)
+      sessionStorage.setItem(historyKey, submitted.submission_id)
       setReceipt(submitted)
-      setSubmissionId(id)
+      setSubmissionId(submitted.submission_id)
     } catch (issue) { setError(modelLakeError(issue)) }
     finally { setBusy(false) }
   }}>

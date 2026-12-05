@@ -125,12 +125,10 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
       const values = { submission_id: id, snapshot_id: snapshot, model, profile, workload, device,
         checkpoint_reference: reference, epochs, batch_size: batch, training_seed: seed,
         split: { kind: 'explicit', policy_version: 1, train_member_ids: train, validation_member_ids: validation } }
-      const receipt = await api.submitTrainerRun(cap, values).catch(async error => {
-        try { return await api.getTrainerSubmission(cap, id) } catch { throw error }
-      })
+      const receipt = await api.submitTrainerRun(cap, values)
       setJob(receipt)
     } catch {
-      setMessage('Training submission could not be confirmed. Refresh the approved images and check run history.')
+      setMessage('Training submission could not be confirmed. Use submission history to recover the saved request.')
     } finally {
       setWorking(false)
     }

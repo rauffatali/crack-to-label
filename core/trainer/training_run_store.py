@@ -121,6 +121,7 @@ def _validate_database(connection, marker):
         d._fail("run_record_corrupt")
     if connection.execute("PRAGMA foreign_key_check").fetchall():
         d._fail("run_record_corrupt")
+    submissions.validate_reciprocal_index(connection)
 
 
 def _validate_store(connection, marker):
@@ -273,7 +274,7 @@ def _decode_blob(blob, limit):
     return value
 
 
-def _load(connection, run_id, marker):
+def _load(connection, run_id, marker, *, verify_retry=True):
     lengths = connection.execute("SELECT length(header),length(projection) FROM runs WHERE run_id=?", (run_id,)).fetchone()
     if lengths is None:
         d._fail("run_not_found")
@@ -325,6 +326,9 @@ def _load(connection, run_id, marker):
             previous = digest
         if (run != replay or row[7] != previous or row[4] != d._projection_hash(projection, row[2], previous)):
             d._fail("run_record_corrupt")
+        submissions.validate_run_binding(connection, marker, h)
+        if verify_retry and (h.get("submission") or {}).get("retry_of") is not None:
+            submissions.validate_retry_lineage(connection, marker, h)
         return run
     except d.TrainingRunError:
         d._fail("run_record_corrupt")
@@ -559,7 +563,8 @@ class TrainingRunStore:
                           {"process_exit": {"exit_code": exit_code}}, nonce=nonce,
                           controller_id=controller_id, worker_identity=worker_identity)
 
-    def _create(self, plan, *, request_sha256=None, evaluation=None, submission_id=None, publication_id=None):
+    def _create(self, plan, *, request_sha256=None, evaluation=None, submission_id=None, publication_id=None,
+                execution_request=None):
         if not self._writable:
             d._fail("run_store_read_only")
         owner = p._decode_marker(self._marker)
@@ -590,6 +595,9 @@ class TrainingRunStore:
                             or original.get("submission", {}).get("publication_id") != publication_id):
                         d._fail("submission_conflict")
                 h["submission"] = submissions.binding({**record, "publication_id": publication_id})
+                from .training_submission_intent import admission_from_request, validate_plan_binding
+                h["submission_admission"] = admission_from_request(execution_request, h, publication_id)
+                validate_plan_binding(record["kind"], record["intent"], h)
             run = d._initial(h)
             _, projection = _parts(run)
             if connection.execute("SELECT 1 FROM runs WHERE run_id=?", (run_id,)).fetchone():

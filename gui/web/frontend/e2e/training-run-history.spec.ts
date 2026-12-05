@@ -170,7 +170,7 @@ test('submission history refreshes the backend token and retry creates a linked 
   expect(requests).toBe(1)
 })
 
-test('start materializes the selected split and submits project-bound intent', async ({ page }) => {
+test('training resends the same project-bound intent after losing both responses and reopening', async ({ page }) => {
   await installMockBackend(page)
   const scope = 'a'.repeat(64)
   const train = 'b'.repeat(64)
@@ -179,10 +179,14 @@ test('start materializes the selected split and submits project-bound intent', a
   const reference = 'managed:' + 'e'.repeat(32) + '.pt'
   const fixture = Buffer.from('browser contract fixture')
   const sha = createHash('sha256').update(fixture).digest('hex')
+  let token = 'f'.repeat(64)
+  let posted: Record<string, unknown> | undefined
+  let posts = 0
+  let receiptReads = 0
   await page.route('**/api/trainer/current-project', route => route.fulfill({ json: { project_scope: scope } }))
   await page.route('**/api/trainer/runs?**', route => route.fulfill({ json: { items: [], next_after_run_id: null } }))
   await page.route(url => url.pathname === '/api/trainer/capabilities', route => route.fulfill({ json: {
-    project_scope: scope, control_token: 'f'.repeat(64), framework_available: true, profiles: { 'trusted-local-v1': ['cpu'] },
+    project_scope: scope, control_token: token, framework_available: true, profiles: { 'trusted-local-v1': ['cpu'] },
     devices: [{ id: 'cpu', label: 'CPU' }], models: [{ resource: 'yolov8n.pt', checkpoint_supported: true }],
     checkpoint_model: new URL(route.request().url()).searchParams.get('checkpoint_reference') ? 'yolov8n.pt' : null,
     checkpoint_assets: [{ model: 'yolov8n.pt', bytes: fixture.length, sha256: sha }],
@@ -201,14 +205,31 @@ test('start materializes the selected split and submits project-bound intent', a
     return route.fulfill({ json: { spec_digest: snapshot } })
   })
   await page.route('**/api/trainer/snapshots', route => route.fulfill({ json: { snapshot_id: snapshot } }))
+  await page.route(/\/api\/trainer\/submissions\/[a-f0-9]{32}\?/, route => {
+    receiptReads++
+    return route.abort()
+  })
   await page.route('**/api/trainer/submissions', route => {
-    expect(route.request().headers()['x-trainer-control']).toBe('f'.repeat(64))
-    expect(route.request().postDataJSON()).toMatchObject({
+    if (route.request().method() === 'GET') return route.fulfill({ json: {
+      project_scope: scope, items: [], next_after_submission_id: null,
+    } })
+    posts++
+    expect(route.request().headers()['x-trainer-control']).toBe(token)
+    const body = route.request().postDataJSON()
+    expect(body).toMatchObject({
       project_scope: scope, snapshot_id: snapshot, checkpoint_reference: reference, device: 'cpu',
       profile: 'trusted-local-v1', model: 'yolov8n.pt',
       split: { train_member_ids: [train], validation_member_ids: [validation] },
     })
-    return route.fulfill({ json: { status: 'finished', run_id: null, error: null } })
+    if (posts === 1) {
+      posted = body
+      return route.abort()
+    }
+    expect(body).toEqual(posted)
+    return route.fulfill({ json: {
+      kind: 'training', scope_id: scope, submission_id: body.submission_id,
+      status: 'preparing', run_id: null, error: null,
+    } })
   })
   await openTrainingHistory(page)
   await page.locator('summary').getByText('Start training').click()
@@ -221,13 +242,24 @@ test('start materializes the selected split and submits project-bound intent', a
   await page.getByLabel('training.png').selectOption('train')
   await page.getByLabel('validation.png').selectOption('validation')
   await page.getByRole('button', { name: 'Start training' }).click()
-  await expect(page.getByText('Submission finished')).toBeVisible()
+  await expect.poll(() => receiptReads).toBe(1)
+  token = '0'.repeat(64)
+  await openTrainingHistory(page)
+  const resend = page.getByRole('button', { name: 'Resend original request' })
+  await expect(resend).toBeVisible()
+  expect(posts).toBe(1)
+  await page.getByRole('button', { name: 'Check saved receipt' }).click()
+  await expect.poll(() => receiptReads).toBe(2)
+  expect(posts).toBe(1)
+  await resend.click()
+  await expect(resend).toHaveCount(0)
+  expect(posts).toBe(2)
 })
 
 test('verified results show persisted curves and submit the selected checkpoint for evaluation', async ({ page }, testInfo) => {
   await installMockBackend(page)
   const scope = 'a'.repeat(64)
-  const runId = '1'.repeat(32)
+  const runId = '11111111111141118111111111111111'
   const digest = '2'.repeat(64)
   const run = { run_id: runId, execution_kind: 'ultralytics_train_v1', state: 'SUCCEEDED',
     revision: 8, created_at: '2026-12-03T08:00:00Z', progress: { completed: 3, total: 3 },
@@ -252,11 +284,15 @@ test('verified results show persisted curves and submit the selected checkpoint 
   } }))
   await page.route('**/api/trainer/evaluations', route => {
     expect(route.request().headers()['x-trainer-control']).toBe('f'.repeat(64))
-    expect(route.request().postDataJSON()).toMatchObject({
+    const body = route.request().postDataJSON()
+    expect(body).toMatchObject({
       project_scope: scope, source_run_id: runId, checkpoint_role: 'last', dataset: 'training_validation',
       device: 'cpu', profile: 'trusted-local-v1', settings: { confidence_ppm: 2000, precision: 'fp32' },
     })
-    return route.fulfill({ status: 202, json: { status: 'finished', run_id: null, error: null } })
+    return route.fulfill({ status: 202, json: {
+      kind: 'evaluation', scope_id: scope, submission_id: body.submission_id,
+      status: 'finished', run_id: null, error: null,
+    } })
   })
   await openTrainingHistory(page)
   await page.getByRole('button', { name: 'View verified results' }).click()

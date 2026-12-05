@@ -76,18 +76,103 @@ class ApplicationFixture(SnapshotFixture):
         self.fail("Training exceeded the bounded qualification window")
 
 
-class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
-    def test_run_creation_and_receipt_association_commit_together(self):
-        from tests.core.trainer.test_training_run import header
+def association_fixture(scope, submission_id=None, *, epochs=1):
+    """A pinned plan and matching structural request for store transaction tests."""
+    from core.trainer.checkpoint_identity import checkpoint_identity_from_dict
+    from core.trainer.training_workspace import ExecutionRequest
+    from tests.core.trainer.test_training_plan import checkpoint_wire, intent_values, wire_from_values
 
-        body = self.proposal(self.images)
+    model = "yolov8n.pt"
+    pin = training_submissions.CHECKPOINTS[model]
+    values = intent_values(epochs=epochs)
+    values["checkpoint_identity"] = checkpoint_identity_from_dict(checkpoint_wire(pin.byte_count, pin.sha256))
+    wire = wire_from_values(values)
+    plan = training_plan.training_plan_from_dict(wire)
+    split = wire["split_plan"]
+    body = {"project_scope": scope, "submission_id": submission_id or uuid.uuid4().hex,
+            "snapshot_id": wire["snapshot_id"], "model": model, "profile": "strict-linux-cpu-v1",
+            "device": "cpu", "workload": "smoke", "checkpoint_reference": "managed:" + "a" * 32 + ".pt",
+            "epochs": epochs, "batch_size": 2, "training_seed": 7,
+            "split": {**split["split_policy"], "train_member_ids": split["train_member_ids"],
+                      "validation_member_ids": split["validation_member_ids"]}}
+    execution = ExecutionRequest(domain._canonical({
+        "schema_version": 1, "kind": domain.PROVIDER_KIND, "plan": wire, "publication_id": "b" * 64,
+        "manifest_sha256": "c" * 64, "model": {"resource_name": model, "checkpoint_input": model},
+        "recipe": wire["training_config"], "files": [],
+    }), ())
+    return body, plan, {"execution_request": execution, "request_sha256": execution.sha256, "publication_id": "b" * 64}
+
+
+class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
+    def test_existing_v1_run_survives_submission_migration_unchanged(self):
+        body, plan, _ = association_fixture(self.scope)
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        historical = store._create(plan)
+        with store._session() as connection:
+            self.assertEqual(receipts._version(connection), 1)
+            before = connection.execute("SELECT * FROM runs").fetchall()
+        self.assertEqual(TrainingRunStore.open(project=self.project_storage).get(historical.run_id), historical)
+        receipts.accept(store, kind="training", intent=body)
+        with store._session() as connection:
+            self.assertEqual(receipts._version(connection), 2)
+            self.assertEqual(connection.execute("SELECT * FROM runs").fetchall(), before)
+        self.assertEqual(TrainingRunStore.open(project=self.project_storage).get(historical.run_id), historical)
+
+    def test_typed_intent_rejects_extra_fields_invalid_types_and_overlapping_splits(self):
+        body, _, _ = association_fixture(self.scope)
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        for changes in ({"unused": 1}, {"epochs": True}, {"device": []},
+                        {"split": {**body["split"], "validation_member_ids": body["split"]["train_member_ids"]}}):
+            with self.subTest(changes=changes), self.assertRaises(domain.TrainingRunError):
+                receipts.accept(store, kind="training", intent={**body, **changes})
+        self.assertEqual(receipts.list_recent(store), ((), None))
+
+    def test_run_admission_refuses_a_different_execution_profile(self):
+        body, plan, execution = association_fixture(self.scope)
+        body["profile"] = "trusted-local-v1"
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        record, _, _ = receipts.accept(store, kind="training", intent=body)
+        receipts.transition(store, body["submission_id"], record["revision"], "preparing")
+        with self.assertRaisesRegex(domain.TrainingRunError, "submission_corrupt"):
+            store._create(plan, **execution, submission_id=body["submission_id"])
+        self.assertEqual(store.list_runs(), ())
+
+    def test_scientifically_mismatched_submission_cannot_create_a_run(self):
+        body, plan, execution = association_fixture(self.scope, epochs=10)
+        body.update(snapshot_id="f" * 64, epochs=20, workload="research")
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        record, _, _ = receipts.accept(store, kind="training", intent=body)
+        receipts.transition(store, body["submission_id"], record["revision"], "preparing")
+        self.assertNotEqual(plan.to_dict()["snapshot_id"], body["snapshot_id"])
+        self.assertNotEqual(plan.to_dict()["training_config"]["epochs"], body["epochs"])
+        with self.assertRaises(domain.TrainingRunError):
+            store._create(plan, **execution, submission_id=body["submission_id"])
+        self.assertEqual(store.list_runs(), ())
+
+    def test_missing_receipt_cannot_make_a_committed_submission_id_reusable(self):
+        import sqlite3
+        from contextlib import closing
+        body, plan, execution = association_fixture(self.scope)
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        record, _, _ = receipts.accept(store, kind="training", intent=body)
+        receipts.transition(store, body["submission_id"], record["revision"], "preparing")
+        original = store._create(plan, **execution, submission_id=body["submission_id"])
+        with closing(sqlite3.connect(store._root / "runs.sqlite3")) as connection, connection:
+            connection.execute("DELETE FROM submissions WHERE submission_id=?", (body["submission_id"],))
+        with self.assertRaises(domain.TrainingRunError):
+            TrainingRunStore.open(project=self.project_storage)
+        with self.assertRaises(domain.TrainingRunError):
+            receipts.accept(store, kind="training", intent=body)
+        with closing(sqlite3.connect(store._root / "runs.sqlite3")) as connection:
+            self.assertEqual(connection.execute("SELECT run_id FROM runs").fetchall(), [(original.run_id,)])
+
+    def test_run_creation_and_receipt_association_commit_together(self):
+        body, plan, execution = association_fixture(self.scope)
         store = TrainingRunStore.initialize(project=self.project_storage)
         record, _, created = receipts.accept(store, kind="training", intent=body)
         self.assertTrue(created)
         preparing = receipts.transition(store, body["submission_id"], record["revision"], "preparing")
-        plan = training_plan.training_plan_from_dict(header()["plan"])
-        arguments = {"request_sha256": "a" * 64, "publication_id": "b" * 64,
-                     "submission_id": body["submission_id"]}
+        arguments = {**execution, "submission_id": body["submission_id"]}
         with patch.object(receipts, "_transition", side_effect=RuntimeError("crash after run insertion")):
             with self.assertRaisesRegex(RuntimeError, "crash after run insertion"):
                 store._create(plan, **arguments)
@@ -149,20 +234,20 @@ receipts.accept(store, kind="training", intent=body)
                                     body["submission_id"]), (receipt, None))
 
     def test_committed_association_in_wal_reopens_through_run_history(self):
-        body = self.proposal(self.images)
+        body, _, _ = association_fixture(self.scope)
         store = TrainingRunStore.initialize(project=self.project_storage)
         receipt, _, _ = receipts.accept(store, kind="training", intent=body)
         receipts.transition(store, body["submission_id"], receipt["revision"], "preparing")
         child = """
 import os, sys
 from core.storage import ApplicationStorage
-from core.trainer import training_plan, training_run_store as runs
-from tests.core.trainer.test_training_run import header
+from core.trainer import training_run_store as runs
+from tests.backend.api.test_trainer_training_submissions import association_fixture
 project = ApplicationStorage.open().open_project(sys.argv[1])
 store = runs.TrainingRunStore.open(project=project, writable=True)
-plan = training_plan.training_plan_from_dict(header()["plan"])
+_, plan, execution = association_fixture(sys.argv[1], sys.argv[2])
 runs._checkpoint = lambda *_: os._exit(17)
-store._create(plan, request_sha256="a"*64, submission_id=sys.argv[2], publication_id="b"*64)
+store._create(plan, **execution, submission_id=sys.argv[2])
 """
         crashed = subprocess.run([sys.executable, "-B", "-c", child, self.scope, body["submission_id"]],
                                  capture_output=True, timeout=40)
@@ -181,15 +266,13 @@ store._create(plan, request_sha256="a"*64, submission_id=sys.argv[2], publicatio
         self.assertEqual([file.read_bytes() for file in files], before)
 
     def test_reopened_unowned_launch_cannot_be_abandoned_or_retried(self):
-        from tests.core.trainer.test_training_run import CONTROLLER, NONCE, header
+        from tests.core.trainer.test_training_run import CONTROLLER, NONCE
 
-        body = self.proposal(self.images)
+        body, plan, execution = association_fixture(self.scope)
         store = TrainingRunStore.initialize(project=self.project_storage)
         record, _, _ = receipts.accept(store, kind="training", intent=body)
         receipts.transition(store, body["submission_id"], record["revision"], "preparing")
-        plan = training_plan.training_plan_from_dict(header()["plan"])
-        run = store._create(plan, request_sha256="a" * 64, submission_id=body["submission_id"],
-                            publication_id="b" * 64)
+        run = store._create(plan, **execution, submission_id=body["submission_id"])
         run = store._claim_launch(run.run_id, expected_revision=run.revision, nonce=NONCE, controller_id=CONTROLLER)
         reopened = training_submissions.TrainingSubmissions()
         self.addCleanup(reopened.close)
@@ -212,29 +295,25 @@ store._create(plan, request_sha256="a"*64, submission_id=sys.argv[2], publicatio
         self.assertEqual(store.list_runs(), (run,))
 
     def test_retry_association_refuses_changed_execution_and_preserves_original(self):
-        from tests.core.trainer.test_training_run import header
-
-        body = self.proposal(self.images)
+        body, plan, execution = association_fixture(self.scope)
         store = TrainingRunStore.initialize(project=self.project_storage)
-        plan = training_plan.training_plan_from_dict(header()["plan"])
         receipt, _, _ = receipts.accept(store, kind="training", intent=body)
         receipts.transition(store, body["submission_id"], receipt["revision"], "preparing")
-        original = store._create(plan, request_sha256="a" * 64, submission_id=body["submission_id"],
-                                 publication_id="b" * 64)
+        original = store._create(plan, **execution, submission_id=body["submission_id"])
         original = store.request_cancel(original.run_id, expected_revision=original.revision)
         retry = {"project_scope": self.scope, "submission_id": uuid.uuid4().hex,
                  "source_run_id": original.run_id, "expected_revision": original.revision}
         receipt, _, _ = receipts.accept(store, kind="retry", intent=retry, retry_of=original.run_id)
         receipts.transition(store, retry["submission_id"], receipt["revision"], "preparing")
-        for request_digest, publication in (("c" * 64, "b" * 64), ("a" * 64, "c" * 64)):
+        for request_digest, publication in (("c" * 64, "b" * 64), (execution["request_sha256"], "c" * 64)):
             with self.subTest(request_digest=request_digest, publication=publication):
                 with self.assertRaises(domain.TrainingRunError) as refusal:
-                    store._create(plan, request_sha256=request_digest, publication_id=publication,
+                    store._create(plan, execution_request=execution["execution_request"],
+                                  request_sha256=request_digest, publication_id=publication,
                                   submission_id=retry["submission_id"])
                 self.assertEqual(refusal.exception.code, "submission_conflict")
         self.assertEqual(store.list_runs(), (original,))
-        linked = store._create(plan, request_sha256="a" * 64, publication_id="b" * 64,
-                               submission_id=retry["submission_id"])
+        linked = store._create(plan, **execution, submission_id=retry["submission_id"])
         self.assertNotEqual(linked.run_id, original.run_id)
         self.assertEqual(linked.to_dict()["submission"]["retry_of"], original.run_id)
         self.assertEqual(receipts.get(store, retry["submission_id"])[1], linked)

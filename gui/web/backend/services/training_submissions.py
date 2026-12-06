@@ -325,7 +325,8 @@ def _project(record, run, *, active=False):
     return {key: record[key] for key in ("schema_version", "submission_id", "scope_id", "kind", "created_at",
                                          "phase", "revision", "run_id", "retry_of")} | {
         "status": status, "error": error, "updated_at": updated, "run_revision": run_revision,
-        "model_version_id": intent.get("model_version_id"), "preparation": record.get("preparation")}
+        "model_version_id": intent.get("model_version_id"), "preparation": record.get("preparation"),
+        **{key: intent[key] for key in ("experiment_name", "experiment_description", "prepare_only") if key in intent}}
 
 
 class TrainingSubmissions:
@@ -390,7 +391,7 @@ class TrainingSubmissions:
                 record, run, created = receipts.accept(store, kind=kind, intent=intent, retry_of=retry_of)
             if not created:
                 return _project(record, run)
-            job = _Submission(body, store)
+            job = _Submission(body, store, "resume" if intent.get("prepare_only") is True else "start")
             try:
                 self._schedule(project, job)
             except domain.TrainingRunError:

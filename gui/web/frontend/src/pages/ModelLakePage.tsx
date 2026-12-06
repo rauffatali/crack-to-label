@@ -345,7 +345,7 @@ function SelectedVersion({ version, detail, state, capability, busy, perform, in
   </article>
 }
 
-function ProjectLake() {
+export function ProjectLake() {
   const [query] = useSearchParams()
   const [capability, setCapability] = useState<TrainerCapabilities | null>(null)
   const [state, setState] = useState<LakeInventory | null>(null)
@@ -419,12 +419,15 @@ function ProjectLake() {
             <h2 className="font-semibold">Registered models</h2>
             <button type="button" className="btn-secondary" onClick={() => void refresh()}>Refresh</button>
           </div>
-          <p className="text-sm text-gray-300">{bytes(state.capacity.artifact_bytes)} of {bytes(state.capacity.limit_bytes)} bytes ·{' '}
-            {state.versions.length} of {state.capacity.max_versions} versions</p>
-          <p>Registry metadata · {bytes(state.capacity.registry_bytes)} bytes used · {bytes(state.capacity.registry_bytes_remaining)} bytes available</p>
-          <p>Registry revisions · {state.revision} of {state.capacity.max_revisions} · {state.capacity.revisions_remaining} remaining</p>
-          {state.capacity.pending_bytes > 0 && <p>Pending checkpoint transfer · {bytes(state.capacity.pending_bytes)} bytes</p>}
-          {state.capacity.orphan_artifact_bytes > 0 && <p>Unreferenced checkpoint allocation · {bytes(state.capacity.orphan_artifact_bytes)} bytes</p>}
+          <details className="text-sm text-gray-300">
+            <summary className="cursor-pointer">Model storage and capacity</summary>
+            <p>{bytes(state.capacity.artifact_bytes)} of {bytes(state.capacity.limit_bytes)} bytes ·{' '}
+              {state.versions.length} of {state.capacity.max_versions} versions</p>
+            <p>Registry metadata · {bytes(state.capacity.registry_bytes)} bytes used · {bytes(state.capacity.registry_bytes_remaining)} bytes available</p>
+            <p>Registry revisions · {state.revision} of {state.capacity.max_revisions} · {state.capacity.revisions_remaining} remaining</p>
+            {state.capacity.pending_bytes > 0 && <p>Pending checkpoint transfer · {bytes(state.capacity.pending_bytes)} bytes</p>}
+            {state.capacity.orphan_artifact_bytes > 0 && <p>Unreferenced checkpoint allocation · {bytes(state.capacity.orphan_artifact_bytes)} bytes</p>}
+          </details>
           <label>Status filter <select className={field} value={filter} onChange={event => setFilter(event.target.value)}>
             <option value="">All statuses</option>
             {['candidate', 'active', 'superseded', 'rejected'].map(status => <option key={status}>{status}</option>)}
@@ -439,8 +442,9 @@ function ProjectLake() {
         </section>
         <section className={panel} aria-label="Annotation runtime">
           <h2 className="font-semibold">Annotation runtime</h2>
-          <p>Scientific baseline · {short(state.baseline?.version_id ?? null)}</p>
-          <p>Persistent active selection · {short(state.active)}</p>
+          <p>Scientific baseline · {state.versions.find(version => version.id === state.baseline?.version_id)?.name ||
+            short(state.baseline?.version_id ?? null)}</p>
+          <p>Persistent active selection · {active?.name || short(state.active)}</p>
           <p role="status">Loaded model · {runtime.loaded_model?.model ? `${runtime.loaded_model.model} · ` : ''}
             {short(runtime.version_id)}{runtime.preview ? ' · preview' : ''}{runtime.loaded_model?.device ? ` · ${runtime.loaded_model.device}` : ''}</p>
           {runtime.loaded_model?.generation && <p className="text-sm">Loaded generation · {short(runtime.loaded_model.generation)}</p>}
@@ -472,6 +476,11 @@ function ProjectLake() {
         </section>
       </div>
       <div className="min-w-0 space-y-4">
+        {selectedVersion && detail?.id === selectedVersion.id && <div className="flex flex-wrap gap-2">
+          <Link className="btn-secondary" to={`/trainer?view=runs&run=${detail.source.run_id}`}>Open source training run</Link>
+          {selectedVersion.status !== 'rejected' && !selectedVersion.compatibility_error && detail.verification === 'verified' &&
+            <Link className="btn-secondary" to={`/trainer?view=new&parent=${detail.id}`}>Train from this checkpoint</Link>}
+        </div>}
         {selectedVersion && (detail?.id === selectedVersion.id
           ? <SelectedVersion key={detail.id} version={selectedVersion} detail={detail} state={state} capability={capability}
             busy={busy} perform={perform} initialEvaluation={query.get('evaluation') ?? ''} />

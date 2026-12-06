@@ -1,6 +1,12 @@
-import { useEffect, useState, type FormEvent } from 'react'
-import { api, type LakeVersion, type TrainerCapabilities, type TrainerSnapshotDetails, type TrainerSubmission } from '../api/client'
+import { useEffect, useRef, useState, type FormEvent } from 'react'
+import { api, type LakeVersion, type TrainerCapabilities, type TrainerRun, type TrainerSnapshotDetails, type TrainerSubmission } from '../api/client'
+import { TrainerRetry } from './TrainerSubmissionHistory'
+import { useSearchParams } from 'react-router-dom'
+import { pendingTrainerOperations } from '../api/trainerPending'
 import TrainingApprovalPanel from './TrainingApprovalPanel'
+
+const stages = ['Name your model', 'Choose model', 'Data & settings', 'Prepare training', 'Train model']
+const receiptId = /^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/
 
 const labelProfile = (profile: string) => profile === 'strict-linux-cpu-v1' ? 'Strict Linux CPU' : 'Trusted local'
 const active = (job: TrainerSubmission | null) =>
@@ -9,6 +15,15 @@ const modelOf = (item: LakeVersion) =>
   item.family + item.scale + (item.task === 'instance_segmentation' ? '-seg' : '') + '.pt'
 
 export default function TrainingStartForm({ onRun }: { onRun: (runId: string) => void }) {
+  const [query] = useSearchParams()
+  const [step, setStep] = useState(0)
+  const stageHeading = useRef<HTMLHeadingElement>(null)
+  useEffect(() => { stageHeading.current?.focus() }, [step])
+  const [name, setName] = useState('')
+  const [description, setDescription] = useState('')
+  const [savedId, setSavedId] = useState('')
+  const [reopenId, setReopenId] = useState('')
+  const [restoredScope, setRestoredScope] = useState('')
   const [cap, setCap] = useState<TrainerCapabilities | null>(null)
   const [images, setImages] = useState<Awaited<ReturnType<typeof api.getTrainerApprovedImages>> | null>(null)
   const [source, setSource] = useState('approved')
@@ -58,6 +73,86 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
 
   useEffect(() => { void refresh() }, [])
 
+  useEffect(() => {
+    if (!cap || restoredScope === cap.project_scope) return
+    const scope = cap.project_scope
+    const requested = query.get('submission')
+    let saved = ''
+    try {
+      const draft = JSON.parse(localStorage.getItem('ctl:trainer:guided:' + scope) ?? '{}')
+      if (typeof draft.name === 'string') setName(draft.name.slice(0, 80))
+      if (typeof draft.description === 'string') setDescription(draft.description.slice(0, 500))
+      if (typeof draft.model === 'string') setModel(draft.model)
+      if (typeof draft.profile === 'string') setProfile(draft.profile)
+      if (typeof draft.device === 'string') setDevice(draft.device)
+      if (typeof draft.reference === 'string') setReference(draft.reference)
+      if (typeof draft.verifiedReference === 'string') setVerifiedReference('')
+      if (typeof draft.workload === 'string') setWorkload(draft.workload)
+      if (Number.isInteger(draft.epochs)) setEpochs(draft.epochs)
+      if (Number.isInteger(draft.batch)) setBatch(draft.batch)
+      if (Number.isInteger(draft.seed)) setSeed(draft.seed)
+      if (draft.source === 'snapshot') setSource('snapshot')
+      if (typeof draft.snapshotId === 'string') setSnapshotId(draft.snapshotId)
+      if (draft.split && typeof draft.split === 'object') setSplit(Object.fromEntries(
+        Object.entries(draft.split).filter(([id, value]) => /^[0-9a-f]{64}$/.test(id) &&
+          (value === 'train' || value === 'validation')) as [string, 'train' | 'validation'][]))
+      if (draft.recipe && [96, 128, 160].includes(draft.recipe.image_size) &&
+          ['SGD', 'AdamW'].includes(draft.recipe.optimizer) &&
+          Number.isInteger(draft.recipe.learning_rate_ppm) && Number.isInteger(draft.recipe.horizontal_flip_ppm)) {
+        setRecipe({ ...draft.recipe, schema_version: 1 })
+        setCustomRecipe(draft.customRecipe === true)
+      }
+      saved = typeof draft.savedId === 'string' ? draft.savedId : ''
+      const selectedParent = query.get('parent') ?? draft.parentId
+      if (typeof selectedParent === 'string' && /^[0-9a-f]{64}$/.test(selectedParent)) {
+        void selectInitialization('registered', selectedParent)
+      }
+    } catch { /* An unreadable draft can be replaced by a new one. */ }
+    const id = requested ?? (query.has('parent') ? '' : saved)
+    if (receiptId.test(id)) {
+      setSavedId(id)
+      setReopenId(id)
+      setStep(3)
+    }
+    setRestoredScope(scope)
+  }, [cap, restoredScope, query])
+
+  useEffect(() => {
+    if (!restoredScope) return
+    try {
+      localStorage.setItem('ctl:trainer:guided:' + restoredScope, JSON.stringify({
+        name, description, model, profile, device, reference, workload, epochs, batch, seed, source,
+        snapshotId, split, recipe, customRecipe, parentId, savedId,
+      }))
+    } catch { /* Durable submissions can still be recovered from history. */ }
+  }, [restoredScope, name, description, model, profile, device, reference, workload, epochs, batch, seed,
+    source, snapshotId, split, recipe, customRecipe, parentId, savedId])
+
+  useEffect(() => {
+    if (!cap || !reopenId || job) return
+    let disposed = false
+    void api.getTrainerSubmission(cap, reopenId).then(receipt => {
+      if (!disposed && receipt.scope_id === cap.project_scope && receipt.submission_id === reopenId) setJob(receipt)
+    }).catch(() => { if (!disposed) setMessage('Check or resend the saved preparation request.') })
+    return () => { disposed = true }
+  }, [cap, reopenId, job])
+
+  useEffect(() => {
+    if (!restoredScope || !/^managed:[0-9a-f]{32}\.(pt|pth)$/.test(reference)) return
+    let active = true
+    void api.getTrainerCapabilities(reference).then(value => {
+      if (active && value.project_scope === restoredScope) {
+        setCap(value)
+        setVerifiedReference(value.checkpoint_model ? reference : '')
+      }
+    }).catch(() => { if (active) setVerifiedReference('') })
+    return () => { active = false }
+  }, [reference, restoredScope])
+
+  useEffect(() => {
+    if (job?.status === 'preparation_ready' || job?.run_id) setStep(4)
+  }, [job?.status, job?.run_id])
+
   const projectScope = cap?.project_scope
   const controlToken = cap?.control_token
   useEffect(() => {
@@ -90,7 +185,7 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
     return () => request.abort()
   }, [source, snapshotId, projectScope, controlToken])
 
-  async function selectInitialization(value: string) {
+  async function selectInitialization(value: string, selectedId?: string) {
     setInitialization(value)
     setParentId('')
     setMessage('')
@@ -104,6 +199,11 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
       const eligible = lake.versions.filter(item => item.status !== 'rejected' && !item.compatibility_error &&
         current.models.some(target => target.resource === modelOf(item) && target.checkpoint_supported))
       setParents(eligible)
+      const selected = eligible.find(item => item.id === selectedId)
+      if (selected) {
+        setParentId(selected.id)
+        setModel(modelOf(selected))
+      }
       if (!eligible.length) setMessage('Register an eligible checkpoint in Model Lake first.')
     } catch {
       setMessage('Registered checkpoint inventory is unavailable.')
@@ -117,8 +217,7 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
       try {
         const fresh = await api.getTrainerSubmission(cap, job.submission_id)
         if (stopped) return
-        setJob(fresh)
-        if (fresh.run_id) onRun(fresh.run_id)
+        if (fresh.scope_id === cap.project_scope && fresh.submission_id === job.submission_id) setJob(fresh)
       } catch {
         if (!stopped) {
           setMessage('Submission status is unavailable. Check run history before submitting again.')
@@ -163,7 +262,8 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
     : train.length + validation.length > maxImages ? `Select at most ${maxImages} images for this workload.`
     : extended && imageEpochLimit && (train.length + validation.length) * epochs > imageEpochLimit
       ? `Reduce images or epochs to fit the combined limit of ${imageEpochLimit} image-epochs.`
-    : epochs < 1 || epochs > maxEpochs || batch < 1 || batch > maxBatch ? 'Use values within the workload limits.'
+    : !Number.isInteger(seed) || seed < 0 || seed > 2147483647 ? 'Enter a valid training seed.'
+    : !Number.isInteger(epochs) || !Number.isInteger(batch) || epochs < 1 || epochs > maxEpochs || batch < 1 || batch > maxBatch ? 'Use values within the workload limits.'
     : ''
 
   async function selectCheckpoint(file: File) {
@@ -196,7 +296,7 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
 
   async function start(event: FormEvent) {
     event.preventDefault()
-    if (!cap || working || reason) return
+    if (!cap || working || reason || savedId || step !== 3 || !name.trim()) return
     setWorking(true)
     setMessage('')
     const id = crypto.randomUUID().replace(/-/g, '')
@@ -204,16 +304,19 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
       const selectedSnapshot = source === 'snapshot' ? snapshot?.snapshot_id
         : images ? await api.prepareTrainerSnapshot(images.inventory_token, [...train, ...validation]) : null
       if (!selectedSnapshot) return
-      const values = { submission_id: id, snapshot_id: selectedSnapshot, model, profile, workload, device,
+      setSavedId(id)
+      const values = { submission_id: id, prepare_only: true, experiment_name: name.trim(),
+        ...(description.trim() ? { experiment_description: description.trim() } : {}), snapshot_id: selectedSnapshot, model, profile, workload, device,
         ...(initialization === 'registered' && parent
           ? { registered_parent: { version_id: parent.id, role: parent.role } }
           : { checkpoint_reference: reference }), epochs, batch_size: batch, training_seed: seed,
         ...(workload !== 'smoke' && customRecipe ? { research_settings: recipe } : {}),
         split: { kind: 'explicit', policy_version: 1, train_member_ids: train, validation_member_ids: validation } }
       const receipt = await api.submitTrainerRun(cap, values)
+      setSavedId(receipt.submission_id)
       setJob(receipt)
     } catch {
-      setMessage('Training submission could not be confirmed. Use submission history to recover the saved request.')
+      setMessage('Preparation could not be confirmed. Check the saved request before submitting again.')
     } finally {
       setWorking(false)
     }
@@ -228,11 +331,63 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
     }
   }
 
+  async function recover(resend = false) {
+    if (!cap || !savedId || working) return
+    setWorking(true)
+    try {
+      const current = await api.getTrainerCapabilities()
+      if (current.project_scope !== cap.project_scope) throw new Error('Project changed')
+      const pending = pendingTrainerOperations(current.project_scope).find(item =>
+        item.kind === 'training' && item.intent.submission_id === savedId)
+      const receipt = pending ? await api.recoverTrainerOperation(current, pending, resend)
+        : await api.getTrainerSubmission(current, savedId)
+      setCap(current)
+      setJob(receipt)
+      setMessage('')
+    } catch { setMessage('The saved request has not been confirmed. Check Training runs for its status.') }
+    finally { setWorking(false) }
+  }
+
+  async function advance(launch: boolean) {
+    if (!cap || !job || working || job.scope_id !== cap.project_scope) return
+    setWorking(true)
+    try {
+      setJob(await api.continueTrainerPreparation(cap, job, launch))
+      setMessage('')
+    } catch { setMessage('The request could not be confirmed. Check the current receipt before trying again.') }
+    finally { setWorking(false) }
+  }
+
+  const nextBlocked = step === 0 ? !name.trim() : step === 1 ? Boolean(initializationIssue) : Boolean(reason)
   return (
-    <details className="rounded border border-gray-700 p-4">
-      <summary className="cursor-pointer font-semibold">Start training</summary>
+    <section className="rounded-lg border border-gray-700 bg-gray-800/30 p-4 sm:p-6">
+      <ol aria-label="Training stages" className="mb-5 grid gap-2 sm:grid-cols-5">
+        {stages.map((label, index) => <li key={label} aria-current={index === step ? 'step' : undefined}
+          className={'rounded-md border px-3 py-2 text-sm ' + (index === step
+            ? 'border-blue-400 bg-blue-950 text-blue-100' : 'border-gray-700 text-gray-300')}>
+          {label}{index < step ? <span className="sr-only"> completed</span> : null}
+        </li>)}
+      </ol>
+      <h2 ref={stageHeading} tabIndex={-1} className="text-xl font-semibold">{stages[step]}</h2>
       <form className="mt-4 space-y-4" onSubmit={event => { void start(event) }}>
-        <div className="grid gap-3 md:grid-cols-3">
+        {step === 0 && <div className="grid max-w-xl gap-4">
+          <label>Experiment name<input className="input mt-1 block w-full" value={name} maxLength={80}
+            onChange={event => setName(event.target.value)} /></label>
+          <label>Description <span className="text-gray-400">(optional)</span>
+            <textarea className="input mt-1 block w-full" value={description} maxLength={500}
+              onChange={event => setDescription(event.target.value)} /></label>
+        </div>}
+        {step === 3 && <section className="space-y-2 rounded border border-gray-700 p-4">
+          <p>Experiment {job?.experiment_name ?? name}</p>
+          <p>{model} · {epochs} epochs · batch {batch} · seed {seed}</p>
+          <p>{train.length} training images · {validation.length} validation images</p>
+          <p>{source === 'snapshot' ? 'Existing immutable snapshot' : 'New snapshot from approved images'}</p>
+          <details><summary>Initialization and dataset details</summary>
+            <p className="break-all">{parent ? parent.id + ' · ' + parent.role : reference}</p>
+            {snapshotId && <p className="break-all">{snapshotId}</p>}
+          </details>
+        </section>}
+        <div hidden={step !== 2} className={step === 2 ? 'grid gap-3 md:grid-cols-3' : ''}>
           <label>Execution profile
             <select className="input mt-1 block w-full" aria-label="Execution profile" value={profile} onChange={event => {
               setProfile(event.target.value); setDevice('')
@@ -253,6 +408,8 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
               </option>)}
             </select>
           </label>
+        </div>
+        <div hidden={step !== 1} className={step === 1 ? 'grid gap-3 md:grid-cols-3' : ''}>
           <label>Initialization
             <select className="input mt-1 block w-full" aria-label="Initialization" value={initialization}
               onChange={event => { void selectInitialization(event.target.value) }}>
@@ -290,6 +447,8 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
             <input className="input mt-1 block w-full" value={reference} onChange={event => setReference(event.target.value)} />
           </label>
           </>}
+        </div>
+        <div hidden={step !== 2} className={step === 2 ? 'space-y-4' : ''}>
           <label>Workload
             <select className="input mt-1 block w-full" value={workload} onChange={event => setWorkload(event.target.value)}>
               <option value="smoke">Smoke qualification</option>
@@ -306,7 +465,6 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
             <label>Seed<input className="input block w-full" type="number" min="0" max="2147483647" value={seed}
               onChange={event => setSeed(event.target.valueAsNumber)} /></label>
           </div>
-        </div>
         {workload !== 'smoke' && <fieldset className="space-y-2 rounded border border-gray-700 p-3">
           <label><input type="checkbox" checked={customRecipe} onChange={event => setCustomRecipe(event.target.checked)} />
             {' '}Customize research settings</label>
@@ -373,8 +531,28 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
         {members?.length ? <p className="text-sm">{train.length} training · {validation.length} validation</p> : null}
         {extended && imageEpochLimit && <p className="text-sm">Extended CPU permits up to {maxImages} images,{' '}
           {maxEpochs} epochs, and {imageEpochLimit} image-epochs per run.</p>}
-        <div className="flex flex-wrap gap-3">
-          <button type="submit" className="btn-primary" disabled={working || Boolean(reason)}>Start training</button>
+        </div>
+        <div className="sticky bottom-0 flex flex-wrap gap-3 border-t border-gray-700 bg-gray-900 py-3">
+          {step > 0 && !savedId && <button type="button" className="btn-secondary" onClick={() => setStep(step - 1)}>Back</button>}
+          {step < 3 && <button type="button" className="btn-primary" disabled={nextBlocked}
+            onClick={() => setStep(step + 1)}>Continue</button>}
+          {step === 3 && !savedId && <button type="submit" className="btn-primary"
+            disabled={working || Boolean(reason)}>Prepare training</button>}
+          {job?.status === 'preparation_unverified' && <button type="button" className="btn-primary" disabled={working}
+            onClick={() => { void advance(false) }}>Resume preparation</button>}
+          {step === 4 && job?.status === 'preparation_ready' && <button type="button" className="btn-primary" disabled={working}
+            onClick={() => { void advance(true) }}>Start training</button>}
+          {job?.run_id && <button type="button" className="btn-primary" onClick={() => onRun(job.run_id!)}>
+            {job.status === 'finished' ? 'Open verified results' : 'Open run progress'}
+          </button>}
+          {savedId && (job === null || message) && <button type="button" className="btn-secondary" disabled={working}
+            onClick={() => { void recover() }}>Check saved request</button>}
+          {savedId && job === null && <button type="button" className="btn-secondary" disabled={working}
+            onClick={() => { void recover(true) }}>Resend saved preparation</button>}
+          {job && ['cancelled', 'failed', 'interrupted', 'finished'].includes(job.status) &&
+            <button type="button" className="btn-secondary" onClick={() => {
+              setJob(null); setSavedId(''); setReopenId(''); setStep(0); setMessage('')
+            }}>New experiment</button>}
           <button type="button" className="btn-secondary" disabled={working || active(job)} onClick={() => { void refresh() }}>
             Refresh
           </button>
@@ -384,11 +562,54 @@ export default function TrainingStartForm({ onRun }: { onRun: (runId: string) =>
         {profile === 'trusted-local-v1' && <p className="text-sm text-gray-400">
           Training uses the application account. Storage and GPU usage are sampled.
         </p>}
-        {reason && <p className="text-sm text-gray-400">{reason}</p>}
+        {step === 1 && initializationIssue && <p>{initializationIssue}</p>}
+        {(step === 2 || step === 3 && !savedId) && reason && <p className="text-sm text-gray-400">{reason}</p>}
         {job && <p role="status">Submission {job.status.replace(/_/g, ' ')}{job.error ? ` · ${job.error}` : ''}</p>}
         {job?.preparation && <p>{job.preparation.completed} of {job.preparation.total} dataset files processed</p>}
+        {cap && job?.run_id && <GuidedRun key={job.run_id} cap={cap} id={job.run_id} onRun={onRun} />}
         {message && <p role="status">{message}</p>}
       </form>
-    </details>
+    </section>
   )
+}
+
+function GuidedRun({ cap, id, onRun }: { cap: TrainerCapabilities; id: string; onRun: (id: string) => void }) {
+  const [run, setRun] = useState<TrainerRun | null>(null)
+  const [failed, setFailed] = useState(false)
+  const [cancelPending, setCancelPending] = useState(false)
+  const scope = cap.project_scope
+  useEffect(() => {
+    const request = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
+    async function read() {
+      try {
+        const fresh = await api.getTrainerRun(scope, id, request.signal)
+        if (request.signal.aborted || fresh.run_id !== id) return
+        setRun(fresh)
+        setFailed(false)
+        if (['SUCCEEDED', 'FAILED', 'CANCELLED', 'INTERRUPTED'].includes(fresh.state)) return
+      } catch {
+        if (request.signal.aborted) return
+        setFailed(true)
+      }
+      timer = setTimeout(read, 2000)
+    }
+    void read()
+    return () => { request.abort(); clearTimeout(timer) }
+  }, [scope, id])
+  if (!run) return failed ? <p role="status">Run details are temporarily unavailable.</p> : null
+  return <section className="space-y-2 rounded border border-gray-700 p-3" aria-label="Execution progress">
+    <p role="status">{run.state.replace(/_/g, ' ')} · {run.progress.completed} of {run.progress.total} epochs</p>
+    <p className="text-sm text-gray-400">Created {new Date(run.created_at).toLocaleString()}
+      {run.process_exit ? ` · Worker exited ${new Date(run.process_exit.observed_at).toLocaleString()}` : ''}</p>
+    {failed && <p role="status">Check run history for current execution status.</p>}
+    {['STARTING', 'RUNNING'].includes(run.state) && <button type="button" className="btn-secondary"
+      disabled={cancelPending} onClick={async () => {
+        setCancelPending(true)
+        try { await api.cancelTrainerRun(scope, run) }
+        catch { setFailed(true) }
+        finally { setCancelPending(false) }
+      }}>Cancel run</button>}
+    <TrainerRetry scope={scope} run={run} follow={onRun} />
+  </section>
 }

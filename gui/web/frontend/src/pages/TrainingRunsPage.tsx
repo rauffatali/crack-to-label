@@ -1,12 +1,13 @@
 import axios from 'axios'
 import { useEffect, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import { api, type TrainerRun, type TrainerRunRecovery } from '../api/client'
+import { api, type TrainerRun, type TrainerRunRecovery, type TrainerSubmission } from '../api/client'
 import { useStore } from '../store'
 import TrainingStartForm from './TrainingStartForm'
 import TrainerRunResults from './TrainerRunResults'
 import { TrainerRetry, TrainerSubmissionHistory } from './TrainerSubmissionHistory'
 import { TrainerStoragePanel } from './TrainerStoragePanel'
+import { ProjectLake } from './ModelLakePage'
 
 const stateLabel: Record<TrainerRun['state'], string> = {
   CREATED: 'Created',
@@ -241,11 +242,8 @@ export default function TrainingRunsPage() {
     <main className="h-full overflow-y-auto bg-gray-900 p-6 text-gray-100">
       <div className="mx-auto max-w-6xl space-y-5">
         <header className="flex flex-wrap items-center justify-between gap-3">
-          <h1 className="text-2xl font-semibold">Training runs</h1>
-          <nav className="flex flex-wrap gap-2" aria-label="Project workspaces">
-            {datasetPath && <Link className="btn-secondary" to="/model-lake">Model Lake</Link>}
-            <Link className="btn-secondary" to={datasetPath ? '/annotate' : '/'}>Back to project</Link>
-          </nav>
+          <h1 className="text-2xl font-semibold">Trainer</h1>
+          <Link className="btn-secondary" to={datasetPath ? '/annotate' : '/'}>Back to project</Link>
         </header>
         {datasetPath ? <ProjectTraining key={datasetPath} /> : <p>Open a project to view its training history.</p>}
       </div>
@@ -254,11 +252,79 @@ export default function TrainingRunsPage() {
 }
 
 function ProjectTraining() {
-  const [query] = useSearchParams()
+  const [query, setQuery] = useSearchParams()
   const run = query.get('run')
-  const [submittedRun, setSubmittedRun] = useState<string | null>(
-    run && /^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$/.test(run) ? run : null,
-  )
-  return <><TrainingStartForm onRun={setSubmittedRun} /><RunHistory submittedRun={submittedRun} follow={setSubmittedRun} />
-    <TrainerStoragePanel /></>
+  const view = query.get('view') ?? (run ? 'runs' : 'models')
+  const follow = (id: string) => setQuery({ view: 'runs', run: id })
+  return <>
+    <nav aria-label="Trainer workspace" className="flex flex-wrap gap-2 border-b border-gray-700 pb-3">
+      {([['models', 'Models'], ['runs', 'Training runs'], ['storage', 'Data & storage'], ['compute', 'Compute']]).map(([id, label]) =>
+        <Link key={id} to={id === 'models' ? '/trainer' : `/trainer?view=${id}`}
+          aria-current={view === id ? 'page' : undefined}
+          className={view === id ? 'btn-primary' : 'btn-secondary'}>{label}</Link>)}
+      <Link to="/trainer?view=new" className="btn-primary sm:ml-auto">Start new training</Link>
+    </nav>
+    {view === 'models' && <><RecentExperiments /><ProjectLake key={query.toString()} /></>}
+    {view === 'runs' && <RunHistory key={run ?? ''} submittedRun={run} follow={follow} />}
+    {view === 'storage' && <TrainerStoragePanel />}
+    {view === 'compute' && <TrainerCompute />}
+    {view === 'new' && <TrainingStartForm onRun={follow} />}
+  </>
+}
+
+function RecentExperiments() {
+  const [items, setItems] = useState<TrainerSubmission[]>([])
+  useEffect(() => {
+    const request = new AbortController()
+    let timer: ReturnType<typeof setTimeout>
+    async function read() {
+      try {
+        const cap = await api.getTrainerCapabilities()
+        if (request.signal.aborted) return
+        const page = await api.getTrainerSubmissions(cap, request.signal, null)
+        if (!request.signal.aborted && page.project_scope === cap.project_scope) {
+          setItems(page.items.filter(item => item.scope_id === cap.project_scope && (
+            item.experiment_name || ['preparing', 'running', 'cancel_requested', 'preparation_ready',
+              'preparation_unverified', 'requires_intervention'].includes(item.status)
+          )).slice(0, 4))
+        }
+      } catch {
+        if (!request.signal.aborted) setItems([])
+      }
+      if (!request.signal.aborted) timer = setTimeout(read, 5000)
+    }
+    void read()
+    return () => { request.abort(); clearTimeout(timer) }
+  }, [])
+  if (!items.length) return null
+  return <section aria-label="Recent experiments" className="space-y-2">
+    <h2 className="text-lg font-semibold">Recent experiments</h2>
+    <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">{items.map(item => <li key={item.submission_id}>
+      <Link className="block rounded border border-gray-700 bg-gray-800 p-3 hover:border-blue-400"
+        to={item.run_id ? `/trainer?view=runs&run=${item.run_id}` : item.prepare_only
+          ? `/trainer?view=new&submission=${item.submission_id}` : '/trainer?view=runs'}>
+        <span className="block break-words font-medium">{item.experiment_name ??
+          (item.kind === 'evaluation' ? 'Evaluation' : 'Training experiment')}</span>
+        <span className="text-sm text-gray-300">{item.status.replace(/_/g, ' ')}</span>
+      </Link>
+    </li>)}</ul>
+  </section>
+}
+
+function TrainerCompute() {
+  const [cap, setCap] = useState<Awaited<ReturnType<typeof api.getTrainerCapabilities>> | null>(null)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    let active = true
+    void api.getTrainerCapabilities().then(value => { if (active) setCap(value) })
+      .catch(() => { if (active) setFailed(true) })
+    return () => { active = false }
+  }, [])
+  if (!cap) return <p role="status">{failed ? 'Compute capabilities are unavailable.' : 'Checking compute capabilities…'}</p>
+  return <section><h2 className="text-xl font-semibold">Compute</h2>
+    <p>{cap.framework_available ? 'Trainer framework available' : 'Trainer framework unavailable'}</p>
+    <ul className="mt-3 space-y-2">{Object.entries(cap.profiles).map(([profile, devices]) =>
+      <li key={profile}>{profile === 'trusted-local-v1' ? 'Trusted local' : 'Strict Linux CPU'} · {
+        devices.map(id => cap.devices.find(device => device.id === id)?.label ?? id).join(', ') || 'Unavailable'}</li>)}</ul>
+  </section>
 }

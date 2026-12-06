@@ -1,5 +1,6 @@
 import axios from 'axios'
 import { useEffect, useRef, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { api, type TrainerCapabilities, type TrainerRun, type TrainerSubmission } from '../api/client'
 import { pendingTrainerOperations, type PendingTrainerOperation } from '../api/trainerPending'
 
@@ -158,7 +159,10 @@ export function TrainerSubmissionHistory({ scope, follow }: { scope: string; fol
         {receipt.retry_of && <button className="btn-secondary ml-2" onClick={() => follow(receipt.retry_of!)}>
           Find previous attempt
         </button>}
-        {receipt.kind === 'training' && (receipt.status === 'preparation_unverified' || receipt.status === 'preparation_ready') &&
+        {receipt.prepare_only && <Link className="btn-secondary" to={`/trainer?view=new&submission=${receipt.submission_id}`}>
+          {receipt.experiment_name || 'Open experiment'}
+        </Link>}
+        {!receipt.prepare_only && receipt.kind === 'training' && (receipt.status === 'preparation_unverified' || receipt.status === 'preparation_ready') &&
           <button type="button" className="btn-secondary mt-2" disabled={pending !== null}
             onClick={() => { void continuePreparation(receipt, receipt.status === 'preparation_ready') }}>
             {receipt.status === 'preparation_ready' ? 'Start prepared training' : 'Resume dataset preparation'}

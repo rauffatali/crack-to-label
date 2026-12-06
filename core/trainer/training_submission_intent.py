@@ -43,10 +43,19 @@ def validate_recorded_intent(kind, intent):
     if kind == "training":
         registered = type(intent) is dict and "registered_parent" in intent
         custom = type(intent) is dict and "research_settings" in intent
+        metadata = tuple(key for key in ("experiment_name", "experiment_description", "prepare_only")
+                         if type(intent) is dict and key in intent)
         domain._fields(intent, common + ("snapshot_id", "split", "model", "profile", "workload",
                                           "device", "registered_parent" if registered else "checkpoint_reference",
                                           "epochs", "batch_size", "training_seed")
-                                          + (("research_settings",) if custom else ()))
+                                          + (("research_settings",) if custom else ()) + metadata)
+        for key, limit in (("experiment_name", 80), ("experiment_description", 500)):
+            if key in intent:
+                text = intent[key]
+                if type(text) is not str or not text.strip() or len(text) > limit:
+                    _fail()
+        if "prepare_only" in intent and intent["prepare_only"] is not True:
+            _fail()
         domain._sha(intent["snapshot_id"])
         if type(intent["model"]) is not str or not _MODEL.fullmatch(intent["model"]):
             _fail()

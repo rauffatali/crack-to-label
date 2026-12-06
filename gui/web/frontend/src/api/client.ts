@@ -151,6 +151,9 @@ export interface TrainerSubmission {
   run_revision: number | null;
   retry_of: string | null;
   model_version_id?: string | null;
+  experiment_name?: string;
+  experiment_description?: string;
+  prepare_only?: true;
   preparation?: { publication_id: string; phase: 'publishing' | 'ready'; total: number; completed: number } | null;
   run_id: string | null;
   error: string | null;

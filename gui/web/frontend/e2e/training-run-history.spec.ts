@@ -8,7 +8,8 @@ async function openTrainingHistory(page: Page) {
   await page.getByRole('button', { name: /Validate Path/i }).click()
   await page.getByRole('button', { name: /Load Dataset/i }).click()
   await page.waitForURL('**/annotate')
-  await page.getByRole('button', { name: 'Training runs' }).click()
+  await page.getByRole('button', { name: 'Trainer', exact: true }).click()
+  await page.getByRole('link', { name: 'Training runs', exact: true }).click()
 }
 
 test('storage cleanup binds confirmation to the reviewed resource and reports reclamation', async ({ page }) => {
@@ -43,6 +44,7 @@ test('storage cleanup binds confirmation to the reviewed resource and reports re
     return route.fulfill({ json: { project_scope: scope, kind: 'workspace', resource_id: id, state, reclaimed_bytes: 4032 } })
   })
   await openTrainingHistory(page)
+  await page.getByRole('link', { name: 'Data & storage' }).click()
   await page.getByText('Trainer storage', { exact: true }).click()
   await page.getByRole('button', { name: 'Preview cleanup' }).click()
   await expect(page.getByRole('region', { name: 'Cleanup preview' })).toContainText(id)
@@ -85,7 +87,8 @@ test('training history polls a registered project and reloads its recorded outco
   await expect(page.getByRole('cell', { name: 'Succeeded', exact: true })).toBeVisible()
   await expect(page.getByRole('button', { name: 'View verified results' })).toBeVisible()
   await page.getByRole('link', { name: 'Back to project' }).click()
-  await page.getByRole('button', { name: 'Training runs' }).click()
+  await page.getByRole('button', { name: 'Trainer', exact: true }).click()
+  await page.getByRole('link', { name: 'Training runs', exact: true }).click()
   await expect(page.getByRole('button', { name: 'View verified results' })).toBeVisible()
 })
 
@@ -150,7 +153,8 @@ test('recovery checks use the displayed revision and require an explicit action 
   await check.click()
   await expect(message).toBeVisible()
   await page.getByRole('link', { name: 'Back to project' }).click()
-  await page.getByRole('button', { name: 'Training runs' }).click()
+  await page.getByRole('button', { name: 'Trainer', exact: true }).click()
+  await page.getByRole('link', { name: 'Training runs', exact: true }).click()
   await expect(check).toBeVisible()
   await expect(message).toHaveCount(0)
   expect(checks).toBe(1)
@@ -209,7 +213,8 @@ test('submission history refreshes the backend token and retry creates a linked 
   await expect(region.getByText('Training retry · Preparing')).toBeVisible({ timeout: 18000 })
   expect(requests).toBe(1)
   await page.getByRole('link', { name: 'Back to project' }).click()
-  await page.getByRole('button', { name: 'Training runs' }).click()
+  await page.getByRole('button', { name: 'Trainer', exact: true }).click()
+  await page.getByRole('link', { name: 'Training runs', exact: true }).click()
   await expect(region.getByText('Training retry · Preparing')).toBeVisible()
   expect(requests).toBe(1)
 })
@@ -319,16 +324,21 @@ test('training resends the same project-bound intent after losing both responses
     } })
   })
   await openTrainingHistory(page)
-  await page.locator('summary').getByText('Start training').click()
-  await expect(page.getByRole('button', { name: 'Start training' })).toBeDisabled()
-  await page.getByLabel('Execution profile').selectOption('trusted-local-v1')
-  await page.getByLabel('Device', { exact: true }).selectOption('cpu')
+  await page.getByRole('link', { name: 'Start new training' }).click()
+  const next = page.getByRole('button', { name: 'Continue', exact: true })
+  await expect(next).toBeDisabled()
+  await page.getByLabel('Experiment name').fill('Lost response experiment')
+  await next.click()
   await page.getByLabel('Model and task').selectOption('yolov8n.pt')
   await page.getByLabel('Official checkpoint').setInputFiles({ name: 'test.pt', mimeType: 'application/octet-stream', buffer: fixture })
   await expect(page.getByText('Official checkpoint verified.')).toBeVisible()
+  await next.click()
+  await page.getByLabel('Execution profile').selectOption('trusted-local-v1')
+  await page.getByLabel('Device', { exact: true }).selectOption('cpu')
   await page.getByLabel('training.png').selectOption('train')
   await page.getByLabel('validation.png').selectOption('validation')
-  await page.getByRole('button', { name: 'Start training' }).click()
+  await next.click()
+  await page.getByRole('button', { name: 'Prepare training', exact: true }).click()
   await expect.poll(() => receiptReads).toBe(1)
   token = '0'.repeat(64)
   await openTrainingHistory(page)
@@ -350,6 +360,7 @@ test('registered initialization submits only the explicitly selected version and
   const active = 'c'.repeat(64)
   const snapshot = 'd'.repeat(64)
   let submissions = 0
+  let launches = 0
   await page.route('**/api/trainer/current-project', route =>
     route.fulfill({ json: { project_scope: scope } }))
   await page.route('**/api/trainer/runs?**', route =>
@@ -363,7 +374,8 @@ test('registered initialization submits only the explicitly selected version and
   await page.route(url => url.pathname === '/api/model-lake', route => {
     expect(new URL(route.request().url()).searchParams.get('project_scope')).toBe(scope)
     const model = { family: 'yolov8', scale: 'n', task: 'instance_segmentation', compatibility_error: null }
-    return route.fulfill({ json: { scope, active, versions: [
+    return route.fulfill({ json: { scope, active, runtime: { loading: false, version_id: null },
+      capacity: { artifact_bytes: 0, limit_bytes: 8192, registry_bytes: 0, registry_bytes_remaining: 2048 }, versions: [
       { ...model, id: parent, name: 'Selected candidate', status: 'candidate', role: 'last' },
       { ...model, id: active, name: 'Current active version', status: 'active', role: 'best' },
     ] } })
@@ -377,6 +389,9 @@ test('registered initialization submits only the explicitly selected version and
   await page.route('**/api/trainer/snapshot-specifications', route => route.fulfill({ json: { spec_digest: snapshot } }))
   await page.route('**/api/trainer/snapshots', route => route.fulfill({ json: { snapshot_id: snapshot } }))
   await page.route('**/api/trainer/submissions', route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: {
+      project_scope: scope, items: [], next_after_submission_id: null,
+    } })
     const body = route.request().postDataJSON()
     submissions++
     expect(body).toMatchObject({ project_scope: scope, model: 'yolov8n-seg.pt', snapshot_id: snapshot,
@@ -384,23 +399,38 @@ test('registered initialization submits only the explicitly selected version and
     expect(body).not.toHaveProperty('checkpoint_reference')
     return route.fulfill({ status: 202, json: {
       kind: 'training', scope_id: scope, submission_id: body.submission_id,
-      status: 'finished', run_id: null, error: null,
+      status: 'preparation_ready', revision: 2, run_id: null, error: null,
+      preparation: { phase: 'ready', publication_id: snapshot, completed: 7, total: 7 },
     } })
   })
+  await page.route('**/api/trainer/submissions/*/launch-prepared', route => {
+    expect(route.request().postDataJSON()).toEqual({ project_scope: scope, expected_revision: 2 })
+    launches++
+    return route.fulfill({ json: { status: 'running', run_id: '11111111111141118111111111111111' } })
+  })
   await openTrainingHistory(page)
-  await page.locator('summary').getByText('Start training').click()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.getByRole('link', { name: 'Start new training' }).click()
+  await expect(page.getByRole('heading', { name: 'Name your model' })).toBeFocused()
+  const next = page.getByRole('button', { name: 'Continue', exact: true })
+  await page.getByLabel('Experiment name').fill('Candidate experiment')
+  await next.click()
+  await page.getByLabel('Initialization', { exact: true }).selectOption('registered')
+  await expect(next).toBeDisabled()
+  await page.getByLabel('Registered checkpoint', { exact: true }).selectOption(parent)
+  await next.click()
   await page.getByLabel('Execution profile').selectOption('trusted-local-v1')
   await page.getByLabel('Device', { exact: true }).selectOption('cpu')
-  await page.getByLabel('Initialization', { exact: true }).selectOption('registered')
   await page.getByLabel('training.png').selectOption('train')
   await page.getByLabel('validation.png').selectOption('validation')
-  const start = page.getByRole('button', { name: 'Start training' })
-  await expect(start).toBeDisabled()
-  await page.getByLabel('Registered checkpoint', { exact: true }).selectOption(parent)
+  await next.click()
   expect(submissions).toBe(0)
-  await start.click()
-  await expect(page.getByText('Submission finished')).toBeVisible()
+  await page.getByRole('button', { name: 'Prepare training', exact: true }).click()
+  await expect(page.getByRole('heading', { name: 'Train model' })).toBeVisible()
   expect(submissions).toBe(1)
+  expect(launches).toBe(0)
+  await page.getByRole('button', { name: 'Start training', exact: true }).click()
+  await expect.poll(() => launches).toBe(1)
 })
 
 test('verified results show persisted curves and submit the selected checkpoint for evaluation', async ({ page }, testInfo) => {

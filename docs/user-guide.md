@@ -736,7 +736,7 @@ The two roles remain distinct when their SHA-256 values match. Model Lake
 retains one verified copy of shared bytes in project-owned application storage.
 Historical opaque checkpoints retain their original role in Trainer history.
 
-Open **Model Lake** from the annotator toolbar or Training runs. A new
+Open **Trainer** from the annotator toolbar and select **Models**. A new
 registration starts as a candidate. Attach a verified evaluation from Trainer,
 or evaluate the registered bytes using the existing supervised evaluator.
 A new evaluation still needs its approved dataset publication. The version,
@@ -803,7 +803,7 @@ and assign its members to training and validation.
 
 ### Trainer storage
 
-Open **Trainer storage** in Training runs to view the project's resources,
+Open **Data & storage** in Trainer to view the project's resources,
 capacity, and blocking references. Logical file sizes, measured allocation
 where available, reserved capacity, and retained bytes appear separately.
 

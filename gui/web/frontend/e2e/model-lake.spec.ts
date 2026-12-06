@@ -68,7 +68,7 @@ test('Model Lake shows pending, loaded preview and failed promotion separately',
   await page.getByRole('button', { name: /Validate Path/i }).click()
   await page.getByRole('button', { name: /Load Dataset/i }).click()
   await page.waitForURL('**/annotate')
-  await page.getByRole('button', { name: 'Model Lake' }).click()
+  await page.getByRole('button', { name: 'Trainer', exact: true }).click()
   await page.getByRole('button', { name: /Road candidate/ }).click()
   await expect(page.getByRole('heading', { name: 'Road candidate' })).toBeVisible()
   await expect(page.getByText(/Registry metadata/)).toBeVisible()

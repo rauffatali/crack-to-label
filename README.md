@@ -95,24 +95,25 @@ publication do not guarantee isolation from hostile code, a hard disk quota,
 a whole-device VRAM ceiling, or exclusive ownership of unrelated applications.
 Interrupted scratch directories may require manual intervention.
 
-Open a registered project and choose **Training runs** in the web or Electron
-annotator. Under **Start training**, choose an available profile, device and
-model. Select its pinned official checkpoint file or enter its managed
+Open a registered project and choose **Trainer** in the web or Electron
+annotator. The Models view opens first. Select **Start new training**, name the
+experiment and choose an initialization. Select a pinned official checkpoint file or enter its managed
 reference and select **Refresh**. The application verifies the checkpoint's
 size and digest against the release pins. Review annotations in the annotator,
 then use **Review dataset approvals** to adopt and approve the reviewed
 outputs. Assign approved images to both
-training and validation, set the workload options, and select **Start training**.
-The backend seals the selection and runs training in the background.
+training and validation, set the workload options, and select **Prepare training**.
+Trainer advances to **Train model** after verifying the provider publication.
+Select **Start training** to authorize native execution.
 
 Smoke admission allows at most 62 images and a 16 MiB publication, with up to
 three epochs and batch size two. Research admission allows up to 96 images
 and a 48 MiB publication, including metadata. The trusted-local research
 preset allows up to 20 epochs, batch size four on CPU or two on CUDA, and a
 600-second training deadline. Strict Linux CPU research retains its
-240-second, three-epoch, batch-two envelope. Streaming larger datasets
-and supporting longer research runs are follow-up work. Checkpoint
-provisioning is explicit.
+240-second, three-epoch, batch-two envelope. Extended trusted-local CPU
+research allows up to 112 images, 24 epochs and 448 combined image-epochs,
+subject to the existing storage and execution bounds. Checkpoint provisioning is explicit.
 
 **Cancel run** records a request for the owning supervisor. Reopen the same
 project to read the durable terminal state. Use **View verified results** to
@@ -120,9 +121,10 @@ inspect checkpoint roles, metrics, epoch curves and artifact digests. Evaluate
 best or last on the frozen validation split after a successful training run.
 Results support JSON and CSV export, and comparable evaluations can be compared
 in the Trainer. See [Trainer results and evaluation](docs/user-guide.md#trainer-results-and-evaluation).
-Submission receipts are bounded and held in memory. Durable runs and verified
-results remain readable on reopening. Interrupted runs and staging with
-uncertain ownership require manual intervention.
+Bounded, project-scoped submission receipts are stored durably. Open a named
+experiment from Training runs to recover its receipt and inspect preparation.
+Verified results remain readable on reopening. When native ownership remains
+uncertain, follow the recovery instructions in run history.
 
 The YOLOv8n smoke tests exercise the production training and publication
 pipeline on tiny fixtures. They measure execution and artifact integrity.

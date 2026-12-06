@@ -1012,6 +1012,9 @@ class TrainerStartRequest(_RunReadModel):
     checkpoint_reference: str | None = Field(default=None, pattern=r"^managed:[0-9a-f]{32}\.(pt|pth)$")
     registered_parent: TrainerRegisteredParent | None = None
     research_settings: TrainerResearchSettings | None = None
+    experiment_name: str | None = Field(default=None, min_length=1, max_length=80)
+    experiment_description: str | None = Field(default=None, min_length=1, max_length=500)
+    prepare_only: Literal[True] | None = None
     epochs: int = Field(ge=1, le=24)
     batch_size: int = Field(ge=1, le=4)
     training_seed: int = Field(ge=0, le=2147483647)
@@ -1038,6 +1041,9 @@ class TrainerStartRequest(_RunReadModel):
         value.pop("registered_parent" if self.registered_parent is None else "checkpoint_reference")
         if self.research_settings is None:
             value.pop("research_settings")
+        for key in ("experiment_name", "experiment_description", "prepare_only"):
+            if value[key] is None:
+                value.pop(key)
         return value
 
 

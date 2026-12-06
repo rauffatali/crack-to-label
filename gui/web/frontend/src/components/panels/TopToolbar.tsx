@@ -188,12 +188,8 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
           <span className="hidden sm:inline">Analytics</span>
         </ToolBtn>
 
-        <ToolBtn label="Training runs" onClick={() => navigate('/trainer')}>
-          Training runs
-        </ToolBtn>
-
-        <ToolBtn label="Model Lake" onClick={() => navigate('/model-lake')}>
-          Model Lake
+        <ToolBtn label="Trainer" onClick={() => navigate('/trainer')}>
+          Trainer
         </ToolBtn>
 
         <span className="flex-1" />

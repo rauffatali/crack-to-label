@@ -751,7 +751,8 @@ store._create(plan, **execution, submission_id=sys.argv[2])
 class ApplicationNativeAcceptance(ApplicationFixture, unittest.TestCase):
     def exercise(self, *, profile="trusted-local-v1", cuda=False, cancel=False, research=False,
                  model="yolov8n.pt", images=8, check_evaluation_lifecycle=False, independent=False,
-                 train_only=False, extended_epochs=None, research_settings=None, reclaim_before_start=False):
+                 train_only=False, extended_epochs=None, research_settings=None, reclaim_before_start=False,
+                 guided=False):
         if sys.platform == "win32":
             from core.trainer import training_launch_windows as native
         else:
@@ -830,12 +831,31 @@ class ApplicationNativeAcceptance(ApplicationFixture, unittest.TestCase):
         self.assertEqual(cap.json()["checkpoint_model"], model)
         self.assertIn(device, cap.json()["profiles"][profile])
         headers = {"X-Trainer-Control": cap.json()["control_token"]}
+        if guided:
+            body.update(prepare_only=True, experiment_name="Guided qualification",
+                        experiment_description="Disposable native acceptance")
         if reclaim_before_start:
             original = {**body, "submission_id": uuid.uuid4().hex}
             reclaimed, _ = self.prepare_and_reclaim(original, headers)
         response = self.client.post("/api/trainer/submissions", json=body, headers=headers)
         self.assertEqual(response.status_code, 202, response.text)
         self.assertEqual(self.client.post("/api/trainer/submissions", json=body, headers=headers).status_code, 202)
+        if guided:
+            self.wait_for_job()
+            prepare_url = f"/api/trainer/submissions/{body['submission_id']}"
+            reopened_owner = training_submissions.TrainingSubmissions()
+            self.addCleanup(reopened_owner.close)
+            reopened = self.client_for(reopened_owner)
+            reopened_headers = {"X-Trainer-Control": reopened_owner.token(self.scope)}
+            ready = reopened.get(prepare_url, params={"project_scope": self.scope}, headers=reopened_headers).json()
+            self.assertEqual(ready["status"], "preparation_ready", ready)
+            self.assertEqual(ready["experiment_name"], body["experiment_name"])
+            self.assertEqual(TrainingRunStore.open(project=self.project_storage).list_runs(), ())
+            self.assertEqual(children, [])
+            print("GUIDED_PREPARATION_READY", ready["preparation"], flush=True)
+            launch = self.client.post(prepare_url + "/launch-prepared", headers=headers,
+                                      json={"project_scope": self.scope, "expected_revision": ready["revision"]})
+            self.assertEqual(launch.status_code, 202, launch.text)
         competing = self.client.post("/api/trainer/submissions", json={**body, "submission_id": uuid.uuid4().hex},
                                      headers=headers)
         self.assertEqual(competing.status_code, 409, competing.text)
@@ -1110,6 +1130,10 @@ print(n)
     @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
     def test_windows_cpu_research(self):
         self.exercise(research=True)
+
+    @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
+    def test_windows_guided_preparation_and_explicit_launch(self):
+        self.exercise(guided=True)
 
     @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
     def test_windows_cpu_yolo11n_research_dataset(self):

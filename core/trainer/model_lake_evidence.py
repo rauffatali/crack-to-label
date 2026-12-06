@@ -158,7 +158,7 @@ def _replay(proof, source, version_id, scope, evidence_id):
         _fail("evaluation_evidence_invalid")
     if schema == 3:
         from .training_trusted_local import validate_request
-        validate_request(execution, plan)
+        validate_request(execution, plan, historical=True)
     elif schema == 2:
         from .training_gpu import validate_request
         validate_request(execution, plan)

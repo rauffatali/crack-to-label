@@ -25,11 +25,12 @@ def is_trusted_local(value):
     return type(value) is dict and value.get("execution_profile") == PROFILE
 
 
-def validate_request(value, plan):
+def validate_request(value, plan, *, historical=False):
     from .training_workspace import RETAINED_POLICY_VERSIONS
     from .training_capacity import (
         SMOKE_RECIPE, RESEARCH_RECIPES, PRODUCTION_STAGING_INODES, TRUSTED_RESEARCH_RECIPE,
         TRUSTED_RESEARCH_EPOCHS, TRUSTED_RESEARCH_BATCH, EXTENDED_RESEARCH_RECIPE, EXTENDED_RESEARCH_EPOCHS,
+        validate_extended_plan,
     )
     from .training_gpu import validate_request as validate_gpu
     from models.ultralytics.train.model_support import resolve_model_target
@@ -47,7 +48,9 @@ def validate_request(value, plan):
         d._fail("provider_preflight_failed")
     research = value["recipe_profile"] == TRUSTED_RESEARCH_RECIPE
     extended = value["recipe_profile"] == EXTENDED_RESEARCH_RECIPE
-    if extended and "accelerator" in value:
+    if extended and not historical:
+        validate_extended_plan(plan, profile=value["execution_profile"], accelerated="accelerator" in value)
+    elif extended and "accelerator" in value:
         d._fail("provider_preflight_failed")
     max_epochs = EXTENDED_RESEARCH_EPOCHS if extended else TRUSTED_RESEARCH_EPOCHS if research else 3
     if (plan.training_config.epochs > max_epochs

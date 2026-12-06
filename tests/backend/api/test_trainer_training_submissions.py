@@ -27,6 +27,7 @@ from gui.web.backend.api import trainer
 from gui.web.backend.local_security import install_local_security
 from gui.web.backend.services import training_submissions
 from tests.core.trainer.test_materialization import SnapshotFixture
+from tests.core.trainer.test_training_capacity import extended_workload
 
 
 class ApplicationFixture(SnapshotFixture):
@@ -104,15 +105,59 @@ def association_fixture(scope, submission_id=None, *, epochs=1):
 
 
 class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
-    def test_extended_research_admits_individual_and_bounded_combined_workloads(self):
-        recipe = training_submissions.capacity.EXTENDED_RESEARCH_RECIPE
-        for images, epochs in ((104, 1), (8, 24), (104, 4), (112, 4)):
-            with self.subTest(images=images, epochs=epochs):
-                training_submissions._check_extended_volume(
-                    {"train_member_ids": list(range(images - 2)), "validation_member_ids": [1, 2]}, epochs, recipe)
-        with self.assertRaisesRegex(domain.TrainingRunError, "provider_quota_exceeded"):
-            training_submissions._check_extended_volume(
-                {"train_member_ids": list(range(102)), "validation_member_ids": [1, 2]}, 24, recipe)
+    def test_http_and_durable_admission_reject_oversized_extended_work_before_preparation(self):
+        headers = {"X-Trainer-Control": self.jobs.token(self.scope)}
+        url = "/api/trainer/submissions"
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        with patch.object(self.jobs, "_schedule") as schedule:
+            for images, epochs in ((104, 1), (8, 24), (104, 4), (112, 4)):
+                with self.subTest(images=images, epochs=epochs):
+                    body, _ = extended_workload(self.scope, images, epochs)
+                    reply = self.client.post(url, json=body, headers=headers)
+                    self.assertEqual(reply.status_code, 202, reply.text)
+                    self.assertEqual(receipts.get(store, body["submission_id"])[0]["intent"], body)
+            self.assertEqual(schedule.call_count, 4)
+            schedule.reset_mock()
+            for images, epochs, changes, status in (
+                (90, 5, {}, 409), (104, 24, {}, 409), (113, 1, {}, 422), (8, 25, {}, 422),
+                (8, 1, {"profile": "strict-linux-cpu-v1"}, 422),
+                (8, 1, {"device": "GPU-00000000-0000-0000-0000-000000000000"}, 422),
+            ):
+                with self.subTest(images=images, epochs=epochs, changes=changes):
+                    body, _ = extended_workload(self.scope, images, epochs, **changes)
+                    reply = self.client.post(url, json=body, headers=headers)
+                    self.assertEqual(reply.status_code, status, reply.text)
+                    if status == 409:
+                        self.assertEqual(reply.json()["detail"], {"code": "provider_quota_exceeded"})
+                    with self.assertRaises(domain.TrainingRunError):
+                        receipts.accept(store, kind="training", intent=body)
+                    self.assertEqual(receipts.get(store, body["submission_id"]), (None, None))
+            schedule.assert_not_called()
+        self.assertEqual(store.list_runs(), ())
+
+    def test_historical_extended_receipt_remains_readable_and_cannot_launch(self):
+        body, _ = extended_workload(self.scope, 104, 4)
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        record, _, _ = receipts.accept(store, kind="training", intent=body)
+        old_intent = {**body, "epochs": 24}
+        record.update(intent=old_intent, intent_sha256=receipts._digest({"kind": "training", "intent": old_intent}))
+        encoded = domain._canonical(record)
+        with store._session(write=True) as connection:
+            connection.execute("UPDATE submissions SET record=?, record_sha256=? WHERE submission_id=?",
+                               (encoded, hashlib.sha256(encoded).hexdigest(), body["submission_id"]))
+            connection.commit()
+        reopened = TrainingRunStore.open(project=self.project_storage, writable=True)
+        self.assertEqual(receipts.get(reopened, body["submission_id"]), (record, None))
+        self.assertEqual(receipts.accept(reopened, kind="training", intent=old_intent), (record, None, False))
+        headers = {"X-Trainer-Control": self.jobs.token(self.scope)}
+        action = {"project_scope": self.scope, "expected_revision": record["revision"]}
+        with patch.object(self.jobs, "_schedule") as schedule:
+            reply = self.client.post(f"/api/trainer/submissions/{body['submission_id']}/resume-preparation",
+                                     json=action, headers=headers)
+            self.assertEqual(reply.status_code, 409, reply.text)
+            self.assertEqual(reply.json()["detail"], {"code": "provider_quota_exceeded"})
+            schedule.assert_not_called()
+        self.assertEqual(receipts.get(reopened, body["submission_id"]), (record, None))
 
     def test_reclamation_http_requires_local_control_and_excludes_model_loading(self):
         from core.trainer import provider_dataset_publication

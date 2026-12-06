@@ -156,6 +156,9 @@ def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_
 
     try:
         plans.validate_training_plan_value(plan)
+        if recipe_profile == capacity.EXTENDED_RESEARCH_RECIPE:
+            capacity.validate_extended_plan(plan, profile=trusted.PROFILE if trusted_local else None,
+                                            accelerated=device_uuid is not None)
         target = resolve_model_target(plan.model_identity)
         wire = plan.to_dict()
         identity = wire["checkpoint_identity"]
@@ -279,7 +282,7 @@ def create_evaluation_request(*, project, source_run_id, role, dataset, settings
     from core.trainer.training_output_broker import PUBLISHED_NAMES
     from core.trainer.training_verified_output import open_verified_output
     from core.trainer.training_trusted_local import PROFILE as TRUSTED, is_trusted_local
-    from core.trainer.training_capacity import production_envelope
+    from core.trainer import training_capacity as capacity
     from .model_support import resolve_model_target
 
     evaluation.validate_settings(settings)
@@ -300,7 +303,7 @@ def create_evaluation_request(*, project, source_run_id, role, dataset, settings
                     or trusted != is_trusted_local(execution) or (not trusted and device != "cpu")):
                 run._fail("provider_preflight_failed")
             filename = PUBLISHED_NAMES[role]
-            checkpoint = output.read("artifacts", filename, limit=production_envelope(target.resource_name).checkpoint)
+            checkpoint = output.read("artifacts", filename, limit=capacity.production_envelope(target.resource_name).checkpoint)
             size, digest = output.rows[f"artifacts/{filename}"]
         output_digest = source["result"]["output_sha256"]
     else:
@@ -316,11 +319,13 @@ def create_evaluation_request(*, project, source_run_id, role, dataset, settings
         target = resolve_model_target(plan.model_identity)
         size, digest = execution["bytes"], execution["sha256"]
         with lake.checkpoint(model_version_id) as stream:
-            checkpoint = stream.read(production_envelope(target.resource_name).checkpoint + 1)
+            checkpoint = stream.read(capacity.production_envelope(target.resource_name).checkpoint + 1)
         output_digest = execution["output_sha256"]
     selection = None
     publication_id = execution["publication_id"]
     if dataset == "independent_test":
+        if execution["recipe_profile"] == capacity.EXTENDED_RESEARCH_RECIPE:
+            capacity.validate_extended_plan(plan, profile=profile, accelerated=device != "cpu")
         run._sha(snapshot_id)
         prepared, selection = _independent_dataset(project, plan, execution, snapshot_id)
         publication_id = prepared.publication_id

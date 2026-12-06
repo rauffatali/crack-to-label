@@ -7,7 +7,7 @@ import os
 import re
 
 from . import training_run as domain, training_run_paths as paths
-from .training_submission_intent import validate_intent, validate_plan_binding
+from .training_submission_intent import validate_new_training_workload, validate_plan_binding, validate_recorded_intent
 
 
 MAX_RECORDS = 256
@@ -49,7 +49,7 @@ def _validate(record, marker):
             or phase not in _PHASES or record["updated_at"] < record["created_at"]):
         domain._fail("submission_corrupt")
     revision = record["revision"]
-    validate_intent(record["kind"], intent)
+    validate_recorded_intent(record["kind"], intent)
     if ((phase == "accepted" and (revision != 1 or record["created_at"] != record["updated_at"]))
             or (phase == "preparing" and revision != 2)
             or (phase == "associated" and revision != 3)
@@ -237,7 +237,7 @@ def list_recent(store, *, after=None, limit=32):
 def accept(store, *, kind, intent, retry_of=None):
     from .training_run_store import _commit, _now
 
-    validate_intent(kind, intent)
+    validate_recorded_intent(kind, intent)
     submission_id = intent["submission_id"]
     digest = _digest({"kind": kind, "intent": intent})
     with store._session(write=True) as connection:
@@ -246,6 +246,8 @@ def accept(store, *, kind, intent, retry_of=None):
             if previous["intent_sha256"] != digest or previous["intent"] != intent or previous["kind"] != kind:
                 domain._fail("submission_conflict")
             return (*_pair(connection, store._marker, previous), False)
+        if kind == "training":
+            validate_new_training_workload(intent)
         if _version(connection) == 1:
             connection.execute(SCHEMA)
             connection.execute("PRAGMA user_version=2")

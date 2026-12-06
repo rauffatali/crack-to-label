@@ -22,7 +22,23 @@ def _device(profile, device):
         _fail()
 
 
+def validate_new_training_workload(intent):
+    if intent["workload"] == "extended_research":
+        from .training_capacity import validate_extended_workload
+
+        split = intent["split"]
+        validate_extended_workload(len(split["train_member_ids"]) + len(split["validation_member_ids"]),
+                                   intent["epochs"], profile=intent["profile"], accelerated=intent["device"] != "cpu")
+
+
 def validate_intent(kind, intent):
+    validate_recorded_intent(kind, intent)
+    if kind == "training":
+        validate_new_training_workload(intent)
+
+
+def validate_recorded_intent(kind, intent):
+    """Validate persisted facts under the contract that encoded them."""
     common = ("project_scope", "submission_id")
     if kind == "training":
         registered = type(intent) is dict and "registered_parent" in intent

@@ -16,6 +16,7 @@ from core.trainer import training_plan_builder
 from core.trainer.training_initialization import OFFICIAL
 from core.trainer.training_cpu_policy import cpu_policy
 from core.trainer import training_runtime, training_submission_store as receipts
+from core.trainer.training_submission_intent import validate_new_training_workload
 from core.trainer.training_workspace import broker_requires_intervention
 from core.trainer.training_linux_containment import ContainmentUnavailable
 from core.trainer.training_namespace_owner import probe_writable_startup
@@ -123,6 +124,8 @@ def capabilities(reference=None):
 
 
 def _plan_and_request(project, body, *, original=None, preparation=None, mode="start"):
+    if body.workload == "extended_research":
+        validate_new_training_workload(body.model_dump())
     if body.model not in CHECKPOINTS:
         raise SubmissionError("trusted_checkpoint_unavailable")
     if body.registered_parent is None:
@@ -144,8 +147,6 @@ def _plan_and_request(project, body, *, original=None, preparation=None, mode="s
     recipe = capacity.SMOKE_RECIPE
     max_epochs, max_batch = 3, 2
     if body.workload == "extended_research":
-        if (body.profile, body.device) != (TRUSTED, "cpu"):
-            domain._fail("provider_preflight_failed")
         recipe = capacity.EXTENDED_RESEARCH_RECIPE
         max_epochs, max_batch = capacity.EXTENDED_RESEARCH_EPOCHS, capacity.TRUSTED_RESEARCH_BATCH
     elif body.workload == "research":
@@ -172,8 +173,9 @@ def _plan_and_request(project, body, *, original=None, preparation=None, mode="s
                 or original_initialization != initialization
                 and (original_initialization is not None or body.registered_parent is not None)):
             raise SubmissionError("retry_initialization_changed")
-        training_plan_builder.revalidate_training_plan(plan, root=root)
-        _check_extended_volume(plan.to_dict()["split_plan"], body.epochs, recipe)
+        plan = training_plan_builder.revalidate_training_plan(plan, root=root)
+        if recipe == capacity.EXTENDED_RESEARCH_RECIPE:
+            capacity.validate_extended_plan(plan, profile=body.profile, accelerated=body.device != "cpu")
         publication_id = original["submission"]["publication_id"]
         policy = original.get("submission_admission", {}).get("cpu_policy")
         return _execution_request(project, body, plan, publication_id, data, recipe, policy=policy)
@@ -181,11 +183,10 @@ def _plan_and_request(project, body, *, original=None, preparation=None, mode="s
     split = dataset_split_plan.dataset_split_plan_from_dict(split["split_plan"])
     split_wire = split.to_dict()
     research = body.workload != "smoke"
-    image_limit = (capacity.EXTENDED_RESEARCH_IMAGES if body.workload == "extended_research"
-                   else RESEARCH_IMAGES if research else SMOKE_IMAGES)
-    if len(split_wire["train_member_ids"]) + len(split_wire["validation_member_ids"]) > image_limit:
+    if (recipe != capacity.EXTENDED_RESEARCH_RECIPE
+            and len(split_wire["train_member_ids"]) + len(split_wire["validation_member_ids"])
+            > (RESEARCH_IMAGES if research else SMOKE_IMAGES)):
         domain._fail("provider_quota_exceeded")
-    _check_extended_volume(split_wire, body.epochs, recipe)
     model = _supported_models()[body.model]
     segment = model.architecture_head == "instance_segment"
     adapter = adapter_identity.create_training_adapter_identity(
@@ -202,6 +203,8 @@ def _plan_and_request(project, body, *, original=None, preparation=None, mode="s
         training_config=training_config.create_ultralytics_yolo_training_config(
             adapter, epochs=body.epochs, batch_size=body.batch_size, training_seed=body.training_seed),
     )
+    if recipe == capacity.EXTENDED_RESEARCH_RECIPE:
+        capacity.validate_extended_plan(plan, profile=body.profile, accelerated=body.device != "cpu")
     prepare = dataset_preparation.prepare_segmentation_dataset if segment else dataset_preparation.prepare_detection_dataset
     publication_id = prepare(plan, destination=project.provider_dataset_destination(),
                              reuse=True, research=research, include_assets=False, progress=preparation,
@@ -210,12 +213,6 @@ def _plan_and_request(project, body, *, original=None, preparation=None, mode="s
         return plan, None
     return _execution_request(project, body, plan, publication_id, data, recipe,
                               policy=cpu_policy() if body.profile == STRICT else None)
-
-
-def _check_extended_volume(split, epochs, recipe):
-    images = len(split["train_member_ids"]) + len(split["validation_member_ids"])
-    if recipe == capacity.EXTENDED_RESEARCH_RECIPE and images * epochs > capacity.EXTENDED_RESEARCH_IMAGE_EPOCHS:
-        domain._fail("provider_quota_exceeded")
 
 
 def _execution_request(project, body, plan, publication_id, data, recipe, *, policy):
@@ -418,6 +415,7 @@ class TrainingSubmissions:
                 ready = (record.get("preparation") or {}).get("phase") == "ready"
                 if ready != launch:
                     raise SubmissionError("submission_conflict")
+                validate_new_training_workload(record["intent"])
                 body = TrainerStartRequest.model_validate(record["intent"])
             self._schedule(project, _Submission(body, store, "launch" if launch else "resume"))
             return _project(record, None, active=True)

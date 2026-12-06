@@ -59,6 +59,23 @@ MAX_STAGING_BYTES = max(EXTENDED_STAGING)
 MAX_FRAMEWORK_MEMORY = 8 * 1024**3
 
 
+def validate_extended_workload(images, epochs, *, profile, accelerated):
+    from .training_trusted_local import PROFILE
+
+    if profile != PROFILE or accelerated:
+        d._fail("provider_preflight_failed")
+    if (type(images) is not int or type(epochs) is not int
+            or not 2 <= images <= EXTENDED_RESEARCH_IMAGES or not 1 <= epochs <= EXTENDED_RESEARCH_EPOCHS
+            or images * epochs > EXTENDED_RESEARCH_IMAGE_EPOCHS):
+        d._fail("provider_quota_exceeded")
+
+
+def validate_extended_plan(plan, *, profile, accelerated):
+    split = plan.split_plan
+    validate_extended_workload(len(split.train_member_ids) + len(split.validation_member_ids),
+                               plan.training_config.epochs, profile=profile, accelerated=accelerated)
+
+
 @dataclass(frozen=True, slots=True)
 class ProductionEnvelope:
     checkpoint: int
@@ -93,10 +110,12 @@ def production_timing(execution):
         if not is_trusted_local(execution):
             d._fail("provider_preflight_failed")
         if recipe == EXTENDED_RESEARCH_RECIPE:
-            if "accelerator" in execution:
-                d._fail("provider_preflight_failed")
             files = len(execution["files"])
-            epochs = execution["plan"]["training_config"]["epochs"]
+            plan = execution["plan"]
+            epochs = plan["training_config"]["epochs"]
+            split = plan["split_plan"]
+            validate_extended_workload(len(split["train_member_ids"]) + len(split["validation_member_ids"]), epochs,
+                                       profile=execution["execution_profile"], accelerated="accelerator" in execution)
             envelope = production_envelope(execution["model"]["resource_name"])
             # File verification and durable run replay consume deadline alongside checkpoint I/O.
             transfer = min(300, 60 + 4 * ((files + 7) // 8) + 4 * epochs + envelope.checkpoint // (8 << 20))
@@ -161,10 +180,6 @@ def production_budget(request):
             or policy["required_roles"] != required_roles
             or any(limit == 0 for limit in policy["roles"].values())):
         d._fail("provider_preflight_failed")
-    if (execution.get("recipe_profile") == EXTENDED_RESEARCH_RECIPE
-            and len(plan.split_plan.train_member_ids) + len(plan.split_plan.validation_member_ids) > EXTENDED_RESEARCH_IMAGES):
-        d._fail("provider_quota_exceeded")
-
     # Best, last and one temporary checkpoint may coexist with framework state.
     envelope = production_envelope(target.resource_name)
     production_timing(execution)

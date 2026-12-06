@@ -369,8 +369,9 @@ class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
         url = "/api/trainer/submissions/" + body["submission_id"]
         action = {"project_scope": self.scope, "expected_revision": preparing["revision"]}
 
-        def verify_preparation(project, request, *, preparation, mode):
+        def verify_preparation(project, request, *, preparation, recorded_publication, mode):
             self.assertEqual(request.submission_id, body["submission_id"])
+            self.assertEqual(recorded_publication, publication)
             preparation(publication, 0, 12)
             preparation(publication, 12, 12, ready=True)
             return plan, None if mode == "resume" else execution["execution_request"]

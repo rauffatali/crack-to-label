@@ -76,6 +76,32 @@ class StorageResourceTests(SnapshotFixture, unittest.TestCase):
         self.assertEqual(retained["retained_bytes"], retained["logical_bytes"])
         self.assertGreater(retained["retained_bytes"], 0)
 
+    def test_successor_selection_requires_the_exact_reclaimed_commitment(self):
+        assets = (("a.png", b"proof"), ("b.txt", b"labels"))
+        _, destination, original, _ = self.publication(assets)
+        preview = storage_reclamation.preview(self.project_storage, original)
+        storage_reclamation.confirm(self.project_storage, original, preview["preview_token"])
+        submission_id = uuid.uuid4().hex
+
+        def select(*, recorded_id=None, provenance=None, inputs=assets):
+            return publications.publication_for_submission(
+                destination, original, submission_id=submission_id, recorded_id=recorded_id,
+                provenance=provenance if provenance is not None else {}, assets=inputs)
+
+        successor = select()
+        self.assertNotEqual(successor, original)
+        self.assertEqual(select(recorded_id=successor), successor)
+        self.assertEqual(select(recorded_id=original), original)
+        for changes in ({"recorded_id": "d" * 64}, {"provenance": {"different": True}},
+                        {"inputs": (("a.png", b"proof"), ("b.txt", b"change"))}):
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(publications.PublicationError, "publication_changed"):
+                    select(**changes)
+        with self.assertRaisesRegex(publications.PublicationError, "publication_conflict"):
+            publications.publish(destination, original, provenance={}, assets=assets)
+        budget = publications.diagnose(destination)
+        self.assertEqual((budget["reservations"], budget["reclaimed"], budget["charged_bytes"]), (0, 1, 1))
+
     def test_live_preparation_invalidates_a_previous_cleanup_preview(self):
         store, destination, id, _ = self.publication()
         preview = storage_reclamation.preview(self.project_storage, id)
@@ -104,6 +130,9 @@ class StorageResourceTests(SnapshotFixture, unittest.TestCase):
             storage_reclamation.confirm(self.project_storage, id, first["preview_token"])
         self.assertIsNone(publications.read_publication(destination, id))
         self.assertEqual(publications.diagnose(destination)["reservations"], 1)
+        self.assertEqual(publications.publication_for_submission(
+            destination, id, submission_id=uuid.uuid4().hex, recorded_id=None, provenance={},
+            assets=(("a.png", b"proof"), ("b.txt", b"labels"))), id)
         resume = storage_reclamation.preview(self.project_storage, id)
         self.assertEqual((resume["state"], resume["reclaimable_bytes"]), ("interrupted", len(b"labels")))
         with self.assertRaisesRegex(storage_resources.StorageResourceError, "reclamation_preview_stale"):

@@ -20,7 +20,7 @@ from typing import Callable
 from core.storage import ProjectStorage
 from core.storage import paths, ownership, StorageError
 from core.trainer import training_runtime as native
-from core.trainer.training_run import TrainingRunError
+from core.trainer.training_run import TrainingRunError, _uuid
 from core.trainer.training_capacity import EXTENDED_RESEARCH_IMAGES
 
 
@@ -316,6 +316,51 @@ def asset_fact(asset):
     return asset.byte_count, asset.sha256
 
 
+def _manifest(scope_id, publication_id, provenance, facts):
+    return canonical({"schema_version": 1, "provider": "ultralytics",
+        "scope_id": scope_id, "publication_id": publication_id,
+        "provenance": provenance, "files": [
+            {"name": name, "size": size, "sha256": sha}
+            for name, (size, sha) in sorted(facts.items())]})
+
+
+def _matches_reclaimed(destination, scope_id, original_id, provenance, assets):
+    try:
+        with _namespace(destination) as parent, parent.child(original_id) as stage:
+            with ownership.initialization_lock(parent.path, passive=True):
+                if RECLAIMED not in _entries(stage):
+                    return False
+                _, reservation = _record(stage, original_id, scope_id)
+                expected = _manifest(scope_id, original_id, provenance,
+                                     {name: asset_fact(asset) for name, asset in assets})
+                actual = read_file(stage, "manifest.json", limit=MAX_METADATA_BYTES)
+                expected_sha = digest(expected)
+                if (reservation.get("reclamation") != "reclaimed" or actual != expected
+                        or reservation.get("manifest_sha256", expected_sha) != expected_sha):
+                    _fail("publication_changed")
+                return True
+    except FileNotFoundError:
+        return False
+
+
+@_errors
+def publication_for_submission(destination, original_id, *, submission_id, recorded_id, provenance, assets):
+    """Choose a fresh physical ID only with a matching, completed reclamation."""
+    project = validate_destination(destination)
+    _id(original_id)
+    _uuid(submission_id)
+    if recorded_id == original_id:
+        return original_id
+    successor = digest(canonical(["trainer-training-publication-successor-v1", original_id, submission_id]))
+    if recorded_id is not None and recorded_id != successor:
+        _fail("publication_changed")
+    if _matches_reclaimed(destination, project.scope_id, original_id, provenance, assets):
+        return successor
+    if recorded_id is not None:
+        _fail("publication_changed")
+    return original_id
+
+
 def _publish_staged_asset(stage, name, asset, fact, owned, pending):
     if pending:
         data = read_file(stage, _ASSET_PENDING, limit=fact[0])
@@ -361,11 +406,7 @@ def publish(destination, publication_id, *, provenance, assets, research=False, 
         total += facts[name][0]
     if total > charge:
         _fail("invalid_assets")
-    metadata = canonical({"schema_version": 1, "provider": "ultralytics",
-        "scope_id": project.scope_id, "publication_id": publication_id,
-        "provenance": provenance, "files": [
-            {"name": name, "size": size, "sha256": sha}
-            for name, (size, sha) in sorted(facts.items())]})
+    metadata = _manifest(project.scope_id, publication_id, provenance, facts)
     if resume and not resumable:
         _fail("invalid_assets")
     pending_id = uuid.UUID(hex=publication_id[:32], version=4) if resumable else uuid.uuid4()

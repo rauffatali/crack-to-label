@@ -70,16 +70,18 @@ def _target(wire, head="detect"):
 
 @publication._errors
 def prepare_detection_dataset(plan, *, destination, reuse=False, research=False, include_assets=True,
-                              progress=None, resume=False):
+                              progress=None, resume=False, submission_id=None, recorded_id=None):
     return _prepare_dataset(plan, destination=destination, head="detect", reuse=reuse, research=research,
-                            include_assets=include_assets, progress=progress, resume=resume)
+                            include_assets=include_assets, progress=progress, resume=resume,
+                            submission_id=submission_id, recorded_id=recorded_id)
 
 
 @publication._errors
 def prepare_segmentation_dataset(plan, *, destination, reuse=False, research=False, include_assets=True,
-                                 progress=None, resume=False):
+                                 progress=None, resume=False, submission_id=None, recorded_id=None):
     return _prepare_dataset(plan, destination=destination, head="instance_segment", reuse=reuse, research=research,
-                            include_assets=include_assets, progress=progress, resume=resume)
+                            include_assets=include_assets, progress=progress, resume=resume,
+                            submission_id=submission_id, recorded_id=recorded_id)
 
 
 def serialize_labels(plan, annotation, mapping):
@@ -146,11 +148,17 @@ def _member_assets(plan, snapshot, members, mapping, capture, descriptors, *, ex
 
 
 def _publish_dataset(destination, scope, provenance, assets, *, research, reuse, include_assets,
-                     progress=None, resume=False):
+                     progress=None, resume=False, submission_id=None, recorded_id=None):
     assets = tuple(sorted(assets))
     publication_id = publication.digest(publication.canonical({
         "scope_id": scope, "provenance": provenance,
         "files": [[name, publication.asset_fact(asset)[1]] for name, asset in assets]}))
+    if submission_id is not None or recorded_id is not None:
+        if submission_id is None or progress is None:
+            publication._fail("invalid_assets")
+        publication_id = publication.publication_for_submission(
+            destination, publication_id, submission_id=submission_id, recorded_id=recorded_id,
+            provenance=provenance, assets=assets)
     notify = partial(progress, publication_id) if progress is not None else None
     if notify is not None:
         notify(0, len(assets))
@@ -170,7 +178,8 @@ def _publish_dataset(destination, scope, provenance, assets, *, research, reuse,
     return committed
 
 
-def _prepare_dataset(plan, *, destination, head, reuse, research, include_assets, progress, resume):
+def _prepare_dataset(plan, *, destination, head, reuse, research, include_assets, progress, resume,
+                     submission_id, recorded_id):
     """Validate a member at a time before reserving the immutable publication."""
     project = publication.validate_destination(destination)
     fresh, snapshot = builder._revalidate_with_snapshot(plan, root=destination._root)
@@ -196,7 +205,8 @@ def _prepare_dataset(plan, *, destination, head, reuse, research, include_assets
     with reader as (capture, descriptors):
         assets.extend(_member_assets(fresh, snapshot, snapshot.manifest.members, mapping, capture, descriptors))
         return _publish_dataset(destination, project.scope_id, provenance, assets, research=research,
-                                reuse=reuse, include_assets=include_assets, progress=progress, resume=resume)
+                                reuse=reuse, include_assets=include_assets, progress=progress, resume=resume,
+                                submission_id=submission_id, recorded_id=recorded_id)
 
 
 @publication._errors

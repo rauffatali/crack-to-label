@@ -22,9 +22,11 @@ from fastapi.testclient import TestClient
 from PIL import Image, ImageDraw
 
 from core.trainer.training_run_store import TrainingRunStore
+from core.trainer import provider_dataset_publication as publications
 from core.trainer import training_plan, training_run as domain, training_submission_store as receipts
 from gui.web.backend.api import trainer
 from gui.web.backend.local_security import install_local_security
+from gui.web.backend.schemas import TrainerStartRequest
 from gui.web.backend.services import training_submissions
 from tests.core.trainer.test_materialization import SnapshotFixture
 from tests.core.trainer.test_training_capacity import extended_workload
@@ -75,6 +77,43 @@ class ApplicationFixture(SnapshotFixture):
             yield response.json()
             time.sleep(.6)
         self.fail("Training exceeded the bounded qualification window")
+
+    def wait_for_job(self, owner=None):
+        thread = (owner or self.jobs)._thread
+        self.assertIsNotNone(thread)
+        thread.join(timeout=240)
+        self.assertFalse(thread.is_alive())
+
+    def prepare_and_reclaim(self, body, headers):
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        record, _, _ = receipts.accept(store, kind="training",
+                                       intent=TrainerStartRequest.model_validate(body).model_dump(mode="json"))
+        url = f"/api/trainer/submissions/{body['submission_id']}"
+        action = {"project_scope": self.scope, "expected_revision": record["revision"]}
+        reply = self.client.post(url + "/resume-preparation", json=action, headers=headers)
+        self.assertEqual(reply.status_code, 202, reply.text)
+        self.wait_for_job()
+        state = self.client.get(url, params={"project_scope": self.scope}, headers=headers).json()
+        self.assertEqual(state["status"], "preparation_ready", state)
+        publication_id = state["preparation"]["publication_id"]
+        destination = self.project_storage.provider_dataset_destination()
+        committed = publications.read_publication(destination, publication_id, include_assets=False)
+        reclamation = f"/api/trainer/storage/publications/{publication_id}/reclaim"
+        preview = self.client.get(reclamation, params={"project_scope": self.scope}, headers=headers)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        self.assertIsNone(preview.json()["preview_token"])
+        self.assertIn("pending_preparation", preview.json()["blocking_reasons"])
+        action["expected_revision"] = state["revision"]
+        reply = self.client.post(url + "/abandon", json=action, headers=headers)
+        self.assertEqual(reply.status_code, 200, reply.text)
+        preview = self.client.get(reclamation, params={"project_scope": self.scope}, headers=headers)
+        token = preview.json()["preview_token"]
+        reply = self.client.post(reclamation, json={"project_scope": self.scope, "preview_token": token},
+                                 headers=headers)
+        self.assertEqual(reply.status_code, 200, reply.text)
+        self.assertEqual(reply.json()["state"], "reclaimed")
+        self.assertIsNone(publications.read_publication(destination, publication_id))
+        return committed, token
 
 
 def association_fixture(scope, submission_id=None, *, epochs=1):
@@ -158,6 +197,137 @@ class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
             self.assertEqual(reply.json()["detail"], {"code": "provider_quota_exceeded"})
             schedule.assert_not_called()
         self.assertEqual(receipts.get(reopened, body["submission_id"]), (record, None))
+
+    def reclaimed_fixture(self):
+        from models.ultralytics.train import checkpoint_catalog
+
+        model = "yolov8n.pt"
+        payload = b"opaque provider checkpoint fixture"
+        catalog = {model: checkpoint_catalog.CheckpointAsset(1, len(payload), hashlib.sha256(payload).hexdigest())}
+        self.enterContext(patch.object(checkpoint_catalog, "CHECKPOINTS", catalog))
+        self.enterContext(patch.object(training_submissions, "CHECKPOINTS", catalog))
+        self.enterContext(patch.object(training_submissions, "capabilities",
+                                       return_value={"profiles": {"trusted-local-v1": ["cpu"]}}))
+        self.weights.joinpath(self.reference.removeprefix("managed:")).write_bytes(payload)
+        original = self.proposal(self.images)
+        headers = {"X-Trainer-Control": self.jobs.token(self.scope)}
+        reclaimed, token = self.prepare_and_reclaim(original, headers)
+        fresh = {**original, "submission_id": uuid.uuid4().hex}
+        destination = self.project_storage.provider_dataset_destination()
+        return original, fresh, reclaimed, token, destination, headers
+
+    def test_new_submission_after_reclamation_associates_a_distinct_publication(self):
+        original, fresh, reclaimed, token, destination, headers = self.reclaimed_fixture()
+        stage = self.storage / "provider_datasets" / "v1" / "ultralytics" / reclaimed.publication_id
+        tombstone = {name: (stage / name).read_bytes() for name in
+                     ("owner.json", "manifest.json", "reservation.json", publications.RECLAMATION, publications.RECLAIMED)}
+        store = TrainingRunStore.open(project=self.project_storage)
+        previous, _ = receipts.get(store, original["submission_id"])
+        with patch.object(training_submissions.TrainingRunSupervisor, "start", side_effect=AssertionError) as launch:
+            response = self.client.post("/api/trainer/submissions", json=fresh, headers=headers)
+            self.assertEqual(response.status_code, 202, response.text)
+            self.wait_for_job()
+            launch.assert_called_once()
+            execution = launch.call_args.kwargs["request"].to_dict()
+        receipt, run = receipts.get(store, fresh["submission_id"])
+        self.assertEqual(receipt["run_id"], run.run_id)
+        self.assertEqual(run.to_dict()["submission"]["submission_id"], fresh["submission_id"])
+        self.assertEqual(receipt["publication_id"], execution["publication_id"])
+        self.assertNotEqual(receipt["publication_id"], reclaimed.publication_id)
+        replacement = publications.read_publication(destination, receipt["publication_id"], include_assets=False)
+        previous_manifest, new_manifest = json.loads(reclaimed.manifest), json.loads(replacement.manifest)
+        self.assertEqual(new_manifest, {**previous_manifest, "publication_id": receipt["publication_id"]})
+        self.assertEqual(execution["manifest_sha256"], publications.digest(replacement.manifest))
+        self.assertEqual(receipts.get(store, original["submission_id"]), (previous, None))
+        self.assertEqual(tombstone, {name: (stage / name).read_bytes() for name in tombstone})
+        self.assertIsNone(publications.read_publication(destination, reclaimed.publication_id))
+        stale = self.client.post(f"/api/trainer/storage/publications/{reclaimed.publication_id}/reclaim",
+                                 json={"project_scope": self.scope, "preview_token": token}, headers=headers)
+        self.assertEqual((stale.status_code, stale.json()["detail"]["code"]), (409, "reclamation_preview_stale"))
+        budget = publications.diagnose(destination)
+        self.assertEqual((budget["reservations"], budget["reclaimed"], budget["charged_bytes"]),
+                         (1, 1, publications.MAX_BYTES + 1))
+
+    def test_interrupted_successor_preparation_reopens_bound_id(self):
+        _, fresh, reclaimed, _, destination, headers = self.reclaimed_fixture()
+        store = TrainingRunStore.open(project=self.project_storage)
+        write = publications._write
+
+        def persist_then_interrupt(directory, name, data, owned):
+            written = write(directory, name, data, owned)
+            if name == publications._ASSET_PENDING and data.startswith(b"\x89PNG"):
+                raise SystemExit
+            return written
+
+        with patch.object(publications, "_write", side_effect=persist_then_interrupt):
+            response = self.client.post("/api/trainer/submissions", json=fresh, headers=headers)
+            self.assertEqual(response.status_code, 202, response.text)
+            self.wait_for_job()
+        record, linked = receipts.get(store, fresh["submission_id"])
+        self.assertEqual(record["phase"], "preparing", record)
+        self.assertIsNone(linked)
+        successor = record["preparation"]["publication_id"]
+        self.assertNotEqual(successor, reclaimed.publication_id)
+        self.assertEqual(record["preparation"]["phase"], "publishing")
+        budget = publications.diagnose(destination)
+        self.assertEqual((budget["uncommitted"], budget["reservations"], budget["reclaimed"]), (1, 1, 1))
+        self.assertIsNone(publications.read_publication(destination, successor))
+        self.jobs.close()
+        owner = training_submissions.TrainingSubmissions()
+        self.addCleanup(owner.close)
+        client = self.client_for(owner)
+        headers = {"X-Trainer-Control": owner.token(self.scope)}
+        url = f"/api/trainer/submissions/{fresh['submission_id']}"
+        action = {"project_scope": self.scope, "expected_revision": record["revision"]}
+        with patch.object(training_submissions.TrainingRunSupervisor, "start") as launch:
+            view = client.get(url, params={"project_scope": self.scope}, headers=headers).json()
+            self.assertEqual(view["status"], "preparation_unverified", view)
+            reply = client.post(url + "/resume-preparation", json=action, headers=headers)
+            self.assertEqual(reply.status_code, 202, reply.text)
+            self.wait_for_job(owner)
+            launch.assert_not_called()
+        view = client.get(url, params={"project_scope": self.scope}, headers=headers).json()
+        self.assertEqual(view["status"], "preparation_ready", view)
+        self.assertEqual(view["preparation"]["publication_id"], successor)
+        self.assertEqual(view["preparation"]["completed"], view["preparation"]["total"])
+        guard = client.get(f"/api/trainer/storage/publications/{successor}/reclaim",
+                           params={"project_scope": self.scope}, headers=headers).json()
+        self.assertIsNone(guard["preview_token"])
+        self.assertIn("pending_preparation", guard["blocking_reasons"])
+        self.assertIsNotNone(publications.read_publication(destination, successor))
+        self.assertIsNone(publications.read_publication(destination, reclaimed.publication_id))
+        budget = publications.diagnose(destination)
+        self.assertEqual((budget["uncommitted"], budget["reservations"], budget["reclaimed"]), (0, 1, 1))
+        self.assertEqual(store.list_runs(), ())
+        action["expected_revision"] = view["revision"]
+        with patch.object(training_submissions.TrainingRunSupervisor, "start", side_effect=AssertionError) as launch:
+            reply = client.post(url + "/launch-prepared", json=action, headers=headers)
+            self.assertEqual(reply.status_code, 202, reply.text)
+            self.wait_for_job(owner)
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.kwargs["request"].to_dict()["publication_id"], successor)
+        association, run = receipts.get(store, fresh["submission_id"])
+        self.assertEqual((association["run_id"], association["publication_id"]), (run.run_id, successor))
+        self.assertEqual(publications.diagnose(destination), budget)
+
+    def test_changed_sealed_source_after_reclamation_never_reserves_or_launches(self):
+        _, fresh, reclaimed, _, destination, headers = self.reclaimed_fixture()
+        member = fresh["split"]["train_member_ids"][0]
+        source = self.storage / "snapshots" / "v1" / fresh["snapshot_id"] / "m" / member / "image.bin"
+        data = source.read_bytes()
+        source.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+        before = publications.diagnose(destination)
+        with patch.object(training_submissions.TrainingRunSupervisor, "start") as launch:
+            reply = self.client.post("/api/trainer/submissions", json=fresh, headers=headers)
+            self.assertEqual(reply.status_code, 202, reply.text)
+            self.wait_for_job()
+            launch.assert_not_called()
+        view = self.jobs.get(self.project_storage, fresh["submission_id"])
+        self.assertEqual(view["status"], "failed", view)
+        self.assertIsNone(view["preparation"])
+        self.assertIsNone(view["run_id"])
+        self.assertEqual(publications.diagnose(destination), before)
+        self.assertIsNone(publications.read_publication(destination, reclaimed.publication_id))
 
     def test_reclamation_http_requires_local_control_and_excludes_model_loading(self):
         from core.trainer import provider_dataset_publication
@@ -580,7 +750,7 @@ store._create(plan, **execution, submission_id=sys.argv[2])
 class ApplicationNativeAcceptance(ApplicationFixture, unittest.TestCase):
     def exercise(self, *, profile="trusted-local-v1", cuda=False, cancel=False, research=False,
                  model="yolov8n.pt", images=8, check_evaluation_lifecycle=False, independent=False,
-                 train_only=False, extended_epochs=None, research_settings=None):
+                 train_only=False, extended_epochs=None, research_settings=None, reclaim_before_start=False):
         if sys.platform == "win32":
             from core.trainer import training_launch_windows as native
         else:
@@ -659,6 +829,9 @@ class ApplicationNativeAcceptance(ApplicationFixture, unittest.TestCase):
         self.assertEqual(cap.json()["checkpoint_model"], model)
         self.assertIn(device, cap.json()["profiles"][profile])
         headers = {"X-Trainer-Control": cap.json()["control_token"]}
+        if reclaim_before_start:
+            original = {**body, "submission_id": uuid.uuid4().hex}
+            reclaimed, _ = self.prepare_and_reclaim(original, headers)
         response = self.client.post("/api/trainer/submissions", json=body, headers=headers)
         self.assertEqual(response.status_code, 202, response.text)
         self.assertEqual(self.client.post("/api/trainer/submissions", json=body, headers=headers).status_code, 202)
@@ -752,6 +925,24 @@ print(n)
         self.assertEqual(training_result.json()["checkpoints"]["best"]["sha256"], roles["best"]["sha256"])
         self.assertEqual(training_result.json()["checkpoints"]["last"]["sha256"], roles["last"]["sha256"])
         self.assertEqual(training_result.json()["final"], metrics[-1])
+        if reclaim_before_start:
+            destination = self.project_storage.provider_dataset_destination()
+            receipt, linked = receipts.get(store, body["submission_id"])
+            publication_id = receipt["publication_id"]
+            self.assertEqual(linked.run_id, run["run_id"])
+            self.assertNotEqual(publication_id, reclaimed.publication_id)
+            self.assertIsNone(publications.read_publication(destination, reclaimed.publication_id))
+            immutable = publications.read_publication(destination, publication_id, include_assets=False)
+            self.assertEqual(json.loads(immutable.manifest),
+                             {**json.loads(reclaimed.manifest), "publication_id": publication_id})
+            previous, _ = receipts.get(store, original["submission_id"])
+            self.assertEqual(previous["phase"], "interrupted")
+            self.assertEqual(previous["preparation"]["publication_id"], reclaimed.publication_id)
+            budget = publications.diagnose(destination)
+            self.assertEqual((budget["reservations"], budget["reclaimed"]), (1, 1))
+            print("APP_RECLAIMED_PUBLICATION_SUCCESSOR", {"run_id": linked.run_id, "submission_id": body["submission_id"],
+                  "original": reclaimed.publication_id, "successor": publication_id,
+                  "charged_bytes": budget["charged_bytes"]}, flush=True)
         if profile == "strict-linux-cpu-v1":
             from core.trainer.training_cpu_policy import cpu_policy
 
@@ -940,6 +1131,13 @@ print(n)
         self.exercise(model="yolo11n.pt", images=104, extended_epochs=4, train_only=True, research_settings=settings)
 
     @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
+    def test_windows_extended_cpu_after_reclamation(self):
+        settings = {"schema_version": 1, "image_size": 96, "optimizer": "SGD", "learning_rate_ppm": 1000,
+                    "horizontal_flip_ppm": 250000}
+        self.exercise(model="yolo11n.pt", images=104, extended_epochs=4, train_only=True,
+                      research_settings=settings, reclaim_before_start=True)
+
+    @unittest.skipUnless(sys.platform == "win32", "native Windows CPU")
     def test_windows_cpu_yolov8n_segmentation(self):
         self.exercise(model="yolov8n-seg.pt", check_evaluation_lifecycle=True)
 
@@ -966,6 +1164,10 @@ print(n)
     @unittest.skipUnless(sys.platform == "linux", "strict Linux CPU")
     def test_linux_strict_cpu(self):
         self.exercise(profile="strict-linux-cpu-v1", independent=True)
+
+    @unittest.skipUnless(sys.platform == "linux", "strict Linux CPU")
+    def test_linux_strict_cpu_after_reclamation(self):
+        self.exercise(profile="strict-linux-cpu-v1", train_only=True, reclaim_before_start=True)
 
     @unittest.skipUnless(sys.platform == "linux", "strict Linux CPU")
     def test_linux_strict_cpu_segmentation(self):

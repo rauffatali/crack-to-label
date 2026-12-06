@@ -123,7 +123,7 @@ def capabilities(reference=None):
     }
 
 
-def _plan_and_request(project, body, *, original=None, preparation=None, mode="start"):
+def _plan_and_request(project, body, *, original=None, preparation=None, recorded_publication=None, mode="start"):
     if body.workload == "extended_research":
         validate_new_training_workload(body.model_dump())
     if body.model not in CHECKPOINTS:
@@ -208,7 +208,8 @@ def _plan_and_request(project, body, *, original=None, preparation=None, mode="s
     prepare = dataset_preparation.prepare_segmentation_dataset if segment else dataset_preparation.prepare_detection_dataset
     publication_id = prepare(plan, destination=project.provider_dataset_destination(),
                              reuse=True, research=research, include_assets=False, progress=preparation,
-                             resume=preparation is not None).publication_id
+                             resume=preparation is not None, recorded_id=recorded_publication,
+                             submission_id=body.submission_id if preparation is not None else None).publication_id
     if mode == "resume":
         return plan, None
     return _execution_request(project, body, plan, publication_id, data, recipe,
@@ -467,7 +468,7 @@ class TrainingSubmissions:
                 run = TrainingRunSupervisor(store).cancel(run.run_id, expected_revision=run.revision)
         return _project(record, run)
 
-    def _prepare(self, project, job):
+    def _prepare(self, project, job, record):
         body = job.body
         if isinstance(body, TrainerEvaluationRequest):
             if body.device not in capabilities()["profiles"].get(body.profile, ()):
@@ -492,7 +493,9 @@ class TrainingSubmissions:
             if ready or completed in (0, total) or completed % 8 == 0:
                 receipts.record_preparation(job.store, body.submission_id, publication_id, completed, total, ready=ready)
 
-        return _plan_and_request(project, body, preparation=progress, mode=job.mode)
+        recorded_publication = (record.get("preparation") or {}).get("publication_id")
+        return _plan_and_request(project, body, preparation=progress, recorded_publication=recorded_publication,
+                                 mode=job.mode)
 
     def _execute(self, project, job):
         store, submission_id = job.store, job.body.submission_id
@@ -505,7 +508,7 @@ class TrainingSubmissions:
                     receipts.transition(store, submission_id, record["revision"], "preparing")
                 elif record["phase"] != "preparing" or job.mode == "start":
                     return
-                plan, request = self._prepare(project, job)
+                plan, request = self._prepare(project, job, record)
                 if job.mode == "resume":
                     return
                 with self._lock:

@@ -71,6 +71,7 @@ test('Model Lake shows pending, loaded preview and failed promotion separately',
   await page.getByRole('button', { name: 'Trainer', exact: true }).click()
   await page.getByRole('button', { name: /Road candidate/ }).click()
   await expect(page.getByRole('heading', { name: 'Road candidate' })).toBeVisible()
+  await page.getByText('Model storage and capacity', { exact: true }).click()
   await expect(page.getByText(/Registry metadata/)).toBeVisible()
   await expect(page.getByLabel('Metric', { exact: true })).toHaveValue('box.map50')
   await expect(page.getByText(/different members/)).toBeVisible()
@@ -85,6 +86,6 @@ test('Model Lake shows pending, loaded preview and failed promotion separately',
   await expect(page.getByText(/Loaded model .* YOLOv8/)).toBeVisible()
   inventory.runtime = { ...inventory.runtime, loading: false, version_id: candidate, preview: true }
   await expect(page.getByText(`Loaded model · YOLOv8 · ${candidate.slice(0, 12)} · preview · cpu`)).toBeVisible()
-  await expect(page.getByText(`Persistent active selection · ${active.slice(0, 12)}`)).toBeVisible()
+  await expect(page.getByText('Persistent active selection · Road baseline')).toBeVisible()
   expect(previewUpdates).toBe(1)
 })

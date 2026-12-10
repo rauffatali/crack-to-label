@@ -28,6 +28,25 @@ function Icon({
   )
 }
 
+export const IcoCheck = () => (
+  <Icon size={18}>
+    <path d="m5 12 4 4L19 6" />
+  </Icon>
+)
+
+export const IcoRefresh = () => (
+  <Icon size={16}>
+    <path d="M20 11a8 8 0 1 0-2 6" />
+    <path d="M20 4v7h-7" />
+  </Icon>
+)
+
+export const IcoArrowLeft = ({ size = 14 }: { size?: number } = {}) => (
+  <Icon size={size}>
+    <path d="M19 12H5M12 5l-7 7 7 7" />
+  </Icon>
+)
+
 export const IcoBack = () => (
   <Icon>
     <path d="M15 18l-6-6 6-6" />

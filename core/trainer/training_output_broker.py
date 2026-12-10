@@ -16,7 +16,7 @@ JOURNAL = ".broker.jsonl"
 METADATA_RESERVATION = 65536
 TRANSFER_BLOCK = 65536
 ROLES = {role: (name, limit) for role, name, limit in w.ARTIFACT_ROLES}
-PUBLISHED_NAMES = {role: name for role, name, _ in (*w.ARTIFACT_ROLES, *w.SCIENTIFIC_CHECKPOINT_ROLES)}
+PUBLISHED_NAMES = {role: name for role, name, _ in (*w.ARTIFACT_ROLES, *w.SCIENTIFIC_CHECKPOINT_ROLES, w.RESUME_ARTIFACT_ROLE)}
 
 
 def _verify_file(directory, name, size, digest, *, identity=None):
@@ -94,10 +94,12 @@ class OutputBroker:
         retained_production = record is not None and base_context(record["context"]) in PRODUCTION_PROFILES.values()
         # Production reserves tmpfs separately at namespace creation. This limit covers the disk workspace.
         staged_charge = self._limits["staging_bytes"] if capacity is not None and not retained_production else 0
-        self.limit = min(byte_limit, w.MAX_BYTES - sum(row[1] for row in rows) - METADATA_RESERVATION - staged_charge)
+        byte_ceiling,file_ceiling,object_ceiling=w.workspace_limits(workspace._directory)
+        self.metadata_limit=self._limits["metadata_bytes"]
+        self.limit = min(byte_limit, byte_ceiling - sum(row[1] for row in rows) - self.metadata_limit - staged_charge)
         if self._artifact_policy is not None:
             self.limit = min(self.limit, self._artifact_policy.to_dict()["aggregate_bytes"])
-        if self.limit < 0 or len(rows) + 5 > w.MAX_FILES or len(rows) + len(w.DIRECTORIES) + 6 > w.MAX_OBJECTS:
+        if self.limit < 0 or len(rows) + 5 > file_ceiling or len(rows) + len(w.DIRECTORIES) + 6 > object_ceiling:
             d._fail("provider_quota_exceeded")
         self.used = self.reserved = self.sequence = self.journal_bytes = 0
         self._journal_hash = hashlib.sha256()
@@ -119,7 +121,7 @@ class OutputBroker:
 
     def _record(self, event, payload):
         encoded = d._canonical({"event": event, "payload": payload}) + b"\n"
-        if self.journal_bytes + len(encoded) > METADATA_RESERVATION:
+        if self.journal_bytes + len(encoded) > self.metadata_limit:
             d._fail("provider_quota_exceeded")
         view = memoryview(encoded)
         while view:
@@ -150,7 +152,7 @@ class OutputBroker:
         self.runtime._check()
         self.artifacts.check(); self.config.check()
         self.config.same_file(JOURNAL, self.journal)
-        journal = w._read(self.config, JOURNAL, METADATA_RESERVATION)
+        journal = w._read(self.config, JOURNAL, self.metadata_limit)
         if len(journal) != self.journal_bytes or hashlib.sha256(journal).digest() != self._journal_hash.digest():
             d._fail("cancellation_requires_intervention")
         run = self.runtime._store.get(self.runtime._binding["run_id"])
@@ -219,10 +221,11 @@ class OutputBroker:
                 next_poll = time.monotonic()
                 while offset < size:
                     if time.monotonic() >= next_poll:
-                        if check is not None:
-                            check()
                         self.runtime._check()
-                        if store.get(run_id).revision != current["revision"]:
+                        observed = store.get(run_id)
+                        if check is not None:
+                            check(observed)
+                        if observed.run_id != run_id or observed.revision != current["revision"]:
                             d._fail("run_conflict")
                         next_poll = time.monotonic() + .1
                     if sys.platform == "win32":
@@ -248,6 +251,29 @@ class OutputBroker:
                 if scan(True) != expected:
                     d._fail("provider_output_invalid")
                 os.fsync(self.pending["fd"])
+            return self.accept({"transaction": self.sequence + 1, "operation": "commit", "value": {}})
+        except BaseException as error:
+            self._retained_failed = True
+            if isinstance(error, OSError):
+                d._fail("cancellation_requires_intervention")
+            raise
+
+    def _ingest_retained_bytes(self, role, content, *, check):
+        """Publish supervisor-produced metadata using one durable broker transaction per boundary."""
+        if role not in {"metrics", "summary"} or type(content) is not bytes:
+            d._fail("provider_output_invalid")
+        check()
+        try:
+            self.accept({"transaction": self.sequence + 1, "operation": "begin",
+                         "value": {"role": role, "byte_count": len(content),
+                                   "sha256": hashlib.sha256(content).hexdigest()}})
+            with self._lock:
+                # The commit verifies the complete pending digest and pinned identity.
+                for offset in range(0, len(content), TRANSFER_BLOCK):
+                    check()
+                    self._write_pending(memoryview(content)[offset:offset + TRANSFER_BLOCK])
+                os.fsync(self.pending["fd"])
+            check()
             return self.accept({"transaction": self.sequence + 1, "operation": "commit", "value": {}})
         except BaseException as error:
             self._retained_failed = True
@@ -362,6 +388,9 @@ class OutputBroker:
                             self.outputs[role]["identity"][2] > 0
                             for role in self.outputs.keys() & {"best", "last"})):
                         d._fail("provider_output_invalid")
+                    if policy["schema_version"] == 5 and any(
+                            self.outputs[role]["identity"][2] <= 0 for role in ("last", "resume")):
+                        d._fail("provider_output_invalid")
                     try:
                         sizes = []
                         for role, row in self.outputs.items():
@@ -372,6 +401,13 @@ class OutputBroker:
                         d._fail("provider_output_invalid")
                     if sum(sizes) != self.used or self.used > min(self.limit, policy["aggregate_bytes"]):
                         d._fail("provider_output_invalid")
+                from .training_interruption import latest, read_checkpoint
+                recovery = latest(wire)
+                if recovery is not None:
+                    if policy is None or policy["schema_version"] != 5:
+                        d._fail("provider_output_invalid")
+                    with self.workspace._directory.child("cache") as cache:
+                        read_checkpoint(cache, recovery, limit=policy["roles"]["resume"], contents=False)
                 self._record("sealed", {"used": self.used, "roles": sorted(self.outputs)})
                 self.sealed = True
             else:
@@ -407,15 +443,16 @@ def requires_intervention(directory, run):
             return True
         with config.file(JOURNAL, os.O_RDONLY) as fd:
             before = os.fstat(fd)
-            value = os.read(fd, METADATA_RESERVATION + 1)
+            metadata_limit = w.LOCAL_METADATA_BYTES if w.workspace_limits(directory)[0] == w.LOCAL_WORKSPACE_BYTES else METADATA_RESERVATION
+            value = os.read(fd, metadata_limit + 1)
             after = os.fstat(fd)
         if (before.st_size != len(value) or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)):
             return True
-        if len(value) > METADATA_RESERVATION or not value.endswith(b"\n"):
+        if len(value) > metadata_limit or not value.endswith(b"\n"):
             return True
         try:
             lines = value.splitlines()
-            rows = [d._decode(line, limit=METADATA_RESERVATION) for line in lines]
+            rows = [d._decode(line, limit=metadata_limit) for line in lines]
             if not rows or any(d._canonical(row) != line for row, line in zip(rows, lines)):
                 return True
             first, last = rows[0], rows[-1]

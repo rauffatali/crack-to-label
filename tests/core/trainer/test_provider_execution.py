@@ -116,6 +116,15 @@ class ProviderDomainTests(unittest.TestCase):
 
 
 class ProviderProtocolTests(unittest.TestCase):
+    def test_worker_cannot_report_supervisor_deadlines(self):
+        protocol = p.ProviderProtocol(bootstrap())
+        admitted(protocol)
+        for code in sorted(d.PROVIDER_FAILURES - d.WORKER_PROVIDER_FAILURES):
+            with self.subTest(code=code), self.assertRaises(d.TrainingRunError) as failure:
+                protocol.encode(p.WORKER, "failed", {"code": code})
+            self.assertEqual(failure.exception.code, "worker_protocol_mismatch")
+        self.assertTrue(protocol.encode(p.WORKER, "failed", {"code": "provider_execution_failed"}))
+
     def test_retained_completion_rejects_worker_artifacts_and_legacy_results(self):
         value = d._decode(bootstrap()._encoded)
         value["request"]["execution"] = {"artifact_policy": {"schema_version": 3},
@@ -369,6 +378,53 @@ class ArtifactPolicyTests(unittest.TestCase):
         broker.workspace.output_digest.return_value = "d" * 64
         broker.artifacts.file.side_effect = AssertionError("filesystem forbidden")
         return broker
+
+    def test_retained_metadata_uses_one_reservation_and_commit(self):
+        import tempfile
+        import threading
+        from pathlib import Path
+        from unittest.mock import Mock
+        from core.trainer.training_runtime import _pin
+
+        payload = b"metric,other\n" * 550
+        with tempfile.TemporaryDirectory() as root, _pin(Path(root).resolve()) as artifacts:
+            broker = self.synthetic_broker(None)
+            broker.artifacts = artifacts
+            broker._thread = threading.get_ident()
+            broker.closed = False
+            check = Mock()
+            broker._ingest_retained_bytes("metrics", payload, check=check)
+            target = Path(root) / broker.outputs["metrics"]["name"]
+            self.assertEqual(target.read_bytes(), payload)
+            self.assertEqual(broker.sequence, 2)
+            self.assertEqual(broker._current.call_count, 2)
+            self.assertEqual([call.args[0] for call in broker._record.call_args_list], ["reserved", "committed"])
+            self.assertGreaterEqual(check.call_count, 2)
+
+    def test_retained_metadata_checks_cancellation_before_commit(self):
+        import tempfile
+        import threading
+        from pathlib import Path
+        from unittest.mock import Mock
+        from core.trainer.training_runtime import _pin
+
+        with tempfile.TemporaryDirectory() as root, _pin(Path(root).resolve()) as artifacts:
+            broker = self.synthetic_broker(None)
+            broker.artifacts = artifacts
+            broker._thread = threading.get_ident()
+            broker.closed = False
+            check = Mock(side_effect=[None, d.TrainingRunError("run_conflict")])
+            try:
+                with self.assertRaises(d.TrainingRunError) as failure:
+                    broker._ingest_retained_bytes("metrics", b"fixture", check=check)
+                self.assertEqual(failure.exception.code, "run_conflict")
+                self.assertEqual(broker.outputs, {})
+                self.assertEqual([call.args[0] for call in broker._record.call_args_list], ["reserved"])
+                with self.assertRaises(d.TrainingRunError):
+                    broker.accept({"transaction": 2, "operation": "seal", "value": {}})
+            finally:
+                if broker.pending is not None:
+                    broker.pending["context"].__exit__(None, None, None)
 
     def test_exact_budget_policy_is_immutable_and_covered_by_request_digest(self):
         from dataclasses import FrozenInstanceError

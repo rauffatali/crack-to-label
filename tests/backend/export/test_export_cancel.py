@@ -83,6 +83,59 @@ class ExportCancelTests(unittest.TestCase):
         self.assertIsNone(job["error"])
         self.assertFalse(job["cancellable"], "writing phase is not cancellable")
 
+    def test_trainer_export_rejects_changed_project_before_writes(self):
+        from gui.web.backend.schemas import ExportRequest
+
+        before = self._snapshot()
+        with patch.object(export, "get_session", return_value=self.session):
+            with self.assertRaises(HTTPException) as changed:
+                export.start_export(ExportRequest(formats=["yolo_bbox"], project_scope="0" * 64))
+            self.assertEqual(changed.exception.status_code, 409)
+        self.session.create_export_job("job", progress=0.0, message="", done=False, error=None)
+        export._run_export("job", self.session, FLAGS, False, 0, .0001, None,
+                           "1", "1", "1", "1", "0" * 64)
+        self.assertEqual(self.session.get_export_job("job")["error"], "project_changed")
+        self.assertEqual(self._snapshot(), before)
+
+    def test_trainer_import_of_existing_source_labels(self):
+        from gui.web.backend.api.trainer import _dataset_scope
+        from core.trainer.readiness import AppOutputLifecycle, APPROVED_FOR_TRAINING
+
+        root = self.root / "source-only"
+        (root / "images").mkdir(parents=True)
+        (root / "labels").mkdir()
+        relative = "images/one.jpg"
+        Image.new("RGB", (400, 300), "gray").save(root / relative)
+        label = root / "labels" / "one.txt"
+        original = b"0 0.5 0.5 0.25 0.25\n"
+        label.write_bytes(original)
+        self.session.dataset_path = root
+        self.session.images = [relative]
+        self.session.labels = ["crack"]
+        self.session.source_labels = ["crack"]
+        self.session.app_state = SimpleNamespace(annotations={})
+        self.session.create_export_job("job", progress=0.0, message="", done=False, error=None)
+        export._run_export("job", self.session, FLAGS, False, 0, .0001, None,
+                           "1", "1", "1", "1", _dataset_scope(root))
+        self.assertIsNone(self.session.get_export_job("job")["error"])
+        self.assertEqual(label.read_bytes(), original)
+        lifecycle = AppOutputLifecycle(root, ["crack"])
+        raw = lifecycle.current_identity(relative).raw_identity_digest
+        lifecycle.adopt(relative, expected_raw_identity=raw)
+        lifecycle.approve(relative, expected_raw_identity=raw, state=APPROVED_FOR_TRAINING)
+        from core.trainer.output_inventory import build_inventory
+        inventory = build_inventory(self.session)
+        self.assertTrue(inventory.items[0]["eligible"])
+
+    def test_trainer_export_accepts_matching_project(self):
+        from gui.web.backend.api.trainer import _dataset_scope
+
+        self.session.create_export_job("job", progress=0.0, message="", done=False, error=None)
+        export._run_export("job", self.session, FLAGS, False, 0, .0001, None,
+                           "1", "1", "1", "1", _dataset_scope(self.root))
+        self.assertIsNone(self.session.get_export_job("job")["error"])
+        self.assertTrue(self.session.get_export_job("job")["done"])
+
     def test_cancel_endpoint_rules(self):
         with patch.object(export, "get_session", return_value=self.session):
             with self.assertRaises(HTTPException) as unknown:

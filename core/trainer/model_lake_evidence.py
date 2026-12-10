@@ -122,7 +122,7 @@ def _replay(proof, source, version_id, scope, evidence_id):
         _fail("evaluation_evidence_invalid")
     if any(software[key] != source["software"][key] for key in ("ultralytics_version", "torch_version")):
         _fail("evaluation_evidence_invalid")
-    from .training_capacity import RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE
+    from .training_capacity import RESEARCH_RECIPES, SMOKE_RECIPE
     from .training_workspace import ArtifactPolicy
     from models.ultralytics.train.model_support import resolve_model_target
     from .training_plan import training_plan_from_dict
@@ -137,7 +137,7 @@ def _replay(proof, source, version_id, scope, evidence_id):
     _fields(execution, fields)
     domain._integer(schema, 1, 3)
     if (execution["kind"] != domain.PROVIDER_KIND
-            or execution["recipe_profile"] not in (RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE)
+            or execution["recipe_profile"] not in (SMOKE_RECIPE, *RESEARCH_RECIPES)
             or execution["recipe"] != source["plan"]["training_config"]):
         _fail("evaluation_evidence_invalid")
     plan = training_plan_from_dict(execution["plan"])
@@ -158,7 +158,7 @@ def _replay(proof, source, version_id, scope, evidence_id):
         _fail("evaluation_evidence_invalid")
     if schema == 3:
         from .training_trusted_local import validate_request
-        validate_request(execution, plan)
+        validate_request(execution, plan, historical=True)
     elif schema == 2:
         from .training_gpu import validate_request
         validate_request(execution, plan)

@@ -132,6 +132,7 @@ def _run_export(
     taxonomy_version: str,
     protocol_version: str,
     annotation_release_version: str,
+    expected_project_scope: Optional[str] = None,
 ) -> None:
     """Run `sync_dataset_exports` in a background thread and report progress."""
 
@@ -149,31 +150,23 @@ def _run_export(
         )
         return
 
-    if not session.is_loaded():
-        _update(
-            progress=1.0,
-            message="No dataset loaded.",
-            done=True,
-            error="No dataset is currently loaded in the session.",
-        )
-        return
-
-    dataset_path: str = str(session.dataset_path)
-    image_files: List[str] = list(session.images)
-    total_images: int = len(image_files)
-
-    # Collect in-memory (dirty) annotations from AppState so that any
-    # un-saved edits are included in the export.
-    in_memory_annotations: Dict[str, Any] = {}
-    if session.app_state is not None:
-        try:
-            if session.controller is not None:
-                in_memory_annotations = session.controller.non_empty_annotations()
-            else:
-                # Fallback: expose the raw dict directly
-                in_memory_annotations = dict(session.app_state.annotations)
-        except Exception as exc:
-            logger.warning("Could not read in-memory annotations: %s", exc)
+    # Pin the intended dataset before waiting on its export lock. Do not
+    # hold the session lock while waiting: label changes acquire the dataset
+    # lock first. Capture the current annotation view only after admission.
+    with session._lock:
+        if not session.is_loaded():
+            _update(progress=1.0, message="No dataset loaded.", done=True,
+                    error="No dataset is currently loaded in the session.")
+            return
+        dataset_path: str = str(session.dataset_path)
+        if expected_project_scope is not None:
+            from .trainer import _dataset_scope
+            try:
+                if _dataset_scope(session.dataset_path) != expected_project_scope:
+                    raise ValueError("project changed")
+            except (ValueError, OSError, RuntimeError):
+                _update(progress=1.0, message="Project changed.", done=True, error="project_changed")
+                return
 
     # ---- Progress callbacks ------------------------------------------------
 
@@ -206,9 +199,35 @@ def _run_export(
 
     # ---- Run sync ----------------------------------------------------------
     try:
-        _update(progress=0.05, message=f"Exporting {total_images} images…")
         with dataset_export_lock(dataset_path):
-            class_labels: List[str] = list(session.labels or [])
+            with session._lock:
+                if not session.is_loaded() or str(session.dataset_path) != dataset_path:
+                    _update(progress=1.0, message="Project changed.", done=True, error="project_changed")
+                    return
+                if expected_project_scope is not None:
+                    try:
+                        if _dataset_scope(session.dataset_path) != expected_project_scope:
+                            raise ValueError("project changed")
+                    except (ValueError, OSError, RuntimeError):
+                        _update(progress=1.0, message="Project changed.", done=True, error="project_changed")
+                        return
+                image_files: List[str] = list(session.images)
+                class_labels: List[str] = list(session.labels or [])
+                total_images: int = len(image_files)
+                in_memory_annotations: Dict[str, Any] = {}
+                if session.app_state is not None:
+                    try:
+                        if session.controller is not None:
+                            in_memory_annotations = session.controller.non_empty_annotations()
+                        else:
+                            in_memory_annotations = dict(session.app_state.annotations)
+                    except Exception as exc:
+                        logger.warning("Could not read in-memory annotations: %s", exc)
+                        if expected_project_scope is not None:
+                            _update(progress=1.0, message="Annotation view unavailable.", done=True,
+                                    error="annotation_view_unavailable")
+                            return
+            _update(progress=0.05, message=f"Exporting {total_images} images…")
             results: List[Tuple[str, bool, Optional[Exception]]] = sync_dataset_exports(
             dataset_path=dataset_path,
             image_files=image_files,
@@ -315,6 +334,15 @@ def start_export(body: ExportRequest) -> JobResponse:
     if not session.is_loaded():
         raise HTTPException(status_code=400, detail="No dataset loaded.")
 
+    if body.project_scope is not None:
+        from .trainer import _dataset_scope
+        with session._lock:
+            try:
+                if _dataset_scope(session.dataset_path) != body.project_scope:
+                    raise ValueError("project changed")
+            except (ValueError, OSError, RuntimeError) as exc:
+                raise HTTPException(status_code=409, detail="project_changed") from exc
+
     if not body.formats:
         raise HTTPException(
             status_code=422, detail="At least one export format must be specified."
@@ -367,6 +395,7 @@ def start_export(body: ExportRequest) -> JobResponse:
             body.taxonomy_version,
             body.protocol_version,
             body.annotation_release_version,
+            body.project_scope,
         ),
         daemon=True,
         name=f"export-{job_id[:8]}",

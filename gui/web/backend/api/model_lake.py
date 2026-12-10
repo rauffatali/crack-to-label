@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from core.services.checkpoint_trust import TRUST_ACK_REQUIRED_CODE, CHECKPOINT_TRUST_WARNING
 from core.storage import ApplicationStorage, StorageError, paths
 from core.trainer.model_lake import ModelLake, ModelLakeError
+from core.trainer.model_lake_metrics import epoch_validation_scores
 from core.trainer.training_run import TrainingRunError
 from .trainer import _submission_control, _trainer_scope
 from ..services import model_lake_inference as inference
@@ -112,9 +113,11 @@ def _summary(item):
         compatibility = error.code
     return {key: item[key] for key in ("id", "name", "status", "created_at")} | {
         "run_id": source["run_id"], "role": source["role"], "bytes": source["bytes"],
-        "sha256": source["sha256"], "family": plan["model_identity"]["model_family"],
+        "sha256": source["sha256"], "source_output_sha256": source.get("output_sha256"),
+        "family": plan["model_identity"]["model_family"],
         "scale": plan["model_identity"]["model_scale"], "task": plan["task_identity"]["task_kind"],
         "compatibility_error": compatibility, "evaluation_count": len(item["evaluations"]),
+        "epoch": source["epoch"], "recorded_validation": epoch_validation_scores(source["metrics"]),
     }
 
 
@@ -134,7 +137,7 @@ def inventory(request: Request, response: Response, project_scope: Digest,
         comparison["source_run_id"] = baseline["source"]["run_id"]
         comparison["member_ids"] = baseline["evaluations"][reference["evaluation_id"]]["result"]["population"]["member_ids"]
     return {key: state[key] for key in ("scope", "revision", "active", "baseline", "policy", "capacity")} | {
-        "versions": [_summary(item) for item in state["versions"].values()],
+        "versions": [_summary(item) for item in state["versions"].values() if item["status"] != "unregistered"],
         "assessment": assessed, "comparison": comparison, "runtime": inference.runtime(get_session()),
     }
 
@@ -165,6 +168,28 @@ def register(body: Register, request: Request, project_scope: Digest, x_trainer_
         raise HTTPException(409, detail={"code": "model_lake_busy"})
     try:
         return _call(lake.register, body.run_id, body.role, name=body.name, description=body.description)
+    finally:
+        _transfer_slots.release()
+
+
+@router.post("/versions/{version_id}/unregister")
+def unregister(version_id: Digest, body: Revision, request: Request, project_scope: Digest,
+               x_trainer_control: str = Header(default="")):
+    lake = _lake(request, project_scope, x_trainer_control)
+    session = get_session()
+
+    def check_runtime():
+        def matches(config):
+            return ((config or {}).get("model_lake_scope") == project_scope
+                    and (config or {}).get("model_version_id") == version_id)
+        with session._lock:
+            if (matches(session.ai_active_config) or (session.ai_loading and matches(session.ai_config))):
+                raise ModelLakeError("unregister_loaded")
+
+    if not _transfer_slots.acquire(blocking=False):
+        raise HTTPException(409, detail={"code": "model_lake_busy"})
+    try:
+        return _call(lake.unregister, version_id, revision=body.revision, check_runtime=check_runtime)
     finally:
         _transfer_slots.release()
 

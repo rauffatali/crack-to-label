@@ -30,6 +30,7 @@ from starlette.concurrency import run_in_threadpool
 
 from gui.web.backend.local_security import install_local_security
 from gui.web.backend.services.training_submissions import TrainingSubmissions
+from gui.web.backend.services.training_candidate_scan import CandidateScans
 from core.trainer.training_run import TrainingRunError
 
 from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
@@ -64,9 +65,12 @@ BACKEND_INSTANCE_ID = uuid.uuid4().hex
 async def _lifespan(application):
     submissions = TrainingSubmissions()
     application.state.training_submissions = submissions
+    scans = CandidateScans()
+    application.state.training_candidate_scans = scans
     try:
         yield
     finally:
+        await run_in_threadpool(scans.close)
         try:
             await run_in_threadpool(submissions.close)
         except TrainingRunError:

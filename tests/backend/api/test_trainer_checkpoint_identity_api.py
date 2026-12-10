@@ -184,13 +184,16 @@ class TrainerCheckpointIdentityApiTests(unittest.TestCase):
             root.assert_not_called()
 
     def test_post_only_openapi_and_methods(self):
-        operations = self.app.openapi()["paths"][ROUTE]
-        self.assertEqual(set(operations), {"post"})
-        self.assertIn("200", operations["post"]["responses"])
-        for method in ("GET", "DELETE", "PUT", "PATCH"):
-            self.assertEqual(self.client.request(method, ROUTE).status_code, 405)
-        paths = [path for path in self.app.openapi()["paths"] if "checkpoint" in path]
-        self.assertEqual(paths, [ROUTE])
+        paths = self.app.openapi()["paths"]
+        allowed = {ROUTE, "/api/trainer/checkpoints/acquire"}
+        self.assertEqual({path for path in paths if "checkpoint" in path}, allowed)
+        for path in sorted(allowed):
+            with self.subTest(path=path):
+                operations = paths[path]
+                self.assertEqual(set(operations), {"post"})
+                self.assertIn("200", operations["post"]["responses"])
+                for method in ("GET", "DELETE", "PUT", "PATCH"):
+                    self.assertEqual(self.client.request(method, path).status_code, 405)
 
     def test_no_session_dataset_or_snapshot_dependency(self):
         names = ("get_session", "resolve_training_root", "AppOutputLifecycle", "build_inventory",

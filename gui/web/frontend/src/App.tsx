@@ -1,5 +1,5 @@
 import { useEffect, useState, useCallback } from 'react'
-import { Routes, Route, Navigate } from 'react-router-dom'
+import { Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import { useStore } from './store'
 import { api } from './api/client'
 import SetupPage from './pages/SetupPage'
@@ -7,7 +7,6 @@ import AnnotatorPage from './pages/AnnotatorPage'
 import CollectorPage from './pages/CollectorPage'
 import AnalyticsPage from './pages/AnalyticsPage'
 import TrainingRunsPage from './pages/TrainingRunsPage'
-import ModelLakePage from './pages/ModelLakePage'
 import { tryRestoreWebSession } from './lib/sessionRestore'
 import { formatShortcutLabel } from './lib/platform'
 import type { Toast } from './types'
@@ -191,6 +190,13 @@ function RootRedirect() {
 
 // ─── App ──────────────────────────────────────────────────────────────────────
 
+function LegacyModelLakeLink() {
+  const { search } = useLocation()
+  const query = new URLSearchParams(search)
+  query.set('view', 'models')
+  return <Navigate to={`/trainer?${query}`} replace />
+}
+
 export default function App() {
   const [connection, setConnection] = useState<ConnectionState>('checking')
   const [sessionReady, setSessionReady] = useState(false)
@@ -359,7 +365,7 @@ export default function App() {
         <Route path="/collector" element={<CollectorPage />} />
         <Route path="/analytics" element={<AnalyticsPage />} />
         <Route path="/trainer" element={<TrainingRunsPage />} />
-        <Route path="/model-lake" element={<ModelLakePage />} />
+        <Route path="/model-lake" element={<LegacyModelLakeLink />} />
         {/* Catch-all */}
         <Route path="*" element={<Navigate to="/" replace />} />
       </Routes>

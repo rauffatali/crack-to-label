@@ -9,8 +9,9 @@ import tempfile
 import time
 import unittest
 from unittest.mock import patch
+import uuid
 
-from core.trainer import training_run as d, training_workspace as w
+from core.trainer import training_capacity as c, training_run as d, training_workspace as w
 from tests.core.trainer.test_training_staging_seal import request_and_run, PAYLOADS
 
 
@@ -30,11 +31,151 @@ def extended_request():
     return w.ExecutionRequest(d._canonical(value), request.inputs)
 
 
+def extended_workload(scope, images, epochs, *, profile="trusted-local-v1", device="cpu"):
+    from core.trainer import checkpoint_identity, dataset_split_plan
+    from tests.core.trainer.test_training_plan import intent_values, rehash_split, split_wire, wire_from_values
+
+    members = [f"{i:064x}" for i in range(1, images + 1)]
+    split = dataset_split_plan.dataset_split_plan_from_dict(rehash_split({
+        **split_wire(), "train_member_ids": members[:-2], "validation_member_ids": members[-2:],
+    }))
+    base, _ = request_and_run()
+    value = base.to_dict()
+    intent = intent_values(split, epochs=epochs)
+    intent["checkpoint_identity"] = checkpoint_identity.checkpoint_identity_from_dict(
+        value["plan"]["checkpoint_identity"])
+    plan = wire_from_values(intent)
+    roles = c.PRODUCTION_ROLE_CEILINGS.copy()
+    value.update(schema_version=3, plan=plan, recipe=plan["training_config"],
+                 recipe_profile=c.EXTENDED_RESEARCH_RECIPE, execution_profile=profile,
+                 producer_staging={"schema_version": 1, "capacity_bytes": c.PRODUCTION_STAGING_BYTES,
+                                   "inode_limit": c.PRODUCTION_STAGING_INODES})
+    value["artifact_policy"].update(schema_version=3, roles=roles, aggregate_bytes=sum(roles.values()))
+    value["artifact_policy"]["binding"]["plan_digest"] = plan["plan_digest"]
+    if device != "cpu":
+        from core.trainer.training_gpu import TRUSTED_PROFILE
+
+        value["accelerator"] = {"kind": "cuda", "device_uuid": device, "profile": TRUSTED_PROFILE}
+    body = {"submission_id": uuid.uuid4().hex, "project_scope": scope, "snapshot_id": plan["snapshot_id"],
+            "model": "yolov8n.pt", "profile": profile, "device": device,
+            "workload": "extended_research", "checkpoint_reference": "managed:" + "a" * 32 + ".pt",
+            "epochs": epochs, "batch_size": 2, "training_seed": 7,
+            "split": {**split.to_dict()["split_policy"], "train_member_ids": members[:-2],
+                      "validation_member_ids": members[-2:]}}
+    return body, w.ExecutionRequest(d._canonical(value), base.inputs)
+
+
 def synthetic_payloads():
     return {**PAYLOADS, "checkpoint": bytes(range(256)) * (CHECKPOINT_BYTES // 256)}
 
 
+def mock_virtual_memory(**measurements):
+    """Supply deterministic memory measurements without requiring psutil in CI."""
+    from types import SimpleNamespace
+
+    return patch.dict(sys.modules, {"psutil": SimpleNamespace(
+        virtual_memory=lambda: SimpleNamespace(**measurements))})
+
+
 class SchemaTests(unittest.TestCase):
+    def test_preparation_resource_diagnostics_preserve_rejection_boundaries(self):
+        from types import SimpleNamespace
+        from core.trainer.preparation_diagnostics import capture, valid
+        from core.trainer.training_gpu import HOST_MEMORY, LOCAL_HOST_RESERVE
+        gib = 1 << 30
+        values = {"data_bytes": gib//2, "model": "yolov8n.pt", "batch": 2,
+                  "image_size": 160, "accelerated": True, "retain_resume": True}
+        with tempfile.TemporaryDirectory() as root:
+            required_ram = 2*values["data_bytes"] + HOST_MEMORY + LOCAL_HOST_RESERVE
+            envelope = c.production_envelope(values["model"])
+            required_disk = (2*values["data_bytes"] + envelope.staging + 2*envelope.checkpoint
+                             + 3*envelope.file + gib)
+            with mock_virtual_memory(available=required_ram-1):
+                with self.assertRaises(d.TrainingRunError) as memory:
+                    c.local_resource_preflight(root, **values)
+            ram = capture(memory.exception)
+            self.assertEqual(ram["available_bytes"], required_ram-1)
+            self.assertTrue(valid(ram, "local_insufficient_memory"))
+            self.assertFalse(valid({**ram, "available_bytes": required_ram}, ram["code"]))
+            self.assertFalse(valid({**ram, "available_bytes": True}, ram["code"]))
+            self.assertFalse(valid({**ram, "raw_traceback": "private"}, ram["code"]))
+            self.assertFalse(valid(ram, "provider_preflight_failed"))
+            with mock_virtual_memory(available=required_ram), \
+                    patch("shutil.disk_usage", return_value=SimpleNamespace(free=required_disk-1)):
+                with self.assertRaises(d.TrainingRunError) as disk:
+                    c.local_resource_preflight(root, **values)
+            self.assertEqual(capture(disk.exception), {"schema_version": 1,
+                "code": "local_insufficient_disk", "kind": "disk",
+                "required_bytes": required_disk, "available_bytes": required_disk-1})
+            with mock_virtual_memory(available=required_ram), \
+                    patch("shutil.disk_usage", return_value=SimpleNamespace(free=required_disk)):
+                c.local_resource_preflight(root, **values)
+            with mock_virtual_memory(available=required_ram):
+                with self.assertRaises(d.TrainingRunError) as dataset:
+                    c.local_resource_preflight(root, **{**values, "data_bytes": c.LOCAL_DATA_BYTES+1})
+                self.assertEqual(capture(dataset.exception)["limit_bytes"], c.LOCAL_DATA_BYTES)
+                with patch("core.trainer.training_gpu.training_working_memory_mib", return_value=8192):
+                    with self.assertRaises(d.TrainingRunError) as cpu:
+                        c.local_resource_preflight(root, **{**values, "accelerated": False})
+                self.assertEqual(capture(cpu.exception)["kind"], "cpu_memory")
+
+    def test_extended_workload_uses_immutable_plan_at_each_core_admission(self):
+        from core.trainer.training_submission_intent import validate_intent
+        from core.trainer.training_trusted_local import validate_request
+
+        cpu = ("trusted-local-v1", "cpu")
+        for images, epochs, (profile, device), accepted in (
+            (104, 1, cpu, True), (8, 24, cpu, True), (104, 4, cpu, True), (112, 4, cpu, True),
+            (90, 5, cpu, False), (104, 24, cpu, False), (113, 1, cpu, False), (8, 25, cpu, False),
+            (8, 1, ("strict-linux-cpu-v1", "cpu"), False),
+            (8, 1, ("trusted-local-v1", "GPU-00000000-0000-0000-0000-000000000000"), False),
+        ):
+            body, request = extended_workload("a" * 64, images, epochs, profile=profile, device=device)
+            wire = d._decode(request.encoded, limit=49152, depth=10)
+            plan = d._plan.training_plan_from_dict(wire["plan"])
+            checks = {"intent": lambda: validate_intent("training", body),
+                      "provider": lambda: validate_request(wire, plan), "request": request.to_dict,
+                      "budget": lambda: c.production_budget(request), "timing": lambda: c.production_timing(wire)}
+            for name, check in checks.items():
+                with self.subTest(images=images, epochs=epochs, profile=profile, device=device, boundary=name):
+                    if accepted:
+                        check()
+                    else:
+                        with self.assertRaises(d.TrainingRunError):
+                            check()
+
+    def test_extended_transfer_budget_is_request_bound_and_caps_metadata_work(self):
+        from core.trainer import training_capacity as c
+
+        def execution(files, images, epochs, model="yolov8n.pt"):
+            return {"recipe_profile": c.EXTENDED_RESEARCH_RECIPE, "execution_profile": "trusted-local-v1",
+                    "plan": {"training_config": {"epochs": epochs},
+                             "split_plan": {"train_member_ids": [None] * (images - 2),
+                                            "validation_member_ids": [None] * 2}},
+                    "model": {"resource_name": model}, "files": [None] * files}
+
+        small = c.production_timing(execution(20, 8, 1))
+        large = c.production_timing(execution(212, 104, 4))
+        self.assertGreater(large.transfer, small.transfer)
+        self.assertEqual((large.training, large.cpu), (1200, 1080))
+        self.assertLessEqual(c.production_timing(execution(228, 112, 4, "yolo26x.pt")).transfer, 300)
+        self.assertLessEqual(c.production_timing(execution(20, 8, 24, "yolo26x.pt")).transfer, 300)
+        with self.assertRaises(d.TrainingRunError):
+            c.production_timing({**execution(20, 8, 1), "accelerator": {}})
+
+    def test_strict_cpu_policy_selects_only_allowed_logical_cpus(self):
+        from core.trainer import training_cpu_policy as c
+
+        with (
+            patch.object(c.sys, "platform", "linux"),
+            patch.object(c.os, "sched_getaffinity", create=True, side_effect=[{1, 3, 5, 7}, {1, 3}]),
+            patch.object(c.os, "sched_setaffinity", create=True) as apply,
+            patch.dict(c.os.environ),
+        ):
+            self.assertEqual(c.constrain(c.cpu_policy()), 2)
+            apply.assert_called_once_with(0, {1, 3})
+            self.assertEqual(c.os.environ["NUMEXPR_NUM_THREADS"], "1")
+
     def test_expanded_profile_keeps_two_serializations_and_retained_checkpoint_bounded(self):
         from core.trainer import training_capacity as c
 

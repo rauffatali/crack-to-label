@@ -179,6 +179,29 @@ class TrustedLocalTests(unittest.TestCase):
             self.assertEqual(error.exception.code, "ownership_unverified")
             remove.assert_called_once_with(stage.path)
 
+    def test_sharing_retry_can_wait_for_delayed_native_file_release(self):
+        stage = object.__new__(trusted.TrustedStage)
+        stage.path = Path("owned-disposable-test-fixture")
+        stage.directory = SimpleNamespace(identity={"inode": "original"})
+        denied = PermissionError(13, "fixture sharing failure")
+        denied.winerror = 32
+        waited = 0
+
+        def sleep(delay):
+            nonlocal waited
+            waited += delay
+
+        def remove(path):
+            if waited < 2:
+                raise denied
+
+        with patch.object(trusted.shutil, "rmtree", side_effect=remove), patch(
+                "core.storage.paths.directory_identity", return_value=stage.directory.identity), patch.object(
+                trusted.time, "sleep", side_effect=sleep):
+            stage._remove_owned_stage()
+        self.assertGreaterEqual(waited, 2)
+        self.assertLess(waited, 5)
+
     def test_sharing_retry_recovers_when_the_original_directory_quiesces(self):
         stage = object.__new__(trusted.TrustedStage)
         stage.path = Path("owned-disposable-test-fixture")

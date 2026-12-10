@@ -26,6 +26,34 @@ Run the required CI subset:
 python -m unittest discover -s tests/ci -p "test_*.py" -v
 ```
 
+The required hosted workflow is defined in
+[pr-quality-gate.yml](../.github/workflows/pr-quality-gate.yml). In addition
+to the small contract suite, both Python jobs select immutable Trainer,
+storage and native-supervision regressions. The scientific/continuation and
+dataset/partition/recovery groups include class-map import isolation,
+checkpoint-specific metrics, stateful and expanded continuation, recovery
+contracts, live observations, reviewed approval, migration and partition
+integrity.
+
+The lightweight lock does not include model frameworks or psutil. The new
+candidate-performance and local-CUDA modules are therefore selected by their
+dependency-free test methods in required CI. Their full modules (including
+parallel/memory policy checks requiring psutil) remain part of the complete
+application-environment regression. Native cgroup and model-training cases
+remain explicit qualification opt-ins. Do not treat a skip as a native pass.
+
+The required Chromium job runs the following mocked Trainer and Model Lake
+specifications using the existing CI Playwright configuration:
+
+```sh
+npm --prefix gui/web/frontend run test:e2e -- training-run-history.spec.ts model-lake.spec.ts trainer-bulk-approval.spec.ts trainer-partition-planner.spec.ts training-resume.spec.ts
+```
+
+The hosted Python interpreter also needs its normal Tk extension for the
+existing dataset API smoke tests. The lightweight lock deliberately excludes
+model runtimes, not standard-library extension modules. Keep native Linux
+containment, broker and writable-provider qualification steps mandatory.
+
 ## Model-heavy opt-in
 
 The pretrained SAM inference checks may download weights, use available GPU resources, or access Hugging Face. They are skipped unless explicitly enabled. They are not enabled by CI.

@@ -200,7 +200,12 @@ class AppOutputInventoryTests(unittest.TestCase):
         else:
             Image.new("RGB", (16, 16), "white").save(upper)
             inventory = build_inventory(self.session_for(["images/a.png", "images/A.png"]))
-            self.assertEqual(inventory.items, ())
+            self.assertEqual([item["normalized_rel_path"] for item in inventory.items], ["images/a.png"])
+
+            self.write_yolo("images/A.png", "0 0.5 0.5 0.25 0.25\n")
+            inventory = build_inventory(self.session_for(["images/a.png", "images/A.png"]))
+            self.assertEqual({item["normalized_rel_path"] for item in inventory.items}, {"images/a.png", "images/A.png"})
+            self.assertEqual(len({item["stable_image_id"] for item in inventory.items}), 2)
 
     def test_content_record_evidence_can_create_candidate_without_current_output(self) -> None:
         rel_path = "images/content_only.png"

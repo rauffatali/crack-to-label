@@ -88,20 +88,12 @@ ws_router = APIRouter(tags=["ai-ws"])
 # ---------------------------------------------------------------------------
 
 
-def _repo_root():
-    # Resolve repo root from this file's location
-    from pathlib import Path
-
-    return Path(__file__).resolve().parents[4]
-
-
 @router.post("/weights/upload")
 async def upload_custom_weights(file: UploadFile = File(...)) -> dict:
     """Store custom weights transactionally in the browser-managed folder."""
     try:
-        stored = await store_custom_weights(
-            file, managed_weights_root(_repo_root())
-        )
+        root = managed_weights_root(create=True)
+        stored = await store_custom_weights(file, root)
     except UploadPolicyError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
     except Exception as exc:
@@ -116,7 +108,6 @@ async def upload_custom_weights(file: UploadFile = File(...)) -> dict:
         except Exception:
             pass
 
-    root = managed_weights_root(_repo_root())
     return {"ok": True, "path": managed_upload_reference(stored.path, root)}
 
 # ---------------------------------------------------------------------------
@@ -512,10 +503,10 @@ def _local_weights_complete(descriptor, size: str, weights_source: str, custom_p
     if getattr(descriptor, "name", "") == "SAM 3":
         try:
             from core.models.sam import checkpoint_info
-            from core.models.weights import ensure_weights_dir
+            from core.models.weights import get_weights_dir
 
             filename = checkpoint_info("SAM3", size).get("filename")
-            return bool(filename and (ensure_weights_dir() / filename).is_file())
+            return bool(filename and (get_weights_dir() / filename).is_file())
         except Exception:
             return False
     if getattr(descriptor, "backend", "") == "hf":
@@ -524,12 +515,12 @@ def _local_weights_complete(descriptor, size: str, weights_source: str, custom_p
         if repository_id and filename:
             try:
                 from huggingface_hub import try_to_load_from_cache
-                from core.models.weights import ensure_weights_dir
+                from core.models.weights import get_huggingface_cache_dir
 
                 cached = try_to_load_from_cache(
                     repository_id,
                     filename,
-                    cache_dir=str(ensure_weights_dir() / "huggingface" / "hub"),
+                    cache_dir=str(get_huggingface_cache_dir()),
                     revision=getattr(descriptor, "repository_revision", None),
                 )
                 return bool(cached)
@@ -939,13 +930,15 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
     if body.weights == "custom" and body.custom_path:
         weights_source = "custom"
         try:
-            managed_path = resolve_managed_upload_reference(
-                body.custom_path, managed_weights_root(_repo_root())
-            )
+            managed_path = (resolve_managed_upload_reference(
+                body.custom_path, managed_weights_root()
+            ) if body.custom_path.strip().startswith("managed:") else None)
         except UploadPolicyError as exc:
             raise HTTPException(
                 status_code=exc.status_code, detail=exc.message
             ) from exc
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail="Managed checkpoint storage is unavailable.") from exc
         custom_path = str(managed_path) if managed_path is not None else body.custom_path
     else:
         weights_source = body.size

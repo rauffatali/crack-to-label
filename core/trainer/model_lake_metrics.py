@@ -8,8 +8,21 @@ CLASS_FIELDS = ("mean_iou", "mean_dice", "median_iou", "median_dice", "mean_prec
                 "global_iou", "global_dice", "global_precision", "global_recall")
 FOREGROUND_FIELDS = ("mean_iou", "mean_dice", "median_iou", "median_dice", "mean_precision", "mean_recall")
 _CLASS = re.compile(r"(?:0|[1-9][0-9]{0,2})\Z")
-_LABELS = {"map50": "mAP50", "map50_95": "mAP50–95", "iou": "IoU", "dice": "Dice",
+_LABELS = {"map50": "AP50", "map50_95": "AP", "iou": "IoU", "dice": "Dice",
            "precision": "precision", "recall": "recall"}
+
+
+def epoch_validation_scores(row):
+    """Project validation AP from the exact retained checkpoint epoch."""
+    if row is None:
+        return None
+    keys = {"precision": "precision", "recall": "recall", "map50": "mAP50", "map50_95": "mAP50-95"}
+
+    def scores(suffix):
+        values = {name: row.get(f"metrics/{key}({suffix})") for name, key in keys.items()}
+        return values if any(value is not None for value in values.values()) else None
+
+    return {"box": scores("B"), "mask": scores("M")}
 
 
 def _metric_paths(classes, segmentation):

@@ -47,8 +47,11 @@ class TrainingGeometryPolicyError(ValueError):
         self.code = code
 
 
-def _error(code="invalid_training_geometry_policy"):
-    raise TrainingGeometryPolicyError(code) from None
+def _error(code="invalid_training_geometry_policy", detail=None):
+    error = TrainingGeometryPolicyError(code)
+    if detail is not None:
+        error.detail = detail
+    raise error from None
 
 
 def _validate_fields(schema, kind):
@@ -268,26 +271,37 @@ def _intersect(a, b, c, d):
 
 
 def _validate_ring(points, width, height):
-    if any(not (0 <= x <= width and 0 <= y <= height) for x, y in points):
-        _error("invalid_training_source_geometry")
+    for index, (x, y) in enumerate(points, start=1):
+        if not (0 <= x <= width and 0 <= y <= height):
+            _error("invalid_training_source_geometry", f"Polygon vertex {index} is outside the image.")
     if len(set(points)) != len(points):
-        _error("invalid_training_source_geometry")
+        _error("invalid_training_source_geometry", "Polygon contains repeated nonconsecutive vertices.")
     exact = tuple(tuple(Fraction(c) for c in p) for p in points)
     n = len(exact)
     area = sum(exact[i][0] * exact[(i + 1) % n][1]
                - exact[(i + 1) % n][0] * exact[i][1] for i in range(n))
     if area == 0:
-        _error("invalid_training_source_geometry")
+        _error("invalid_training_source_geometry", "Polygon has zero signed area; it may cross itself or be degenerate.")
+    # Disjoint closed edge bounds prove that no intersection is possible.
+    # Retain exact rational predicates for every overlapping/touching pair;
+    # neither a floating-point tolerance nor a topology heuristic is used.
+    bounds = tuple((min(a[0], b[0]), min(a[1], b[1]),
+                    max(a[0], b[0]), max(a[1], b[1]))
+                   for a, b in zip(points, points[1:] + points[:1]))
     for i in range(n):
         a, b, c = exact[i - 1], exact[i], exact[(i + 1) % n]
         # Collinear neighbors may continue forward but cannot retrace an edge.
         if _cross(a, b, c) == 0 and sum((b[k] - a[k]) * (c[k] - b[k]) for k in (0, 1)) <= 0:
-            _error("invalid_training_source_geometry")
-        for j in range(i + 1, n):
-            if j == i + 1 or (i == 0 and j == n - 1):
+            _error("invalid_training_source_geometry", f"Polygon retraces an edge at vertex {i+1}.")
+        x1, y1, x2, y2 = bounds[i]
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue
+            x3, y3, x4, y4 = bounds[j]
+            if x2 < x3 or x4 < x1 or y2 < y3 or y4 < y1:
                 continue
             if _intersect(exact[i], exact[(i + 1) % n], exact[j], exact[(j + 1) % n]):
-                _error("invalid_training_source_geometry")
+                _error("invalid_training_source_geometry", f"Polygon has intersecting or overlapping edges {i+1} and {j+1}.")
 
 
 def _convert(kind, source_kind, geometry, width, height):
@@ -301,7 +315,7 @@ def _convert(kind, source_kind, geometry, width, height):
         coordinates = tuple(_coordinate(c) for c in geometry)
         x1, y1, x2, y2 = coordinates
         if not (0 <= x1 < x2 <= width and 0 <= y1 < y2 <= height):
-            _error("invalid_training_source_geometry")
+            _error("invalid_training_source_geometry", "Bounding box is outside the image or has nonpositive extent.")
         return ("axis_aligned_box", coordinates, behavior)
     if source_kind == "polygon_group":
         _container(geometry, minimum=2)
@@ -342,4 +356,11 @@ def convert_training_geometry_collection(policy, *, source_geometries, coordinat
         _error("ambiguous_training_geometry_representations")
     if not source_geometries and kind == "semantic_geometry_deferred":
         _error("deferred_training_geometry_conversion")
-    return tuple(_convert(kind, unit[0], unit[1], image_width, image_height) for unit in source_geometries)
+    converted = []
+    for index, unit in enumerate(source_geometries):
+        try:
+            converted.append(_convert(kind, unit[0], unit[1], image_width, image_height))
+        except TrainingGeometryPolicyError as error:
+            error.geometry_index = index
+            raise
+    return tuple(converted)

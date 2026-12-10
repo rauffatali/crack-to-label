@@ -50,7 +50,11 @@ class DurableFixture:
         self.root.mkdir(mode=0o700)
         source = self.root / "source"
         source.mkdir(mode=0o700)
-        self.application = ApplicationStorage.initialize(root_override=self.root / "application")
+        # Select this fixture's explicit root only during initialization;
+        # restore the inherited selector even if setup raises.
+        with patch.dict(os.environ):
+            os.environ.pop("CRACK_TO_LABEL_APP_ROOT", None)
+            self.application = ApplicationStorage.initialize(root_override=self.root / "application")
         self.project = self.application.register_project(source)
         self.store = TrainingRunStore.initialize(project=self.project)
         self.request = self.request_override if self.request_override is not None else request_and_run()[0]

@@ -97,7 +97,7 @@ def _metric_value(value):
     return number if math.isfinite(number) else None
 
 
-def _metrics(raw, epochs, limit, *, scientific=False):
+def _metrics(raw, epochs, limit, *, scientific=False, epoch_offset=0):
     rows = csv.reader(io.StringIO(raw.decode("utf-8"), newline=""), strict=True)
     fields = [field.strip() for field in next(rows, [])]
     if (not fields or fields[0] != "epoch" or len(fields) < 2 or len(fields) > 64
@@ -112,11 +112,11 @@ def _metrics(raw, epochs, limit, *, scientific=False):
         if expected > epochs or len(row) != len(fields):
             d._fail("provider_output_invalid")
         values = [float(row[0]), *(_metric_value(value) for value in row[1:])]
-        if values[0] != expected or (not scientific and any(value is None for value in values)):
+        if values[0] != expected + epoch_offset or (not scientific and any(value is None for value in values)):
             d._fail("provider_output_invalid")
         values_by_key = dict(zip(fields, [expected, *values[1:]]))
         if scientific:
-            if row[0] != str(expected):
+            if row[0] != str(expected + epoch_offset):
                 d._fail("provider_output_invalid")
             previous_time = _validate_observation(values_by_key, previous_time)
         record = d._canonical(values_by_key) + b"\n"
@@ -130,7 +130,8 @@ def _metrics(raw, epochs, limit, *, scientific=False):
 
 
 @contextmanager
-def open_staged_output(directory, *, epochs, role_limits, trusted_local=False, task=None):
+def open_staged_output(directory, *, epochs, role_limits, trusted_local=False, task=None, parent=None,
+                       research_settings=None, continuation=None, class_plan=None, class_population=None):
     """Inspect fixed leaves after writer revocation, keeping the chosen file pinned.
 
     The caller owns quiescence and capacity admission. This function only reads.
@@ -139,7 +140,12 @@ def open_staged_output(directory, *, epochs, role_limits, trusted_local=False, t
         d._fail("provider_preflight_failed")
     d._integer(epochs, 1, 500)
     scientific = task is not None
-    roles = ("best", "last") if scientific else ("checkpoint",)
+    resume = "resume" in role_limits
+    if continuation is not None and (not resume or parent is not None):
+        d._fail("provider_preflight_failed")
+    if resume and (not scientific or not trusted_local):
+        d._fail("provider_preflight_failed")
+    roles = (("best", "last", "resume") if resume else ("best", "last")) if scientific else ("checkpoint",)
     d._fields(role_limits, (*roles, "metrics", "summary"))
     if scientific and task not in ("detect", "segment"):
         d._fail("provider_output_invalid")
@@ -161,7 +167,9 @@ def open_staged_output(directory, *, epochs, role_limits, trusted_local=False, t
             if int(weights.identity["device"]) != device:
                 d._fail("provider_output_invalid")
             names = w._names(weights)
-            if not names or (not scientific and "last.pt" not in names) or not names <= {"last.pt", "best.pt"}:
+            allowed_weights = {"last.pt", "best.pt", "resume.pt"} if resume else {"last.pt", "best.pt"}
+            if (not names or (not scientific and "last.pt" not in names) or not names <= allowed_weights
+                    or resume and not {"last.pt", "resume.pt"} <= names):
                 d._fail("provider_output_invalid")
             selected = "best.pt" if "best.pt" in names else "last.pt"
             observed = {}
@@ -175,9 +183,12 @@ def open_staged_output(directory, *, epochs, role_limits, trusted_local=False, t
                     d._fail("provider_quota_exceeded")
                 observed[name] = (fd, info)
             metrics = _metrics(w._read(directory, "results.csv", role_limits["metrics"]),
-                               epochs, role_limits["metrics"], scientific=scientific)
+                               epochs, role_limits["metrics"], scientific=scientific,
+                               epoch_offset=continuation["source_epoch"] if continuation else 0)
             if scientific:
-                summary = _summary(directory, allowed, names, epochs, task)
+                summary = _summary(directory, allowed, names, epochs, task, parent, research_settings,
+                                   resume=resume, continuation=continuation, summary_limit=role_limits["summary"],
+                                   metrics=metrics, class_plan=class_plan, class_population=class_population)
                 checkpoints = tuple(StagedCheckpoint(name.removesuffix(".pt"), name, observed[name][0])
                                     for name in sorted(names))
             else:
@@ -199,31 +210,69 @@ def open_staged_output(directory, *, epochs, role_limits, trusted_local=False, t
         if w._names(weights) != names or w._names(directory) != allowed:
             d._fail("provider_output_invalid")
 
-def _summary(directory, allowed, names, epochs, task):
+def _summary(directory, allowed, names, epochs, task, parent, research_settings, *, resume=False, continuation=None,
+             summary_limit=16384, metrics=None, class_plan=None, class_population=None):
+    from core.trainer.training_initialization import validate_parent_output
+    from core.trainer.training_research_settings import validate_effective
+
     observations = {"best": None, "last": None}
     duration = optimizer_steps = None
     settings = None
+    evidence = continuation_evidence = None
+    class_evidence = None
+    from core.trainer.training_continuation import validate_output
+    target_epoch = epochs + (continuation["source_epoch"] if continuation else 0)
+    if resume and "training-result.json" not in allowed:
+        d._fail("provider_output_invalid")
     if "training-result.json" in allowed:
-        metadata = d._decode(w._read(directory, "training-result.json", 2048))
-        d._fields(metadata, ("checkpoint_epochs", "duration_ms", "optimizer_steps", "settings"))
+        metadata = d._decode(w._read(directory, "training-result.json", max(2048, summary_limit)))
+        if type(metadata) is not dict:
+            d._fail("provider_output_invalid")
+        if "class_validation" in metadata:
+            class_evidence = metadata.pop("class_validation")
+            if type(class_evidence) is not dict:
+                d._fail("provider_output_invalid")
+        if len(d._canonical(metadata)) > 2048:
+            d._fail("provider_quota_exceeded")
+        fields = ("checkpoint_epochs", "duration_ms", "optimizer_steps", "settings")
+        if resume:
+            fields += ("resume_epoch",)
+        if continuation is not None:
+            fields += ("continuation",)
+        d._fields(metadata, (*fields, "parent_checkpoint") if parent is not None else fields)
+        if resume:
+            d._integer(metadata["resume_epoch"], target_epoch, target_epoch)
+        continuation_evidence = metadata.get("continuation")
+        validate_output(continuation, continuation_evidence, epochs)
+        evidence = metadata.get("parent_checkpoint")
         duration, optimizer_steps = metadata["duration_ms"], metadata["optimizer_steps"]
         d._integer(duration, 0, 86400000)
         d._integer(optimizer_steps, 1, 10000000)
         settings = metadata["settings"]
-        expected = {"imgsz", "optimizer", "nbs", "warmup_epochs", "close_mosaic"}
-        if type(settings) is not dict or set(settings) not in (expected, expected | {"lr0", "warmup_bias_lr"}):
-            d._fail("provider_output_invalid")
-        for key, value in settings.items():
-            if type(value) is not str or (key == "optimizer" and value not in ("SGD", "AdamW")
-                    or key != "optimizer" and re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,10})?", value) is None):
-                d._fail("provider_output_invalid")
         observations = metadata["checkpoint_epochs"]
-    validate_checkpoint_epochs(observations, {name.removesuffix(".pt") for name in names}, epochs)
-    return {"schema_version": 2, "completed_epochs": epochs, "checkpoint_epochs": observations,
+    if settings is not None or research_settings is not None:
+        validate_effective(settings, research_settings)
+    validate_checkpoint_epochs(observations, {name.removesuffix(".pt") for name in names if name != "resume.pt"}, epochs)
+    if resume and observations["last"] != epochs:
+        d._fail("provider_output_invalid")
+    validate_parent_output(parent, evidence)
+    summary = {"schema_version": 2, "completed_epochs": epochs, "checkpoint_epochs": observations,
             "duration_ms": duration, "optimizer_steps": optimizer_steps, "effective_settings": settings,
+            **({"resume_state": {"format": "ultralytics-native-v1", "epoch": target_epoch}} if resume else {}),
+            **({"continuation": continuation_evidence} if continuation is not None else {}),
+            **({"parent_checkpoint": evidence} if parent is not None else {}),
             "checkpoint_selection": {"framework": "ultralytics", "framework_version": "8.4.2",
                                      "fitness": ["box_map50_95", "mask_map50_95"] if task == "segment"
                                      else ["box_map50_95"], "ties": "latest"}}
+    if class_evidence is not None:
+        from .training_class_metrics import fit_validation, project_validation
+        if class_plan is None or class_population is None:
+            d._fail("provider_output_invalid")
+        project_validation(class_evidence, plan=class_plan, observations=read_epoch_metrics(metrics, epochs),
+                           checkpoint_epochs=observations, segmentation=task == "segment",
+                           population=class_population() if "status" not in class_evidence else None)
+        summary = fit_validation(summary, class_evidence, summary_limit, newline=True)
+    return summary
 
 
 def validate_checkpoint_epochs(observations, roles, epochs):

@@ -13,18 +13,31 @@ from PIL import Image
 import torch
 
 from models.base import BaseModelRunner, ModelPrediction
-from core.models.yolo import default_weights_path, label_from_index, build_mask_canvas
-from core.models.weights import ensure_weights_dir
+from core.models.yolo import (
+    bind_ultralytics_weights, configure_ultralytics, default_weights_path,
+    label_from_index, build_mask_canvas,
+)
+from core.models.weights import ensure_weights_dir, get_repo_root
+from core.storage import StorageError
 
+_ULTRALYTICS_STORAGE_ERROR = None
 try:
+    _config = configure_ultralytics()
     from ultralytics import YOLO
+    bind_ultralytics_weights(_config)
 except ImportError:
     YOLO = None
+except (StorageError, OSError) as exc:
+    # An unavailable optional model cache must not disable the Annotator.
+    _ULTRALYTICS_STORAGE_ERROR = exc
+    YOLO = None
 
-try:
-    from ultralytics.models.yolo.yoloe import YOLOEVPSegPredictor
-except Exception:
-    YOLOEVPSegPredictor = None
+YOLOEVPSegPredictor = None
+if YOLO is not None:
+    try:
+        from ultralytics.models.yolo.yoloe import YOLOEVPSegPredictor
+    except Exception:
+        pass
 
 
 class YOLOModelRunner(BaseModelRunner):
@@ -60,23 +73,25 @@ class YOLOModelRunner(BaseModelRunner):
     def _relocate_mobileclip_artifacts(self):
         """Move already-downloaded mobileclip TorchScript blobs from repo root to weights/."""
         weights_dir = ensure_weights_dir()
-        repo_root = weights_dir.parent
+        repo_root = get_repo_root()
         for src in repo_root.glob("mobileclip*.ts"):
             dst = weights_dir / src.name
             if src.resolve() == dst.resolve():
                 continue
             try:
-                if dst.exists():
-                    src.unlink(missing_ok=True)
-                else:
+                if not dst.exists():
                     shutil.move(str(src), str(dst))
+                # A pre-existing shared cache entry may differ. Do not
+                # delete or replace either copy on that basis alone.
             except Exception:
                 # Best-effort cleanup only.
                 pass
 
     def load_weights(self, weights_source: str, custom_path: str):
+        if _ULTRALYTICS_STORAGE_ERROR is not None:
+            raise RuntimeError("Ultralytics configuration storage is unavailable. Check the application root and restart.") from _ULTRALYTICS_STORAGE_ERROR
         if YOLO is None:
-            raise ImportError("Ultralytics is required for YOLO models. Install ultralytics>=8.2.0.")
+            raise ImportError("Ultralytics is required for YOLO models. Install ultralytics==8.4.2.")
         if weights_source == "custom":
             if not custom_path:
                 raise ValueError("Provide a path to the custom YOLO weights file.")
@@ -105,6 +120,10 @@ class YOLOModelRunner(BaseModelRunner):
 
     def load_registered_weights(self, checkpoint, target, classes):
         """Install an explicitly trusted Trainer checkpoint from an admitted stream."""
+        if _ULTRALYTICS_STORAGE_ERROR is not None:
+            raise RuntimeError("Ultralytics configuration storage is unavailable. Check the application root and restart.") from _ULTRALYTICS_STORAGE_ERROR
+        if YOLO is None:
+            raise ImportError("Ultralytics is required for YOLO models. Install ultralytics==8.4.2.")
         from ultralytics.nn.tasks import DetectionModel, SegmentationModel
         from ultralytics.utils import ROOT, YAML
         from core.trainer.model_lake import ModelLakeError

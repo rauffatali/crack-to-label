@@ -1,5 +1,9 @@
 """Explicit disposable Linux staging fixture; never called by production workers."""
-import os,sys,pathlib,json,time,errno,stat,fcntl,socket,array,select,signal,subprocess,hashlib,traceback,resource,ast
+import sys
+if sys.platform != "linux":
+ import unittest
+ raise unittest.SkipTest("Native producer staging fixture requires Linux")
+import os,pathlib,json,time,errno,stat,fcntl,socket,array,select,signal,subprocess,hashlib,traceback,resource,ast
 LIMIT=65536
 if __name__ == '__main__':
  sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[3]))

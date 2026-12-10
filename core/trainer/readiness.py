@@ -231,8 +231,45 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any], dataset_root: Pat
             pass
 
 
+def _is_original_pr_content(payload: Mapping[str, Any], rel_path: str) -> bool:
+    """Recognize the original v1 producer record, never as an authority.
+
+    v1 summaries do not bind image bytes or current raw semantics. Only a
+    fresh, explicitly requested adoption may replace this known format.
+    Unknown, mixed-schema, malformed and misbound records remain blocked.
+    """
+    fields = {
+        "schema_version", "rel_path", "annotation_digest", "class_map_digest",
+        "annotation_count", "box_count", "polygon_count", "class_count",
+        "class_instance_counts", "has_unresolved_review", "invalid_labels",
+    }
+    if set(payload) != fields or type(payload.get("schema_version")) is not int or payload["schema_version"] != 1:
+        return False
+    if payload["rel_path"] != rel_path:
+        return False
+    for field in ("annotation_digest", "class_map_digest"):
+        if not isinstance(payload[field], str) or not _DIGEST_RE.fullmatch(payload[field]):
+            return False
+    for field in ("annotation_count", "box_count", "polygon_count", "class_count"):
+        if type(payload[field]) is not int or payload[field] < 0:
+            return False
+    counts = payload["class_instance_counts"]
+    invalid = payload["invalid_labels"]
+    return (
+        isinstance(counts, dict)
+        and all(isinstance(k, str) and bool(k.strip()) and type(v) is int and v > 0
+                for k, v in counts.items())
+        and payload["annotation_count"] == payload["box_count"] + payload["polygon_count"]
+        and payload["class_count"] == len(counts)
+        and sum(counts.values()) <= payload["annotation_count"]
+        and type(payload["has_unresolved_review"]) is bool
+        and isinstance(invalid, list)
+        and all(isinstance(label, str) for label in invalid)
+    )
+
+
 def _read_content(
-    dataset_root: Path, rel_path: str, read_context: Any = None
+    dataset_root: Path, rel_path: str, read_context: Any = None, *, allow_legacy: bool = False
 ) -> dict[str, Any] | None:
     payload = _read_json(
         content_record_path(dataset_root, rel_path, read_context),
@@ -242,6 +279,8 @@ def _read_content(
     if payload is None:
         return None
     if payload.get("schema_version") != CONTENT_RECORD_SCHEMA_VERSION:
+        if allow_legacy and _is_original_pr_content(payload, rel_path):
+            return payload
         raise LifecycleError("repair_required", "Trainer content metadata requires safe recovery.")
     if payload.get("normalized_rel_path") != rel_path:
         raise LifecycleError("repair_required", "Trainer content metadata is inconsistent.")
@@ -390,133 +429,146 @@ class AppOutputLifecycle:
                     approval_state=None,
                 )
 
-            try:
-                content = _read_content(self.dataset_root, normalized, read_context)
-                manifest, legacy_manifest = _read_approval_manifest(
-                    self.dataset_root, normalized, read_context
-                )
-            except LifecycleError as exc:
-                return LifecycleStatus(
-                    stable_image_id=content_record_key(normalized),
-                    normalized_rel_path=normalized,
-                    current_raw_identity=raw.raw_identity_digest,
-                    adopted_identity=None,
-                    approved_identity=None,
-                    state="invalid",
-                    reason_code=exc.code,
-                    eligible=False,
-                    annotation_count=raw.annotation_count,
-                    class_map_digest=raw.class_map_digest,
-                    approval_state=None,
-                )
-            except RawOutputValidationError as exc:
-                if read_context is None:
-                    raise
-                return LifecycleStatus(
-                    stable_image_id=content_record_key(normalized),
-                    normalized_rel_path=normalized,
-                    current_raw_identity=raw.raw_identity_digest,
-                    adopted_identity=None,
-                    approved_identity=None,
-                    state="invalid",
-                    reason_code=exc.code,
-                    eligible=False,
-                    annotation_count=raw.annotation_count,
-                    class_map_digest=raw.class_map_digest,
-                    approval_state=None,
-                )
+            return self._status_from_identity(normalized, raw, read_context=read_context)
 
-            if content is None:
-                return LifecycleStatus(
-                    stable_image_id=content_record_key(normalized),
-                    normalized_rel_path=normalized,
-                    current_raw_identity=raw.raw_identity_digest,
-                    adopted_identity=None,
-                    approved_identity=None,
-                    state="requires_adoption",
-                    reason_code="adoption_required",
-                    eligible=False,
-                    annotation_count=raw.annotation_count,
-                    class_map_digest=raw.class_map_digest,
-                    approval_state=None,
-                )
-            try:
-                _assert_content_current(content, raw)
-            except LifecycleError as exc:
-                return LifecycleStatus(
-                    stable_image_id=content_record_key(normalized),
-                    normalized_rel_path=normalized,
-                    current_raw_identity=raw.raw_identity_digest,
-                    adopted_identity=content.get("raw_identity_digest"),
-                    approved_identity=None,
-                    state="invalid",
-                    reason_code=exc.code,
-                    eligible=False,
-                    annotation_count=raw.annotation_count,
-                    class_map_digest=raw.class_map_digest,
-                    approval_state=None,
-                )
+    def _status_from_identity(self, normalized, raw, *, read_context):
+        """Project fresh identity and approval bytes captured within one operation.
 
-            adopted = str(content["raw_identity_digest"])
-            if adopted != raw.raw_identity_digest:
-                return LifecycleStatus(
-                    stable_image_id=content_record_key(normalized),
-                    normalized_rel_path=normalized,
-                    current_raw_identity=raw.raw_identity_digest,
-                    adopted_identity=adopted,
-                    approved_identity=_approval_identity(manifest, normalized),
-                    state="stale",
-                    reason_code="raw_identity_changed",
-                    eligible=False,
-                    annotation_count=raw.annotation_count,
-                    class_map_digest=raw.class_map_digest,
-                    approval_state=_approval_state(manifest, normalized),
-                )
+        Only internal callers that have just computed raw from this dataset
+        may use this helper; the lifecycle lock must already be held.
+        """
+        if raw.normalized_rel_path != normalized or raw.class_map_digest != self.class_map_digest:
+            raise LifecycleConflictError()
+        try:
+            content = _read_content(self.dataset_root, normalized, read_context, allow_legacy=True)
+            manifest, legacy_manifest = _read_approval_manifest(
+                self.dataset_root, normalized, read_context
+            )
+        except LifecycleError as exc:
+            return LifecycleStatus(
+                stable_image_id=content_record_key(normalized),
+                normalized_rel_path=normalized,
+                current_raw_identity=raw.raw_identity_digest,
+                adopted_identity=None,
+                approved_identity=None,
+                state="invalid",
+                reason_code=exc.code,
+                eligible=False,
+                annotation_count=raw.annotation_count,
+                class_map_digest=raw.class_map_digest,
+                approval_state=None,
+            )
+        except RawOutputValidationError as exc:
+            if read_context is None:
+                raise
+            return LifecycleStatus(
+                stable_image_id=content_record_key(normalized),
+                normalized_rel_path=normalized,
+                current_raw_identity=raw.raw_identity_digest,
+                adopted_identity=None,
+                approved_identity=None,
+                state="invalid",
+                reason_code=exc.code,
+                eligible=False,
+                annotation_count=raw.annotation_count,
+                class_map_digest=raw.class_map_digest,
+                approval_state=None,
+            )
 
-            approval = manifest["approvals"].get(normalized)
-            approved_identity = _approval_identity(manifest, normalized)
-            approval_state = _approval_state(manifest, normalized)
-            if approval is None:
-                state = "awaiting_approval"
-                reason = "approval_required"
-                eligible = False
-            elif legacy_manifest or not _valid_approval_record(approval):
-                state = "stale"
-                reason = "legacy_approval_stale"
-                eligible = False
-            elif approved_identity != raw.raw_identity_digest or approved_identity != adopted:
-                state = "stale"
-                reason = "approval_identity_changed"
-                eligible = False
-            elif approval_state == APPROVED_FOR_TRAINING and raw.annotation_count == 0:
-                state = "invalid"
-                reason = "approval_mode_mismatch"
-                eligible = False
-            elif approval_state == CONFIRMED_EMPTY and raw.annotation_count != 0:
-                state = "invalid"
-                reason = "approval_mode_mismatch"
-                eligible = False
-            elif raw.has_unresolved_review:
-                state = "awaiting_approval"
-                reason = "review_required"
-                eligible = False
-            else:
-                state = "approved"
-                reason = None
-                eligible = True
+        legacy_content = content is not None and content["schema_version"] == 1
+        if content is None or legacy_content:
+            return LifecycleStatus(
+                stable_image_id=content_record_key(normalized),
+                normalized_rel_path=normalized,
+                current_raw_identity=raw.raw_identity_digest,
+                adopted_identity=None,
+                approved_identity=None,
+                state="requires_adoption",
+                reason_code=("review_required" if legacy_content and raw.has_unresolved_review
+                             else "legacy_content_reapproval_required" if legacy_content
+                             else "adoption_required"),
+                eligible=False,
+                annotation_count=raw.annotation_count,
+                class_map_digest=raw.class_map_digest,
+                approval_state=None,
+            )
+        try:
+            _assert_content_current(content, raw)
+        except LifecycleError as exc:
+            return LifecycleStatus(
+                stable_image_id=content_record_key(normalized),
+                normalized_rel_path=normalized,
+                current_raw_identity=raw.raw_identity_digest,
+                adopted_identity=content.get("raw_identity_digest"),
+                approved_identity=None,
+                state="invalid",
+                reason_code=exc.code,
+                eligible=False,
+                annotation_count=raw.annotation_count,
+                class_map_digest=raw.class_map_digest,
+                approval_state=None,
+            )
+
+        adopted = str(content["raw_identity_digest"])
+        if adopted != raw.raw_identity_digest:
             return LifecycleStatus(
                 stable_image_id=content_record_key(normalized),
                 normalized_rel_path=normalized,
                 current_raw_identity=raw.raw_identity_digest,
                 adopted_identity=adopted,
-                approved_identity=approved_identity,
-                state=state,
-                reason_code=reason,
-                eligible=eligible,
+                approved_identity=_approval_identity(manifest, normalized),
+                state="stale",
+                reason_code="raw_identity_changed",
+                eligible=False,
                 annotation_count=raw.annotation_count,
                 class_map_digest=raw.class_map_digest,
-                approval_state=approval_state,
+                approval_state=_approval_state(manifest, normalized),
             )
+
+        approval = manifest["approvals"].get(normalized)
+        approved_identity = _approval_identity(manifest, normalized)
+        approval_state = _approval_state(manifest, normalized)
+        if approval is None:
+            state = "awaiting_approval"
+            reason = "approval_required"
+            eligible = False
+        elif legacy_manifest or not _valid_approval_record(approval):
+            state = "stale"
+            reason = "legacy_approval_stale"
+            eligible = False
+        elif approved_identity != raw.raw_identity_digest or approved_identity != adopted:
+            state = "stale"
+            reason = "approval_identity_changed"
+            eligible = False
+        elif approval_state == APPROVED_FOR_TRAINING and raw.annotation_count == 0:
+            state = "invalid"
+            reason = "approval_mode_mismatch"
+            eligible = False
+        elif approval_state == CONFIRMED_EMPTY and raw.annotation_count != 0:
+            state = "invalid"
+            reason = "approval_mode_mismatch"
+            eligible = False
+        elif raw.has_unresolved_review:
+            state = "awaiting_approval"
+            reason = "review_required"
+            eligible = False
+        else:
+            state = "approved"
+            reason = None
+            eligible = True
+        return LifecycleStatus(
+            stable_image_id=content_record_key(normalized),
+            normalized_rel_path=normalized,
+            current_raw_identity=raw.raw_identity_digest,
+            adopted_identity=adopted,
+            approved_identity=approved_identity,
+            state=state,
+            reason_code=reason,
+            eligible=eligible,
+            annotation_count=raw.annotation_count,
+            class_map_digest=raw.class_map_digest,
+            approval_state=approval_state,
+        )
 
     def adopt(self, rel_path: str, *, expected_raw_identity: str) -> LifecycleStatus:
         normalized = normalize_rel_path(rel_path)
@@ -526,13 +578,16 @@ class AppOutputLifecycle:
             if raw.raw_identity_digest != expected_raw_identity:
                 raise LifecycleConflictError()
             manifest, legacy_manifest = _read_approval_manifest(self.dataset_root, normalized)
-            existing = _read_content(self.dataset_root, normalized)
-            if existing is not None:
+            existing = _read_content(self.dataset_root, normalized, allow_legacy=True)
+            legacy_content = existing is not None and existing["schema_version"] == 1
+            if existing is not None and not legacy_content:
                 _assert_content_current(existing, raw)
             next_record = _content_record(raw)
 
             previous_approval = manifest["approvals"].get(normalized)
-            missing_record_recovery = existing is None
+            # Clear even a seemingly matching v2 approval before replacing an
+            # old/unbound content record. A crash cannot implicitly approve it.
+            missing_record_recovery = existing is None or legacy_content
             if missing_record_recovery and (
                 legacy_manifest or previous_approval is not None
             ):

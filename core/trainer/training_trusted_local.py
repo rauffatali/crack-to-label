@@ -18,18 +18,19 @@ from . import training_run as d
 
 PROFILE = "trusted-local-v1"
 CONTEXT_PREFIX = PROFILE + ":"
-_SHARING_RETRY_DELAYS = (.025, .05, .1, .2, .4)
+_SHARING_RETRY_DELAYS = (.025, .05, .1, .2, .4, 1, 2)
 
 
 def is_trusted_local(value):
     return type(value) is dict and value.get("execution_profile") == PROFILE
 
 
-def validate_request(value, plan):
+def validate_request(value, plan, *, historical=False):
     from .training_workspace import RETAINED_POLICY_VERSIONS
     from .training_capacity import (
-        SMOKE_RECIPE, RESEARCH_RECIPE, PRODUCTION_STAGING_INODES, TRUSTED_RESEARCH_RECIPE,
-        TRUSTED_RESEARCH_EPOCHS, TRUSTED_RESEARCH_BATCH,
+        SMOKE_RECIPE, RESEARCH_RECIPES, PRODUCTION_STAGING_INODES, TRUSTED_RESEARCH_RECIPE,
+        TRUSTED_RESEARCH_EPOCHS, TRUSTED_RESEARCH_BATCH, EXTENDED_RESEARCH_RECIPE, EXTENDED_RESEARCH_EPOCHS,
+        validate_extended_plan, LOCAL_RESEARCH_RECIPE, LOCAL_MAX_EPOCHS, LOCAL_MAX_BATCH, validate_local_workload,
     )
     from .training_gpu import validate_request as validate_gpu
     from models.ultralytics.train.model_support import resolve_model_target
@@ -39,15 +40,24 @@ def validate_request(value, plan):
     if (not is_trusted_local(value) or value["schema_version"] != 3
             or value.get("artifact_policy", {}).get("schema_version") not in RETAINED_POLICY_VERSIONS
             or value.get("producer_staging", {}).get("inode_limit") != PRODUCTION_STAGING_INODES
-            or value.get("recipe_profile") not in (SMOKE_RECIPE, RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE)
+            or value.get("recipe_profile") not in (SMOKE_RECIPE, *RESEARCH_RECIPES)
             or target.resource_name not in CHECKPOINTS
             or value["model"] != {"resource_name": target.resource_name,
                                   "checkpoint_input": target.resource_name}
             or value["recipe"] != plan.training_config.to_dict()):
         d._fail("provider_preflight_failed")
     research = value["recipe_profile"] == TRUSTED_RESEARCH_RECIPE
-    if (plan.training_config.epochs > (TRUSTED_RESEARCH_EPOCHS if research else 3)
-            or plan.training_config.batch_size > (TRUSTED_RESEARCH_BATCH if research else 2)):
+    extended = value["recipe_profile"] == EXTENDED_RESEARCH_RECIPE
+    if extended and not historical:
+        validate_extended_plan(plan, profile=value["execution_profile"], accelerated="accelerator" in value)
+    elif extended and "accelerator" in value:
+        d._fail("provider_preflight_failed")
+    local=value["recipe_profile"] == LOCAL_RESEARCH_RECIPE
+    if local:
+        validate_local_workload(len(plan.split_plan.train_member_ids)+len(plan.split_plan.validation_member_ids),plan.training_config.epochs,plan.training_config.batch_size,profile=value["execution_profile"])
+    max_epochs = LOCAL_MAX_EPOCHS if local else EXTENDED_RESEARCH_EPOCHS if extended else TRUSTED_RESEARCH_EPOCHS if research else 3
+    if (plan.training_config.epochs > max_epochs
+            or plan.training_config.batch_size > (LOCAL_MAX_BATCH if local else TRUSTED_RESEARCH_BATCH if research or extended else 2)):
         d._fail("provider_quota_exceeded")
     if "accelerator" in value:
         validate_gpu(value, plan)
@@ -56,18 +66,17 @@ def validate_request(value, plan):
 def preflight(request):
     from .training_capacity import production_budget
     from .training_gpu import preflight as gpu_preflight
-    from models.ultralytics.train.checkpoint_catalog import matches
+    from .training_initialization import validate_pinned_origin
 
     value = request.to_dict()
     if not is_trusted_local(value):
         d._fail("provider_preflight_failed")
     budget = production_budget(request)
     name = value["model"]["resource_name"]
-    identity = value["plan"]["checkpoint_identity"]
+    validate_pinned_origin(value["plan"], name)
     from .evaluation import checkpoint_binding
     size, digest = checkpoint_binding(value)
-    if (not matches(name, identity["byte_count"], identity["sha256"])
-            or [name, size, digest] not in value["files"]):
+    if [name, size, digest] not in value["files"]:
         d._fail("provider_preflight_failed")
     if "accelerator" in value:
         gpu_preflight(value)
@@ -84,10 +93,14 @@ def windows_system_environment():
 
 
 def capacity_context(value, profile):
-    return CONTEXT_PREFIX + profile if is_trusted_local(value) else profile
+    from .training_capacity import local_research, LOCAL_CONTEXT_PREFIX
+    return LOCAL_CONTEXT_PREFIX + profile if local_research(value) else CONTEXT_PREFIX + profile if is_trusted_local(value) else profile
 
 
 def base_context(context):
+    from .training_capacity import LOCAL_CONTEXT_PREFIX
+    if type(context) is str and context.startswith(LOCAL_CONTEXT_PREFIX):
+        return context[len(LOCAL_CONTEXT_PREFIX):]
     return context[len(CONTEXT_PREFIX):] if type(context) is str and context.startswith(CONTEXT_PREFIX) else context
 
 

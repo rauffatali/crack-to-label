@@ -12,6 +12,25 @@ class _ProviderCancelled(Exception):
     pass
 
 
+def _provider_failure(error, *, accelerated=False):
+    from core.trainer import training_run as d
+    if isinstance(error,d.TrainingRunError) and error.code in d.WORKER_PROVIDER_FAILURES:
+        return error.code
+    # Do not import a heavyweight framework on the failure path. Only a
+    # typed CUDA OOM from the already-admitted runtime gets this code.
+    if accelerated:
+        torch=sys.modules.get("torch")
+        oom=getattr(getattr(torch,"cuda",None),"OutOfMemoryError",None)
+        cause=error
+        seen=set()
+        while cause is not None and id(cause) not in seen:
+            seen.add(id(cause))
+            if isinstance(oom,type) and isinstance(cause,oom):
+                return "cuda_out_of_memory"
+            cause=cause.__cause__ or cause.__context__
+    return "provider_execution_failed"
+
+
 def _framework_site():
     executable = Path(sys.executable)
     if not executable.is_absolute():
@@ -30,7 +49,7 @@ def _serve(channel, identity, execute, *, namespace_staging=False, trusted_local
     from core.trainer import training_run as d
     from core.trainer import training_workspace as workspace
     from core.trainer.training_linux_containment import enforce
-    decoder, queue = p.FrameDecoder(provider=True), []
+    decoder, queue = p.FrameDecoder(provider=True, bootstrap=True), []
 
     def receive(deadline):
         while not queue:
@@ -60,7 +79,9 @@ def _serve(channel, identity, execute, *, namespace_staging=False, trusted_local
         from core.trainer.training_producer_staging import receive as receive_staging
         receive_staging(request, namespace_staging=namespace_staging)
     retained = namespace_staging or trusted_local
-    with workspace.open_admitted(request["workspace"], request["binding"], request["request_sha256"]):
+    from core.trainer.training_capacity import local_research
+    local=local_research(request["execution"])
+    with workspace.open_admitted(request["workspace"], request["binding"], request["request_sha256"],local=local):
         pass
     root = Path(__file__).resolve(strict=True).parents[2]
     code = [root / "core" / "trainer", root / "core" / "storage", root / "models" / "ultralytics" / "train"]
@@ -85,6 +106,13 @@ def _serve(channel, identity, execute, *, namespace_staging=False, trusted_local
                         _framework_memory=envelope.memory)
     if accelerator is not None:
         keywords["_gpu"] = True
+    if policy := request["execution"].get("cpu_policy"):
+        from core.trainer.training_cpu_policy import constrain
+
+        if not namespace_staging or trusted_local or accelerator is not None:
+            d._fail("provider_preflight_failed")
+        affinity_count = constrain(policy)
+        os.write(2, f"strict-cpu-affinity {affinity_count}\n".encode("ascii"))
     if trusted_local:
         from core.trainer.training_capacity import production_timing, production_envelope
         timing = production_timing(request["execution"])
@@ -92,8 +120,8 @@ def _serve(channel, identity, execute, *, namespace_staging=False, trusted_local
             d._fail("provider_preflight_failed")
         if sys.platform == "linux":
             import resource
-            from core.trainer.training_gpu import scope_for, ADDRESS_SPACE
-            scope_for("self")
+            from core.trainer.training_gpu import scope_for, ADDRESS_SPACE, HOST_MEMORY, uses_local_cuda_policy
+            scope_for("self", memory_limit=None if uses_local_cuda_policy(request["execution"]) else HOST_MEMORY)
             envelope = production_envelope(request["execution"]["model"]["resource_name"])
             for kind, bound in ((resource.RLIMIT_CORE, 0), (resource.RLIMIT_FSIZE, envelope.file),
                                 (resource.RLIMIT_AS, ADDRESS_SPACE if accelerator else envelope.memory),
@@ -118,6 +146,11 @@ def _serve(channel, identity, execute, *, namespace_staging=False, trusted_local
     deadline = time.monotonic() + request["duration_seconds"]
     completed, transaction = 0, 0
     last_heartbeat = time.monotonic()
+    live_started = last_heartbeat
+    live_enabled = retained and local and "evaluation" not in request["execution"]
+    live_sample = None
+    live_forced = False
+    forced_count = 0
 
     def control(value):
         protocol.accept(p.CONTROLLER, d._canonical(value))
@@ -127,7 +160,7 @@ def _serve(channel, identity, execute, *, namespace_staging=False, trusted_local
         return value["payload"]
 
     def cancelled():
-        nonlocal last_heartbeat
+        nonlocal last_heartbeat, live_sample, live_forced, forced_count
         if time.monotonic() >= deadline:
             raise TimeoutError("provider deadline")
         try:
@@ -135,16 +168,48 @@ def _serve(channel, identity, execute, *, namespace_staging=False, trusted_local
             d._fail("worker_protocol_mismatch")
         except TimeoutError:
             pass
-        if time.monotonic() - last_heartbeat >= .5:
-            send("heartbeat", {"completed": completed}, deadline)
+        # Local training keeps its existing five-second heartbeat cadence. At
+        # most four phase reports per epoch plus initialization/finalization
+        # can be immediate: 24h/5s + 4*500 + 500 progress + handshake < 20k frames.
+        # The negotiated recovery extension reserves up to 499 additional saves.
+        forced = live_forced and forced_count < 4 * request["epochs"] + 2
+        if forced or time.monotonic() - last_heartbeat >= (5 if local else .5):
+            payload = {"completed": completed}
+            if live_sample is not None:
+                payload["live"] = {**live_sample, "elapsed_ms": min(request["duration_seconds"] * 1000,
+                    max(live_sample["elapsed_ms"], int((time.monotonic() - live_started) * 1000)))}
+            send("heartbeat", payload, deadline)
             last_heartbeat = time.monotonic()
+            if forced:
+                forced_count += 1
+            live_forced = False
+            if live_sample is not None and live_sample["phase"] == "epoch_complete":
+                live_sample = None
         return False
 
+    def update_live(value, *, force=False):
+        nonlocal live_sample, live_forced
+        live_sample, live_forced = value, force
+
     def progress(number):
-        nonlocal completed
+        nonlocal completed, live_sample, live_forced
         cancelled()
         send("progress", {"completed": number, "total": request["epochs"]}, deadline)
         completed = number
+        live_sample = None
+        live_forced = False
+
+    def publish_recovery(fact):
+        nonlocal last_heartbeat
+        if not protocol.recovery_enabled:
+            d._fail("worker_protocol_mismatch")
+        cancelled()
+        send("recovery_checkpoint", fact, deadline)
+        message = receive(deadline)
+        response = control(message)
+        if message["kind"] != "recovery_ack" or response != fact:
+            d._fail("worker_protocol_mismatch")
+        last_heartbeat = time.monotonic()
 
     def output(operation, value):
         nonlocal transaction
@@ -164,12 +229,16 @@ def _serve(channel, identity, execute, *, namespace_staging=False, trusted_local
             from models.ultralytics.train.worker import _AdmittedFramework
             context = _AdmittedFramework(request, framework_site, accelerator=accelerator,
                 stage=Path(request["trusted_stage"]["path"]) if trusted_local else None)
+            if live_enabled:
+                context.live = update_live
+            if protocol.recovery_enabled:
+                context.recovery = publish_recovery
             result = execute(request, progress, cancelled, output, framework=context)
         else:
             result = execute(request, progress, cancelled, output)
         cancelled()
         if trusted_local:
-            with workspace.open_admitted(request["workspace"], request["binding"], request["request_sha256"]):
+            with workspace.open_admitted(request["workspace"], request["binding"], request["request_sha256"],local=local):
                 pass
         send("staged_result" if retained else "result", result, deadline)
     except _ProviderCancelled:
@@ -202,7 +271,8 @@ def _serve(channel, identity, execute, *, namespace_staging=False, trusted_local
                     break
         except OSError:
             pass
-        failure = error.code if isinstance(error, d.TrainingRunError) and error.code in d.PROVIDER_FAILURES else "provider_execution_failed"
+        from core.trainer.training_gpu import uses_local_cuda_policy
+        failure = _provider_failure(error, accelerated=uses_local_cuda_policy(request["execution"]))
         send("failed", {"code": failure}, deadline)
     protocol.eof()
 

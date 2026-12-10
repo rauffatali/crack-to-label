@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -28,13 +29,31 @@ from core.services.mask_orientation import (
 
 
 class MaskDependencyBoundaryTests(unittest.TestCase):
+    def _check_in_fresh_process(self, check):
+        # Import-time boundaries must be observed before unrelated tests
+        # initialize GUI and scientific dependencies in the parent process.
+        result = subprocess.run(
+            [sys.executable, "-B", "-c",
+             "from tests.core.io.test_mask_orientation import MaskDependencyBoundaryTests\n"
+             f"MaskDependencyBoundaryTests().{check}()"],
+            cwd=Path(__file__).resolve().parents[3],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_headless_mask_helpers_do_not_initialize_image_tk(self):
+        self._check_in_fresh_process("_check_image_tk")
+
+    def _check_image_tk(self):
         self.assertFalse("PIL.ImageTk" in sys.modules)
         mask = np.zeros((8, 10), dtype=np.uint8)
         self.assertEqual(mask_to_boxes(mask, split_connected_components=False), [])
         self.assertFalse("PIL.ImageTk" in sys.modules)
 
     def test_mask_helpers_and_empty_boxes_do_not_initialize_scipy(self):
+        self._check_in_fresh_process("_check_scipy")
+
+    def _check_scipy(self):
         self.assertFalse(any(name == "scipy" or name.startswith("scipy.") for name in sys.modules))
         mask = np.zeros((8, 10), dtype=np.uint8)
         mask[1:3, 2:4] = 1

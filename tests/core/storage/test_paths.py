@@ -40,6 +40,54 @@ class PathTests(unittest.TestCase):
                                          ("linux", "/home/example", "/home/example/.crack-to-label")):
             self.assertEqual(paths.canonical_path_text(home + "/.crack-to-label", platform), expected)
 
+    def test_macos_platform_and_marker_contract(self):
+        from core.storage import ownership
+        from uuid import UUID
+        with patch.object(sys, "platform", "darwin"):
+            self.assertEqual(paths.platform_name(), "macos")
+        root = "/Users/Example/.crack-to-label"
+        marker = {"schema_version": 1,
+                  "application_id": UUID("11111111-1111-4111-8111-111111111111").hex,
+                  "platform": "macos", "root_path": root,
+                  "directory_identity": {"platform": "macos", "device": "1", "inode": "2"}}
+        self.assertEqual(ownership.decode_marker(paths.canonical_json(marker), "application"), marker)
+        source = "/Users/Example/Research"
+        scope = paths.project_scope_id(source, "macos")
+        project = {"schema_version": 1, "application_id": marker["application_id"],
+                   "platform": "macos", "project_root": source, "scope_id": scope}
+        self.assertEqual(ownership.decode_marker(paths.canonical_json(project), "project"), project)
+        self.assertNotEqual(scope, paths.project_scope_id(source, "linux"))
+        for value in ("/Users/Example/../unsafe", "//server/share", "/Users/Example/.crack_to_label_training"):
+            self.error("unsafe_path", lambda: paths.canonical_path_text(value, "macos"))
+
+    def test_macos_storage_does_not_enable_native_trainer(self):
+        from gui.web.backend.services import training_submissions as service
+        with patch.object(sys, "platform", "darwin"), \
+                patch.object(service, "_framework_site", return_value=object()), \
+                patch.object(service, "native_availability", side_effect=AssertionError("native launcher probed")), \
+                patch.object(service.gpu, "discover_devices", side_effect=AssertionError("CUDA probed")), \
+                patch.object(service, "_host_hardware", return_value={}):
+            caps = service.capabilities()
+        self.assertEqual(caps["host"], "darwin")
+        self.assertFalse(caps["native_launcher_available"])
+        self.assertEqual(caps["devices"], [])
+        self.assertTrue(all(not ids for ids in caps["profiles"].values()))
+
+    @unittest.skipUnless(os.name != "nt", "POSIX filesystem fixture; native macOS still requires acceptance")
+    def test_macos_owned_resources_roundtrip_on_posix(self):
+        from core.storage import ApplicationStorage
+        from core.storage.resources import resource_directory
+        root = self.workspace / "app"
+        source = self.workspace / "source"
+        source.mkdir()
+        with patch.object(sys, "platform", "darwin"), patch.dict(os.environ, {"CRACK_TO_LABEL_APP_ROOT": str(root)}):
+            weights = resource_directory("pretrained", create=True)
+            self.assertEqual(weights, root / "weights" / "pretrained")
+            app = ApplicationStorage.open()
+            self.assertEqual(app.to_dict()["platform"], "macos")
+            project = app.register_project(source)
+            self.assertEqual(app.open_project(project.scope_id).to_dict(), project.to_dict())
+
     def test_explicit_and_environment(self):
         target = self.workspace / "app"
         self.assertEqual(resolve_application_root(root_override=target), target)
@@ -129,6 +177,27 @@ class PathTests(unittest.TestCase):
         except OSError:
             self.skipTest("Native symlink creation is unavailable; reparse and junction tests cover Windows separately")
         self.error("unsafe_path", lambda: resolve_application_root(root_override=link / "app"))
+
+    def test_inspection_checks_every_ancestor_without_rebuilding_paths(self):
+        target = self.workspace / "directory" / "file"
+        target.parent.mkdir()
+        target.write_bytes(b"fixture")
+        expected = [*reversed(target.parents), target]
+        visited = []
+        original = Path.lstat
+        def inspect(path):
+            visited.append(path)
+            return original(path)
+        with patch.object(Path, "lstat", inspect), patch.object(
+                Path, "__truediv__", side_effect=AssertionError("rebuilding path ancestry")):
+            info = paths.inspect_path(target)
+        self.assertEqual(visited, expected)
+        self.assertEqual(info.st_size, len(b"fixture"))
+        missing = target.parent / "missing" / "child"
+        visited.clear()
+        with patch.object(Path, "lstat", inspect):
+            self.assertIsNone(paths.inspect_path(missing))
+        self.assertEqual(visited, [*reversed(missing.parent.parents), missing.parent])
 
     def test_reparse_attribute_rejected(self):
         original = Path.lstat

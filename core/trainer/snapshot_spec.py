@@ -461,6 +461,93 @@ def create_snapshot_spec(
     return result
 
 
+def create_selected_snapshot_spec(session, *, dataset_binding, members,
+                                  created_at=None, app_version=None):
+    """Explicit selection contract, independent of the advisory browsing index.
+
+    A change to an unrelated annotation does not invalidate an explicit subset.
+    The active session, physical aliases, fresh content, class map and approvals
+    are checked with the same authoritative validators as the old inventory API.
+    The resulting immutable spec and publication contract are unchanged.
+    """
+    return _selected_spec(session, dataset_binding=dataset_binding, members=members,
+                          created_at=created_at, app_version=app_version)[0]
+
+
+def _selected_spec(session, *, dataset_binding, members, created_at=None, app_version=None,
+                   capture=False, binding=None):
+    """Build the spec, optionally retaining evidence for immediate held-out publication."""
+    from .output_inventory import (capture_session_binding, validate_session_binding,
+                                   _assert_no_physical_aliases, validate_image_aliases,
+                                   InventoryReadContext, _item, _token)
+    from .readiness import AppOutputLifecycle, dataset_lifecycle_lock
+    from .output_identity import capture_app_output
+    from .held_out import is_held_out
+    from .paths import validate_source_components
+    from core.io.data_loader import annotation_read_context
+
+    if not isinstance(members, (list, tuple)) or not members:
+        _raise_spec_error("empty_selection", "At least one member is required.")
+    for member in members:
+        if (type(member) is not dict or set(member) != {"stable_image_id", "current_raw_identity", "approval_state"}
+                or not isinstance(member["current_raw_identity"], str)
+                or not _SHA256_RE.fullmatch(member["current_raw_identity"])
+                or member["approval_state"] not in (APPROVED_FOR_TRAINING, CONFIRMED_EMPTY)):
+            _raise_spec_error("invalid_member", "An expected member identity and approval are required.")
+    ids = _validate_selection_ids([member["stable_image_id"] for member in members])
+    binding = capture_session_binding(session) if binding is None else binding
+    if binding is None:
+        raise InventoryError("no_dataset", "No dataset loaded.")
+    if binding.binding != dataset_binding:
+        raise StaleInventoryError()
+    validate_session_binding(session, binding)
+    if capture:
+        for path in binding.normalized_paths:
+            validate_source_components(path)
+        validate_image_aliases(binding)
+    else:
+        _assert_no_physical_aliases(binding.dataset_root, binding.normalized_paths)
+    by_id = {content_record_key(path): (i, path) for i, path in enumerate(binding.normalized_paths)}
+    context = InventoryReadContext(binding.dataset_root)
+    service = AppOutputLifecycle(binding.dataset_root, binding.labels)
+    rows = []
+    captured = {}
+    with annotation_read_context(context):
+        for expected in members:
+            selected = by_id.get(expected["stable_image_id"])
+            if selected is None:
+                raise StaleInventoryError()
+            image_id, path = selected
+            if capture and not is_held_out(path):
+                _raise_spec_error("invalid_member", "Held-out freezing accepts only test-folder images.")
+            try:
+                if capture:
+                    with dataset_lifecycle_lock(binding.dataset_root):
+                        evidence = capture_app_output(binding.dataset_root, path, binding.labels,
+                                                      read_context=context)
+                        status = service._status_from_identity(path, evidence.identity, read_context=context)
+                    captured[expected["stable_image_id"]] = evidence
+                else:
+                    status = service.status(path, read_context=context)
+            finally:
+                context.release_member_buffers(path)
+            row = _item(image_id, path, status)
+            if (not row["eligible"] or row["state"] != "approved"
+                    or row["current_raw_identity"] != expected["current_raw_identity"]
+                    or row["approval_state"] != expected["approval_state"]):
+                raise StaleInventoryError()
+            rows.append(row)
+    token = _token(binding.binding, rows)
+    selection = InventoryBuild(binding.binding, token, binding.labels, tuple(rows), {}, {})
+    spec = _spec_from_inventory(selection, expected_inventory_token=token, selected_ids=ids,
+                                created_at=created_at or datetime.now(timezone.utc).isoformat(),
+                                app_version=app_version)
+    validate_session_binding(session, binding)
+    context.verify_cached_inputs()
+    validate_session_binding(session, binding)
+    return spec, (tuple(captured[member.stable_image_id] for member in spec.members), context) if capture else None
+
+
 def _exact_fields(value, required, optional=()):
     if type(value) is not dict or not set(required) <= value.keys() or value.keys() - set(required) - set(optional):
         raise SnapshotSpecError("invalid_spec", "Unexpected or missing snapshot fields.")

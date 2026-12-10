@@ -31,6 +31,8 @@ MATERIALIZATION_SCHEMA_VERSION = 1
 ANNOTATION_SCHEMA_VERSION = 1
 MATERIALIZATION_DOMAIN = "trainer_materialized_snapshot_v1"
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
+SNAPSHOT_RECLAMATION_MARKERS = ("snapshot-reclamation.json", "snapshot-reclaimed.json",
+                                ".snapshot-reclamation.pending")
 
 
 class MaterializationError(ValueError):
@@ -360,6 +362,8 @@ def verify_snapshot_directory(path: Path, expected_id: str) -> MaterializedSnaps
         info = inspect_path(path)
         if info is None or not stat.S_ISDIR(info.st_mode):
             _corrupt("The snapshot directory is missing.")
+        if any(inspect_path(path / name) is not None for name in SNAPSHOT_RECLAMATION_MARKERS):
+            raise MaterializationError("snapshot_reclaimed", "The frozen snapshot was reclaimed or cleanup is incomplete.")
         manifest_bytes = _read_file(path / "manifest.json")
         manifest = manifest_from_dict(decode_json(manifest_bytes))
         if manifest.snapshot_id != expected_id:

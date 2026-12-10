@@ -1,5 +1,6 @@
 """Inert, canonical run facts; these values neither attest liveness nor execute work."""
 
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
 import hashlib
@@ -24,7 +25,8 @@ _CODES = frozenset(("invalid_training_run", "unsupported_training_run_schema", "
                     "run_scope_mismatch", "store_binding_mismatch", "unsafe_path", "run_store_not_found",
                     "run_store_unavailable", "unsupported_run_store_schema", "run_store_read_only",
                     "run_record_corrupt", "run_not_found", "run_conflict", "run_store_busy",
-                    "run_not_startable")) | FAILURE_CODES | INTERRUPTION_CODES
+                    "run_not_startable", "submission_conflict", "submission_busy",
+                    "submission_corrupt", "submission_capacity_exhausted")) | FAILURE_CODES | INTERRUPTION_CODES
 _UUID = re.compile(r"[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}\Z")
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
 _DECIMAL = re.compile(r"(?:0|[1-9][0-9]{0,38})\Z")
@@ -32,9 +34,13 @@ _TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9
 _EXECUTOR = {"executor_kind": "local-process", "executor_contract_version": 1, "worker_protocol_version": 1}
 _RESULT = {"kind": "contract_probe", "passed": True, "worker_protocol_version": 1}
 PROVIDER_KIND = "ultralytics_train_v1"
-PROVIDER_FAILURES = frozenset(("provider_preflight_failed", "provider_execution_failed",
-                               "provider_output_invalid", "provider_quota_exceeded"))
-_CODES = _CODES | PROVIDER_FAILURES
+WORKER_PROVIDER_FAILURES = frozenset(("provider_preflight_failed", "provider_execution_failed",
+                                      "provider_output_invalid", "provider_quota_exceeded", "cuda_out_of_memory", "cuda_amp_incompatible"))
+PROVIDER_FAILURES = WORKER_PROVIDER_FAILURES | frozenset((
+    "provider_training_timeout", "provider_heartbeat_timeout",
+    "provider_native_exit_timeout", "provider_staging_verification_timeout",
+))
+_CODES = _CODES | PROVIDER_FAILURES | frozenset(("local_dataset_storage_limit","local_insufficient_memory","local_insufficient_disk","local_worker_memory_limit"))
 
 
 def provider_executor(request_sha256):
@@ -66,6 +72,9 @@ _PAYLOADS = {
     "runtime_registered": ("runtime_identity",), "worker_ready": ("worker_identity",),
     "worker_admitted": (), "cancel_requested": (), "progress_updated": ("progress",),
     "execution_terminal": ("state", "result", "error"), "process_exit_observed": ("process_exit",),
+    "recovery_checkpoint_committed": ("recovery_checkpoint",),
+    "recovery_watch_registered": ("watch",),
+    "recovery_cessation_observed": ("watch_sha256", "recovery_sha256"),
 }
 
 
@@ -126,8 +135,10 @@ def _guard(value, *, limit=2_097_152, depth=12):
             _fail("training_run_too_large")
 
     visit(value, 1)
-    if len(_canonical(value)) > limit:
+    size = len(_canonical(value))
+    if size > limit:
         _fail("training_run_too_large")
+    return budget, size
 
 
 def _decode(value, *, limit=2_097_152, depth=12):
@@ -333,8 +344,7 @@ class TrainingRun:
         raise TypeError("Run values cannot be subclassed.")
 
     def to_dict(self):
-        validate_training_run_value(self)
-        return _decode(self._encoded)
+        return _validated_wire(self)
 
     def to_json(self):
         validate_training_run_value(self)
@@ -358,7 +368,7 @@ class TrainingRun:
 
 
 def header_fields(value):
-    return HEADER_FIELDS + (("evaluation",) if "evaluation" in value else ())
+    return HEADER_FIELDS + tuple(field for field in ("evaluation", "submission", "submission_admission") if field in value)
 
 
 def provider_total(value):
@@ -379,6 +389,13 @@ def _validate_run(value):
     if value["schema_version"] != 1:
         _fail("unsupported_training_run_schema")
     _fields(value, header_fields(value) + PROJECTION_FIELDS)
+    _validate_projection(value, *_validate_header(value))
+
+
+def _validate_header(value):
+    _integer(value.get("schema_version"), 0, 2 ** 63 - 1)
+    if value["schema_version"] != 1:
+        _fail("unsupported_training_run_schema")
     for field in ("run_id", "store_id"):
         _uuid(value[field])
     _sha(value["scope_id"])
@@ -388,6 +405,33 @@ def _validate_run(value):
     except _plan.TrainingPlanError as exc:
         _fail("plan_binding_mismatch" if exc.code == "training_plan_digest_mismatch" else "invalid_training_run")
     provider = value["execution_kind"] == PROVIDER_KIND
+    from .training_initialization import parent_of
+
+    from .training_continuation import continuation_of
+    continuation = continuation_of(value["plan"])
+    if continuation is not None and (not provider or continuation["project_scope"] != value["scope_id"]
+            or continuation["source_store_id"] != value["store_id"] or continuation["source_run_id"] == value["run_id"]):
+        _fail("plan_binding_mismatch")
+    parent = parent_of(value["plan"])
+    if parent is not None and (not provider or parent["project_scope"] != value["scope_id"]):
+        _fail("plan_binding_mismatch")
+    if "submission_admission" in value:
+        from .training_submission_intent import validate_admission
+
+        if "submission" not in value:
+            _fail()
+        validate_admission(value["submission_admission"])
+    if "submission" in value:
+        commitment = value["submission"]
+        _fields(commitment, ("submission_id", "intent_sha256", "publication_id", "retry_of"))
+        _uuid(commitment["submission_id"])
+        _sha(commitment["intent_sha256"])
+        _sha(commitment["publication_id"])
+        if commitment["retry_of"] is not None:
+            _uuid(commitment["retry_of"])
+        if (not provider or commitment["retry_of"] == value["run_id"]
+                or "evaluation" in value and commitment["retry_of"] is not None):
+            _fail()
     if "evaluation" in value:
         from .evaluation import validate_intent
         validate_intent(value["evaluation"])
@@ -401,6 +445,10 @@ def _validate_run(value):
         _fail("executor_mismatch")
     if value["execution_kind"] not in ("contract_probe", PROVIDER_KIND):
         _fail("unsupported_execution_kind")
+    return provider, expected_executor, provider_total(value) if provider else None
+
+
+def _validate_projection(value, provider, expected_executor, total):
     state = value["state"]
     if type(state) is not str or state not in STATES:
         _fail()
@@ -423,7 +471,7 @@ def _validate_run(value):
     _outcome(state, value["result"], value["error"])
     if value["progress"]["phase"] != value["execution_kind"]:
         _fail()
-    if provider and value["progress"]["total"] != provider_total(value):
+    if provider and value["progress"]["total"] != total:
         _fail()
     if state == "SUCCEEDED":
         if value["result"]["kind"] != value["execution_kind"]:
@@ -436,7 +484,36 @@ def _validate_run(value):
     launch = value["launch"]
     if launch is not None:
         _fields(launch, ("nonce", "controller_id", "claimed_at", "runtime_identity", "worker_identity",
-                         "ready_at", "admitted_at", "process_exit"))
+                         "ready_at", "admitted_at", "process_exit") +
+                tuple(key for key in ("recovery_checkpoint", "recovery_watch", "recovery_cessation")
+                      if type(launch) is dict and key in launch))
+        if "recovery_watch" in launch:
+            from .training_interruption import admitted
+            from .training_recovery_watch import validate_watch
+            watch = launch["recovery_watch"]
+            validate_watch(watch)
+            _worker(launch["worker_identity"])
+            if (not admitted(value)
+                    or watch["controller_identity"]["platform"] != launch["worker_identity"]["platform"]):
+                _fail()
+        if "recovery_cessation" in launch:
+            from .training_recovery_watch import watch_digest
+            from .training_interruption import recovery_id
+            proof = launch["recovery_cessation"]
+            _fields(proof, ("watch_sha256", "recovery_sha256"))
+            if (state != "INTERRUPTED" or value["error"] != {"code": "worker_lost"}
+                    or launch["process_exit"] is not None or "recovery_watch" not in launch
+                    or "recovery_checkpoint" not in launch or proof != {
+                        "watch_sha256": watch_digest(value), "recovery_sha256": recovery_id(value)}):
+                _fail()
+        if "recovery_checkpoint" in launch:
+            from .training_interruption import admitted, validate_fact
+            fact = launch["recovery_checkpoint"]
+            validate_fact(fact)
+            if (not admitted(value) or launch["admitted_at"] is None
+                    or fact["phase_epoch"] > value["progress"]["completed"]
+                    or fact["phase_epoch"] >= total):
+                _fail()
         _uuid(launch["nonce"])
         _uuid(launch["controller_id"])
         floor = value["created_at"]
@@ -496,6 +573,10 @@ def _validate_run(value):
 
 def training_run_from_dict(value):
     _validate_run(value)
+    return _make_run(value)
+
+
+def _make_run(value):
     result = object.__new__(TrainingRun)
     object.__setattr__(result, "_encoded", _canonical(value))
     return result
@@ -506,12 +587,17 @@ def training_run_from_json(value):
 
 
 def validate_training_run_value(value):
+    _validated_wire(value)
+
+
+def _validated_wire(value):
     if type(value) is not TrainingRun or type(getattr(value, "_encoded", None)) is not bytes:
         _fail()
     wire = _decode(value._encoded)
     _validate_run(wire)
     if _canonical(wire) != value._encoded:
         _fail()
+    return wire
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -536,7 +622,7 @@ class TrainingRunEvent:
         return _canonical(self.to_dict()).decode("utf-8")
 
 
-def _event_from_dict(value):
+def _validate_event(value):
     _guard(value, limit=16384)
     _fields(value, _EVENT_FIELDS)
     _integer(value["schema_version"], 1, 1)
@@ -566,6 +652,19 @@ def _event_from_dict(value):
         _outcome(payload["state"], payload["result"], payload["error"])
     elif kind == "process_exit_observed":
         _exit(payload["process_exit"])
+    elif kind == "recovery_checkpoint_committed":
+        from .training_interruption import validate_fact
+        validate_fact(payload["recovery_checkpoint"])
+    elif kind == "recovery_watch_registered":
+        from .training_recovery_watch import validate_watch
+        validate_watch(payload["watch"])
+    elif kind == "recovery_cessation_observed":
+        _sha(payload["watch_sha256"])
+        _sha(payload["recovery_sha256"])
+
+
+def _event_from_dict(value):
+    _validate_event(value)
     result = object.__new__(TrainingRunEvent)
     object.__setattr__(result, "_encoded", _canonical(value))
     return result
@@ -584,13 +683,17 @@ def _projection_hash(projection, header_hash, event_hash):
                           + bytes.fromhex(event_hash) + _canonical(projection)).hexdigest()
 
 
-def _initial(header):
-    progress = (ProviderProgress(0, provider_total(header)).to_dict()
+def _initial_wire(header, total):
+    progress = (ProviderProgress(0, total).to_dict()
                 if header["execution_kind"] == PROVIDER_KIND else TrainingRunProgress(completed=0).to_dict())
-    return training_run_from_dict({**header, "state": "CREATED", "revision": 1, "last_event_sequence": 1,
+    return {**header, "state": "CREATED", "revision": 1, "last_event_sequence": 1,
         "updated_at": header["created_at"], "started_at": None, "finished_at": None, "launch": None,
-        "cancel_requested_at": None, "progress": progress,
-        "result": None, "error": None})
+        "cancel_requested_at": None, "progress": progress, "result": None, "error": None}
+
+
+def _initial(header):
+    total = provider_total(header) if header["execution_kind"] == PROVIDER_KIND else None
+    return training_run_from_dict(_initial_wire(header, total))
 
 
 def _reduce(run, kind, payload, timestamp):
@@ -598,14 +701,19 @@ def _reduce(run, kind, payload, timestamp):
     value = run.to_dict()
     _event_from_dict({"schema_version": 1, "run_id": value["run_id"], "sequence": value["revision"],
                       "timestamp": timestamp, "kind": kind, "payload": payload})
+    return training_run_from_dict(value) if _reduce_wire(value, kind, payload, timestamp) else run
+
+
+def _reduce_wire(value, kind, payload, timestamp):
+    """Apply a validated event to a privately owned wire; return whether it changed."""
     if timestamp < value["updated_at"]:
         _fail()
     state, launch = value["state"], value["launch"]
     if kind == "cancel_requested" and (state in TERMINAL or state == "CANCEL_REQUESTED"):
-        return run
+        return False
     if kind == "launch_claimed":
         if launch is not None and (launch["nonce"], launch["controller_id"]) == (payload["nonce"], payload["controller_id"]):
-            return run
+            return False
         if state != "CREATED":
             _fail("run_not_startable")
         value["state"] = "STARTING"
@@ -619,7 +727,7 @@ def _reduce(run, kind, payload, timestamp):
         proposed = timestamp if kind == "worker_admitted" else payload[field]
         if launch[field] is not None:
             if kind == "worker_admitted" or launch[field] == proposed:
-                return run
+                return False
             _fail("run_conflict")
         if state != "STARTING":
             _fail("run_conflict")
@@ -645,15 +753,52 @@ def _reduce(run, kind, payload, timestamp):
                 or payload["progress"]["total"] != value["progress"]["total"]):
             _fail("run_conflict")
         if value["progress"] == payload["progress"]:
-            return run
+            return False
         if state != "RUNNING" or payload["progress"]["completed"] < value["progress"]["completed"]:
             _fail("run_conflict")
         value["progress"] = payload["progress"]
+    elif kind == "recovery_watch_registered":
+        from .training_interruption import admitted
+        if (not admitted(value) or state != "STARTING" or launch is None
+                or launch["worker_identity"] is None or launch["admitted_at"] is not None
+                or launch["process_exit"] is not None):
+            _fail("run_conflict")
+        if "recovery_watch" in launch:
+            if launch["recovery_watch"] == payload["watch"]:
+                return False
+            _fail("run_conflict")
+        launch["recovery_watch"] = payload["watch"]
+    elif kind == "recovery_cessation_observed":
+        from .training_interruption import admitted, recovery_id
+        from .training_recovery_watch import watch_digest
+        if launch is not None and launch.get("recovery_cessation") == payload:
+            return False
+        if (not admitted(value) or state not in ("RUNNING", "CANCEL_REQUESTED")
+                or launch is None or launch["process_exit"] is not None
+                or "recovery_watch" not in launch or "recovery_checkpoint" not in launch
+                or payload != {"watch_sha256": watch_digest(value), "recovery_sha256": recovery_id(value)}):
+            _fail("run_conflict")
+        launch["recovery_cessation"] = payload
+        value.update(state="INTERRUPTED", result=None, error={"code": "worker_lost"}, finished_at=timestamp)
+    elif kind == "recovery_checkpoint_committed":
+        from .training_interruption import admitted
+        fact = payload["recovery_checkpoint"]
+        if (state != "RUNNING" or not admitted(value) or launch is None
+                or launch["process_exit"] is not None
+                or fact["phase_epoch"] != value["progress"]["completed"]
+                or fact["phase_epoch"] >= value["progress"]["total"]):
+            _fail("run_conflict")
+        previous = launch.get("recovery_checkpoint")
+        if previous == fact:
+            return False
+        if previous is not None and fact["phase_epoch"] <= previous["phase_epoch"]:
+            _fail("run_conflict")
+        launch["recovery_checkpoint"] = fact
     elif kind == "execution_terminal":
         target = payload["state"]
         if state in TERMINAL:
             if all(value[key] == payload[key] for key in ("state", "result", "error")):
-                return run
+                return False
             _fail("run_conflict")
         if target == "SUCCEEDED":
             if state != "RUNNING" or value["progress"]["completed"] != value["progress"]["total"]:
@@ -670,12 +815,12 @@ def _reduce(run, kind, payload, timestamp):
         value.update(payload)
         value["finished_at"] = timestamp
     elif kind == "process_exit_observed":
-        if launch is None or launch["worker_identity"] is None:
+        if launch is None or launch["worker_identity"] is None or "recovery_cessation" in launch:
             _fail("run_conflict")
         proposed = payload["process_exit"]
         if launch["process_exit"] is not None:
             if launch["process_exit"] == proposed:
-                return run
+                return False
             _fail("run_conflict")
         if proposed["observed_at"] != timestamp:
             _fail()
@@ -687,4 +832,52 @@ def _reduce(run, kind, payload, timestamp):
     value["revision"] += 1
     value["last_event_sequence"] += 1
     value["updated_at"] = timestamp
-    return training_run_from_dict(value)
+    return True
+
+
+class _Replay:
+    """Replay one immutable header with the same typed transition checks.
+
+    Only this private replay owns the mutable wire. Every fact is decoded and
+    checked, and every intermediate projection is validated, including the
+    combined wire's original size/depth limits. No cross-read cache is used.
+    """
+
+    def __init__(self, header):
+        self._valid = False
+        self._header_budget, self._header_size = _guard(header)
+        header = deepcopy(header)
+        _fields(header, header_fields(header))
+        self._context = _validate_header(header)
+        self._value = _initial_wire(header, self._context[2])
+        self._check_projection()
+        self._valid = True
+
+    def _check_projection(self):
+        projection = {key: self._value[key] for key in PROJECTION_FIELDS}
+        budget, size = _guard(projection)
+        # Both dictionaries are nonempty and disjoint. Joining their root
+        # objects removes two budget units and one serialized byte.
+        if self._header_budget + budget - 2 > 2_097_152 or self._header_size + size - 1 > 2_097_152:
+            _fail("training_run_too_large")
+        _validate_projection(self._value, *self._context)
+
+    def advance(self, event):
+        if not self._valid:
+            _fail("run_conflict")
+        self._valid = False
+        # Detach payloads from their caller; no mutable event or header can
+        # change a previously validated state.
+        _validate_event(event)
+        event = deepcopy(event)
+        if event["run_id"] != self._value["run_id"] or event["sequence"] != self._value["revision"] + 1:
+            _fail("run_conflict")
+        if not _reduce_wire(self._value, event["kind"], event["payload"], event["timestamp"]):
+            _fail("run_conflict")
+        self._check_projection()
+        self._valid = True
+
+    def finish(self):
+        if not self._valid:
+            _fail("run_conflict")
+        return _make_run(self._value)

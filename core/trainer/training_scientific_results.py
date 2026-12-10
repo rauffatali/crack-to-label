@@ -34,6 +34,10 @@ def read_verified_result(run, verified):
              "artifacts": artifacts, "output_sha256": run["result"]["output_sha256"]}
     value["provenance"]["initial_checkpoint"] = {
         key: plan["checkpoint_identity"][key] for key in ("byte_count", "sha256")}
+    if getattr(verified, "artifact_cleanup_state", None):
+        value["artifact_cleanup_state"] = verified.artifact_cleanup_state
+    elif getattr(verified, "reclamation", None):
+        value["workspace_state"] = verified.reclamation[0]
     if execution is not None:
         accelerator = execution.get("accelerator", {})
         value["provenance"].update(
@@ -44,8 +48,10 @@ def read_verified_result(run, verified):
             software=execution.get("software"), platform=run["launch"]["worker_identity"]["platform"],
             framework_version="8.4.2" if execution.get("software") else None,
             torch_version="2.8.0+cu126" if execution.get("software") else None)
+        if "cpu_policy" in execution:
+            value["provenance"]["cpu_policy"] = execution["cpu_policy"]
     policy = (execution or {}).get("artifact_policy", {}).get("schema_version")
-    if policy != 4:
+    if policy not in (4, 5):
         if policy == 3 and "artifacts/metrics.jsonl" in verified.rows:
             raw = verified.read("artifacts", "metrics.jsonl", limit=524288)
             try:
@@ -89,6 +95,18 @@ def read_verified_result(run, verified):
     epochs = run["result"]["completed_epochs"]
     if summary["schema_version"] != 2 or summary["completed_epochs"] != epochs:
         domain._fail("provider_output_invalid")
+    from .training_initialization import parent_of, validate_parent_output
+
+    parent = parent_of(plan)
+    validate_parent_output(parent, summary.get("parent_checkpoint"))
+    if parent is not None:
+        value["provenance"]["initialization"] = parent
+        value["provenance"]["parent_checkpoint"] = summary["parent_checkpoint"]
+    if requested := plan.get("research_settings"):
+        from .training_research_settings import validate_effective
+
+        validate_effective(summary.get("effective_settings"), requested)
+        value["provenance"]["research_settings"] = requested
     observations = read_epoch_metrics(raw, epochs)
     by_role = {item["role"]: item for item in artifacts}
     checkpoint_epochs = summary["checkpoint_epochs"]
@@ -96,6 +114,26 @@ def read_verified_result(run, verified):
     checkpoints = {role: ({**by_role[role], "epoch": checkpoint_epochs[role]}
                            if role in by_role else None) for role in ("best", "last")}
     best_epoch = checkpoint_epochs["best"]
+    from .training_continuation import continuation_of, validate_output
+    continuation = continuation_of(plan)
+    validate_output(continuation, summary.get("continuation"), epochs)
+    if continuation is not None:
+        value["provenance"]["initialization"] = continuation
+        value["continuation"] = summary["continuation"]
+    if "class_validation" in summary:
+        from models.ultralytics.train.training_class_metrics import project_validation
+        value["class_validation"] = project_validation(summary["class_validation"], plan=plan,
+            observations=observations, checkpoint_epochs=checkpoint_epochs,
+            segmentation=plan["task_identity"]["task_kind"] == "instance_segmentation")
+    target_epoch = epochs + (continuation["source_epoch"] if continuation else 0)
+    if policy == 5:
+        if (summary.get("resume_state") != {"format": "ultralytics-native-v1", "epoch": target_epoch}
+                or checkpoint_epochs["last"] != epochs or "resume" not in by_role
+                or by_role["resume"]["bytes"] <= 0):
+            domain._fail("provider_output_invalid")
+        value["resume_state"] = {**by_role["resume"], **summary["resume_state"]}
+    elif "resume" in by_role or "resume_state" in summary:
+        domain._fail("provider_output_invalid")
     return {**value, "kind": "training", "completed_epochs": epochs, "checkpoints": checkpoints,
             "selection": summary["checkpoint_selection"], "epochs": observations,
             "training_duration_ms": summary.get("duration_ms"), "optimizer_steps": summary.get("optimizer_steps"),

@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import hashlib
 import json
+from json.encoder import encode_basestring
 import re
 from types import MappingProxyType
 
@@ -29,12 +30,15 @@ _INTENT_FIELDS = ("schema_version", "snapshot_id", "split_plan", "checkpoint_ide
                   "model_identity", "task_identity", "adapter_identity", "training_config",
                   "geometry_policy")
 _FIELDS = (*_INTENT_FIELDS, "plan_id", "plan_digest")
+_OPTIONAL_INTENT = ("initialization", "research_settings")
 _MESSAGES = MappingProxyType({
     "invalid_training_plan": "The training plan is invalid.",
     "unsupported_training_plan_schema": "The training plan schema is unsupported.",
     "training_plan_too_large": "The training plan exceeds the v1 wire limits.",
     "invalid_training_plan_split": "The training split plan is invalid.",
     "invalid_training_plan_checkpoint": "The training checkpoint content identity is invalid.",
+    "invalid_training_plan_initialization": "The training initialization commitment is invalid.",
+    "invalid_training_plan_research_settings": "The requested training settings are invalid.",
     "invalid_training_plan_model": "The training semantic model identity is invalid.",
     "invalid_training_plan_task": "The training task identity is invalid.",
     "invalid_training_plan_adapter": "The training adapter identity is invalid.",
@@ -100,7 +104,7 @@ def _wire_guard(value):
         if size > _MAX_BYTES:
             _fail("training_plan_too_large")
 
-    def visit(item, depth):
+    def visit(item, depth, path=()):
         if type(item) is dict or type(item) is list:
             if depth > _MAX_DEPTH or len(item) > _MAX_BYTES:
                 _fail("training_plan_too_large")
@@ -111,17 +115,21 @@ def _wire_guard(value):
                         _fail()
                     visit(key, depth)
                     add(1)
-                    visit(child, depth + 1)
+                    visit(child, depth + 1, (*path,key))
             else:
                 for child in item:
-                    visit(child, depth + 1)
+                    visit(child, depth + 1, (*path,None))
         elif type(item) is str:
             if len(item) > _MAX_BYTES:
                 _fail("training_plan_too_large")
             try:
-                add(len(_canonical(item).encode("utf-8")))
+                add(len(encode_basestring(item).encode("utf-8")))
             except UnicodeError:
                 _fail()
+        elif type(item) is bool and path==("research_settings","amp"):
+            # Only the versioned precision field admits a boolean. Its owner
+            # validates exact settings keys and schema after this bound check.
+            add(4 if item else 5)
         elif type(item) is int:
             if abs(item) >= _INTEGER_LIMIT:
                 _fail("training_plan_too_large")
@@ -180,7 +188,7 @@ def _nominal_resource_guard(value):
             if len(item) > _MAX_BYTES:
                 _fail("training_plan_too_large")
             try:
-                add(len(_canonical(item).encode("utf-8")))
+                add(len(encode_basestring(item).encode("utf-8")))
             except UnicodeError:
                 pass
         elif cls is int:
@@ -227,7 +235,10 @@ def _extract(value, cls, names, code):
 
 
 def _validate_intent(value, *, nominal=False):
-    if type(value) is not dict or any(type(k) is not str for k in value) or set(value) != set(_INTENT_FIELDS):
+    if type(value) is not dict or any(type(k) is not str for k in value):
+        _fail()
+    extra = {key: value[key] for key in _OPTIONAL_INTENT if key in value}
+    if set(value) != {*_INTENT_FIELDS, *extra}:
         _fail()
     # Resource checks precede schema and ordered owner failures.
     children, invalid = {}, {}
@@ -243,7 +254,8 @@ def _validate_intent(value, *, nominal=False):
                 invalid[name] = code
                 children[name] = {}
         _wire_guard({"schema_version": value["schema_version"], "snapshot_id": value["snapshot_id"],
-                     **children, "plan_id": "0" * 64, "plan_digest": "0" * 64})
+                     **children, **extra,
+                     "plan_id": "0" * 64, "plan_digest": "0" * 64})
     else:
         _guard_memberships(value["split_plan"])
         _wire_guard({**value, "plan_id": "0" * 64, "plan_digest": "0" * 64})
@@ -287,6 +299,22 @@ def _validate_intent(value, *, nominal=False):
     except _provider.UltralyticsModelSupportError as exc:
         _fail("unsupported_training_plan_target" if exc.code == "unrecognized_ultralytics_model_target"
               else "training_plan_target_mismatch")
+    if "initialization" in value:
+        from .training_initialization import validate
+
+        try:
+            validate(value["initialization"], wire)
+        except ValueError:
+            _fail("invalid_training_plan_initialization")
+        wire["initialization"] = value["initialization"]
+    if "research_settings" in value:
+        from .training_research_settings import validate
+
+        try:
+            validate(value["research_settings"])
+        except ValueError:
+            _fail("invalid_training_plan_research_settings")
+        wire["research_settings"] = value["research_settings"]
     return owned, wire
 
 
@@ -304,6 +332,8 @@ def _make(owned, wire):
     for name, item in {**owned, "schema_version": wire["schema_version"],
                        "snapshot_id": wire["snapshot_id"], "plan_id": digest, "plan_digest": digest}.items():
         object.__setattr__(value, name, item)
+    for key in _OPTIONAL_INTENT:
+        object.__setattr__(value, f"_{key}_json", _canonical(wire[key]) if key in wire else None)
     return value
 
 
@@ -311,7 +341,18 @@ def _validated_value(value):
     if type(value) is not TrainingPlan:
         _fail()
     _nominal_resource_guard({name: getattr(value, name, None) for name in _FIELDS})
-    owned, wire = _validate_intent({name: getattr(value, name, None) for name in _INTENT_FIELDS}, nominal=True)
+    intent = {name: getattr(value, name, None) for name in _INTENT_FIELDS}
+    for key in _OPTIONAL_INTENT:
+        encoded = getattr(value, f"_{key}_json", None)
+        if encoded is None:
+            continue
+        if type(encoded) is not str or len(encoded) > 4096:
+            _fail(f"invalid_training_plan_{key}")
+        try:
+            intent[key] = json.loads(encoded, object_pairs_hook=_json_pairs)
+        except (ValueError, RecursionError):
+            _fail(f"invalid_training_plan_{key}")
+    owned, wire = _validate_intent(intent, nominal=True)
     _check_digest(wire, getattr(value, "plan_id", None), getattr(value, "plan_digest", None))
     return owned, wire
 
@@ -335,6 +376,8 @@ class TrainingPlan:
     geometry_policy: _geometry.TrainingGeometryPolicy
     plan_id: str
     plan_digest: str
+    _initialization_json: str | None
+    _research_settings_json: str | None
 
     def __new__(cls, *args, **kwargs):
         raise TypeError("Use the training plan owner factories.")
@@ -359,11 +402,12 @@ def validate_training_plan_value(plan):
 
 
 def training_plan_from_dict(value):
-    if type(value) is not dict or any(type(k) is not str for k in value) or set(value) != set(_FIELDS):
+    fields = (*_FIELDS, *(key for key in _OPTIONAL_INTENT if type(value) is dict and key in value))
+    if type(value) is not dict or any(type(k) is not str for k in value) or set(value) != set(fields):
         _fail()
     _guard_memberships(value["split_plan"])
     _wire_guard(value)
-    owned, wire = _validate_intent({name: value[name] for name in _INTENT_FIELDS})
+    owned, wire = _validate_intent({name: value[name] for name in fields if name not in ("plan_id", "plan_digest")})
     _check_digest(wire, value["plan_id"], value["plan_digest"])
     return _make(owned, wire)
 

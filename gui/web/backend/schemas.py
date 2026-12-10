@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import Annotated, Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, ConfigDict, Field
-from pydantic import field_validator, model_validator
+from pydantic import field_validator, model_serializer, model_validator
 import math
 
 # ---------------------------------------------------------------------------
@@ -177,6 +177,43 @@ class TrainerApprovalRevocationRequest(BaseModel):
     expected_raw_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class TrainerPartitionAnalysisRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    snapshot_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    settings: Dict[str, Any]
+    merges: List[List[str]] = Field(default_factory=list, max_length=2000)
+    dismissed: List[List[str]] = Field(default_factory=list, max_length=2000)
+    manual_roles: Dict[str, Literal["train", "validation", "test", "excluded"]] = Field(default_factory=dict)
+    manual_groups: Dict[str, str] = Field(default_factory=dict)
+
+
+class TrainerPartitionFreezeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    analysis_id: str = Field(pattern=r"^[a-f0-9]{64}$")
+    review_confirmed: Literal[True]
+
+
+class TrainerReviewedApprovalMember(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    stable_image_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    expected_raw_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+    state: Literal["approved_for_training", "confirmed_empty"]
+
+
+class TrainerReviewedApprovalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    project_scope: str = Field(pattern=r"^[0-9a-f]{64}$")
+    dataset_binding: str = Field(pattern=r"^[0-9a-f]{64}$")
+    members: List[TrainerReviewedApprovalMember] = Field(min_length=1, max_length=95)
+    purpose: Literal["training", "held_out_evaluation"] = "training"
+
+    @model_validator(mode="after")
+    def approval_batch_limit(self):
+        if self.purpose == "training" and len(self.members) > 20:
+            raise ValueError("Training approval accepts at most 20 members.")
+        return self
+
+
 class TrainerLifecycleResponse(BaseModel):
     stable_image_id: str
     current_raw_identity: Optional[str] = None
@@ -275,6 +312,24 @@ class TrainerSnapshotSpecRequest(BaseModel):
 
     inventory_token: str = Field(pattern=r"^[0-9a-f]{64}$")
     stable_image_ids: List[StableImageId] = Field(min_length=1)
+
+
+class TrainerSelectedMember(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    stable_image_id: StableImageId
+    current_raw_identity: StableImageId
+    approval_state: Literal["approved_for_training", "confirmed_empty"]
+
+
+class TrainerSelectedSnapshotRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    project_scope: StableImageId
+    dataset_binding: StableImageId
+    members: List[TrainerSelectedMember] = Field(min_length=1)
+
+
+class TrainerHeldOutSnapshotRequest(TrainerSelectedSnapshotRequest):
+    members: List[TrainerSelectedMember] = Field(min_length=1, max_length=95)
 
 
 class TrainerSnapshotClass(BaseModel):
@@ -577,6 +632,7 @@ class ExportRequest(BaseModel):
         )
     )
     save_severity_annotations: bool = False
+    project_scope: Optional[str] = Field(default=None, pattern=r"^[a-f0-9]{64}$")
     source_dataset_id: Optional[str] = None
     mapping_version: str = "1.0.0"
     taxonomy_version: str = "1.0.0"
@@ -894,7 +950,9 @@ class TrainerRunError(_RunReadModel):
 
 class TrainerProviderError(_RunReadModel):
     code: Literal["provider_preflight_failed", "provider_execution_failed",
-                  "provider_output_invalid", "provider_quota_exceeded"]
+                  "provider_output_invalid", "provider_quota_exceeded", "cuda_out_of_memory", "cuda_amp_incompatible",
+                  "provider_training_timeout", "provider_heartbeat_timeout",
+                  "provider_native_exit_timeout", "provider_staging_verification_timeout"]
 
 
 RunProgress = Annotated[TrainerRunProgress | TrainerProviderProgress, Field(discriminator="phase")]
@@ -907,9 +965,28 @@ class TrainerRunExit(_RunReadModel):
     exit_code: Annotated[int, Field(ge=-(2 ** 31), le=2 ** 32 - 1)]
 
 
+class TrainerRecoveryCheckpoint(_RunReadModel):
+    phase_epoch: Annotated[int, Field(ge=1, le=499)]
+    bytes: Annotated[int, Field(ge=1, le=288 << 20)]
+    sha256: StableImageId
+    cumulative_epoch: Annotated[int, Field(ge=1, le=499)]
+    target_epoch: Annotated[int, Field(ge=2, le=500)]
+    source_recovery_sha256: StableImageId
+    cessation_recorded: bool
+
+
+class TrainerContinuationProgress(_RunReadModel):
+    source_run_id: RunId
+    source_epoch: Annotated[int, Field(ge=1, le=499)]
+    target_epoch: Annotated[int, Field(ge=2, le=500)]
+    mode: Literal["same_dataset", "expanded", "recovery"]
+
+
 class TrainerRunRecord(_RunReadModel):
     run_id: RunId
     plan_id: Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
+    submission_id: RunId | None = None
+    retry_of: RunId | None = None
     execution_kind: Literal["contract_probe", "ultralytics_train_v1"]
     state: Literal["CREATED", "STARTING", "RUNNING", "CANCEL_REQUESTED",
                    "SUCCEEDED", "FAILED", "CANCELLED", "INTERRUPTED"]
@@ -924,7 +1001,13 @@ class TrainerRunRecord(_RunReadModel):
     result: RunResult | None
     error: RunError | None
     process_exit: TrainerRunExit | None
+    archive_eligible: bool | None = None
+    recovery_checkpoint: TrainerRecoveryCheckpoint | None = None
+    continuation: TrainerContinuationProgress | None = None
+    resume_candidate: bool | None = None
     evaluation_source_run_id: RunId | None = None
+    evaluation_dataset: Literal["training_validation", "independent_test"] | None = None
+    evaluation_checkpoint_role: Literal["best", "last"] | None = None
 
     @model_validator(mode="after")
     def coherent_execution(self):
@@ -953,9 +1036,116 @@ class TrainerRunCancelRequest(_RunReadModel):
     expected_revision: Annotated[int, Field(ge=1, le=65535)]
 
 
+class TrainerRetryRequest(TrainerRunCancelRequest):
+    submission_id: RunId
+    source_run_id: RunId
+
+
+class TrainerSubmissionRecoveryRequest(TrainerRunCancelRequest):
+    expected_run_revision: Annotated[int, Field(ge=1, le=65535)] | None = None
+
+
+class TrainerHistoryArchiveEntry(_RunReadModel):
+    kind: Literal["run", "submission"]
+    id: RunId
+    revision: Annotated[int, Field(ge=1, le=65535)]
+    run_id: RunId | None = None
+    run_revision: Annotated[int, Field(ge=1, le=65535)] | None = None
+
+
+class TrainerHistoryArchiveRequest(_RunReadModel):
+    project_scope: RunScope
+    expected_revision: Annotated[int, Field(ge=0, le=2147483646)]
+    operation: Literal["archive", "restore"]
+    entries: List[TrainerHistoryArchiveEntry] = Field(min_length=1, max_length=50)
+
+
+class TrainerHistoryDeletionRequest(_RunReadModel):
+    project_scope: RunScope
+    expected_revision: Annotated[int, Field(ge=0, le=2147483645)]
+    entries: List[TrainerHistoryArchiveEntry] = Field(min_length=1, max_length=50)
+
+
+class TrainerHistoryDeletionConfirmRequest(TrainerHistoryDeletionRequest):
+    preview_token: StableImageId
+
+
+class TrainerDiscardPreparationRequest(TrainerRunCancelRequest):
+    expected_updated_at: RunTime
+    expected_status: Literal["preparation_ready", "preparation_unverified"]
+
+
+class TrainerReclamationRequest(_RunReadModel):
+    project_scope: RunScope
+    preview_token: StableImageId
+
+
+class TrainerRunRecoveryResponse(_RunReadModel):
+    project_scope: RunScope
+    run_id: RunId
+    revision: Annotated[int, Field(ge=1, le=65535)]
+    status: Literal["not_started", "terminal", "busy", "unverified",
+                    "alive_unowned", "cessation_observed", "requires_intervention"]
+    code: Literal["run_store_busy", "runtime_missing", "runtime_conflict",
+                  "ownership_unverified", "cancellation_requires_intervention"] | None
+    requires_intervention: bool
+
+
 class TrainerStartSplitRequest(TrainerExplicitSplitPolicy):
-    train_member_ids: List[StableImageId] = Field(min_length=1, max_length=95)
-    validation_member_ids: List[StableImageId] = Field(min_length=1, max_length=95)
+    train_member_ids: List[StableImageId] = Field(min_length=1, max_length=9999)
+    validation_member_ids: List[StableImageId] = Field(min_length=1, max_length=9999)
+
+
+class TrainerRegisteredParent(_RunReadModel):
+    version_id: StableImageId
+    role: Literal["best", "last"]
+
+
+class TrainerResumeSource(_RunReadModel):
+    source_run_id: RunId
+    source_output_sha256: StableImageId
+
+
+class TrainerExpandedResumeSource(TrainerResumeSource):
+    source_partition_id: StableImageId
+    target_partition_id: StableImageId
+
+
+class TrainerInterruptedSource(_RunReadModel):
+    source_run_id: RunId
+    source_recovery_sha256: StableImageId
+
+
+class TrainerResearchSettings(_RunReadModel):
+    schema_version: Literal[1] = 1
+    image_size: int = Field(ge=96, le=160, multiple_of=32)
+    optimizer: Literal["SGD", "AdamW"]
+    learning_rate_ppm: int = Field(ge=100, le=20000)
+    horizontal_flip_ppm: int = Field(ge=0, le=1000000)
+
+
+class TrainerResearchSettingsV2(_RunReadModel):
+    schema_version: Literal[2]
+    image_size: Literal[96, 128, 160, 320, 640, 720, 960, 1080, 1280]
+    optimizer: Literal["SGD", "AdamW"]
+    learning_rate_ppm: int = Field(ge=100, le=20000)
+    horizontal_flip_ppm: int = Field(ge=0, le=1000000)
+    vertical_flip_ppm: int = Field(ge=0, le=1000000)
+    degrees_ppm: int = Field(ge=0, le=180000000)
+    translate_ppm: int = Field(ge=0, le=1000000)
+    scale_ppm: int = Field(ge=0, le=1000000)
+    mosaic_ppm: int = Field(ge=0, le=1000000)
+    mixup_ppm: int = Field(ge=0, le=1000000)
+    hsv_h_ppm: int = Field(ge=0, le=1000000)
+    hsv_s_ppm: int = Field(ge=0, le=1000000)
+    hsv_v_ppm: int = Field(ge=0, le=1000000)
+    momentum_ppm: int = Field(ge=0, le=999000)
+    weight_decay_ppm: int = Field(ge=0, le=100000)
+
+
+class TrainerResearchSettingsV3(TrainerResearchSettingsV2):
+    schema_version: Literal[3]
+    amp: bool
 
 
 class TrainerStartRequest(_RunReadModel):
@@ -963,14 +1153,75 @@ class TrainerStartRequest(_RunReadModel):
     submission_id: RunId
     snapshot_id: StableImageId
     split: TrainerStartSplitRequest
-    model: str = Field(min_length=1, max_length=64)
+    model: str = Field(max_length=64, pattern=r"^[a-z0-9-]+\.pt$")
     profile: Literal["strict-linux-cpu-v1", "trusted-local-v1"]
-    workload: Literal["smoke", "research"]
+    workload: Literal["smoke", "research", "extended_research","local_research"]
     device: str = Field(pattern=r"^(cpu|GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$")
-    checkpoint_reference: str = Field(pattern=r"^managed:[0-9a-f]{32}\.(pt|pth)$")
-    epochs: int = Field(ge=1, le=20)
-    batch_size: int = Field(ge=1, le=4)
+    checkpoint_reference: str | None = Field(default=None, pattern=r"^managed:[0-9a-f]{32}\.(pt|pth)$")
+    registered_parent: TrainerRegisteredParent | None = None
+    resume_source: TrainerResumeSource | TrainerExpandedResumeSource | TrainerInterruptedSource | None = None
+    research_settings: TrainerResearchSettings | TrainerResearchSettingsV2 | TrainerResearchSettingsV3 | None = None
+    experiment_name: str | None = Field(default=None, min_length=1, max_length=80)
+    experiment_description: str | None = Field(default=None, min_length=1, max_length=500)
+    prepare_only: Literal[True] | None = None
+    epochs: int = Field(ge=1, le=500)
+    batch_size: int = Field(ge=1, le=64)
     training_seed: int = Field(ge=0, le=2147483647)
+
+    @model_validator(mode="after")
+    def initialization(self):
+        if sum(value is not None for value in (self.checkpoint_reference, self.registered_parent, self.resume_source)) != 1:
+            raise ValueError("Select exactly one initialization source")
+        if self.resume_source is not None and (self.workload != "local_research" or self.profile != "trusted-local-v1"):
+            raise ValueError("Stateful continuation requires trusted local research")
+        local=self.workload=="local_research"
+        if self.research_settings is not None and self.research_settings.schema_version==3 and not (local and self.profile=="trusted-local-v1" and self.device!="cpu"):
+            raise ValueError("CUDA precision settings require local CUDA research")
+        if local:
+            if self.profile!="trusted-local-v1" or len(self.split.train_member_ids)+len(self.split.validation_member_ids)>10000:
+                raise ValueError("Invalid local research population or profile")
+            return self
+        extended = self.workload == "extended_research"
+        if self.batch_size>4 or self.epochs>24:
+            raise ValueError("Requested workload exceeds its limits")
+        if extended and (self.profile, self.device) != ("trusted-local-v1", "cpu"):
+            raise ValueError("Extended research requires trusted local CPU")
+        if not extended and (self.epochs > 20 or
+                max(len(self.split.train_member_ids), len(self.split.validation_member_ids)) > 95):
+            raise ValueError("Requested workload exceeds its limits")
+        if extended and len(self.split.train_member_ids) + len(self.split.validation_member_ids) > 112:
+            raise ValueError("Extended research supports at most 112 images")
+        if self.workload == "smoke" and self.research_settings is not None:
+            raise ValueError("Smoke uses a fixed scientific recipe")
+        return self
+
+    @model_serializer(mode="wrap")
+    def serialize_intent(self, handler):
+        value = handler(self)
+        for key in ("registered_parent", "checkpoint_reference", "resume_source"):
+            if value[key] is None:
+                value.pop(key)
+        if self.research_settings is None:
+            value.pop("research_settings")
+        for key in ("experiment_name", "experiment_description", "prepare_only"):
+            if value[key] is None:
+                value.pop(key)
+        return value
+
+
+class TrainerShapeSettings(_RunReadModel):
+    schema_version: Literal[1] = 1
+    boundary_tolerance_pixels: int = Field(default=1, ge=1, le=10)
+    cldice_labels: List[str] = Field(default_factory=list, max_length=16)
+
+    @model_validator(mode="after")
+    def check_profile(self):
+        from core.trainer.evaluation import validate_shape_profile
+        try:
+            validate_shape_profile(self.model_dump())
+        except ValueError as exc:
+            raise ValueError("Invalid shape metric profile.") from exc
+        return self
 
 
 class TrainerEvaluationSettings(_RunReadModel):
@@ -981,6 +1232,15 @@ class TrainerEvaluationSettings(_RunReadModel):
     max_detections: int = Field(default=300, ge=1, le=300)
     seed: int = Field(default=0, ge=0, le=4294967295)
     precision: Literal["fp32"] = "fp32"
+    shape_metrics: TrainerShapeSettings | None = None
+
+    @model_serializer(mode="wrap")
+    def serialize_settings(self, handler):
+        value = handler(self)
+        # Preserve historical durable submission hashes and equality.
+        if self.shape_metrics is None:
+            value.pop("shape_metrics", None)
+        return value
 
 
 class TrainerEvaluationRequest(_RunReadModel):
@@ -1008,6 +1268,38 @@ class TrainerRunDetailResponse(_RunReadModel):
     schema_version: Literal[1] = 1
     project_scope: RunScope
     run: TrainerRunRecord
+
+
+class TrainerLiveSample(_RunReadModel):
+    phase: Literal["initializing", "training", "validation", "saving", "epoch_complete", "finalizing", "verifying"]
+    epoch: Annotated[int, Field(ge=0, le=500)]
+    batch: Annotated[int, Field(ge=0, le=10000)]
+    batches: Annotated[int, Field(ge=0, le=10000)]
+    elapsed_ms: Annotated[int, Field(ge=0)]
+    metrics: dict[str, int]
+
+
+class TrainerLiveEpoch(_RunReadModel):
+    epoch: Annotated[int, Field(ge=1, le=500)]
+    elapsed_ms: Annotated[int, Field(ge=0)]
+    metrics: dict[str, int]
+
+
+class TrainerLiveActivity(_RunReadModel):
+    phase: Literal["initializing", "training", "validation", "saving", "epoch_complete", "finalizing", "verifying"]
+    epoch: Annotated[int, Field(ge=0, le=500)]
+    elapsed_ms: Annotated[int, Field(ge=0)]
+
+
+class TrainerLiveSnapshot(_RunReadModel):
+    latest: TrainerLiveSample | None
+    epochs: Annotated[list[TrainerLiveEpoch], Field(max_length=500)]
+    activity: Annotated[list[TrainerLiveActivity], Field(max_length=60)]
+    age_ms: Annotated[int, Field(ge=0)]
+
+
+class TrainerLiveMonitorResponse(TrainerRunDetailResponse):
+    live: TrainerLiveSnapshot | None
 
 
 class _RunEmptyPayload(_RunReadModel):
@@ -1041,7 +1333,8 @@ class TrainerRunEvent(_RunReadModel):
     timestamp: RunTime
     kind: Literal["created", "launch_claimed", "runtime_registered", "worker_ready",
                   "worker_admitted", "cancel_requested", "progress_updated",
-                  "execution_terminal", "process_exit_observed"]
+                  "execution_terminal", "process_exit_observed", "recovery_checkpoint_committed",
+                  "recovery_watch_registered", "recovery_cessation_observed"]
     payload: _RunEmptyPayload | _RunProgressPayload | _RunTerminalPayload | _RunExitPayload
 
     @field_validator("payload")

@@ -111,7 +111,49 @@ class TrainingPlanValueTests(unittest.TestCase):
         return caught.exception
 
     def test_value_required_fields(self):
-        self.assertEqual({f.name for f in fields(plan.TrainingPlan)}, set(KEYS))
+        self.assertEqual({f.name for f in fields(plan.TrainingPlan)},
+                         {*KEYS, "_initialization_json", "_research_settings_json"})
+
+    def test_registered_initialization_binds_checkpoint_model_classes_and_version(self):
+        project = "1" * 64
+        sha256 = self.wire["checkpoint_identity"]["sha256"]
+        size = self.wire["checkpoint_identity"]["byte_count"]
+        source_run = "11111111111141118111111111111111"
+        output = "2" * 64
+        version = hashlib.sha256(canonical(["model-lake-version-v1", project, source_run, "best",
+                                           output, size, sha256]).encode()).hexdigest()
+        initialization = {
+            "schema_version": 1, "kind": "registered_parent", "project_scope": project, "version_id": version,
+            "role": "best", "checkpoint_sha256": sha256, "checkpoint_bytes": size,
+            "source_run_id": source_run, "source_store_id": "22222222222242228222222222222222",
+            "source_output_sha256": output, "source_plan_digest": "3" * 64,
+            "model_digest": self.wire["model_identity"]["model_digest"],
+            "class_map_digest": self.wire["split_plan"]["class_map_digest"],
+            "ultralytics_version": "8.4.2", "torch_version": "2.8.0+cu126",
+        }
+        wire = rehash_plan({**self.wire, "initialization": initialization})
+        parsed = plan.training_plan_from_dict(wire)
+        self.assertEqual(parsed.to_dict(), wire)
+        self.assertEqual(plan.training_plan_from_json(parsed.to_json()), parsed)
+        self.assertNotEqual(parsed.plan_digest, self.value.plan_digest)
+        for field in ("version_id", "checkpoint_sha256", "model_digest", "class_map_digest"):
+            altered = rehash_plan({**wire, "initialization": {**initialization, field: "9" * 64}})
+            with self.subTest(field=field), self.assertRaises(plan.TrainingPlanError):
+                plan.training_plan_from_dict(altered)
+
+    def test_research_settings_bind_supported_scientific_arguments(self):
+        settings = {"schema_version": 1, "image_size": 128, "optimizer": "SGD",
+                    "learning_rate_ppm": 2000, "horizontal_flip_ppm": 250000}
+        wire = rehash_plan({**self.wire, "research_settings": settings})
+        parsed = plan.training_plan_from_dict(wire)
+        self.assertEqual(parsed.to_dict()["research_settings"], settings)
+        self.assertNotEqual(parsed.plan_digest, self.value.plan_digest)
+        for changes in ({"optimizer": "auto"}, {"image_size": 115}, {"learning_rate_ppm": True},
+                        {"horizontal_flip_ppm": 1000001}, {"callbacks": "untrusted.py"}):
+            with self.subTest(changes=changes):
+                bad = rehash_plan({**wire, "research_settings": {**settings, **changes}})
+                with self.assertRaises(plan.TrainingPlanError):
+                    plan.training_plan_from_dict(bad)
         with self.assertRaises(TypeError):
             plan.TrainingPlan()
         self.error("invalid_training_plan", lambda: plan.validate_training_plan_value(object.__new__(plan.TrainingPlan)))
@@ -651,6 +693,24 @@ for _ in range(3):
         "snapshot_id": str, "return": MaterializedSnapshot}
 ''')
 
+    def test_guard_string_size_matches_canonical_utf8_without_whole_json_encoder(self):
+        strings = ["plain", 'quote" and slash\\', "line\n\t\x00", "\u00e9\u4e2d\U0001f642"]
+        original = plan._canonical
+        def canonical_container(value):
+            if type(value) is str:
+                raise AssertionError("Primitive string needs no container encoder")
+            return original(value)
+        for item in strings:
+            size = len(canonical(item).encode("utf-8"))
+            with patch.object(plan, "_canonical", side_effect=canonical_container):
+                with patch.object(plan, "_MAX_BYTES", size):
+                    plan._wire_guard(item)
+                    plan._nominal_resource_guard(item)
+                with patch.object(plan, "_MAX_BYTES", size - 1):
+                    self.error("training_plan_too_large", lambda: plan._wire_guard(item))
+                    self.error("training_plan_too_large", lambda: plan._nominal_resource_guard(item))
+        self.error("invalid_training_plan", lambda: plan._wire_guard("\ud800"))
+
     def test_guards_serialization_no_io_network_process(self):
         before = dict(os.environ)
         with ExitStack() as stack:
@@ -672,6 +732,8 @@ for _ in range(3):
             "training_plan_too_large": "The training plan exceeds the v1 wire limits.",
             "invalid_training_plan_split": "The training split plan is invalid.",
             "invalid_training_plan_checkpoint": "The training checkpoint content identity is invalid.",
+            "invalid_training_plan_initialization": "The training initialization commitment is invalid.",
+            "invalid_training_plan_research_settings": "The requested training settings are invalid.",
             "invalid_training_plan_model": "The training semantic model identity is invalid.",
             "invalid_training_plan_task": "The training task identity is invalid.",
             "invalid_training_plan_adapter": "The training adapter identity is invalid.",

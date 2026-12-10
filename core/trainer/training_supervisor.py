@@ -1,8 +1,7 @@
 """Explicit caller-thread supervision of the fixed inert contract probe."""
 
-from contextlib import ExitStack, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
-import hashlib
 import logging
 import os
 import sys
@@ -33,6 +32,21 @@ def _intervention_diagnostic(stage, error, original):
         stage, type(error).__name__, getattr(error, "errno", None), getattr(error, "winerror", None),
         original.code if isinstance(original, d.TrainingRunError) else type(original).__name__,
     )
+
+
+@contextmanager
+def _timed_phase(run_id, phase):
+    start = time.monotonic()
+    outcome = "ok"
+    try:
+        yield
+    except BaseException as error:
+        outcome = error.code if isinstance(error, d.TrainingRunError) else type(error).__name__
+        raise
+    finally:
+        _LOG.log(logging.INFO if outcome == "ok" else logging.WARNING,
+                 "Trainer phase run=%s phase=%s seconds=%.3f outcome=%s",
+                 run_id, phase, time.monotonic() - start, outcome)
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,11 +196,12 @@ class TrainingRunSupervisor:
         except plans.TrainingPlanError:
             d._fail("plan_revalidation_failed")
 
-    def _current(self, owner, *, check_cancel=True):
+    def _current(self, owner, *, check_cancel=True, observed=None):
         owner.check_thread()
-        current = self._store.get(owner.run_id)
+        current = self._store.get(owner.run_id) if observed is None else observed
         launch = current.to_dict()["launch"]
-        if launch is None or (launch["nonce"], launch["controller_id"]) != (owner.nonce, owner.controller):
+        if (current.run_id != owner.run_id or launch is None
+                or (launch["nonce"], launch["controller_id"]) != (owner.nonce, owner.controller)):
             d._fail("run_conflict")
         if owner.shutdown.is_set() and current.state not in d.TERMINAL | {"CANCEL_REQUESTED"}:
             current, _ = _mutate(self._store, current, "request_cancel", "cancel_requested", {})
@@ -220,10 +235,16 @@ class TrainingRunSupervisor:
             if type(owner.request) is not workspace.ExecutionRequest:
                 d._fail("provider_preflight_failed")
             execution = owner.request.to_dict()
-            if (owner.request.sha256 != run.to_dict()["executor_identity"]["request_sha256"]
-                    or execution["plan"] != run.to_dict()["plan"]
-                    or execution.get("evaluation") != run.to_dict().get("evaluation")):
+            wire = run.to_dict()
+            if (owner.request.sha256 != wire["executor_identity"]["request_sha256"]
+                    or execution["plan"] != wire["plan"] or execution.get("evaluation") != wire.get("evaluation")):
                 d._fail("provider_preflight_failed")
+            if "submission_admission" in wire:
+                from .training_submission_intent import admission_from_request
+
+                admission = admission_from_request(owner.request, wire, wire["submission"]["publication_id"])
+                if admission != wire["submission_admission"]:
+                    d._fail("provider_preflight_failed")
             from .training_trusted_local import is_trusted_local, preflight as trusted_preflight
             trusted = is_trusted_local(execution)
             if sys.platform != "linux" and not (trusted and sys.platform == "win32"):
@@ -273,10 +294,10 @@ class TrainingRunSupervisor:
                    "run_id": run.run_id, "launch_nonce": owner.nonce, "controller_id": owner.controller}
         if provider:
             validate_execution_request(owner.request, project=self._store._project)
-            from .training_capacity import RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE
-            research = execution.get("recipe_profile") in (RESEARCH_RECIPE, TRUSTED_RESEARCH_RECIPE)
+            from .training_capacity import RESEARCH_RECIPES, local_research
+            research = execution.get("recipe_profile") in RESEARCH_RECIPES
             owner.workspace = owner.stack.enter_context(workspace.provision(owner.capability,
-                request_sha256=owner.request.sha256, inputs=owner.request.inputs, research=research))
+                request_sha256=owner.request.sha256, inputs=owner.request.inputs, research=research,local=local_research(execution)))
             stage = {}
             if writable:
                 owner.timing = production_timing(owner.request.to_dict())
@@ -289,6 +310,9 @@ class TrainingRunSupervisor:
                     owner.namespace = owner.stack.enter_context(hold_production_namespace(
                         owner.request, run, owner.workspace, deadline=time.monotonic() + owner.timing.startup,
                         runtime_seconds=owner.timing.namespace))
+            from .training_interruption import admitted as recovery_admitted, enabled as recovery_enabled
+            if recovery_enabled(execution) and recovery_admitted(run.to_dict()):
+                stage["recovery_enabled"] = True
             bootstrap = protocol.ProviderBootstrap.create(**binding, request={**stage,
                 "binding": binding, "request_sha256": owner.request.sha256,
                 "epochs": d.provider_total(run.to_dict()),
@@ -313,6 +337,13 @@ class TrainingRunSupervisor:
             run, _ = _mutate(self._store, run, "_worker_ready", "worker_ready",
                              {"worker_identity": worker}, worker_identity=worker, **claim)
             run = self._current(owner)
+            if provider and stage.get("recovery_enabled") and d.provider_total(run.to_dict()) > 1:
+                from .training_recovery_watch import register
+                watch = register(owner, run)
+                run = self._current(owner)
+                run, _ = _mutate(self._store, run, "_register_recovery_watch", "recovery_watch_registered",
+                                 {"watch": watch}, watch=watch, worker_identity=worker, **claim)
+                run = self._current(owner)
             run, admission = _mutate(self._store, run, "_admit_worker", "worker_admitted", {},
                                       worker_identity=worker, **claim)
             self._current(owner)
@@ -323,6 +354,11 @@ class TrainingRunSupervisor:
                                deadline=time.monotonic() + executor.RESULT_SECONDS)
         self._current(owner)
         if provider:
+            from .training_live_monitor import enabled, observe_run
+            if enabled(execution):
+                with observe_run(self._current(owner)) as monitor:
+                    owner.live_monitor = monitor
+                    return self._provider_result(owner, admission=admission)
             return self._provider_result(owner, admission=admission)
         owner.child._result(deadline=time.monotonic() + executor.RESULT_SECONDS)
         exit_code = owner.stop()
@@ -344,27 +380,58 @@ class TrainingRunSupervisor:
         retained = getattr(owner, "namespace", None) is not None
         timing = getattr(owner, "timing", PRODUCTION_TIMING)
         heartbeat = time.monotonic() + timing.heartbeat
+        staged_result = False
         accelerator = getattr(owner, "gpu", None)
+        from .training_gpu import uses_local_cuda_policy
+        relaxed_cuda=accelerator is not None and uses_local_cuda_policy(owner.request.to_dict())
         next_sample = time.monotonic() + 2
         next_stage_sample = time.monotonic()
         from .training_trusted_local import TrustedStage
 
         def observe(kind, payload):
-            nonlocal heartbeat, next_sample, next_stage_sample
+            nonlocal heartbeat, next_sample, next_stage_sample, staged_result
             run = self._current(owner)
             if type(owner.namespace) is TrustedStage and kind == "poll" and time.monotonic() >= next_stage_sample:
                 owner.namespace.sample()
                 next_stage_sample = time.monotonic() + .5
             if accelerator is not None and kind == "poll" and time.monotonic() >= next_sample:
                 from .training_gpu import sample
-                sample(accelerator["device_uuid"], minimum_free=512)
+                sample(accelerator["device_uuid"], minimum_free=0 if relaxed_cuda else 512,
+                       **({"minimum_total":1} if relaxed_cuda else {}))
                 next_sample = time.monotonic() + 2
             if retained and kind == "poll" and time.monotonic() >= heartbeat:
-                raise TimeoutError("provider heartbeat deadline")
-            if kind in {"progress", "heartbeat"}:
+                d._fail("provider_heartbeat_timeout")
+            if kind in {"progress", "heartbeat", "recovery_checkpoint"}:
                 heartbeat = time.monotonic() + timing.heartbeat
             elif kind == "staged_result":
+                staged_result = True
                 heartbeat = float("inf")  # Native exit is governed by the training deadline.
+            monitor = getattr(owner, "live_monitor", None)
+            if monitor is not None:
+                if kind == "heartbeat" and "live" in payload:
+                    monitor.publish(payload["live"], run.revision)
+            if kind == "recovery_checkpoint":
+                from .training_interruption import admitted, copy_checkpoint, discard_previous, filename, latest, enabled
+                execution = owner.request.to_dict()
+                if (type(owner.namespace) is not TrustedStage or not enabled(execution)
+                        or not admitted(run.to_dict())):
+                    d._fail("provider_preflight_failed")
+                owner.capability._check()
+                owner.namespace.directory.check()
+                previous = latest(run.to_dict())
+                from .training_workspace import _names
+                with owner.namespace.directory.child("framework") as folder, folder.child("weights") as weights, owner.workspace._directory.child("cache") as cache:
+                    if _names(cache) != ({filename(previous)} if previous else set()):
+                        d._fail("provider_output_invalid")
+                    copy_checkpoint(weights, cache, payload, limit=execution["artifact_policy"]["roles"]["resume"])
+                    current = self._current(owner)
+                    if current != run:
+                        d._fail("run_conflict")
+                    _mutate(self._store, run, "_commit_recovery_checkpoint", "recovery_checkpoint_committed",
+                            {"recovery_checkpoint": payload}, recovery_checkpoint=payload, **self._credentials(owner, run))
+                    if previous is not None:
+                        discard_previous(cache, previous)
+                heartbeat = time.monotonic() + timing.heartbeat
             if kind == "progress":
                 progress = d.ProviderProgress(payload["completed"], payload["total"])
                 _mutate(self._store, run, "_progress", "progress_updated", {"progress": progress.to_dict()},
@@ -374,26 +441,35 @@ class TrainingRunSupervisor:
             return owner.broker.accept(payload)
 
         seconds = timing.training if retained else 60
-        try:
-            result = owner.child._provider_result(deadline=time.monotonic() + seconds, observe=observe,
-                                                  output=None if retained else output, retained=retained)
-        except TimeoutError:
-            if retained:
-                d._fail("provider_execution_failed")
-            raise
-        exit_code = owner.stop()
+        with _timed_phase(owner.run_id, "framework_and_native_exit"):
+            try:
+                result = owner.child._provider_result(deadline=time.monotonic() + seconds, observe=observe,
+                                                      output=None if retained else output, retained=retained)
+            except TimeoutError:
+                if retained:
+                    d._fail("provider_native_exit_timeout" if staged_result else "provider_training_timeout")
+                raise
+        with _timed_phase(owner.run_id, "native_cessation"):
+            exit_code = owner.stop()
         if exit_code != 0:
             d._fail("worker_exit_nonzero")
         run = self._current(owner)
         if retained:
             run = self._exit(owner, run, exit_code)
+            monitor = getattr(owner, "live_monitor", None)
+            if monitor is not None:
+                monitor.verifying(run)
             result = self._publish_retained(owner, run, admission, result)
-            owner.namespace.close()
+            with _timed_phase(owner.run_id, "staging_cleanup"):
+                owner.namespace.close()
             if self._current(owner) != run:
                 d._fail("run_conflict")
-            return _mutate(self._store, run, "_terminal", "execution_terminal",
-                           {"state": "SUCCEEDED", "result": result, "error": None},
-                           state="SUCCEEDED", result=result, **self._credentials(owner, run))[0]
+            with _timed_phase(owner.run_id, "registry_publication"):
+                completed = _mutate(self._store, run, "_terminal", "execution_terminal",
+                               {"state": "SUCCEEDED", "result": result, "error": None},
+                               state="SUCCEEDED", result=result, **self._credentials(owner, run))[0]
+            self._remember_result(owner, completed)
+            return completed
         owner.broker._current()
         if (not owner.broker.sealed or result["request_sha256"] != owner.request.sha256
                 or result["output_sha256"] != owner.workspace.output_digest()):
@@ -405,7 +481,20 @@ class TrainingRunSupervisor:
         run, _ = _mutate(self._store, run, "_terminal", "execution_terminal",
             {"state": "SUCCEEDED", "result": result, "error": None}, state="SUCCEEDED", result=result,
             **self._credentials(owner, run))
+        self._remember_result(owner, run)
         return run
+
+    def _remember_result(self, owner, run):
+        from .training_result_manifest import remember
+
+        rows = getattr(owner.workspace, "_output_rows", None)
+        if type(rows) is tuple:
+            try:
+                remember(self._store._project, run.to_dict(), rows)
+            except Exception:
+                # The completed run is already committed. An optional display
+                # index must not turn a successful execution into a failure.
+                _LOG.warning("Trainer result inventory index publication failed")
 
     def _publish_retained(self, owner, run, admission, result):
         from .training_capacity import authorize_retained_production
@@ -413,49 +502,60 @@ class TrainingRunSupervisor:
         from models.ultralytics.train.staged_output import open_staged_output
 
         namespace, request, workspace = owner.namespace, owner.request, owner.workspace
-        namespace.revoke()
+        with _timed_phase(run.run_id, "writer_revocation"):
+            namespace.revoke()
         deadline = time.monotonic() + owner.timing.transfer
 
-        def check_transfer():
-            if time.monotonic() >= deadline:
-                d._fail("cancellation_requires_intervention")
-            if self._current(owner) != run:
+        def check_budget(phase, code, observed=None):
+            current = self._current(owner, observed=observed)
+            if current != run:
                 d._fail("run_conflict")
+            if time.monotonic() >= deadline:
+                _LOG.warning("Trainer deadline run=%s phase=%s", run.run_id, phase)
+                d._fail(code)
 
-        capacity = authorize_retained_production(namespace, request, run, workspace, admission)
+        def check_transfer(observed=None):
+            check_budget("broker_transfer", "cancellation_requires_intervention", observed)
+
+        with _timed_phase(run.run_id, "staging_seal"):
+            capacity = authorize_retained_production(namespace, request, run, workspace, admission)
         limits = capacity.to_dict()["limits"]["roles"]
         from .training_trusted_local import TrustedStage
         from .training_workspace import _names
         execution = request.to_dict()
         task = None
-        if execution["artifact_policy"]["schema_version"] == 4:
+        if execution["artifact_policy"]["schema_version"] in (4, 5):
             from models.ultralytics.train.model_support import resolve_model_target
             task = resolve_model_target(plans.training_plan_from_dict(execution["plan"]).model_identity).task
         with namespace.retained_directory() as directory:
             if not {"framework"} <= _names(directory) <= {"framework", "private"}:
                 d._fail("provider_output_invalid")
             with directory.child("framework") as framework, ExitStack() as staged:
-                if "evaluation" in execution:
-                    from models.ultralytics.train.evaluation_output import staged_evaluation
-                    output = staged_evaluation(framework, execution=execution, limits=limits, task=task,
-                                               assets=dict(request.inputs))
-                else:
-                    output = staged.enter_context(open_staged_output(
-                        framework, epochs=result["completed_epochs"], role_limits=limits,
-                        trusted_local=type(namespace) is TrustedStage, task=task))
-                with OutputBroker(workspace, request, run, admission, capacity=capacity) as broker:
+                with _timed_phase(run.run_id, "staging_verification"):
+                    if "evaluation" in execution:
+                        from models.ultralytics.train.evaluation_output import staged_evaluation
+                        output = staged_evaluation(framework, execution=execution, limits=limits, task=task,
+                                                   assets=dict(request.inputs))
+                    else:
+                        from .training_initialization import parent_of
+                        from .training_continuation import continuation_of
+                        from models.ultralytics.train.evaluation_population import read_population
+
+                        output = staged.enter_context(open_staged_output(
+                            framework, epochs=result["completed_epochs"], role_limits=limits,
+                            trusted_local=type(namespace) is TrustedStage, task=task, parent=parent_of(execution["plan"]),
+                            research_settings=execution["plan"].get("research_settings"),
+                            continuation=continuation_of(execution["plan"]), class_plan=execution["plan"],
+                            class_population=lambda: read_population(execution, dict(request.inputs).__getitem__,
+                                                                    segmentation=task == "segment")))
+                    check_budget("staging_verification", "provider_staging_verification_timeout")
+                with (_timed_phase(run.run_id, "broker_transfer"),
+                      OutputBroker(workspace, request, run, admission, capacity=capacity) as broker):
                     for checkpoint in output.checkpoints:
                         broker._ingest_retained(checkpoint.role, checkpoint.fd, check=check_transfer)
                     for role, content in (("metrics", output.metrics), ("summary", output.summary)):
-                        digest = hashlib.sha256(content).hexdigest()
-                        for operation, value in (
-                            ("begin", {"role": role, "byte_count": len(content), "sha256": digest}),
-                            *(("chunk", {"hex": content[offset:offset + 4096].hex()})
-                              for offset in range(0, len(content), 4096)),
-                            ("commit", {}),
-                        ):
-                            check_transfer()
-                            broker.accept({"transaction": broker.sequence + 1, "operation": operation, "value": value})
+                        broker._ingest_retained_bytes(role, content, check=check_transfer)
+                    check_transfer()
                     sealed = broker.accept({"transaction": broker.sequence + 1, "operation": "seal", "value": {}})
                     broker._current()
                     check_transfer()
@@ -588,12 +688,43 @@ class TrainingRunSupervisor:
             return Reconciliation(run, "terminal")
         try:
             with runtime._prepare_lease(self._store, create=False) as prepared:
-                with prepared.acquire(timeout=0):
+                with prepared.acquire(timeout=0) as lease:
                     run = self._read(run_id, expected_revision)
                     launch = run.to_dict()["launch"]
                     runtime._verify_runtime(self._store, run_id, nonce=launch["nonce"])
                     if provider:
                         from .training_workspace import broker_requires_intervention
+                        from .training_interruption import latest, eligible, recovery_id, verify_retained_checkpoint
+                        from .training_recovery_watch import observe, watch_digest
+                        wire = run.to_dict()
+                        if eligible(wire):
+                            if broker_requires_intervention(self._store, run, allow_empty=True):
+                                return Reconciliation(run, "requires_intervention", "cancellation_requires_intervention", True)
+                            try:
+                                if (launch.get("recovery_cessation") is not None
+                                        and launch["recovery_watch"]["method"] == "windows_job"
+                                        and not observe(self._store, run)):
+                                    return Reconciliation(run, "requires_intervention", "ownership_unverified", True)
+                                verify_retained_checkpoint(self._store, wire)
+                            except (OSError, d.TrainingRunError):
+                                return Reconciliation(run, "requires_intervention", "ownership_unverified", True)
+                            return Reconciliation(run, "terminal")
+                        if (run.state in ("RUNNING", "CANCEL_REQUESTED") and latest(wire) is not None
+                                and launch.get("recovery_watch") is not None and launch.get("process_exit") is None):
+                            if broker_requires_intervention(self._store, run, allow_empty=True):
+                                return Reconciliation(run, "requires_intervention", "cancellation_requires_intervention", True)
+                            try:
+                                if not observe(self._store, run):
+                                    return Reconciliation(run, "unverified", "ownership_unverified", True)
+                                verify_retained_checkpoint(self._store, wire)
+                            except (OSError, d.TrainingRunError):
+                                return Reconciliation(run, "requires_intervention", "ownership_unverified", True)
+                            payload = {"watch_sha256": watch_digest(wire), "recovery_sha256": recovery_id(wire)}
+                            run, _ = _mutate(self._store, run, "_record_recovery_cessation",
+                                "recovery_cessation_observed", payload, lease=lease, **payload,
+                                nonce=launch["nonce"], controller_id=launch["controller_id"],
+                                worker_identity=launch["worker_identity"])
+                            return Reconciliation(run, "cessation_observed")
                         if broker_requires_intervention(self._store, run):
                             return Reconciliation(run, "requires_intervention", "cancellation_requires_intervention", True)
                         if run.state in d.TERMINAL:

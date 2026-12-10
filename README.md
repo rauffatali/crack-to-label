@@ -95,34 +95,116 @@ publication do not guarantee isolation from hostile code, a hard disk quota,
 a whole-device VRAM ceiling, or exclusive ownership of unrelated applications.
 Interrupted scratch directories may require manual intervention.
 
-Open a registered project and choose **Training runs** in the web or Electron
-annotator. Under **Start training**, choose an available profile, device and
-model. Select its pinned official checkpoint file or enter its managed
-reference and select **Refresh**. The application verifies the checkpoint's
-size and digest against the release pins. Review annotations in the annotator,
-then use **Review dataset approvals** to adopt and approve the reviewed
-outputs. Assign approved images to both
-training and validation, set the workload options, and select **Start training**.
-The backend seals the selection and runs training in the background.
+### Application storage
 
-Smoke admission allows at most 62 images and a 16 MiB publication, with up to
-three epochs and batch size two. Research admission allows up to 96 images
-and a 48 MiB publication, including metadata. The trusted-local research
-preset allows up to 20 epochs, batch size four on CPU or two on CUDA, and a
-600-second training deadline. Strict Linux CPU research retains its
-240-second, three-epoch, batch-two envelope. Streaming larger datasets
-and supporting longer research runs are follow-up work. Checkpoint
-provisioning is explicit.
+Crack-to-Label uses one application data root, defaulting to
+`~/.crack-to-label` (on Windows, `%USERPROFILE%\.crack-to-label`).
+An absolute `CRACK_TO_LABEL_APP_ROOT` environment override selects a separate
+owned store; set it before launch. Installation-independent native model weights
+are stored in `weights/pretrained/`, Hugging Face hub files in
+`weights/huggingface/hub/`, and managed custom/Trainer checkpoint uploads in
+`weights/managed/`. The reconstructable mask orientation cache is under
+`cache/mask_orientation/`. Existing project namespaces and their run, dataset,
+and Model Lake stores remain unchanged. Worker-private temporary files remain
+isolated. Application storage is supported on Windows, Linux and macOS;
+native Trainer execution still requires an eligible Windows or Linux profile.
+Ultralytics inference configuration is stored under
+`config/Ultralytics/`; the locked Ultralytics 8.4.2 settings are prepared before
+import, with shared pretrained weights and incidental dataset/run paths under
+the owned application root. Existing non-path preferences are preserved;
+incompatible settings or framework versions are reported rather than reset.
+Managed checkpoint uploads and catalog acquisition use a shared quota lock,
+including staged bytes, and native upload leases protect active staging from
+stale cleanup. The Trainer retains per-run private framework configuration. Other
+application-wide preferences and persistent logs are not migrated by this
+change.
 
-**Cancel run** records a request for the owning supervisor. Reopen the same
-project to read the durable terminal state. Use **View verified results** to
-inspect checkpoint roles, metrics, epoch curves and artifact digests. Evaluate
-best or last on the frozen validation split after a successful training run.
-Results support JSON and CSV export, and comparable evaluations can be compared
-in the Trainer. See [Trainer results and evaluation](docs/user-guide.md#trainer-results-and-evaluation).
-Submission receipts are bounded and held in memory. Durable runs and verified
-results remain readable on reopening. Interrupted runs and staging with
-uncertain ownership require manual intervention.
+To reuse a previous installation's downloaded weights, stop all application
+instances and run the following from the upgraded installation:
+
+```sh
+python -m core.storage.weight_migration --source-root "/absolute/path/to/old/installation"
+```
+
+The explicit offline migration preserves filenames and verifies copied bytes
+using SHA-256. Conflicts and unsupported linked files remain untouched. Existing
+project stores, research runs, checkpoint provenance and credentials are not
+migrated by this command. Sources are retained by default; use
+`--remove-source` only when the old installation no longer needs the files.
+Older releases still look for their original installation-local caches.
+Choose the same application root when reopening experiments; a new override
+does not migrate project records. For multiple installations using the same
+root, use the same managed-upload quota configuration. The shared quota lock
+covers cooperating managed uploads and catalog acquisition; concurrent writes
+to other caches are not generally qualified.
+
+### Training workflow
+
+Open a registered project and choose **Trainer** in the web or Electron
+annotator. The **Models** view opens first. Select **Start new training**,
+name the experiment, choose a model and initialization, and review the data
+and effective settings. Official checkpoint acquisition reuses verified local
+bytes or downloads the catalog-pinned asset; size and SHA-256 must match.
+Registered checkpoints require the matching model, task and ordered classes.
+
+Review annotations in the annotator, then use **Review dataset approvals** to
+approve eligible outputs. Assign approved images to training and validation.
+For an independent test population, use the partition planner to analyze and
+freeze the split before training. Frozen test reservations persist, including
+exact-image aliases; near duplicates and related scenes need study-level controls.
+
+Select **Prepare training** to verify and publish the immutable inputs. Trainer
+advances to **Train model** only after verified readiness. Select **Start training**
+to authorize native execution. Preparation, native execution and publication
+are distinct stages.
+
+### Workload limits
+
+The current trusted-local research recipe (v3) admits up to 10,000 selected
+training and validation images, 500 cumulative epochs, batch size 64 and an
+8 GiB dataset publication. Local workspace reservations are 10 GiB, with a
+40 GiB project workspace capacity when the local policy applies. The native
+training supervision window is bounded to 24 hours. These are separate
+admission ceilings, not a promise that all maxima can be combined. The chosen
+model, resolution, batch, device, available RAM/VRAM, disk and retained
+resources can impose lower limits. The application rejects inadmissible
+settings rather than silently reducing the workload.
+
+Earlier recipes retain their original contracts: smoke up to 62 images,
+16 MiB, three epochs and batch two; bounded research up to 96 images and
+48 MiB. Strict Linux CPU research remains bounded to three epochs, batch two
+and 240 seconds. Earlier trusted-local research allows 20 epochs, batch four
+on CPU or two on CUDA, and 600 seconds; extended trusted-local CPU research
+allows 112 images, 24 epochs, 448 image-epochs and 1,200 seconds, with additional
+resolution and storage constraints.
+
+### Results, continuation and storage
+
+**Cancel run** records a request for the owning supervisor. Reopen **Training runs**
+to inspect durable attempts, preparation and live observations. Verified
+results distinguish best, last and, when retained, a separate native Resume
+checkpoint. Use **Resume training** for eligible stateful continuation rather
+than weights-only fine-tuning. Completed runs add epochs; interrupted runs
+with verified recovery state complete their original remaining target. The
+same device and effective settings are required. Optimizer, EMA and scaler
+state are restored; the schedule is reconstructed, not a bitwise-exact
+restart. Eligible expansion adds reviewed training members while keeping
+original members and frozen validation/test inputs unchanged, and selects a
+new phase-local best.
+
+Evaluate verified checkpoints on frozen validation or an approved independent
+test population. Compare compatible evidence, export JSON/CSV, and register
+best or last in Model Lake without automatically promoting or loading it.
+**Clear artifacts** removes verified redundant run inputs/caches, not the
+experiment. Archive and permanent deletion are separate actions with explicit
+review and retained-reference checks. See the [user guide](docs/user-guide.md#trainer-results-and-evaluation)
+for the detailed workflow and upgrade/rollback boundary.
+
+Native qualification covers representative Windows and Linux/WSL combinations,
+not every catalog model and workload. Native macOS Trainer execution is not
+supported; the application storage paths support macOS, but native Apple Silicon
+acceptance of this change has not been established. Strict Windows sandboxing
+is not supported; the trusted-local profile retains ordinary user permissions.
 
 The YOLOv8n smoke tests exercise the production training and publication
 pipeline on tiny fixtures. They measure execution and artifact integrity.
@@ -153,6 +235,13 @@ uv sync --python 3.12
 ```
 
 This installs the desktop app, shared AI backends, and the web backend Python dependencies from `pyproject.toml`.
+
+Ultralytics is pinned to 8.4.2 for the Annotator and Trainer. The owned
+inference configuration and native training contracts require this version.
+After upgrading an existing checkout, synchronize its Python environment with
+`uv sync --python 3.12` or the manual requirements below. The launchers'
+missing-module checks alone do not repair an existing incompatible framework
+version. No automatic framework upgrade or downgrade occurs during import.
 
 ### Secondary: launcher-based setup
 

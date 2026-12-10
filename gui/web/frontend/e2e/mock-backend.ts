@@ -69,6 +69,13 @@ export async function installMockBackend(
         route.fulfill({ status, contentType, body: buf })
 
       try {
+        if (p === '/api/trainer/history-archive' && method === 'GET') {
+          return json({project_scope:url.searchParams.get('project_scope'),revision:0,entries:[]})
+        }
+        if (p === '/api/trainer/model-library' && method === 'GET') {
+          return json({project_scope:url.searchParams.get('project_scope'),items:[],test_results:[],unavailable_tests:[],next_after_run_id:null})
+        }
+
         if (p === '/api/health' && method === 'GET') {
           return json({ status: 'ok', version: 'e2e-mock' })
         }

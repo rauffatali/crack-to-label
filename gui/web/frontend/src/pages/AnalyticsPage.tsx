@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
+import AnnotatorLink from '../components/AnnotatorLink'
 import { api } from '../api/client'
 import { formatExportLabel } from '../lib/exportFormatLabels'
 import { useStore } from '../store'
@@ -1914,7 +1915,7 @@ export default function AnalyticsPage() {
       <div className="h-[100dvh] overflow-y-auto bg-gray-900 text-gray-200 px-4 py-10">
         <div className="max-w-3xl mx-auto space-y-4">
           <div className="flex items-center gap-3">
-            <Link to="/annotate" className="btn-secondary text-sm py-1.5 px-3">← Annotator</Link>
+            <AnnotatorLink />
             <Link to="/setup" className="btn-ghost text-sm text-gray-500 py-1.5 px-2">Setup</Link>
             <Link to="/collector" className="btn-ghost text-sm text-gray-500 py-1.5 px-2">Collector</Link>
           </div>
@@ -1932,7 +1933,7 @@ export default function AnalyticsPage() {
       <div className="max-w-[1400px] mx-auto space-y-5 pb-6">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3">
-            <Link to="/annotate" className="btn-secondary text-sm py-1.5 px-3">← Annotator</Link>
+            <AnnotatorLink />
             <Link to="/collector" className="btn-ghost text-sm text-gray-500 py-1.5 px-2">Collector</Link>
             <Link to="/setup" className="btn-ghost text-sm text-gray-500 py-1.5 px-2">Setup</Link>
           </div>

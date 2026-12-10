@@ -1,4 +1,5 @@
 import { Link } from 'react-router-dom'
+import AnnotatorLink from '../components/AnnotatorLink'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { CircleMarker, MapContainer, Polyline, TileLayer, useMap, useMapEvents } from 'react-leaflet'
 import type { LeafletMouseEvent } from 'leaflet'
@@ -1013,9 +1014,7 @@ export default function CollectorPage() {
     <div className="h-full overflow-y-auto bg-gray-900 text-gray-200">
       <div className="max-w-6xl mx-auto px-4 py-6 space-y-4">
         <div className="flex items-center gap-3">
-          <Link to="/annotate" className="btn-secondary text-sm py-1.5 px-3">
-            ← Annotator
-          </Link>
+          <AnnotatorLink />
           <Link to="/setup" className="btn-ghost text-sm text-gray-500 py-1.5 px-2">
             Setup
           </Link>

@@ -59,6 +59,50 @@ class PublicationTests(unittest.TestCase):
             action()
         self.assertEqual(caught.exception.code, code)
 
+    def test_local_research_commits_six_hundred_image_label_pairs(self):
+        from core.trainer import training_capacity as capacity
+        assets = tuple((f"{index:064x}.{ext}", b"fixture")
+                       for index in range(600) for ext in ("png", "txt"))
+        self.error("invalid_assets", lambda: p.publish(
+            self.destination, "a"*64, provenance={}, assets=assets, research=True))
+        result = p.publish(self.destination, "b"*64, provenance={}, assets=assets,
+                           research="local", include_assets=False)
+        self.assertEqual(len(json.loads(result.manifest)["files"]), 1200)
+        self.assertEqual(p.read_publication(self.destination, result.publication_id,
+                                           include_assets=False), result)
+        accounting = p.diagnose(self.destination)
+        self.assertEqual(accounting["charged_bytes"], accounting["observed_bytes"])
+        self.assertLess(accounting["charged_bytes"], capacity.LOCAL_DATA_BYTES)
+
+    def test_publication_rejections_record_capacity_and_disk_evidence(self):
+        from core.trainer.preparation_diagnostics import capture
+        for number in range(1, p.MAX_RESERVATIONS+1):
+            self.publish(number)
+        with self.assertRaises(p.PublicationError) as full:
+            self.publish(100)
+        self.assertEqual(capture(full.exception), {"schema_version": 1, "kind": "publication_count",
+            "code": "publication_capacity", "current_count": p.MAX_RESERVATIONS, "limit_count": p.MAX_RESERVATIONS})
+        with patch("shutil.disk_usage", return_value=type("Disk", (), {"free": 1})()):
+            with self.assertRaises(p.PublicationError) as disk:
+                p.publish(self.destination, "a"*64, provenance={}, assets=(("data.txt", b"fixture"),), research="local")
+        self.assertEqual(capture(disk.exception)["available_bytes"], 1)
+        self.assertGreater(capture(disk.exception)["required_bytes"], p.LOCAL_DISK_HEADROOM)
+        self.assertFalse((self.base / ("a"*64)).exists())
+
+    def test_local_capacity_accounts_actual_bytes_and_disk_without_four_slot_limit(self):
+        for number in range(1, 7):
+            p.publish(self.destination, f"{number:064x}", provenance={},
+                      assets=(("data.txt", b"fixture"),), research="local")
+        state = p.diagnose(self.destination)
+        self.assertEqual(state["reservations"], 6)
+        self.assertEqual(state["charged_bytes"], state["observed_bytes"])
+        self.assertLess(state["charged_bytes"], 1 << 20)
+        self.error("publication_capacity", lambda: self.publish(100))
+        with patch("shutil.disk_usage", return_value=type("Disk", (), {"free": 0})()):
+            self.error("local_insufficient_disk", lambda: p.publish(self.destination, "a"*64,
+                provenance={}, assets=(("data.txt", b"fixture"),), research="local"))
+        self.assertFalse((self.base / ("a"*64)).exists())
+
     def test_destination_is_noncreating_bound_and_unforgeable(self):
         self.assertFalse(self.base.exists())
         with self.assertRaises(TypeError):
@@ -84,6 +128,27 @@ class PublicationTests(unittest.TestCase):
         self.error("publication_conflict", lambda: self.publish(assets=(("data.txt", b"other"),)))
         self.assertEqual(p.read_publication(self.destination, result.publication_id), result)
 
+    def test_streamed_publication_can_verify_without_retaining_asset_bytes(self):
+        requests = []
+
+        def capture(name, data):
+            requests.append(name)
+            return data
+
+        first, second = b"first image", b"second image"
+        assets = (
+            ("a.png", p.AssetSource(len(first), p.digest(first), lambda: capture("a.png", first))),
+            ("b.png", p.AssetSource(len(second), p.digest(second), lambda: capture("b.png", second))),
+        )
+        identity = f"{1:064x}"
+        result = p.publish(self.destination, identity, provenance={}, assets=assets, include_assets=False)
+        self.assertEqual(requests, ["a.png", "b.png"])
+        self.assertEqual(result.assets, ())
+        self.assertEqual(p.read_publication(self.destination, identity, expected_assets=assets, include_assets=False), result)
+        self.assertEqual(requests, ["a.png", "b.png"])
+        self.assertEqual(p.read_publication(self.destination, identity).assets,
+                         (("a.png", first), ("b.png", second)))
+
     def test_incomplete_is_invisible_and_restart_charges_retention(self):
         original = p._write
         def interrupted(directory, name, data, owned):
@@ -100,6 +165,64 @@ class PublicationTests(unittest.TestCase):
         self.assertEqual((state["reservations"], state["uncommitted"], state["charged_bytes"]),
                          (1, 1, 1 + p.MAX_BYTES))
         self.assertTrue((self.base / f"{1:064x}" / "data.txt").exists())
+
+    def test_explicit_resume_verifies_existing_assets_and_intent_before_reuse(self):
+        identity = f"{1:064x}"
+        assets = (("a.png", b"first"), ("b.png", b"second"))
+        options = {"provenance": {"plan": "original"}, "assets": assets, "resumable": True}
+        original = p._publish_staged_asset
+
+        def interrupted(directory, name, data, fact, owned, pending):
+            result = original(directory, name, data, fact, owned, pending)
+            if name == "a.png":
+                raise RuntimeError("interrupted during preparation")
+            return result
+
+        with patch.object(p, "_publish_staged_asset", side_effect=interrupted):
+            with self.assertRaisesRegex(RuntimeError, "interrupted during preparation"):
+                p.publish(self.destination, identity, **options)
+        self.assertIsNone(p.read_publication(self.destination, identity))
+        self.error("publication_conflict", lambda: p.publish(self.destination, identity, **options))
+        self.error("publication_changed", lambda: p.publish(
+            self.destination, identity, **(options | {"provenance": {"plan": "changed"}}), resume=True))
+        starting = (self.base / identity / "a.png").stat()
+        observed = []
+        result = p.publish(self.destination, identity, **options, resume=True,
+                           progress=lambda completed, total: observed.append((completed, total)))
+        self.assertEqual(observed, [(1, 2), (2, 2)])
+        self.assertEqual(result.assets, assets)
+        after = (self.base / identity / "a.png").stat()
+        self.assertEqual((after.st_ino, after.st_mtime_ns), (starting.st_ino, starting.st_mtime_ns))
+        self.assertEqual(p.diagnose(self.destination)["committed_markers"], 1)
+
+    def test_interruption_after_pending_asset_fsync_recovers_only_exact_asset(self):
+        source = b"next verified asset"
+        assets = (("a.png", source),)
+        original = p._write
+        for number, mutate in ((1, False), (2, True)):
+            identity = f"{number:064x}"
+            options = {"provenance": {"version": number}, "assets": assets, "resumable": True}
+
+            def interrupted(directory, name, data, owned):
+                result = original(directory, name, data, owned)
+                if name == p._ASSET_PENDING and data == source:
+                    raise RuntimeError("interrupted before asset publication")
+                return result
+
+            with patch.object(p, "_write", side_effect=interrupted):
+                with self.assertRaises(RuntimeError):
+                    p.publish(self.destination, identity, **options)
+            self.assertIsNone(p.read_publication(self.destination, identity))
+            pending = self.base / identity / p._ASSET_PENDING
+            if mutate:
+                pending.write_bytes(b"x" * len(source))
+                self.error("publication_changed", lambda: p.publish(self.destination, identity, **options, resume=True))
+                self.assertEqual(pending.read_bytes(), b"x" * len(source))
+                self.assertIsNone(p.read_publication(self.destination, identity))
+            else:
+                result = p.publish(self.destination, identity, **options, resume=True)
+                self.assertEqual(result.assets, assets)
+                self.assertFalse(pending.exists())
 
     def test_commit_marker_is_last_and_lost_reply_is_verified(self):
         original = p.native._Directory.publish

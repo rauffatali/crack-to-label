@@ -27,21 +27,36 @@ def _admit(root, owned, wire):
         _split.validate_dataset_split_plan(owned["split_plan"], snapshot)
     except _split.DatasetSplitPlanError:
         _plan._fail("training_plan_split_mismatch")
-    return _plan._make(owned, wire)
+    return _plan._make(owned, wire), snapshot
 
 
 def create_training_plan(*, root, snapshot_id, split_plan, checkpoint_identity, model_identity,
-                         task_identity, adapter_identity, training_config, geometry_policy) -> _plan.TrainingPlan:
+                         task_identity, adapter_identity, training_config, geometry_policy,
+                         initialization=None, research_settings=None, exclude_held_out=False, partition_project=None) -> _plan.TrainingPlan:
     owned, wire = _plan._validate_intent({
         "schema_version": _plan.TRAINING_PLAN_SCHEMA_VERSION, "snapshot_id": snapshot_id,
         "split_plan": split_plan, "checkpoint_identity": checkpoint_identity,
         "model_identity": model_identity, "task_identity": task_identity,
         "adapter_identity": adapter_identity, "training_config": training_config,
         "geometry_policy": geometry_policy,
+        **({"initialization": initialization} if initialization is not None else {}),
+        **({"research_settings": research_settings} if research_settings is not None else {}),
     }, nominal=True)
-    return _admit(root, owned, wire)
+    plan, snapshot = _admit(root, owned, wire)
+    if exclude_held_out:
+        from .held_out import assert_training_members
+        assert_training_members(snapshot.spec.members)
+    if partition_project is not None:
+        from .partition_store import assert_training_allowed
+        roles={key:role for role,field in (("train","train_member_ids"),("validation","validation_member_ids")) for key in wire["split_plan"][field]}
+        assert_training_allowed(partition_project,snapshot,roles)
+    return plan
 
 
 def revalidate_training_plan(plan, *, root) -> _plan.TrainingPlan:
+    return _revalidate_with_snapshot(plan, root=root)[0]
+
+
+def _revalidate_with_snapshot(plan, *, root):
     owned, wire = _plan._validated_value(plan)
     return _admit(root, owned, wire)

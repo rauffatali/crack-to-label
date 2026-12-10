@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, is_dataclass
+from dataclasses import dataclass
 import hashlib
 import importlib
 import json
@@ -14,6 +14,13 @@ from typing import Any, Mapping, Sequence
 import xml.etree.ElementTree as ET
 
 from PIL import Image, ImageOps
+
+from .class_map_identity import (
+    RawOutputValidationError,
+    class_map_digest,
+    _digest_json,
+    _json_value,
+)
 
 from core.io.data_loader import (
     _load_mask_array,
@@ -70,14 +77,6 @@ _ANNOTATION_FIELDS = (
     "polygon_review_status",
     "polygon_provenance",
 )
-
-
-class RawOutputValidationError(ValueError):
-    """Persisted app output cannot be safely used as reviewed content."""
-
-    def __init__(self, code: str, message: str):
-        super().__init__(message)
-        self.code = code
 
 
 @dataclass(frozen=True)
@@ -143,52 +142,6 @@ def normalize_rel_path(rel_path: str) -> str:
     return normalized
 
 
-def _digest_json(value: Any) -> str:
-    try:
-        encoded = json.dumps(
-            _json_value(value),
-            ensure_ascii=False,
-            allow_nan=False,
-            sort_keys=True,
-            separators=(",", ":"),
-        ).encode("utf-8")
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise RawOutputValidationError(
-            "invalid_annotations", "Parsed annotations contain invalid values."
-        ) from exc
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def _json_value(value: Any) -> Any:
-    if is_dataclass(value):
-        return _json_value(asdict(value))
-    if hasattr(value, "model_dump"):
-        return _json_value(value.model_dump(mode="json"))
-    if isinstance(value, Mapping):
-        return {
-            str(key): _json_value(item)
-            for key, item in sorted(value.items(), key=lambda pair: str(pair[0]))
-        }
-    if isinstance(value, (list, tuple)):
-        return [_json_value(item) for item in value]
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError("non-finite value")
-        return 0.0 if value == 0 else float(value)
-    if isinstance(value, (str, int, bool)) or value is None:
-        return value
-    if hasattr(value, "item"):
-        return _json_value(value.item())
-    raise TypeError(f"unsupported annotation value: {type(value).__name__}")
-
-
-def class_map_digest(class_labels: Sequence[str]) -> str:
-    labels = [str(value or "").strip() for value in class_labels]
-    if any(not label for label in labels) or len(set(labels)) != len(labels):
-        raise RawOutputValidationError("invalid_class_map", "The ordered class map is invalid.")
-    return _digest_json({"labels": labels})
-
-
 def _float(value: Any) -> float:
     result = float(value)
     if not math.isfinite(result):
@@ -196,19 +149,46 @@ def _float(value: Any) -> float:
     return 0.0 if result == 0 else result
 
 
+def _least_ring_rotation(points: tuple[tuple[float, float], ...]) -> tuple[tuple[float, float], ...]:
+    """Lexicographically least cyclic rotation in linear time and space.
+
+    The two candidate starts advance past a mismatching prefix (Booth's
+    algorithm). Unlike enumerating rotations, repeated minima and periodic
+    contours remain linear. Comparisons use the same normalized float pairs
+    and lexicographic order as the original exhaustive implementation.
+    """
+    n = len(points)
+    doubled = points + points
+    i, j, matched = 0, 1, 0
+    while i < n and j < n and matched < n:
+        left, right = doubled[i + matched], doubled[j + matched]
+        if left == right:
+            matched += 1
+            continue
+        if left > right:
+            i += matched + 1
+            if i <= j:
+                i = j + 1
+        else:
+            j += matched + 1
+            if j <= i:
+                j = i + 1
+        matched = 0
+    start = min(i, j)
+    return doubled[start:start + n]
+
+
 def _canonical_ring(points: Sequence[Sequence[Any]]) -> list[list[float]]:
-    ring = [[_float(point[0]), _float(point[1])] for point in points]
+    ring = [(_float(point[0]), _float(point[1])) for point in points]
     if len(ring) > 1 and ring[0] == ring[-1]:
         ring.pop()
     if len(ring) < 3:
         raise ValueError("polygon has fewer than three vertices")
-    variants: list[tuple[tuple[float, float], ...]] = []
-    for ordered in (ring, list(reversed(ring))):
-        variants.extend(tuple(tuple(point) for point in ordered[index:] + ordered[:index]) for index in range(len(ordered)))
-    chosen = min(variants)
-    if len(set(chosen)) < 3:
+    if len(set(ring)) < 3:
         raise ValueError("polygon has fewer than three distinct vertices")
+    chosen = min(_least_ring_rotation(tuple(ring)), _least_ring_rotation(tuple(reversed(ring))))
     return [[point[0], point[1]] for point in chosen]
+
 
 
 def _annotation_semantics(
@@ -411,8 +391,9 @@ def _safe_image(
             if not _existing_file(dataset_root, image_path):
                 raise RawOutputValidationError("missing_image", "The requested image is missing.")
             image_bytes = image_path.read_bytes()
+            image_digest = hashlib.sha256(image_bytes).hexdigest()
         else:
-            image_bytes = read_context.read_bytes(image_path, dataset_root)
+            image_bytes, image_digest = read_context.read_bytes_with_digest(image_path, dataset_root)
         if read_context is not None:
             read_context.operation_counts["image_hashes"] += 1
         from io import BytesIO
@@ -427,7 +408,10 @@ def _safe_image(
             except Exception:
                 pass
             raw_size = tuple(image.size)
-            corrected_size = tuple(ImageOps.exif_transpose(image).size)
+            # Pillow still fully decodes/validates the image; in-place EXIF
+            # correction avoids the extra full-image copy for orientation 1.
+            ImageOps.exif_transpose(image, in_place=True)
+            corrected_size = tuple(image.size)
     except RawOutputValidationError:
         raise
     except FileNotFoundError as exc:
@@ -436,7 +420,7 @@ def _safe_image(
         raise RawOutputValidationError("unreadable_image", "The requested image cannot be decoded.") from exc
     if len(corrected_size) != 2 or min(corrected_size) <= 0:
         raise RawOutputValidationError("unreadable_image", "The requested image has invalid dimensions.")
-    return image_path, hashlib.sha256(image_bytes).hexdigest(), corrected_size, orientation, raw_size, encoded_format
+    return image_path, image_digest, corrected_size, orientation, raw_size, encoded_format
 
 
 def _normal_image_key(value: str) -> str:

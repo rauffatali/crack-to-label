@@ -6,10 +6,11 @@ import re
 from . import training_run as domain
 from .model_lake import MAX_VERSIONS, _digest, _fail, canonical_json
 from .model_lake_science import validate_rules, verify_evidence
-from .training_capacity import RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE, production_envelope
+from .training_capacity import RESEARCH_RECIPES, SMOKE_RECIPE, production_envelope
 from .training_plan import training_plan_from_dict
 from .output_identity import class_map_digest
-from models.ultralytics.train.checkpoint_catalog import matches
+from .training_initialization import describe_parent, parent_of, validate_pinned_origin
+from .training_research_settings import validate_effective
 from models.ultralytics.train.model_support import resolve_model_target
 
 
@@ -20,7 +21,7 @@ _VERSION = ("id", "status", "source", "parent", "name", "description", "evaluati
 _ACTIVATION = ("version_id", "previous_active", "reason")
 _BASELINE = ("baseline", "previous_baseline", "reason")
 _FIELDS = {
-    "register": ("version_id",), "attach_evaluation": ("version_id", "evaluation_id", "run_id"),
+    "register": ("version_id",), "unregister": ("version_id",), "reregister": ("version_id",), "attach_evaluation": ("version_id", "evaluation_id", "run_id"),
     "establish_baseline": _BASELINE, "replace_baseline": _BASELINE, "set_policy": ("policy",),
     "assess": ("assessment",), "promote": (*_ACTIVATION, "assessment_id"),
     "select": _ACTIVATION, "rollback": _ACTIVATION, "reject": ("version_id", "reason"),
@@ -61,8 +62,7 @@ def _source(source):
     _require(type(source["role"]) is str and source["role"] in ("best", "last"))
     plan = training_plan_from_dict(source["plan"])
     target = resolve_model_target(plan.model_identity)
-    initial = source["plan"]["checkpoint_identity"]
-    _require(matches(target.resource_name, initial["byte_count"], initial["sha256"]))
+    validate_pinned_origin(source["plan"], target.resource_name)
     domain._integer(source["bytes"], 1, production_envelope(target.resource_name).checkpoint)
     if source["epoch"] is None:
         _require(source["metrics"] is None)
@@ -76,13 +76,9 @@ def _source(source):
             _text(name, 100)
             _require(value is None or (type(value) in (float, int) and math.isfinite(value)))
     settings = source["effective_settings"]
-    if settings is not None:
-        _require(type(settings) is dict and set(settings) in (
-            {"imgsz", "optimizer", "nbs", "warmup_epochs", "close_mosaic"},
-            {"imgsz", "optimizer", "nbs", "warmup_epochs", "close_mosaic", "lr0", "warmup_bias_lr"}))
-        for key, value in settings.items():
-            _require(type(value) is str and (value in ("SGD", "AdamW") if key == "optimizer" else
-                re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,10})?", value) is not None))
+    requested = source["plan"].get("research_settings")
+    if settings is not None or requested is not None:
+        validate_effective(settings, requested)
     labels = source["classes"]
     _require(type(labels) is list and 1 <= len(labels) <= 1000)
     for name in labels:
@@ -101,7 +97,7 @@ def _source(source):
     _require(profile in ("trusted-local-v1", "strict-linux-cpu-v1") and source["platform"] in ("linux", "windows"))
     _require(type(source["device"]) is str and _DEVICE.fullmatch(source["device"]) is not None)
     _require(profile != "strict-linux-cpu-v1" or (source["platform"], source["device"]) == ("linux", "cpu"))
-    _require(source["recipe_profile"] in (RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE))
+    _require(source["recipe_profile"] in (SMOKE_RECIPE, *RESEARCH_RECIPES))
     images = source["train_images"]
     _require(type(images) is dict and set(images) == set(source["plan"]["split_plan"]["train_member_ids"]))
     for digest in images.values():
@@ -118,7 +114,7 @@ def _policy(value):
 def _reference(state, reference):
     _fields(reference, ("version_id", "evaluation_id"))
     version = state["versions"][reference["version_id"]]
-    _require(version["status"] != "rejected" and reference["evaluation_id"] in version["evaluations"])
+    _require(version["status"] not in {"rejected", "unregistered"} and reference["evaluation_id"] in version["evaluations"])
 
 
 def _apply(lake, replay, versions, event, prior):
@@ -128,11 +124,24 @@ def _apply(lake, replay, versions, event, prior):
         version_id = event["version_id"]
         _require(version_id not in current)
         item = versions[version_id]
+        parent = parent_of(item["source"]["plan"])
+        if parent is not None:
+            _require(item["parent"] in current and current[item["parent"]]["status"] != "unregistered")
+            _same(parent, describe_parent(replay["scope"], current[item["parent"]]))
         current[version_id] = {**item, "status": "candidate", "evaluations": {}}
+    elif action == "unregister":
+        item = current[event["version_id"]]
+        _require(lake._can_unregister(replay, item))
+        item["status"] = "unregistered"
+    elif action == "reregister":
+        item = current[event["version_id"]]
+        _require(item["status"] == "unregistered")
+        _require(item["parent"] is None or current[item["parent"]]["status"] != "unregistered")
+        item["status"] = "candidate"
     elif action == "attach_evaluation":
         item = current[event["version_id"]]
         evidence_id = event["evaluation_id"]
-        _require(item["status"] != "rejected" and evidence_id not in item["evaluations"])
+        _require(item["status"] not in {"rejected", "unregistered"} and evidence_id not in item["evaluations"])
         entry = versions[event["version_id"]]["evaluations"][evidence_id]
         _require(event["run_id"] == entry["result"]["run_id"])
         item["evaluations"][evidence_id] = entry
@@ -162,7 +171,7 @@ def _apply(lake, replay, versions, event, prior):
     else:
         item = current[event["version_id"]]
         previous = replay["active"]
-        _require(previous == event["previous_active"] and previous != item["id"] and item["status"] != "rejected")
+        _require(previous == event["previous_active"] and previous != item["id"] and item["status"] not in {"rejected", "unregistered"})
         if action == "promote":
             report = prior.get("assessment") if prior is not None else None
             _require(report is not None and report["eligible"] and
@@ -188,7 +197,8 @@ def validate_state(lake, state):
         source_key = (item["source"]["run_id"], item["source"]["role"])
         _require(source_key not in seen_sources and version_id == item["id"] == lake._version_id(item["source"]))
         seen_sources.add(source_key)
-        _require(item["parent"] is None)
+        parent = parent_of(item["source"]["plan"])
+        _require(item["parent"] == (parent["version_id"] if parent is not None else None))
         _text(item["name"], 120)
         _text(item["description"], 2000)
         _time(item["created_at"])
@@ -207,6 +217,7 @@ def validate_state(lake, state):
         if "reason" in event:
             lake._reason(event["reason"])
         _apply(lake, replay, versions, event, prior)
+        replay["events"].append(event)
         prior = event
     for key in ("active", "baseline", "policy", "versions"):
         _same(replay[key], state[key])

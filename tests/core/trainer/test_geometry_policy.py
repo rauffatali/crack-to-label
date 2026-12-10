@@ -79,6 +79,20 @@ class Opaque:
 
 
 class TrainingGeometryPolicyTests(unittest.TestCase):
+    def test_disjoint_edge_pairs_do_not_require_exact_intersection_predicates(self):
+        # A long simple rectangle with many collinear forward vertices.
+        ring = tuple((x, 0) for x in range(80)) + tuple((x, 10) for x in range(79, -1, -1))
+        with patch.object(module, "_intersect", wraps=module._intersect) as intersect:
+            module._validate_ring(ring, 80, 10)
+        self.assertEqual(intersect.call_count, 0)
+
+    def test_intersection_diagnostic_identifies_edges_without_changing_error_code(self):
+        ring = ((0, 0), (6, 6), (0, 6), (4, 0))
+        with self.assertRaises(module.TrainingGeometryPolicyError) as caught:
+            module._validate_ring(ring, 10, 10)
+        self.assertEqual(caught.exception.code, "invalid_training_source_geometry")
+        self.assertIn("edges 1 and 3", caught.exception.detail)
+
     def build(self, index=0):
         return module.create_training_geometry_policy(policy_kind=POLICIES[index])
 

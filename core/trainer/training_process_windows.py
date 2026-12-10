@@ -174,8 +174,8 @@ def _open_relative_file(directory_handle, name, flags, *, delete=False):
 
 def _publish(directory_handle, pending, target, identity):
     """Publish within the captured source directory without reopening its pathname."""
-    from .training_workspace import ARTIFACT_ROLES, SCIENTIFIC_CHECKPOINT_ROLES
-    artifact = any(target == name for _, name, _ in (*ARTIFACT_ROLES, *SCIENTIFIC_CHECKPOINT_ROLES))
+    from .training_workspace import ARTIFACT_ROLES, SCIENTIFIC_CHECKPOINT_ROLES, RESUME_ARTIFACT_ROLE
+    artifact = any(target == name for _, name, _ in (*ARTIFACT_ROLES, *SCIENTIFIC_CHECKPOINT_ROLES, RESUME_ARTIFACT_ROLE))
     if not artifact:
         _marker_name(pending)
         if pending == "owner.json" or target != "owner.json":

@@ -43,6 +43,8 @@ def platform_name():
         return "windows"
     if sys.platform == "linux":
         return "linux"
+    if sys.platform == "darwin":
+        return "macos"
     fail("unsafe_path")
 
 
@@ -60,7 +62,7 @@ def _text(value):
 
 
 def _path_form(text, platform):
-    if type(text) is not str or type(platform) is not str or platform not in ("windows", "linux"):
+    if type(text) is not str or type(platform) is not str or platform not in ("windows", "linux", "macos"):
         fail("invalid_storage_value")
     try:
         if not text or len(text.encode("utf-8")) > 4096:
@@ -93,18 +95,17 @@ def canonical_path_text(text, platform):
 def inspect_path(path):
     """Reject linked ancestors before inspecting the final object."""
     _path_form(str(path), platform_name())
-    cursor = Path(path.anchor)
     try:
-        for part in (None, *path.parts[1:]):
-            if part is not None:
-                cursor /= part
+        # pathlib's parsed parents retain the same root-to-leaf checks
+        # without repeatedly constructing and comparing growing paths.
+        for cursor in (*reversed(path.parents), path):
             try:
                 info = cursor.lstat()
             except FileNotFoundError:
                 return None
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
                 fail("unsafe_path")
-            if cursor != path and not stat.S_ISDIR(info.st_mode):
+            if cursor is not path and not stat.S_ISDIR(info.st_mode):
                 fail("unsafe_path")
         return info
     except OSError:
@@ -171,6 +172,18 @@ def reject_overlap(application_root, project_root):
         return
     if common in (app, project):
         fail("unsafe_path")
+    # APFS may be case-insensitive without POSIX normcase reflecting that.
+    # Compare existing physical ancestors as well as path spelling.
+    if platform_name() == "macos":
+        for owner, other in ((application_root, project_root), (project_root, application_root)):
+            info = inspect_path(owner)
+            if info is None:
+                continue
+            identity = (info.st_dev, info.st_ino)
+            for ancestor in (other, *other.parents):
+                actual = inspect_path(ancestor)
+                if actual is not None and (actual.st_dev, actual.st_ino) == identity:
+                    fail("unsafe_path")
 
 
 def validate_scope_id(scope_id):

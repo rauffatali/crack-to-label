@@ -46,6 +46,170 @@ class PreparationFixture(SnapshotFixture):
 
 
 class PreparationTests(PreparationFixture, unittest.TestCase):
+    def test_conversion_failure_captures_verified_member_without_publishing(self):
+        from core.trainer.preparation_diagnostics import capture, valid
+        before = self.inventory()
+        members = self.snapshot.manifest.members
+        with patch.object(adapter, "serialize_labels",
+                          side_effect=adapter.publication.PublicationError("unsupported_preparation_geometry")), \
+                patch.object(p, "publish", side_effect=AssertionError("failed conversion must not publish")):
+            with self.assertRaises(p.PublicationError) as caught:
+                adapter.prepare_detection_dataset(self.plan, destination=self.destination, research="local")
+        details = capture(caught.exception)
+        self.assertEqual(details["image_id"], members[0].stable_image_id)
+        self.assertEqual(details["image_name"], members[0].normalized_source_path)
+        self.assertEqual(details["image_index"], 1)
+        self.assertEqual(details["image_count"], len(members))
+        self.assertFalse(valid({**details, "image_name": "C:/private.png"}, details["code"]))
+        self.assertEqual(self.inventory(), before)
+
+    def test_preparation_stage_counts_follow_real_conversion_and_publication(self):
+        seen = []
+        def stage(name, completed=None, total=None):
+            seen.append((name, completed, total))
+        prepared = adapter.prepare_detection_dataset(self.plan, destination=self.destination,
+            research="local", reuse=True, progress=lambda *args, **kwargs: None, stage_progress=stage)
+        count = len(self.snapshot.manifest.members)
+        self.assertEqual([row for row in seen if row[0]=="convert"],
+                         [("convert", i, count) for i in range(count+1)])
+        self.assertIn(("publish", 0, count*2+3), seen)
+        self.assertIn(("verify", None, None), seen)
+        seen.clear()
+        reused = adapter.prepare_detection_dataset(self.plan, destination=self.destination,
+            research="local", reuse=True, progress=lambda *args, **kwargs: None, stage_progress=stage)
+        self.assertEqual(prepared.publication_id, reused.publication_id)
+        self.assertIn(("reuse", None, None), seen)
+        self.assertFalse(any(row[0]=="publish" for row in seen))
+
+    def test_imported_singleton_coco_and_box_rows_prepare_without_duplicate_objects(self):
+        relative=self.images[0]
+        # The imported app output contains a detection label file and COCO
+        # polygon instances. No stable sidecar IDs are available.
+        self.write_annotation(relative,"0 0.25 0.25 0.25 0.25\n0 0.75 0.75 0.25 0.25\n")
+        path=self.dataset/"output/instance/coco/annotations.json"
+        path.parent.mkdir(parents=True)
+        rings=[[2.3,2.1,6.7,2.1,6.7,6.8,2.3,6.8],
+               [10.3,10.1,14.7,10.1,14.7,14.8,10.3,14.8]]
+        path.write_text(json.dumps({"images":[{"id":1,"file_name":relative}],
+            "categories":[{"id":1,"name":"crack"}],
+            "annotations":[{"id":i+1,"image_id":1,"category_id":1,
+                            "segmentation":[ring],"iscrowd":0,"area":16}
+                           for i,ring in enumerate(rings)]}),encoding="utf-8")
+        self.approve(relative)
+        snapshot=self.materialize(self.make_spec(self.images[:2]))
+        member=next(m for m in snapshot.manifest.members if m.normalized_source_path==relative)
+        annotation=json.loads((snapshot.path/member.annotation_path).read_bytes())
+        self.assertEqual(len(annotation["semantics"]["coco_instance_groups"]),2)
+        self.assertEqual(len(annotation["semantics"]["boxes"]),2)
+        self.assertEqual(len(annotation["semantics"]["polygons"]),2)
+        ids=sorted(m.stable_image_id for m in snapshot.manifest.members)
+        split=splits.dataset_split_plan_from_dict(splits.create_dataset_split_plan(
+            snapshot.manifest.snapshot_id,{"kind":"explicit","policy_version":1,
+                "train_member_ids":ids[:-1],"validation_member_ids":ids[-1:]},
+            root=self.storage)["split_plan"])
+        plan=builder.create_training_plan(root=self.storage,**intent_values(split))
+        before={x.relative_path:x.sha256 for x in snapshot.manifest.files}
+        dataset=adapter.prepare_detection_dataset(plan,destination=self.destination)
+        rows=dict(dataset.assets)[member.stable_image_id+".txt"].decode().splitlines()
+        self.assertEqual(len(rows),2)
+        self.assertEqual({tuple(map(float,row.split())) for row in rows},
+                         {(0.,.25,.25,.25,.25),(0.,.75,.75,.25,.25)})
+        self.assertEqual({name:hashlib.sha256((snapshot.path/name).read_bytes()).hexdigest()
+                          for name in before},before)
+        self.assertEqual(adapter.prepare_detection_dataset(plan,destination=self.destination,reuse=True),dataset)
+
+    def test_explicit_instance_pairs_use_authoritative_detection_boxes(self):
+        image = {"encoded_format": "PNG", "exif_orientation": 1, "width": 16, "height": 16}
+        polygon = {"label": "crack", "instance_id": 7,
+                   "geometry": [[2.3, 2.1], [6.7, 2.1], [6.7, 6.8], [2.3, 6.8]]}
+        box = {"label": "crack", "instance_id": 7, "geometry": [2, 2, 6, 6]}
+        annotation = {"image": image, "coordinate_frame": "exif_transposed_pixels",
+                      "semantics": {"boxes": [box], "polygons": [polygon]}}
+        self.assertEqual(adapter.serialize_labels(self.plan, annotation, {"crack": 0}),
+                         b"0 0.25 0.25 0.25 0.25\n")
+        for changed in ({**polygon, "instance_id": 0}, {**polygon, "instance_id": 8},
+                        {**polygon, "label": "foreign"},
+                        {**polygon, "geometry": [[9, 9], [10, 9], [10, 10], [9, 10]]}):
+            with self.subTest(changed=changed):
+                annotation["semantics"]["polygons"] = [changed]
+                with self.assertRaises((p.PublicationError, adapter.geometry_policy.TrainingGeometryPolicyError)):
+                    adapter.serialize_labels(self.plan, annotation, {"crack": 0})
+
+    def test_detection_uses_proven_box_even_when_redundant_contour_crosses(self):
+        from types import SimpleNamespace
+        g = adapter.geometry_policy
+        image = {"encoded_format": "PNG", "exif_orientation": 1, "width": 16, "height": 16}
+        box = {"label": "crack", "instance_id": 7, "geometry": [2, 2, 6, 6]}
+        polygon = {"label": "crack", "instance_id": 7,
+                   "geometry": [[2, 2], [6, 6], [2, 6], [6, 2]]}
+        annotation = {"image": image, "coordinate_frame": "exif_transposed_pixels",
+                      "semantics": {"boxes": [box], "polygons": [polygon]}}
+        original = json.dumps(annotation, sort_keys=True)
+        self.assertEqual(adapter.serialize_labels(self.plan, annotation, {"crack": 0}),
+                         b"0 0.25 0.25 0.25 0.25\n")
+        segment = SimpleNamespace(model_identity=SimpleNamespace(architecture_head="instance_segment"),
+            geometry_policy=g.create_training_geometry_policy(policy_kind="instance_polygons_only"))
+        with self.assertRaises(g.TrainingGeometryPolicyError):
+            adapter.serialize_labels(segment, annotation, {"crack": 0})
+        self.assertEqual(json.dumps(annotation, sort_keys=True), original)
+        # An unpaired polygon cannot confer a valid detection label.
+        annotation["semantics"]["boxes"] = []
+        with self.assertRaises(g.TrainingGeometryPolicyError):
+            adapter.serialize_labels(self.plan, annotation, {"crack": 0})
+
+    def test_redundant_consecutive_and_closing_vertices_preserve_polygon(self):
+        from types import SimpleNamespace
+        g = adapter.geometry_policy
+        plan = SimpleNamespace(model_identity=SimpleNamespace(architecture_head="instance_segment"),
+            geometry_policy=g.create_training_geometry_policy(policy_kind="instance_polygons_only"))
+        polygon = {"label": "crack", "instance_id": 7,
+                   "geometry": [[2, 2], [6, 2], [6, 6], [2, 6]]}
+        annotation = {"image": {"encoded_format": "PNG", "exif_orientation": 1, "width": 16, "height": 16},
+                      "coordinate_frame": "exif_transposed_pixels", "semantics": {"boxes": [], "polygons": [polygon]}}
+        expected = adapter.serialize_labels(plan, annotation, {"crack": 0})
+        polygon["geometry"] = [[2, 2], [2, 2], [6, 2], [6, 6], [2, 6], [2, 2]]
+        original = json.dumps(annotation, sort_keys=True)
+        self.assertEqual(adapter.serialize_labels(plan, annotation, {"crack": 0}), expected)
+        self.assertEqual(json.dumps(annotation, sort_keys=True), original)
+        polygon["geometry"] = [[2, 2], [6, 2], [2, 2], [6, 6], [2, 6]]
+        with self.assertRaises(g.TrainingGeometryPolicyError):
+            adapter.serialize_labels(plan, annotation, {"crack": 0})
+
+    def test_derived_rounding_at_boundary_is_bounded_and_does_not_edit_snapshot(self):
+        import math
+        box = {"label": "crack", "instance_id": 7,
+               "geometry": [0, 0, math.nextafter(16., math.inf), 16]}
+        annotation = {"image": {"encoded_format": "PNG", "exif_orientation": 1, "width": 16, "height": 16},
+                      "coordinate_frame": "exif_transposed_pixels", "semantics": {"boxes": [box], "polygons": []}}
+        original = json.dumps(annotation)
+        self.assertEqual(adapter.serialize_labels(self.plan, annotation, {"crack": 0}), b"0 0.5 0.5 1 1\n")
+        self.assertEqual(json.dumps(annotation), original)
+        box["geometry"][2] = 16.001
+        with self.assertRaises(adapter.geometry_policy.TrainingGeometryPolicyError) as caught:
+            adapter.serialize_labels(self.plan, annotation, {"crack": 0})
+        self.assertIn("outside", caught.exception.detail)
+        self.assertIn("instance 7", caught.exception.detail)
+
+    def test_held_out_geometry_diagnostics_name_members_without_publication(self):
+        name = "test/images/geometry.png"
+        path = self.dataset / name
+        path.parent.mkdir(parents=True)
+        Image.new("RGB", (16, 16), (90, 30, 20)).save(path)
+        self.session.images.append(name)
+        self.write_annotation(name, "0 0.25 0.25 0.25 0.25\n")
+        polygon = self.annotation_path(name).parents[2] / "mask" / "yolo" / "geometry.txt"
+        polygon.parent.mkdir(parents=True)
+        polygon.write_text("0 0.6 0.6 0.8 0.6 0.8 0.8 0.6 0.8\n", encoding="utf-8")
+        self.approve(name)
+        snapshot = self.materialize(self.make_spec([name]))
+        before = {item.relative_path: item.sha256 for item in snapshot.manifest.files}
+        with patch.object(p, "publish", side_effect=AssertionError("diagnostics may not publish")):
+            diagnostics = adapter.inspect_evaluation_geometry(self.plan, project=self.project_storage,
+                snapshot_id=snapshot.manifest.snapshot_id)
+        self.assertEqual(diagnostics["images"], 1)
+        self.assertEqual(diagnostics["issues"], [{"image": name, "code": "ambiguous_training_geometry_representations"}])
+        self.assertEqual({name: hashlib.sha256((snapshot.path/name).read_bytes()).hexdigest()
+                          for name in before}, before)
     def test_independent_snapshot_binds_members_and_rejects_both_overlap_identities(self):
         source = adapter.prepare_detection_dataset(self.plan, destination=self.destination)
 
@@ -72,7 +236,12 @@ class PreparationTests(PreparationFixture, unittest.TestCase):
         Image.new("RGB", (32, 32), (170, 110, 50)).save(image, format="PNG")
         add("images/independent.png", image.getvalue())
         dataset, selection = prepare(["images/independent.png"])
-        assets = dict(dataset.assets)
+        # Independent preparation returns metadata only. Read the committed
+        # publication explicitly when verifying the actual label bytes.
+        self.assertEqual(dataset.assets, ())
+        complete = p.read_publication(self.destination, dataset.publication_id, include_assets=True)
+        self.assertEqual(complete.manifest, dataset.manifest)
+        assets = dict(complete.assets)
         member, = selection["member_ids"]
         self.assertEqual(assets["train.txt"], b"")
         self.assertEqual(assets["validation.txt"], f"./{member}.png\n".encode("ascii"))
@@ -188,6 +357,60 @@ class PreparationTests(PreparationFixture, unittest.TestCase):
         with self.assertRaises(ValueError):
             adapter.prepare_detection_dataset(self.plan, destination=other.provider_dataset_destination())
         self.assertFalse((other.trainer_root / "provider_datasets").exists())
+
+    def test_local_preparation_reuses_legacy_publication_without_rewriting(self):
+        # Obtain the original plan-bound manifest through the legacy path, then
+        # materialize the same committed bytes with a pre-v2 local reservation.
+        with patch.object(adapter, "_local_publication", side_effect=lambda *args, **kwargs: None) as capture:
+            adapter.prepare_detection_dataset(self.plan, destination=self.destination, research="local")
+            destination, scope, provenance, assets = capture.call_args.args
+            identifier = p.digest(p.canonical({"scope_id": scope, "provenance": provenance,
+                "files": [[name, p.asset_fact(asset)[1]] for name, asset in assets]}))
+            # The capture callbacks close when preparation returns; use a
+            # second call to publish while its pinned snapshot is still open.
+        def legacy(destination, scope, provenance, assets, **kwargs):
+            return p.publish(destination, identifier, provenance=provenance, assets=assets, research="local")
+        with patch.object(adapter, "_local_publication", side_effect=legacy):
+            original = adapter.prepare_detection_dataset(self.plan, destination=self.destination, research="local")
+        other = builder.create_training_plan(root=self.storage,
+            **intent_values(self.split, family="yolo11", epochs=15))
+        reused = adapter.prepare_detection_dataset(other, destination=self.destination, research="local", reuse=True)
+        self.assertEqual(original, reused)
+        self.assertEqual(json.loads(reused.manifest)["provenance"]["plan"], self.plan.to_dict())
+        self.assertEqual(p.diagnose(self.destination)["reservations"], 1)
+
+    def test_local_preparation_shares_compatible_plans_and_preserves_legacy_bytes(self):
+        old = adapter.prepare_detection_dataset(self.plan, destination=self.destination, research="local")
+        other = builder.create_training_plan(root=self.storage,
+            **intent_values(self.split, family="yolo11", epochs=15))
+        self.assertNotEqual(other.to_dict(), self.plan.to_dict())
+        reused = adapter.prepare_detection_dataset(other, destination=self.destination,
+            research="local", reuse=True)
+        self.assertEqual(reused, old)
+        self.assertEqual(p.diagnose(self.destination)["reservations"], 1)
+        self.assertTrue(adapter.matches_preparation(json.loads(old.manifest)["provenance"],
+            other.to_dict(), local=True))
+        self.assertFalse(adapter.matches_preparation(json.loads(old.manifest)["provenance"],
+            other.to_dict(), local=False))
+
+    def test_local_held_out_publication_shared_across_source_plans(self):
+        source = adapter.prepare_detection_dataset(self.plan, destination=self.destination, research="local")
+        other = builder.create_training_plan(root=self.storage,
+            **intent_values(self.split, family="yolo11", epochs=15))
+        relative = "images/held-out.png"
+        Image.new("RGB", (16, 16), (90, 11, 77)).save(self.dataset / relative)
+        self.session.images.append(relative)
+        self.write_annotation(relative, "0 0.5 0.5 0.25 0.25\n")
+        self.approve(relative)
+        snapshot = self.materialize(self.make_spec([relative]))
+        first, selection = adapter.prepare_independent_dataset(self.plan,
+            project=self.project_storage, snapshot_id=snapshot.manifest.snapshot_id,
+            source_dataset=source, research="local")
+        second, other_selection = adapter.prepare_independent_dataset(other,
+            project=self.project_storage, snapshot_id=snapshot.manifest.snapshot_id,
+            source_dataset=source, research="local")
+        self.assertEqual((first, selection), (second, other_selection))
+        self.assertEqual(p.diagnose(self.destination)["reservations"], 2)
 
     def test_other_closed_detection_target_reuses_sealed_preparation(self):
         plan = builder.create_training_plan(root=self.storage, **intent_values(self.split, family="yolo11"))

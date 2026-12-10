@@ -47,6 +47,7 @@ class WindowsLaunchTests(unittest.TestCase):
     def test_trusted_cuda_adaptive_job_limit_is_enforced_by_windows(self):
         from core.trainer import training_capacity as capacity, training_gpu as gpu
         from tests.core.trainer.test_local_cuda_training import local_settings
+        from tests.core.trainer.test_training_capacity import mock_virtual_memory
         from tests.core.trainer.test_training_gpu import GPURequestTests
         value, _ = GPURequestTests().request()
         value.update(recipe_profile=capacity.LOCAL_RESEARCH_RECIPE, execution_profile="trusted-local-v1")
@@ -55,7 +56,7 @@ class WindowsLaunchTests(unittest.TestCase):
         gib = 1 << 30
         stage = types.SimpleNamespace(request=types.SimpleNamespace(to_dict=lambda: value),
                                       budget=types.SimpleNamespace(process_memory_bytes=8*gib))
-        with mock.patch("psutil.virtual_memory", return_value=types.SimpleNamespace(total=32*gib, available=12*gib)):
+        with mock_virtual_memory(total=32*gib, available=12*gib):
             limits = native._job_limits(stage)
         self.assertEqual(limits.job_memory, 10*gib)
         self.assertEqual(limits.basic.flags, 0x2000 | 0x200 | 0x8 | 0x4)

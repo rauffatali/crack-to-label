@@ -29,7 +29,7 @@ from gui.web.backend.local_security import install_local_security
 from gui.web.backend.schemas import TrainerStartRequest
 from gui.web.backend.services import training_submissions
 from tests.core.trainer.test_materialization import SnapshotFixture
-from tests.core.trainer.test_training_capacity import extended_workload
+from tests.core.trainer.test_training_capacity import extended_workload, mock_virtual_memory
 
 
 class ApplicationFixture(SnapshotFixture):
@@ -1372,7 +1372,7 @@ store._create(plan, **execution, submission_id=sys.argv[2])
 
         def fail_at_resources(project, body, *, stage_progress, **kwargs):
             stage_progress("resources")
-            with patch("psutil.virtual_memory", return_value=SimpleNamespace(available=4*gib)):
+            with mock_virtual_memory(available=4*gib):
                 training_submissions.capacity.local_resource_preflight(
                     self.storage, data_bytes=gib//2, model=body.model, batch=2,
                     image_size=160, accelerated=False)
@@ -1395,7 +1395,7 @@ store._create(plan, **execution, submission_id=sys.argv[2])
         self.addCleanup(reopened.close)
         client = self.client_for(reopened)
         headers = {"X-Trainer-Control": reopened.token(self.scope)}
-        with patch("psutil.virtual_memory", return_value=SimpleNamespace(available=30*gib)):
+        with mock_virtual_memory(available=30*gib):
             response = client.get(path, params={"project_scope": self.scope}, headers=headers)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json(), job)

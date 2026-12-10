@@ -81,7 +81,7 @@ jobs:
       - name: Run immutable training plan regressions
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_plan tests.core.trainer.test_training_plan_builder -v
       - name: Run application storage foundation regressions
-        run: .venv/bin/python -B -m unittest tests.core.storage.test_paths tests.core.storage.test_application_storage tests.core.storage.test_project_storage -v
+        run: .venv/bin/python -B -m unittest tests.core.storage.test_paths tests.core.storage.test_application_storage tests.core.storage.test_project_storage tests.core.storage.test_ownership tests.core.storage.test_resources tests.core.storage.test_ultralytics_config tests.backend.api.test_custom_upload_lifecycle tests.backend.api.test_shared_checkpoint_quota tests.backend.api.test_trainer_checkpoint_acquisition -v
       - name: Run retained provider publication and inert detection regressions
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_provider_dataset_publication tests.models.ultralytics.train.test_dataset_preparation tests.models.ultralytics.train.test_execution_adapter -v
       - name: Run passive TrainingRun read and exception safety regressions
@@ -112,6 +112,44 @@ jobs:
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_model_lake tests.core.trainer.test_model_lake_science tests.backend.api.test_model_lake tests.backend.ai.test_ai_concurrency.SharedIdentityTests -v
       - name: Run trusted-local training contract regressions
         run: .venv/bin/python -B -m unittest tests.core.trainer.test_training_scientific_results tests.core.trainer.test_training_package_a.RetainedTransferTests tests.core.trainer.test_training_trusted_local tests.core.trainer.test_training_gpu tests.core.trainer.test_training_capacity tests.core.trainer.test_training_run_finalization tests.core.trainer.test_training_staging_seal tests.models.ultralytics.train.test_worker_invocation_plan tests.core.trainer.test_training_platform_acceptance -v
+      - name: Scientific Trainer and continuation regressions
+        run: >-
+          .venv/bin/python -B -m unittest
+          tests.core.trainer.test_class_map_identity
+          tests.core.trainer.test_crack_shape_evaluation
+          tests.core.trainer.test_expanded_research_settings
+          tests.core.trainer.test_local_research_workload
+          tests.core.trainer.test_training_class_metrics
+          tests.core.trainer.test_training_continuation
+          tests.core.trainer.test_training_expansion
+          tests.core.trainer.test_training_interruption
+          tests.core.trainer.test_training_live_monitor
+          tests.core.trainer.test_training_resume_artifact
+          tests.core.trainer.test_local_cuda_training.LocalCudaTests.test_schema_round_trip_and_effective_precision
+          tests.core.trainer.test_local_cuda_training.LocalCudaTests.test_precision_is_bound_to_canonical_plan
+          tests.core.trainer.test_local_cuda_training.LocalCudaTests.test_advisory_estimate_is_calibrated_and_monotonic
+          tests.core.trainer.test_local_cuda_training.LocalCudaTests.test_new_policy_only_for_explicit_versioned_local_training
+          tests.core.trainer.test_local_cuda_training.LocalCudaTests.test_adaptive_linux_scope_requires_exact_controller_bound_and_finite_worker_limit
+          tests.core.trainer.test_local_cuda_training.LocalCudaTests.test_oom_errors_have_explicit_worker_code
+          -v
+      - name: Dataset identity, partition and recovery regressions
+        run: >-
+          .venv/bin/python -B -m unittest
+          tests.core.storage.test_weight_migration
+          tests.core.trainer.test_canonical_ring_performance
+          tests.core.trainer.test_partition_planner
+          tests.backend.api.test_trainer_preparation_recovery
+          tests.backend.api.test_trainer_reviewed_approvals
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_directory_hints_detect_new_member_in_existing_output
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_existing_dense_polygon_approval_survives_algorithm_change
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_inventory_releases_image_buffers_without_changing_proofs
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_selected_spec_same_semantics_without_parsing_other_images
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_selected_spec_rejects_revocation_and_same_size_same_mtime_edit
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_scan_http_progress_cursor_and_project_binding
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_selected_http_materialization_matches_old_spec_and_rejects_wrong_scope
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_cancel_during_final_readback_preserves_no_authority
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_thumbnail_is_scoped_image_only_and_cached
+          -v
       - name: Qualify production Linux launcher, containment and broker
         run: bash .github/ci/qualify_linux_native.sh
 
@@ -143,7 +181,7 @@ jobs:
         working-directory: gui/web/frontend
         run: |
           npx playwright install --with-deps chromium
-          npm run test:e2e -- training-run-history.spec.ts model-lake.spec.ts
+          npm run test:e2e -- training-run-history.spec.ts model-lake.spec.ts trainer-bulk-approval.spec.ts trainer-partition-planner.spec.ts training-resume.spec.ts
 
   windows-compat:
     name: Windows Compatibility
@@ -197,7 +235,7 @@ jobs:
       - name: Run immutable training plan regressions
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_plan tests.core.trainer.test_training_plan_builder -v
       - name: Run application storage foundation regressions
-        run: .venv/Scripts/python.exe -B -m unittest tests.core.storage.test_paths tests.core.storage.test_application_storage tests.core.storage.test_project_storage -v
+        run: .venv/Scripts/python.exe -B -m unittest tests.core.storage.test_paths tests.core.storage.test_application_storage tests.core.storage.test_project_storage tests.core.storage.test_ownership tests.core.storage.test_resources tests.core.storage.test_ultralytics_config tests.backend.api.test_custom_upload_lifecycle tests.backend.api.test_shared_checkpoint_quota tests.backend.api.test_trainer_checkpoint_acquisition -v
       - name: Run retained provider publication and inert detection regressions
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_provider_dataset_publication tests.models.ultralytics.train.test_dataset_preparation tests.models.ultralytics.train.test_execution_adapter -v
       - name: Run passive TrainingRun read and exception safety regressions
@@ -230,6 +268,45 @@ jobs:
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_model_lake tests.core.trainer.test_model_lake_science tests.backend.api.test_model_lake tests.backend.ai.test_ai_concurrency.SharedIdentityTests -v
       - name: Run trusted-local training contract regressions
         run: .venv/Scripts/python.exe -B -m unittest tests.core.trainer.test_training_scientific_results tests.core.trainer.test_training_trusted_local tests.core.trainer.test_training_gpu tests.core.trainer.test_training_capacity tests.core.trainer.test_training_run_finalization tests.core.trainer.test_training_staging_seal tests.models.ultralytics.train.test_worker_invocation_plan tests.core.trainer.test_training_platform_acceptance -v
+
+      - name: Scientific Trainer and continuation regressions
+        run: >-
+          .venv/Scripts/python.exe -B -m unittest
+          tests.core.trainer.test_class_map_identity
+          tests.core.trainer.test_crack_shape_evaluation
+          tests.core.trainer.test_expanded_research_settings
+          tests.core.trainer.test_local_research_workload
+          tests.core.trainer.test_training_class_metrics
+          tests.core.trainer.test_training_continuation
+          tests.core.trainer.test_training_expansion
+          tests.core.trainer.test_training_interruption
+          tests.core.trainer.test_training_live_monitor
+          tests.core.trainer.test_training_resume_artifact
+          tests.core.trainer.test_local_cuda_training.LocalCudaTests.test_schema_round_trip_and_effective_precision
+          tests.core.trainer.test_local_cuda_training.LocalCudaTests.test_precision_is_bound_to_canonical_plan
+          tests.core.trainer.test_local_cuda_training.LocalCudaTests.test_advisory_estimate_is_calibrated_and_monotonic
+          tests.core.trainer.test_local_cuda_training.LocalCudaTests.test_new_policy_only_for_explicit_versioned_local_training
+          tests.core.trainer.test_local_cuda_training.LocalCudaTests.test_adaptive_linux_scope_requires_exact_controller_bound_and_finite_worker_limit
+          tests.core.trainer.test_local_cuda_training.LocalCudaTests.test_oom_errors_have_explicit_worker_code
+          -v
+      - name: Dataset identity, partition and recovery regressions
+        run: >-
+          .venv/Scripts/python.exe -B -m unittest
+          tests.core.storage.test_weight_migration
+          tests.core.trainer.test_canonical_ring_performance
+          tests.core.trainer.test_partition_planner
+          tests.backend.api.test_trainer_preparation_recovery
+          tests.backend.api.test_trainer_reviewed_approvals
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_directory_hints_detect_new_member_in_existing_output
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_existing_dense_polygon_approval_survives_algorithm_change
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_inventory_releases_image_buffers_without_changing_proofs
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_selected_spec_same_semantics_without_parsing_other_images
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_selected_spec_rejects_revocation_and_same_size_same_mtime_edit
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_scan_http_progress_cursor_and_project_binding
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_selected_http_materialization_matches_old_spec_and_rejects_wrong_scope
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_cancel_during_final_readback_preserves_no_authority
+          tests.backend.api.test_trainer_dataset_performance.DatasetPerformanceTests.test_thumbnail_is_scoped_image_only_and_cached
+          -v
 
   quality-gate:
     name: PR Quality Gate

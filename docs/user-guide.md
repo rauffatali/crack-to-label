@@ -21,6 +21,11 @@ cd crack-to-label
 uv sync --python 3.12
 ```
 
+Ultralytics is pinned to 8.4.2. Synchronize an upgraded checkout before
+launch; the launcher's missing-module checks do not repair an already installed
+incompatible version. The development Python wheel does not contain a compiled
+web frontend; use the source installation and frontend build for the web/Electron UI.
+
 ### Launch the recommended web UI
 
 Windows:
@@ -69,6 +74,19 @@ desktop launcher or backend, while `VITE_API_BASE` configures the web frontend.
 - `CTL_CUSTOM_UPLOAD_MAX_MANAGED_BYTES`: total managed-upload quota; defaults
   to 8 GiB. Invalid or non-positive values fall back to the default, and a
   value below the per-file limit is raised to that limit.
+- `CRACK_TO_LABEL_APP_ROOT`: absolute owned application-data root, set before
+  launch. Defaults to `~/.crack-to-label`. Native pretrained weights,
+  Hugging Face cache, managed uploads and the mask orientation cache use this
+  root. Ultralytics inference settings use `config/Ultralytics/`. Existing
+  project scopes and Trainer stores remain separate from shared model caches.
+
+For a previous installation's downloaded weights, stop all app instances
+and run `python -m core.storage.weight_migration --source-root "/absolute/path/to/old/installation"`
+from the upgraded environment. The command verifies copied bytes, leaves
+conflicts and unsupported links untouched, and retains source files unless
+`--remove-source` is explicitly supplied. It does not migrate research runs,
+credentials or project provenance. Keep the same application root when reopening
+experiments; changing the root is not a project migration.
 
 ### Advanced desktop and development overrides
 
@@ -493,6 +511,14 @@ For split-aware datasets, outputs are placed inside the relevant split folder. T
 
 Dataset-wide export can stop when unresolved review items remain. Resolve or mark review items before running the final export. If no format is selected, the app blocks saving and image navigation until a format is selected.
 
+**Known multiclass-mask export limitation:** the existing low-level exporter
+omits polygons whose labels are absent from the supplied class mapping (including
+`ignore` when it is not mapped), rather than rejecting them. A successful PNG
+write does not prove that all annotated polygons were represented. Review
+the class mapping and inspect exported masks before using them as scientific
+ground truth. This pre-existing limitation is covered by three expected-failure
+regression tests.
+
 ## 11. Dataset analytics
 
 Open `Analytics` after loading a dataset. Analytics are generated from saved annotations, not unsaved canvas edits. Use `Regenerate` after saving new annotation work.
@@ -604,6 +630,39 @@ Before delivering an exported dataset:
 9. Review Analytics quality checks and export-readiness warnings.
 10. Preserve the source dataset and keep a copy of the generated `output/` directory and metadata.
 
+## Trainer: prepare and train
+
+Open a registered project and choose **Trainer**. **Models** is the model-first
+view; **Training runs** shows named experiments and attempts. The **Advanced**
+menu contains **Manage storage**, **Compute information**, and **Model lifecycle settings**.
+
+1. Select **Start new training** and name the experiment. Choose the model
+   family, task and size. Official weights are reused or acquired by verified
+   catalog identity. Registered Model Lake initialization is a separate choice.
+2. Review annotation outputs and approve the intended population. Use the
+   partition planner's **Analyze dataset** and **Freeze and use split** to
+   establish the immutable train/validation population and a separate independent
+   test snapshot. Frozen test reservations are permanent in the current
+   partition format. Exact duplicate groups must not cross training and
+   held-out roles; exact matching cannot detect every related scene.
+3. Review workload, device and effective scientific settings in **Data & settings**.
+   Use the backend admission details to resolve capacity failures rather than
+   assuming a reduced workload. CPU/CUDA profiles do not fall back automatically.
+4. Select **Prepare training**. Reopen the named attempt to inspect preparation
+   progress or retry eligible failed preparation. Reuse requires verified
+   identity and bytes. Verified readiness is not permission to train.
+5. In **Train model**, select **Start training** explicitly. Live phase, batch
+   and epoch observations do not themselves establish terminal success.
+   Cancellation and interrupted ownership are separate from verified completion.
+
+Native Trainer execution requires an eligible strict Linux CPU profile or
+an explicitly selected trusted-local Windows CPU/Windows or WSL CUDA profile.
+Trusted-local is not an OS sandbox. Native macOS Trainer execution and strict
+Windows sandboxing are not supported. Representative Windows and Linux/WSL
+qualification does not establish every model/device/workload combination.
+Application storage supports macOS paths; native Apple Silicon acceptance
+remains unverified.
+
 ## Trainer results and evaluation
 
 Open **Training runs** in a registered project and choose **View verified results**
@@ -630,6 +689,11 @@ negative known losses or learning rates, and negative or decreasing cumulative
 time. Epoch duration is the difference between adjacent cumulative times when
 both are available. CSV missing values are empty fields, and plots leave gaps.
 Successful training includes at least one independently verified checkpoint role.
+Retained local-research results can also include an independently committed,
+unstripped native **Resume** artifact. It is distinct from the best/last
+inference weights. Class-level validation is bound to each retained checkpoint
+role. Zero measured scores are distinct from unavailable metrics for classes
+without targets; inspect the counts and provenance before interpreting results.
 
 Historical records retain their original schema and opaque checkpoint role.
 Compatible historical epoch rows are shown after digest and shape verification.
@@ -699,6 +763,13 @@ CSV exports include both aggregations and preserve the per-image evidence.
 Foreground-positive and background-only results are shown separately alongside
 the mean, median, global overlap, and zero-prediction counts.
 
+For segmentation, the optional **Compute crack-shape metrics** profile adds
+native-resolution merged-class mask measurements. Select the boundary tolerance
+(1-10 pixels) and the classes where tubular clDice is meaningful. Boundary
+F-score also reports the doubled-tolerance sensitivity result. Undefined
+surface distances are unavailable, not zero. Keep the same shape profile and
+metric definitions when comparing runs.
+
 The comparison reports strict agreement, disclosed environment differences,
 or incompatible scientific provenance. Both results must share source lineage,
 an identical evaluation population and class mapping, and the same algorithm,
@@ -713,8 +784,10 @@ YOLOv8 large and 160 MiB for extra-large. Admission charges both retained roles
 against the existing combined storage ceiling, in addition to the immutable
 input copy and the existing staging budget. Strict Linux applies hard staging
 quotas. Trusted-local staging is sampled during execution and checked after
-process cessation. Projects can retain up to 16 workspaces within a shared
-2 GiB allocation budget, with a full per-run reservation on admission. Completed
+process cessation. Earlier recipes retain their 16-workspace and 2 GiB project allocation
+contracts. The local-research policy uses a 10 GiB per-run workspace charge
+and a 40 GiB project workspace capacity, subject to retained allocations,
+file/object limits and available disk. Admission reserves capacity before launch. Completed
 training and evaluation evidence is retained until an explicit storage operation.
 Evaluation GPU admission accounts for checkpoint bytes, batch and input size,
 task, and bounded native segmentation masks. CUDA memory controls remain
@@ -779,15 +852,22 @@ Registering a child records its parent ID and leaves the child as a candidate.
 
 ### Research preparation and execution
 
-Research recipes can customize image size, optimizer, learning rate, and
-horizontal flipping. Trainer records requested settings in the immutable
-plan and verifies the effective settings before publishing results. Smoke
-uses fixed settings. Extended CPU research supports up to 112 selected images,
-24 epochs, and 448 image-epochs. Multiply the number of selected images by the
-number of epochs to check the combined limit. Byte, batch, and time limits
-also apply. This workload requires trusted local CPU. The strict Linux CPU profile bounds the
-worker to at most two available logical CPUs with one framework thread and
-retains the aggregate CPU-time limit.
+Research recipes can customize image size, optimizer, learning rate and
+augmentation. Eligible local CUDA also records explicit AMP/FP32 selection.
+Trainer records requested settings in the immutable plan and verifies effective
+settings before publishing results. Smoke uses fixed settings.
+
+Current trusted-local research v3 admits at most 10,000 selected training
+and validation images, 500 cumulative epochs, batch 64 and 8 GiB of dataset
+publication, with a 24-hour native supervision limit. These are upper bounds,
+not a jointly guaranteed workload. The application checks actual RAM and disk,
+model-specific memory bounds, and explicit CUDA-device admission. It does not
+silently reduce the requested images, epochs, resolution or batch. Review
+capacity diagnostics if preparation fails. Earlier extended CPU research
+retains 112 selected images, 24 epochs, 448 image-epochs and the 1,200-second
+limit. The strict Linux CPU profile retains its smaller research envelope
+and bounds the worker to at most two available logical CPUs, one framework
+thread and an aggregate CPU-time limit.
 
 Submission history shows the number of dataset files processed. Use
 **Resume dataset preparation** after an interruption. Trainer verifies the
@@ -801,13 +881,44 @@ preparation when its immutable dataset and scientific settings match.
 Choose **Snapshot library** as the dataset source to reopen a sealed snapshot
 and assign its members to training and validation.
 
+### Stateful continuation
+
+Choose **Resume training** on an eligible source attempt in Training runs or
+the model library. This is different from initializing a fresh optimizer
+from a registered best/last checkpoint.
+
+- For a completed run, enter the additional epochs; the new phase targets
+  the previous cumulative epoch plus the additional epochs.
+- For an interrupted run, the retained checkpoint and cessation evidence must
+  be verified. Resume completes the original remaining epoch target.
+- The source identity, original device, model, task, classes and effective
+  settings must match. There is no silent device substitution.
+- Eligible completed-run expansion adds reviewed training members via a new
+  frozen partition. Original training members, validation and test members
+  retain their sealed bytes and annotations. The new phase selects its own
+  best checkpoint while preserving the source phase evidence.
+
+Native optimizer, EMA and scaler state are restored and checked. The learning
+rate schedule is reconstructed for the cumulative target; this is not a
+bitwise-exact restart of an uninterrupted run. Prepare the new immutable
+request and explicitly start training after it becomes ready. Inspect
+cumulative history with the phase boundaries retained.
+
 ### Trainer storage
 
-Open **Data & storage** in Trainer to view the project's resources,
+Open **Advanced > Manage storage** in Trainer to view the project's resources,
 capacity, and blocking references. Logical file sizes, measured allocation
 where available, reserved capacity, and retained bytes appear separately.
 
 Choose **Preview cleanup** and review the exact resource before confirming.
+Training runs also offers **Clear artifacts** for successful eligible attempts:
+remove redundant inputs and caches while retaining checkpoint roles (including
+available Resume state), results and provenance. Archiving is not deletion;
+permanent deletion requires a separate current preview and explicit confirmation.
+Retained model, lineage, dataset and other references may block removal.
+Permanent deletion retains the necessary commitments and tombstones and does
+not release permanent test reservations.
+
 An unreferenced provider publication is eligible. A successful training
 workspace becomes eligible once Model Lake holds a verified checkpoint from
 that run. Reclaiming the workspace releases the input and checkpoint copies

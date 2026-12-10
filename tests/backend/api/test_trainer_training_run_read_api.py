@@ -58,6 +58,18 @@ class ReadApiTests(StoreFixture, unittest.TestCase):
             run = getattr(self.store, method)(run.run_id, expected_revision=run.revision, **args)
         return run
 
+    def test_recent_run_order_is_opt_in_and_noncreating(self):
+        runs = self.initialize(3)
+        before = self.inventory()
+        recent = self.get(order="recent", limit="2")
+        self.assertEqual(recent.status_code, 200, recent.text)
+        self.assertEqual([row["run_id"] for row in recent.json()["items"]],
+                         [runs[2].run_id, runs[1].run_id])
+        second = self.get(order="recent", after_run_id=runs[1].run_id, limit="2")
+        self.assertEqual([row["run_id"] for row in second.json()["items"]], [runs[0].run_id])
+        self.assertEqual(self.get(order="invalid").status_code, 422)
+        self.assertEqual(self.inventory(), before)
+
     def test_provider_progress_and_success_through_passive_endpoints(self):
         run = self.provider_running()
         epochs = run.to_dict()["progress"]["total"]
@@ -86,6 +98,103 @@ class ReadApiTests(StoreFixture, unittest.TestCase):
         for secret in (NONCE, CONTROLLER, str(self.workspace), "executor_identity", "worker_identity"):
             self.assertNotIn(secret, wire)
         self.assertEqual(before, self.inventory())
+
+    def test_live_monitor_reads_only_owner_bound_ephemeral_observations(self):
+        from core.trainer.training_live_monitor import observe_run, snapshot_for
+        run = self.provider_running()
+        before = self.inventory()
+        with observe_run(run) as monitor:
+            monitor.publish({"phase": "training", "epoch": 1, "batch": 2, "batches": 4,
+                             "elapsed_ms": 1234, "metrics": {}})
+            response = self.get("/" + run.run_id + "/live")
+            self.assertEqual(response.status_code, 200, response.text)
+            data = response.json()
+            self.assertEqual(data["project_scope"], self.scope)
+            self.assertEqual(data["run"]["revision"], run.revision)
+            self.assertEqual(data["run"]["progress"]["completed"], 0)
+            self.assertEqual(data["live"]["latest"]["batch"], 2)
+            self.assertEqual(data["live"]["epochs"], [])
+            self.assertIn("no-store", response.headers["cache-control"])
+            foreign = self.get("/" + run.run_id + "/live", project_scope="0"*64)
+            self.assertEqual(foreign.status_code, 404)
+            self.assertEqual(self.store.get(run.run_id), run)
+            self.assertEqual(self.inventory(), before)
+        self.assertIsNone(snapshot_for(run))
+        self.assertIsNone(self.get("/" + run.run_id + "/live").json()["live"])
+
+
+
+    def test_completed_model_library_is_noncreating_and_excludes_non_training_runs(self):
+        from fastapi import HTTPException
+        run = self.provider_running()
+        wire = run.to_dict()
+        scope, run_id = self.scope, run.run_id
+        endpoint = "/api/trainer/model-library"
+        empty = self.client.get(endpoint, params={"project_scope": scope})
+        self.assertEqual(empty.status_code, 200, empty.text)
+        self.assertEqual(empty.json()["items"], [])
+        credentials = dict(nonce=NONCE, controller_id=CONTROLLER,
+                           worker_identity=wire["launch"]["worker_identity"])
+        epochs = wire["progress"]["total"]
+        run = self.store._progress(run_id, expected_revision=run.revision,
+                                   progress=domain.ProviderProgress(epochs, epochs), **credentials)
+        run = self.store._observe_exit(run_id, expected_revision=run.revision, exit_code=0, **credentials)
+        run = self.store._terminal(run_id, expected_revision=run.revision, state="SUCCEEDED",
+            result={"kind": domain.PROVIDER_KIND, "worker_protocol_version": 2, "completed_epochs": epochs,
+                    "request_sha256": "a" * 64, "output_sha256": "b" * 64}, error=None, **credentials)
+        before = self.inventory()
+        params = {"project_scope": scope}
+        result = {"kind": "training", "run_id": run_id, "project_scope": scope,
+                  "output_sha256": "b" * 64, "verification": "verified",
+                  "checkpoints": {
+                      "best": {"role": "best", "epoch": 1, "bytes": 42, "sha256": "c" * 64},
+                      "last": {"role": "last", "epoch": epochs, "bytes": 43, "sha256": "d" * 64},
+                  },
+                  "best": {"epoch": 1, "metrics/mAP50-95(B)": .42, "metrics/mAP50(B)": .7},
+                  "final": {"epoch": epochs, "metrics/mAP50-95(B)": .31, "metrics/mAP50(B)": .6}}
+        with patch.object(reads, "read_results", return_value=result) as read:
+            reply = self.client.get(endpoint, params=params)
+            self.assertEqual(reply.status_code, 200, reply.text)
+            self.assertEqual(reply.headers["cache-control"], "no-store")
+            row, = reply.json()["items"]
+            self.assertEqual(row["run_id"], run_id)
+            self.assertEqual(row["result_kind"], "training")
+            self.assertEqual([x["role"] for x in row["checkpoints"]], ["best", "last"])
+            self.assertEqual(row["checkpoints"][0]["validation"]["box"]["map50_95"], .42)
+            self.assertEqual(row["checkpoints"][1]["validation"]["box"]["map50_95"], .31)
+            self.assertIsNone(row["checkpoints"][0]["validation"]["mask"])
+            self.assertEqual(reply.json()["test_results"], [])
+            read.assert_called_once_with(scope, run_id)
+        with patch.object(reads, "read_results", side_effect=HTTPException(409)):
+            reply = self.client.get(endpoint, params=params)
+            self.assertEqual(reply.status_code, 200, reply.text)
+            row, = reply.json()["items"]
+            self.assertEqual(row["result_kind"], "unavailable")
+            self.assertEqual(row["checkpoints"], [])
+        with patch.object(reads, "read_results", return_value={**result, "kind": "historical_training",
+                 "artifacts": [{"role": "checkpoint", "bytes": 42, "sha256": "c" * 64}]}):
+            row, = self.client.get(endpoint, params=params).json()["items"]
+            self.assertEqual(row["checkpoints"][0]["role"], "checkpoint")
+            self.assertIsNone(row["checkpoints"][0]["validation"])
+        self.assertEqual(self.client.get(endpoint, params={**params, "limit": "0"}).status_code, 422)
+        self.assertEqual(self.client.get(endpoint, params={"project_scope": "0" * 64}).status_code, 404)
+        self.assertEqual(self.inventory(), before)
+    def test_model_library_uses_recent_record_order_and_bounded_scan(self):
+        runs = self.initialize(27)
+        before = self.inventory()
+        endpoint = "/api/trainer/model-library"
+        params = {"project_scope": self.scope}
+        with patch.object(reads, "read_results") as verify:
+            first = self.client.get(endpoint, params=params)
+            self.assertEqual(first.status_code, 200, first.text)
+            self.assertEqual(first.json()["items"], [])
+            self.assertEqual(first.json()["next_after_run_id"], runs[2].run_id)
+            second = self.client.get(endpoint, params={**params, "after_run_id": runs[2].run_id})
+            self.assertEqual(second.status_code, 200, second.text)
+            self.assertEqual(second.json()["items"], [])
+            self.assertIsNone(second.json()["next_after_run_id"])
+            verify.assert_not_called()
+        self.assertEqual(self.inventory(), before)
 
     def test_provider_failure_through_passive_endpoints(self):
         run = self.provider_running()

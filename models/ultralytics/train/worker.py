@@ -6,6 +6,50 @@ from io import BytesIO
 from .checkpoint_catalog import CHECKPOINTS, matches
 
 
+def _retain_resume_checkpoint(trainer, stage_root, *, epochs, limit):
+    """Copy only the framework's final pre-strip save, through pinned handles."""
+    import os
+    from pathlib import Path
+    from core.trainer import training_run as d, training_runtime as native
+
+    epoch = trainer.epoch + 1
+    if epoch != epochs:
+        return None
+    try:
+        with native._pin(stage_root) as root, root.child("framework") as framework, framework.child("weights") as weights:
+            # Ultralytics resolves its save directory (including Windows short-path
+            # aliases). Resolution is only a consistency check: all I/O below
+            # still uses the fixed leaf of the admitted, pinned directory.
+            expected = weights.path / "last.pt"
+            if Path(trainer.last).resolve(strict=True) != expected.resolve(strict=True):
+                d._fail("provider_output_invalid")
+            with weights.file("last.pt", os.O_RDONLY) as source:
+                before = os.fstat(source)
+                if not 0 < before.st_size <= limit:
+                    d._fail("provider_quota_exceeded")
+                with weights.file("resume.pt", os.O_WRONLY | os.O_CREAT | os.O_EXCL) as target:
+                    remaining = before.st_size
+                    while remaining:
+                        block = os.read(source, min(remaining, 1 << 20))
+                        if not block:
+                            d._fail("provider_output_invalid")
+                        remaining -= len(block)
+                        view = memoryview(block)
+                        while view:
+                            count = os.write(target, view)
+                            if count <= 0:
+                                d._fail("provider_output_invalid")
+                            view = view[count:]
+                    os.fsync(target)
+                after = weights.same_file("last.pt", source)
+                if (os.read(source, 1) or (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                        != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+                    d._fail("provider_output_invalid")
+    except OSError:
+        d._fail("provider_output_invalid")
+    return epoch
+
+
 def _load_trusted_initial_model(framework, tasks, checkpoint, task, data):
     from core.trainer import training_run
 
@@ -101,6 +145,8 @@ class _AdmittedFramework:
         self.request, self.site = request, site
         self.accelerator = accelerator
         self.stage = stage
+        self.live = None
+        self.recovery = None
 
     def initialize(self):
         import ctypes
@@ -137,7 +183,7 @@ class _AdmittedFramework:
         if self.accelerator is not None:
             os.environ["CUDA_VISIBLE_DEVICES"] = self.accelerator["device_uuid"]
             os.environ["CUDA_CACHE_DISABLE"] = "1"
-            from core.trainer.training_gpu import VRAM_FRACTION, selected_uuid
+            from core.trainer.training_gpu import selected_uuid
             if selected_uuid() != self.accelerator["device_uuid"]:
                 training_run._fail("provider_preflight_failed")
         sys.path.append(str(self.site))
@@ -163,12 +209,65 @@ class _AdmittedFramework:
         if self.accelerator is not None:
             if torch.cuda.device_count() != 1:
                 training_run._fail("provider_preflight_failed")
-            torch.cuda.set_per_process_memory_fraction(VRAM_FRACTION, 0)
+            from core.trainer.training_gpu import allocator_fraction
+            fraction=allocator_fraction(self.request["execution"])
+            if fraction is not None:
+                torch.cuda.set_per_process_memory_fraction(fraction, 0)
         elif os.environ.get("CUDA_VISIBLE_DEVICES") != cpu_visibility or torch.cuda.is_available():
             training_run._fail("provider_preflight_failed")
         # A failed serialization must abort. Retrying the same open stream can mask the cause.
         torch.save = native_save
         return ultralytics, torch, private
+
+
+def _offline_amp_check(model):
+    """Compare actual admitted model's FP32 and AMP outputs without downloads."""
+    import re
+    import torch
+    from core.trainer import training_run
+    device=next(model.parameters()).device
+    incompatible=r"(nvidia|geforce|quadro|tesla).*?(1660|1650|1630|t400|t550|t600|t1000|t1200|t2000|k40m)"
+    if device.type!="cuda" or re.search(incompatible,torch.cuda.get_device_name(device),re.I):
+        training_run._fail("cuda_amp_incompatible")
+    modes=[(module,module.training) for module in model.modules()]
+    def leaves(value):
+        if torch.is_tensor(value):
+            if value.is_floating_point():
+                yield value.detach().float()
+        elif isinstance(value,(tuple,list)):
+            for child in value:yield from leaves(child)
+        elif isinstance(value,dict):
+            for key in sorted(value):yield from leaves(value[key])
+    try:
+        model.eval()
+        size=max(256,int(model.stride.max())*4)
+        sample=torch.linspace(0,1,3*size*size,device=device).reshape(1,3,size,size)
+        with torch.no_grad():
+            fp32=list(leaves(model(sample)))
+            with torch.autocast(device_type="cuda",dtype=torch.float16):
+                mixed=list(leaves(model(sample)))
+            if (not fp32 or len(fp32)!=len(mixed) or
+                any(a.shape!=b.shape or not torch.isfinite(a).all().item() or
+                    not torch.isfinite(b).all().item() or not torch.allclose(a,b,atol=.05,rtol=.05)
+                    for a,b in zip(fp32,mixed))):
+                training_run._fail("cuda_amp_incompatible")
+        return True
+    finally:
+        for module,mode in modes:module.training=mode
+
+
+@contextmanager
+def _amp_check(amp):
+    if not amp:
+        yield
+        return
+    from ultralytics.engine import trainer
+    original=trainer.check_amp
+    trainer.check_amp=_offline_amp_check
+    try:
+        yield
+    finally:
+        trainer.check_amp=original
 
 
 @contextmanager
@@ -261,17 +360,22 @@ def execute(request, progress, cancelled, output, *, _framework=None):
     checkpoint = inputs / plan.checkpoint_input
     from core.trainer.evaluation import checkpoint_binding
     from core.trainer.training_initialization import parent_of
+    from core.trainer.training_continuation import continuation_of
     execution = request["execution"]
     evaluation = execution.get("evaluation")
     parent = parent_of(execution["plan"]) if evaluation is None else None
+    continuation = continuation_of(execution["plan"]) if evaluation is None else None
+    epoch_offset = continuation["source_epoch"] if continuation else 0
+    target_epoch = epoch_offset + request["epochs"]
     expected_bytes, _ = checkpoint_binding(execution)
     pinned_official = matches(plan.model_resource, expected_bytes, plan.checkpoint_sha256)
-    if trusted and not pinned_official and evaluation is None and parent is None:
+    if trusted and not pinned_official and evaluation is None and parent is None and continuation is None:
         training_run._fail("provider_preflight_failed")
     verified_checkpoint = None
     with checkpoint.open("rb") as stream:
-        if pinned_official or evaluation is not None or parent is not None:
-            if expected_bytes > production_envelope(plan.model_resource).checkpoint:
+        if pinned_official or evaluation is not None or parent is not None or continuation is not None:
+            envelope = production_envelope(plan.model_resource)
+            if expected_bytes > (envelope.file if continuation else envelope.checkpoint):
                 training_run._fail("provider_preflight_failed")
             verified_checkpoint = stream.read(expected_bytes + 1)
             if (len(verified_checkpoint) != expected_bytes
@@ -279,6 +383,11 @@ def execute(request, progress, cancelled, output, *, _framework=None):
                 training_run._fail("provider_preflight_failed")
         elif hashlib.file_digest(stream, "sha256").hexdigest() != plan.checkpoint_sha256:
             training_run._fail("provider_preflight_failed")
+    observations = None
+    if _framework.live is not None:
+        from .live_monitor import TrainingObservations
+        observations = TrainingObservations(_framework.live, cancelled, epoch_offset=epoch_offset)
+        observations.initialize()
     cancelled()
     framework, torch, _ = _framework.initialize()
     from ultralytics.nn import tasks
@@ -321,26 +430,44 @@ def execute(request, progress, cancelled, output, *, _framework=None):
         return {name: hashlib.sha256(parameter.detach().cpu().contiguous().numpy()).hexdigest()
                 for name, parameter in network.named_parameters()}
 
-    if parent is not None:
-        from core.trainer.output_identity import class_map_digest
+    if parent is not None or continuation is not None:
+        from core.trainer.class_map_identity import class_map_digest
 
         labels = json.loads((inputs / plan.data_input).read_bytes())["names"]
         names = model.model.names
         if (type(names) is not dict or names != dict(enumerate(labels))
-                or class_map_digest(labels) != parent["class_map_digest"]
-                or (framework.__version__, torch.__version__) != (parent["ultralytics_version"], parent["torch_version"])):
+                or class_map_digest(labels) != execution["plan"]["split_plan"]["class_map_digest"]
+                or (framework.__version__, torch.__version__) != ((parent or continuation)["ultralytics_version"], (parent or continuation)["torch_version"])):
             training_run._fail("provider_preflight_failed")
         initial_parameters = parameter_digests(model.model)
         if not initial_parameters:
             training_run._fail("provider_preflight_failed")
         model.overrides = {"model": str(checkpoint), "task": plan.task}
-    model.add_callback("on_train_batch_end", lambda _trainer: cancelled())
+    if observations is None:
+        model.add_callback("on_train_batch_end", lambda _trainer: cancelled())
+    else:
+        model.add_callback("on_train_epoch_start", observations.epoch_start)
+        model.add_callback("on_train_batch_end", observations.batch_end)
+        model.add_callback("on_val_start", observations.validation_start)
+        model.add_callback("on_val_batch_end", observations.validation_batch_end)
+        model.add_callback("on_val_end", observations.validation_end)
+        model.add_callback("on_fit_epoch_end", observations.epoch_end)
+        model.add_callback("on_train_end", observations.finalize)
     completed = 0
     steps = 0
+    continuation_evidence = {}
     staging_sample = 0
     serialized_bytes = 0
-    scientific = request["execution"]["artifact_policy"]["schema_version"] == 4
+    policy = execution["artifact_policy"]
+    scientific = policy["schema_version"] in (4, 5)
+    retain_resume = policy["schema_version"] == 5
+    resume_epoch = None
     checkpoint_epochs = {"best": None, "last": None}
+    class_checkpoints = {"best": None, "last": None}
+    if scientific:
+        from .training_class_metrics import capture_validation, fit_validation, supported_labels
+        class_labels = json.loads((inputs / plan.data_input).read_bytes())["names"]
+        capture_classes = supported_labels(class_labels)
 
     def optimizer_step(_optimizer, _args, _kwargs):
         nonlocal steps
@@ -355,6 +482,13 @@ def execute(request, progress, cancelled, output, *, _framework=None):
             training_run._fail("provider_preflight_failed")
         if requested_settings is not None:
             effective_settings = {key: getattr(trainer.args, key) for key in settings}
+            if requested_settings["schema_version"]==3:
+                effective_settings["amp"]=bool(trainer.amp)
+                if (bool(trainer.amp)!=requested_settings["amp"] or
+                        bool(trainer.scaler.is_enabled())!=requested_settings["amp"]):
+                    training_run._fail("cuda_amp_incompatible")
+                if trainer.batch_size!=dict(plan.training_arguments)["batch"]:
+                    training_run._fail("provider_preflight_failed")
         if accelerator is not None and next(trainer.model.parameters()).device != torch.device("cuda:0"):
             training_run._fail("provider_preflight_failed")
         if accelerator is not None:
@@ -362,7 +496,20 @@ def execute(request, progress, cancelled, output, *, _framework=None):
         trainer.optimizer.register_step_post_hook(optimizer_step)
 
     def observe_save(trainer):
-        nonlocal staging_sample, serialized_bytes
+        nonlocal staging_sample, serialized_bytes, resume_epoch
+        if (_framework.recovery is not None and retain_resume and trainer.epoch + 1 < target_epoch
+                and steps > 0 and trainer.optimizer.state and trainer.ema.updates > 0):
+            from core.trainer import training_runtime as native
+            from core.trainer.training_interruption import describe_checkpoint
+
+            with native._pin(stage_root) as root, root.child("framework") as folder, folder.child("weights") as weights:
+                if trainer.last.resolve(strict=True) != (weights.path / "last.pt").resolve(strict=True):
+                    training_run._fail("provider_output_invalid")
+                fact = describe_checkpoint(weights, trainer.epoch + 1 - epoch_offset, limit=policy["roles"]["resume"])
+            _framework.recovery(fact)
+        if retain_resume and trainer.epoch + 1 == target_epoch:
+            resume_epoch = _retain_resume_checkpoint(trainer, stage_root, epochs=target_epoch,
+                                                    limit=policy["roles"]["resume"])
         if trusted:
             from types import SimpleNamespace
             from core.trainer.training_trusted_local import scan_stage
@@ -375,13 +522,17 @@ def execute(request, progress, cancelled, output, *, _framework=None):
         staging_sample = max(staging_sample, sampled)
         serialized_bytes = max(serialized_bytes, trainer.last.stat().st_size)
         if scientific:
-            checkpoint_epochs["last"] = trainer.epoch + 1
+            checkpoint_epochs["last"] = trainer.epoch + 1 - epoch_offset
+            observed = (capture_validation(trainer.validator, class_labels,
+                epoch=checkpoint_epochs["last"], segmentation=plan.task == "segment") if capture_classes else None)
+            class_checkpoints["last"] = observed
             if trainer.best_fitness == trainer.fitness:
-                checkpoint_epochs["best"] = trainer.epoch + 1
+                checkpoint_epochs["best"] = trainer.epoch + 1 - epoch_offset
+                class_checkpoints["best"] = observed
 
     def finished_epoch(trainer):
         nonlocal completed, parameters_changed
-        if trainer.epoch + 1 != completed + 1 or completed >= request["epochs"]:
+        if trainer.epoch + 1 != epoch_offset + completed + 1 or completed >= request["epochs"]:
             training_run._fail("provider_output_invalid")
         completed += 1
         if initial_parameters is not None and completed == request["epochs"]:
@@ -410,13 +561,25 @@ def execute(request, progress, cancelled, output, *, _framework=None):
         if recipe not in RESEARCH_RECIPES:
             training_run._fail("provider_preflight_failed")
         settings.update(warmup_bias_lr=0.0, **framework_arguments(requested_settings))
-    with _sealed_dataset_scan(cancelled):
-        model.train(**dict(plan.training_arguments), data=str(inputs / plan.data_input),
+    invocation = dict(plan.training_arguments)
+    trainer_options = {}
+    if continuation is not None:
+        from .continuation_worker import continuation_trainer
+
+        checkpoint_state = model.ckpt
+        trainer_options["trainer"] = continuation_trainer(model._smart_load("trainer"), checkpoint_state,
+            source=continuation, target_epoch=target_epoch, torch=torch, evidence=continuation_evidence)
+        if requested_settings is None:
+            settings.update(lr0=checkpoint_state["train_args"]["lr0"], warmup_bias_lr=checkpoint_state["train_args"]["warmup_bias_lr"])
+        invocation["epochs"] = target_epoch
+    with _sealed_dataset_scan(cancelled), _amp_check(settings.get("amp",False)):
+        model.train(**invocation, **trainer_options, data=str(inputs / plan.data_input),
                     device=torch.device("cuda:0") if accelerator is not None else "cpu", workers=0,
-                    amp=False, cache=False, plots=False, verbose=False, patience=0, resume=False, **settings,
+                    cache=False, plots=False, verbose=False, patience=0, resume=False, **{"amp":False,**settings},
                     project=str(stage_root), name="framework", exist_ok=False, save=True, save_period=-1)
     cancelled()
-    if completed != request["epochs"] or steps == 0 or parent is not None and parameters_changed == 0:
+    if (completed != request["epochs"] or steps == 0 or (parent is not None or continuation is not None) and parameters_changed == 0
+            or retain_resume and resume_epoch != target_epoch):
         training_run._fail("provider_output_invalid")
     stage = stage_root / "framework"
     if scientific:
@@ -424,18 +587,25 @@ def execute(request, progress, cancelled, output, *, _framework=None):
         for role in checkpoint_epochs:
             if not (stage / "weights" / (role + ".pt")).is_file():
                 checkpoint_epochs[role] = None
+                class_checkpoints[role] = None
+        metadata = {
+            "checkpoint_epochs": checkpoint_epochs,
+            **({"resume_epoch": resume_epoch} if retain_resume else {}),
+            **({"continuation": continuation_evidence} if continuation is not None else {}),
+            "duration_ms": round((time.monotonic() - began) * 1000),
+            "optimizer_steps": steps,
+            "settings": {key: (f"{value:.10f}".rstrip("0").rstrip(".") if key in ("lr0", "fliplr") or (requested_settings and requested_settings.get("schema_version") in (2,3) and isinstance(value, float)) else str(value))
+                         for key, value in (effective_settings or settings).items()},
+            **({"parent_checkpoint": {"version_id": parent["version_id"],
+                                      "sha256": parent["checkpoint_sha256"],
+                                      "parameters_verified": len(initial_parameters),
+                                      "parameters_changed": parameters_changed}} if parent is not None else {}),
+        }
+        evidence = ({"schema_version": 1, "labels": class_labels, "checkpoints": class_checkpoints}
+                    if capture_classes else {"schema_version": 1, "status": "capacity_exceeded"})
+        metadata = fit_validation(metadata, evidence, policy["roles"]["summary"])
         with (stage / "training-result.json").open("xb") as stream:
-            stream.write(_canonical({
-                "checkpoint_epochs": checkpoint_epochs,
-                "duration_ms": round((time.monotonic() - began) * 1000),
-                "optimizer_steps": steps,
-                "settings": {key: (f"{value:.10f}".rstrip("0").rstrip(".") if key in ("lr0", "fliplr") else str(value))
-                             for key, value in (effective_settings or settings).items()},
-                **({"parent_checkpoint": {"version_id": parent["version_id"],
-                                          "sha256": parent["checkpoint_sha256"],
-                                          "parameters_verified": len(initial_parameters),
-                                          "parameters_changed": parameters_changed}} if parent is not None else {}),
-            }))
+            stream.write(_canonical(metadata))
     if sys.platform == "win32":
         import psutil
         peak_rss = psutil.Process().memory_info().peak_wset // 1024

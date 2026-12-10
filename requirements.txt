@@ -24,7 +24,7 @@ jupyter==1.0.0
 huggingface-hub>=0.18.1
 transformers>=5.11.0,<6
 
-ultralytics>=8.2.0
+ultralytics==8.4.2
 git+https://github.com/ultralytics/CLIP.git
 rfdetr[plus]==1.7.0
 # Optional: detectron2 (install per platform; needed for Detectron2 backends)

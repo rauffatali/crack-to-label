@@ -32,7 +32,7 @@ dependencies = [
     "jupyter==1.0.0",
     "huggingface-hub>=0.18.1",
     "transformers>=5.11.0,<6",
-    "ultralytics>=8.2.0",
+    "ultralytics==8.4.2",
     "clip",
     "rfdetr[plus]==1.7.0",
     "segment-anything",

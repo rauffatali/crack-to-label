@@ -406,6 +406,7 @@ class _Child:
         self.closed = True
 
 
+_NATIVE_CHILD_TYPE = _Child
 _PREALLOCATION_TOKEN = object()
 
 
@@ -421,6 +422,21 @@ def _is_preallocation_deadline(error, runtime, deadline, creation_token):
     return (type(error) is _PreallocationDeadline and creation_token is not None
             and error._proof[0] is runtime and error._proof[1] == deadline
             and error._proof[2] is creation_token)
+
+
+def _job_limits(trusted):
+    limits = _JobLimit()
+    limits.basic.flags = 0x2000
+    if trusted is not None:
+        from .training_capacity import production_timing
+        from .training_gpu import host_memory_limit
+        execution = trusted.request.to_dict()
+        limits.basic.flags |= 0x200 | 0x8 | 0x4
+        limits.basic.active = 8
+        limits.basic.job_time = production_timing(execution).cpu * 10_000_000
+        limits.job_memory = (host_memory_limit(execution) if "accelerator" in execution
+                             else trusted.budget.process_memory_bytes)
+    return limits
 
 
 def _create(command, deadline, *, runtime, _creation_token=None):
@@ -444,15 +460,9 @@ def _create(command, deadline, *, runtime, _creation_token=None):
         if flags.value & 1:
             d._fail("ownership_unverified")
         trusted = getattr(runtime, "_trusted_stage", None)
-        limits = _JobLimit(); limits.basic.flags = 0x2000
+        limits = _job_limits(trusted)
         if trusted is not None:
-            from .training_capacity import production_timing
-            from .training_gpu import HOST_MEMORY
             execution = trusted.request.to_dict()
-            limits.basic.flags |= 0x200 | 0x8 | 0x4
-            limits.basic.active = 8
-            limits.basic.job_time = production_timing(execution).cpu * 10_000_000
-            limits.job_memory = HOST_MEMORY if "accelerator" in execution else trusted.budget.process_memory_bytes
         _checked(k.SetInformationJobObject(job, 9, c.byref(limits), c.sizeof(limits)))
         if trusted is not None:
             observed_limits = _JobLimit()

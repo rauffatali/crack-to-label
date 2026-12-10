@@ -59,7 +59,10 @@ def run(coro):
 class CustomUploadLifecycleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temp_dir = tempfile.TemporaryDirectory()
-        self.root = Path(self.temp_dir.name) / "weights"
+        self.root = Path(self.temp_dir.name).resolve() / "weights"
+        self.enterContext(patch.dict(os.environ, {
+            "CRACK_TO_LABEL_APP_ROOT": str(Path(self.temp_dir.name).resolve() / "app")
+        }))
         self.policy = uploads.UploadPolicy(
             max_file_bytes=16,
             max_managed_bytes=32,
@@ -71,7 +74,13 @@ class CustomUploadLifecycleTests(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def artifacts(self) -> list[Path]:
-        return list(self.root.iterdir()) if self.root.exists() else []
+        if not self.root.exists():
+            return []
+        lock = self.root / ".storage.lock"
+        if lock.exists():
+            self.assertEqual(lock.read_bytes(), b"\0")
+            self.assertEqual(lock.stat().st_nlink, 1)
+        return [path for path in self.root.iterdir() if path != lock]
 
     def test_small_upload_streams_and_promotes_atomically(self) -> None:
         observed_final_files: list[list[Path]] = []
@@ -328,30 +337,28 @@ class CustomUploadLifecycleTests(unittest.TestCase):
 
     def test_endpoint_closes_upload_and_maps_policy_errors(self) -> None:
         source = FakeUpload(b"", "empty.pt")
-        with patch.object(ai, "_repo_root", return_value=Path(self.temp_dir.name)):
-            with self.assertRaises(HTTPException) as caught:
-                run(ai.upload_custom_weights(source))
+        with self.assertRaises(HTTPException) as caught:
+            run(ai.upload_custom_weights(source))
         self.assertEqual(caught.exception.status_code, 400)
         self.assertEqual(caught.exception.detail, "The uploaded weights file is empty.")
         self.assertTrue(source.closed)
 
     def test_endpoint_success_schema_remains_compatible(self) -> None:
         source = FakeUpload(b"valid")
-        with patch.object(ai, "_repo_root", return_value=Path(self.temp_dir.name)):
-            result = run(ai.upload_custom_weights(source))
+        result = run(ai.upload_custom_weights(source))
         self.assertTrue(result["ok"])
         self.assertTrue(result["path"].startswith("managed:"))
         self.assertNotIn(str(Path(self.temp_dir.name).resolve()), result["path"])
         self.assertTrue(
             uploads.resolve_managed_upload_reference(
                 result["path"],
-                uploads.managed_weights_root(Path(self.temp_dir.name)),
+                uploads.managed_weights_root(),
             ).is_file()
         )
         self.assertTrue(source.closed)
 
     def test_model_configuration_resolves_managed_reference_server_side(self) -> None:
-        managed_root = uploads.managed_weights_root(Path(self.temp_dir.name))
+        managed_root = uploads.managed_weights_root(create=True)
         stored = run(
             uploads.store_custom_weights(
                 FakeUpload(b"valid"), managed_root, policy=self.policy
@@ -377,9 +384,10 @@ class CustomUploadLifecycleTests(unittest.TestCase):
             trust_acknowledged=True,
         )
         with (
-            patch.object(ai, "_repo_root", return_value=Path(self.temp_dir.name)),
             patch.object(ai, "_require_session", return_value=session),
             patch.object(ai, "_HYPES_OK", False),
+            # This API contract test stubs model loading, not the model runtime.
+            patch.object(ai, "_REGISTRY_OK", True),
             patch.object(ai.threading, "Thread", InlineThread),
             patch.object(ai, "_load_model_thread") as load,
         ):
@@ -402,14 +410,16 @@ class CustomUploadLifecycleTests(unittest.TestCase):
             custom_path="managed:" + "0" * 32 + ".pt",
         )
         with (
-            patch.object(ai, "_repo_root", return_value=Path(self.temp_dir.name)),
             patch.object(ai, "_require_session", return_value=session),
             patch.object(ai, "_HYPES_OK", False),
+            patch.object(ai, "_REGISTRY_OK", True),
+            patch.object(ai, "_load_model_thread") as load,
         ):
             with self.assertRaises(HTTPException) as caught:
                 ai.set_ai_config(body)
         self.assertEqual(caught.exception.status_code, 404)
         self.assertIsNone(session.ai_attempt_id)
+        load.assert_not_called()
 
     def test_endpoint_internal_error_is_safe_and_has_no_raw_path(self) -> None:
         source = FakeUpload(b"data")

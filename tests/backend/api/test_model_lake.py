@@ -21,6 +21,84 @@ class ModelLakeAdmission(trainer_tests.ApplicationFixture, unittest.TestCase):
         self.assertFalse((self.project_storage.root / "model-lake-v1").exists())
         self.assertEqual(self.client.get("/api/model-lake", params=self.params).status_code, 403)
 
+    def test_unregister_and_reregister_http_lifecycle_with_verified_source_fixture(self):
+        import hashlib
+        from types import SimpleNamespace
+        from core.trainer.model_lake import ModelLake
+        from core.trainer.training_run_store import TrainingRunStore
+        from core.trainer.training_workspace import _write
+        from gui.web.backend.session import SessionState
+        from tests.core.trainer.test_model_lake import ModelLakeTests
+
+        TrainingRunStore.initialize(project=self.project_storage)
+        data = b"checkpoint"
+        fixture = SimpleNamespace(project=self.project_storage, data=data,
+                                  digest=hashlib.sha256(data).hexdigest(),
+                                  assertEqual=self.assertEqual,
+                                  write=lambda directory, name: _write(directory, name, data))
+        def capture(project, run_id, role):
+            return ModelLakeTests.capture(fixture, project, run_id, role)
+
+        state = SessionState(dataset_path=self.dataset)
+        base = "/api/model-lake/versions"
+        body = {"run_id": "00000000000040008000000000000001", "role": "best"}
+        kwargs = {"headers": self.headers, "params": self.params}
+        lake = ModelLake(self.project_storage)
+        with (patch("core.trainer.model_lake.capture_training", capture),
+              patch.object(model_lake, "get_session", return_value=state)):
+            registered = self.client.post(base, json=body, **kwargs)
+            self.assertEqual(registered.status_code, 201, registered.text)
+            version_id = registered.json()["id"]
+            route = f"{base}/{version_id}/unregister"
+            prior = lake.snapshot()
+            revision = prior["revision"]
+            self.assertEqual(self.client.post(route, params=self.params,
+                                              json={"revision": revision}).status_code, 403)
+            stale = self.client.post(route, json={"revision": revision - 1}, **kwargs)
+            self.assertEqual(stale.status_code, 409, stale.text)
+            self.assertEqual(stale.json()["detail"]["code"], "stale_revision")
+            config = {"model_lake_scope": self.scope, "model_version_id": version_id}
+            for pending in (False, True):
+                with (patch.object(state, "ai_active_config", None if pending else config),
+                      patch.object(state, "ai_loading", pending),
+                      patch.object(state, "ai_config", config)):
+                    blocked = self.client.post(route, json={"revision": revision}, **kwargs)
+                    self.assertEqual(blocked.status_code, 409, blocked.text)
+                    self.assertEqual(blocked.json()["detail"]["code"], "unregister_loaded")
+            removed = self.client.post(route, json={"revision": revision}, **kwargs)
+            self.assertEqual(removed.status_code, 200, removed.text)
+            self.assertEqual(removed.json()["status"], "unregistered")
+            retained = lake.snapshot()
+            self.assertEqual(retained["capacity"]["artifact_bytes"], prior["capacity"]["artifact_bytes"])
+            self.assertEqual(retained["versions"][version_id]["source"], prior["versions"][version_id]["source"])
+            inventory = self.client.get("/api/model-lake", **kwargs)
+            self.assertEqual(inventory.status_code, 200, inventory.text)
+            self.assertEqual(inventory.json()["versions"], [])
+            self.assertEqual(self.client.get(f"{base}/{version_id}", **kwargs).status_code, 404)
+            restored = self.client.post(base, json=body, **kwargs)
+            self.assertEqual(restored.status_code, 201, restored.text)
+            self.assertEqual(restored.json()["id"], version_id)
+            self.assertEqual(restored.json()["status"], "candidate")
+            self.assertEqual(lake.snapshot()["revision"], revision + 2)
+            with lake.checkpoint(version_id) as stream:
+                self.assertEqual(stream.read(), data)
+
+    def test_registered_summary_retains_checkpoint_epoch_validation(self):
+        item = {"id": "a" * 64, "name": "retained", "status": "candidate",
+                "created_at": "2026-12-03T00:00:00Z", "evaluations": {},
+                "source": {"run_id": "b" * 32, "role": "best", "bytes": 1024, "sha256": "c" * 64,
+                           "epoch": 2, "metrics": {"epoch": 2, "metrics/mAP50-95(B)": 0.4,
+                                                   "metrics/mAP50(M)": 0.0},
+                           "plan": {"model_identity": {"model_family": "yolov8", "model_scale": "n"},
+                                    "task_identity": {"task_kind": "instance_segmentation"}}}}
+        with (patch.object(model_lake.inference, "descriptor_for"),
+              patch.object(model_lake.inference, "_check_framework")):
+            summary = model_lake._summary(item)
+        self.assertEqual(summary["epoch"], 2)
+        self.assertEqual(summary["recorded_validation"]["box"]["map50_95"], 0.4)
+        self.assertEqual(summary["recorded_validation"]["mask"]["map50"], 0.0)
+        self.assertIsNone(summary["recorded_validation"]["mask"]["recall"])
+
     def test_path_and_client_supplied_identity_are_rejected(self):
         path = "/api/model-lake/versions"
         role = {"run_id": "00000000000040008000000000000001", "role": "best"}

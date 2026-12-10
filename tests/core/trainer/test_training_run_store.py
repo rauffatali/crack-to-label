@@ -113,6 +113,20 @@ class StoreTests(StoreFixture, unittest.TestCase):
             connection.execute(sql, args)
             connection.commit()
 
+    def test_read_transaction_verifies_before_during_and_after_lock(self):
+        from core.trainer import training_run_paths as paths
+        with patch.object(paths, "_verify", wraps=paths._verify) as verify:
+            with s.TrainingRunStore._read_transaction(project=self.project) as (store, connection):
+                self.assertEqual(s._load(connection, self.run.run_id, store._marker), self.run)
+            self.assertEqual([call.kwargs.get("coordinated", False) for call in verify.call_args_list],
+                             [False, True, True])
+        # A fresh read never reuses a successful verification after corruption.
+        self.mutate_sql("UPDATE events SET event_sha256=?", ("0" * 64,))
+        with self.assertRaises(d.TrainingRunError) as error:
+            with s.TrainingRunStore._read_transaction(project=self.project) as (store, connection):
+                s._load(connection, self.run.run_id, store._marker)
+        self.assertEqual(error.exception.code, "run_record_corrupt")
+
     def test_create_reopen_history_and_paging(self):
         other = self.store._create(self.plan)
         self.assertNotEqual(other.run_id, self.run.run_id)

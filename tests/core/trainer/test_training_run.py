@@ -62,6 +62,60 @@ class DomainTests(unittest.TestCase):
             type("Child", (d.TrainingRun,), {})
         self.assertFalse(hasattr(run, "__dict__"))
 
+    def test_replay_revalidates_every_fact_without_reparsing_immutable_plan(self):
+        from unittest.mock import patch
+        h = header()
+        h["execution_kind"] = d.PROVIDER_KIND
+        h["executor_identity"] = d.provider_executor("d" * 64)
+        facts = [
+            ("launch_claimed", {"nonce": NONCE, "controller_id": CONTROLLER}),
+            ("runtime_registered", {"runtime_identity": IDENTITY}),
+            ("worker_ready", {"worker_identity": WORKER}),
+            ("worker_admitted", {}),
+            *[("progress_updated", {"progress": d.ProviderProgress(i, 10).to_dict()})
+              for i in range(1, 11)],
+            ("process_exit_observed", {"process_exit": {"observed_at": STAMP, "exit_code": 0}}),
+            ("execution_terminal", {"state": "SUCCEEDED", "result": {
+                "kind": d.PROVIDER_KIND, "worker_protocol_version": 2, "completed_epochs": 10,
+                "request_sha256": "d" * 64, "output_sha256": "e" * 64}, "error": None}),
+        ]
+        expected = d._initial(h)
+        for kind, payload in facts:
+            expected = d._reduce(expected, kind, payload, STAMP)
+        with patch.object(d._plan, "training_plan_from_dict", wraps=d._plan.training_plan_from_dict) as validate:
+            replay = d._Replay(h)
+            for seq, (kind, payload) in enumerate(facts, 2):
+                replay.advance({"schema_version": 1, "run_id": RUN_ID, "sequence": seq,
+                                "timestamp": STAMP, "kind": kind, "payload": payload})
+            self.assertEqual(replay.finish(), expected)
+            self.assertEqual(validate.call_count, 1)
+        # Replaying a hash-valid but semantically invalid intermediate event
+        # must fail even if a subsequent fact could make the final projection valid.
+        for index, payload in [
+            (1, {"runtime_identity": {"platform": "linux", "device": "1", "inode": "2"}}),
+            (4, {"progress": d.ProviderProgress(2, 10).to_dict()}),
+        ]:
+            replay = d._Replay(h)
+            with self.assertRaises(d.TrainingRunError):
+                for seq, (kind, original) in enumerate(facts, 2):
+                    replay.advance({"schema_version": 1, "run_id": RUN_ID, "sequence": seq,
+                                    "timestamp": STAMP, "kind": kind,
+                                    "payload": payload if seq == index + 2 else original})
+        # The header and event dictionaries remain caller-owned.
+        self.assertEqual(h["plan"], header()["plan"])
+        self.assertEqual(facts[0][1], {"nonce": NONCE, "controller_id": CONTROLLER})
+
+    def test_replay_combined_guard_matches_full_wire_guard(self):
+        h = header()
+        run = d._initial(h)
+        value = run.to_dict()
+        projection = {key: value[key] for key in d.PROJECTION_FIELDS}
+        hb, hs = d._guard(h)
+        pb, ps = d._guard(projection)
+        self.assertEqual(d._guard(value), (hb + pb - 2, hs + ps - 1))
+        with self.assertRaises(d.TrainingRunError):
+            d._guard(value, limit=max(hb, hs, pb, ps))
+
     def test_exact_nested_goldens_and_hash_coverage(self):
         self.assertEqual(d.TrainingExecutorIdentity().to_json(),
             '{"executor_contract_version":1,"executor_kind":"local-process","worker_protocol_version":1}')

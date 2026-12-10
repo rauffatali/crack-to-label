@@ -114,6 +114,44 @@ class MaterializationTests(SnapshotFixture, unittest.TestCase):
             self.materialize(spec)
         self.assertEqual({call.args[1] for call in compute.call_args_list}, {self.images[0]})
 
+    def test_snapshot_parses_each_member_once_per_fresh_capture(self):
+        with patch.object(identity, "_compute_raw_app_output_identity",
+                          wraps=identity._compute_raw_app_output_identity) as compute:
+            snapshot = self.materialize()
+        self.assertEqual(len(snapshot.manifest.members), 2)
+        # Both the initial capture and the independent final capture are
+        # required, but checking approval must not decode the same image again.
+        self.assertEqual(compute.call_count, 4)
+
+    def test_combined_held_out_freeze_reuses_initial_spec_capture(self):
+        from core.trainer.held_out import read_candidates
+        from core.trainer.output_inventory import capture_session_binding
+        paths = ["test/images/one.png", "test/images/two.png"]
+        for index, relative in enumerate(paths):
+            path = self.dataset / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (16, 16), (90, index, 10)).save(path)
+            self.write_annotation(relative, "0 0.5 0.5 0.25 0.25\n")
+            self.session.images.append(relative)
+            self.approve(relative)
+        binding = capture_session_binding(self.session)
+        rows = read_candidates(self.session, binding)["items"]
+        members = [{key: row[key] for key in ("stable_image_id", "current_raw_identity", "approval_state")}
+                   for row in rows]
+        with patch.object(identity, "_compute_raw_app_output_identity",
+                          wraps=identity._compute_raw_app_output_identity) as compute:
+            snapshot = engine.materialize_held_out_selection(self.session, dataset_binding=binding.binding,
+                members=members, root=self.storage)
+        self.assertEqual(compute.call_count, 4)
+        self.assertEqual({m.normalized_source_path for m in snapshot.manifest.members}, set(paths))
+        self.assertEqual(load_materialized_snapshot(self.storage, snapshot.manifest.snapshot_id), snapshot)
+        training = self.spec.members[0]
+        with self.assertRaises(MaterializationError):
+            engine.materialize_held_out_selection(self.session, dataset_binding=binding.binding,
+                members=[{"stable_image_id": training.stable_image_id,
+                          "current_raw_identity": training.current_raw_identity,
+                          "approval_state": training.approval_state}], root=self.storage)
+
     def test_multi_member_and_physical_copy(self):
         snapshot = self.materialize()
         for member in snapshot.manifest.members:

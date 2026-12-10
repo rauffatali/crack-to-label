@@ -16,6 +16,22 @@ DEVICE = "GPU-12345678-1234-1234-1234-123456789abc"
 
 
 class GPURequestTests(unittest.TestCase):
+    def test_named_discovery_preserves_numeric_telemetry_and_falls_back(self):
+        with patch.object(gpu.subprocess, "run") as query:
+            query.return_value = subprocess.CompletedProcess(
+                [], 0, stdout=f"{DEVICE}, 6144, 6000, NVIDIA GeForce RTX 3060 Laptop GPU".encode())
+            self.assertEqual(gpu.discover_devices(include_names=True),
+                             [(DEVICE, 6144, 6000, "NVIDIA GeForce RTX 3060 Laptop GPU")])
+            self.assertIn("--query-gpu=uuid,memory.total,memory.free,name", query.call_args.args[0])
+            self.assertEqual(query.call_args.kwargs["timeout"], 3)
+        with patch.object(gpu.subprocess, "run") as query:
+            query.side_effect = [
+                subprocess.CalledProcessError(1, ["nvidia-smi"]),
+                subprocess.CompletedProcess([], 0, stdout=f"{DEVICE}, 6144, 6000".encode()),
+            ]
+            self.assertEqual(gpu.discover_devices(include_names=True), [(DEVICE, 6144, 6000, None)])
+            self.assertIn("--query-gpu=uuid,memory.total,memory.free", query.call_args.args[0])
+
     def test_evaluation_admission_charges_image_grid_retained_model_and_native_masks(self):
         from core.trainer.evaluation import DEFAULT_SETTINGS
 

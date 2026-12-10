@@ -73,7 +73,7 @@ def execute_evaluation(model, *, execution, inputs, stage_root, torch, accelerat
         domain._fail("provider_output_invalid")
     report = collect_metrics(metrics, images, segmentation=model.task == "segment")
     if modern:
-        report["schema_version"] = 2
+        report["schema_version"] = 3 if "shape_metrics" in settings else 2
         report["charts"] = collect_charts(metrics, segmentation=model.task == "segment")
         report["pixel_rows"] = None
         if intent["pixel_mode"] == "per_class":

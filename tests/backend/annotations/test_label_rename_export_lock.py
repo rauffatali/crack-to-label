@@ -333,33 +333,26 @@ class LabelRenameExportLockTests(unittest.TestCase):
                 self._rename_generation(self.root, new_generation), (1, True)
             )
 
-    def test_manual_export_captures_latest_labels_after_lock_acquisition(self):
-        observed = []
-        entered = threading.Event()
-        updates = []
+    def _export_waiting_for_dataset_lock(self, change_session, *, scoped=False):
+        from gui.web.backend.api.trainer import _dataset_scope
 
-        session = SimpleNamespace(
+        entered = threading.Event()
+        observed = []
+        session = SessionState(
             dataset_path=self.root,
-            images=[],
+            images=["images/old.jpg"],
             labels=["old"],
-            app_state=SimpleNamespace(annotations={}),
-            controller=None,
-            is_loaded=lambda: True,
-            update_export_job=lambda _job_id, **kwargs: updates.append(kwargs),
+            app_state=SimpleNamespace(annotations={"images/old.jpg": "old"}),
         )
+        session.create_export_job("job")
         export_flags = {
-            "export_yolo_bbox": False,
-            "export_yolo_seg": False,
-            "export_coco": True,
-            "export_voc_bbox": False,
-            "export_voc_seg": False,
+            **FLAGS,
             "export_mask_binary": False,
             "export_mask_multiclass": False,
             "export_mask_instance": False,
             "export_mask_instance_rgb": False,
             "export_metadata_json": False,
         }
-
         original_lock = export_api.dataset_export_lock
 
         @contextmanager
@@ -369,39 +362,63 @@ class LabelRenameExportLockTests(unittest.TestCase):
                 yield
 
         def exporter(**kwargs):
-            entered.set()
-            observed.append(list(kwargs["class_labels"]))
+            observed.append((kwargs["dataset_path"], list(kwargs["class_labels"]),
+                             list(kwargs["image_files"]), dict(kwargs["in_memory_annotations"])))
             return [("COCO", True, None)]
 
+        scope = _dataset_scope(self.root) if scoped else None
         with patch.multiple(
             export_api,
             _EXPORT_OK=True,
             sync_dataset_exports=exporter,
             dataset_export_lock=gated_lock,
         ):
-            with original_lock(str(self.root)):
-                worker = threading.Thread(
-                    target=lambda: export_api._run_export(
-                        "job",
-                        session,
-                        export_flags,
-                        False,
-                        0,
-                        0.0,
-                        None,
-                        "mapping",
-                        "taxonomy",
-                        "protocol",
-                        "release",
-                    )
-                )
-                worker.start()
-                self.assertTrue(entered.wait(1))
-                session.labels = ["new"]
-            worker.join(1)
+            worker = threading.Thread(
+                target=export_api._run_export,
+                args=("job", session, export_flags, False, 0, 0.0, None,
+                      "mapping", "taxonomy", "protocol", "release", scope),
+                daemon=True,
+            )
+            try:
+                with original_lock(str(self.root)):
+                    worker.start()
+                    self.assertTrue(entered.wait(5), "worker never reached the dataset lock")
+                    with session._lock:
+                        change_session(session)
+                    self.assertEqual(observed, [])
+            finally:
+                if worker.ident is not None:
+                    worker.join(5)
+            self.assertFalse(worker.is_alive(), "export worker failed to finish")
+        return observed, session.get_export_job("job")
 
-        self.assertTrue(entered.is_set())
-        self.assertEqual(observed, [["new"]], updates)
+    def test_manual_export_captures_latest_labels_after_lock_acquisition(self):
+        def rename(session):
+            session.labels = ["new"]
+            session.images = ["images/new.jpg"]
+            session.app_state.annotations = {"images/new.jpg": "new"}
+
+        for scoped in (False, True):
+            with self.subTest(scoped=scoped):
+                observed, job = self._export_waiting_for_dataset_lock(rename, scoped=scoped)
+                self.assertEqual(observed, [(str(self.root), ["new"], ["images/new.jpg"],
+                                            {"images/new.jpg": "new"})])
+                self.assertTrue(job["done"])
+                self.assertIsNone(job["error"])
+
+    def test_waiting_export_refuses_a_changed_project_before_writes(self):
+        def switch(session):
+            session.dataset_path = self.other
+            session.labels = ["foreign"]
+            session.images = ["images/foreign.jpg"]
+            session.app_state = SimpleNamespace(annotations={"images/foreign.jpg": "foreign"})
+
+        for scoped in (False, True):
+            with self.subTest(scoped=scoped):
+                observed, job = self._export_waiting_for_dataset_lock(switch, scoped=scoped)
+                self.assertEqual(observed, [])
+                self.assertTrue(job["done"])
+                self.assertEqual(job["error"], "project_changed")
 
     def test_superseded_job_is_terminal_without_failure_or_export(self):
         session = SessionState()

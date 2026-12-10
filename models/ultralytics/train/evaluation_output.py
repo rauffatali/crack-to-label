@@ -43,8 +43,8 @@ def read_metrics(data, *, images, segmentation, expected_counts):
         domain._fail("provider_output_invalid")
     if type(value) is not dict:
         domain._fail("provider_output_invalid")
-    domain._integer(value.get("schema_version"), 1, 2)
-    extra = ("pixel_rows", "charts") if value["schema_version"] == 2 else ()
+    domain._integer(value.get("schema_version"), 1, 3)
+    extra = ("pixel_rows", "charts") if value["schema_version"] >= 2 else ()
     domain._fields(value, ("schema_version", "images", "instances", "duration_ms", "box", "mask", "classes", *extra))
     domain._integer(value["images"], images, images)
     domain._integer(value["instances"], 0, 10000000)
@@ -80,7 +80,9 @@ def read_metrics(data, *, images, segmentation, expected_counts):
 
 def verify_extensions(metrics, evaluation, population, read_asset):
     modern = evaluation["schema_version"] >= 2
-    if modern != (metrics["schema_version"] == 2):
+    shape_profile = evaluation["settings"].get("shape_metrics")
+    expected_schema = 3 if shape_profile is not None else 2 if modern else 1
+    if metrics["schema_version"] != expected_schema:
         domain._fail("provider_output_invalid")
     if modern:
         from .evaluation_charts import validate_charts
@@ -92,7 +94,7 @@ def verify_extensions(metrics, evaluation, population, read_asset):
     if pixels is None:
         return None
     from .pixel_evaluation import verify_pixels
-    return verify_pixels(pixels, population, read_asset)
+    return verify_pixels(pixels, population, read_asset, shape_profile=shape_profile)
 
 
 def staged_evaluation(directory, *, execution, limits, task, assets):

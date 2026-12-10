@@ -20,6 +20,8 @@ from PIL import Image, ImageOps
 from core.io.image import apply_exif_orientation
 from core.io.image import get_exif_orientation
 from core.io.utils import image_annotation_dir, image_mask_patterns
+from core.storage import StorageError
+from core.storage.resources import resource_directory
 
 logger = logging.getLogger(__name__)
 
@@ -79,9 +81,8 @@ class MaskOrientationResolution:
 
 
 def default_orientation_cache_dir() -> Path:
-    """Return the existing application-managed local area outside datasets."""
-    repo_root = Path(__file__).resolve().parents[2]
-    return repo_root / ".crack_to_label_uploads" / "cache" / "mask_orientation"
+    """Return the application-managed, reconstructable orientation cache."""
+    return resource_directory("mask_orientation", create=True)
 
 
 def _stable_hash(value: str, length: int = 24) -> str:
@@ -160,8 +161,14 @@ def _record_fingerprints_valid(dataset_root: Optional[str], record: dict) -> boo
     return True
 
 
-def _cache_path(cache_dir: Optional[str | Path], dataset_id: str) -> Path:
-    return Path(cache_dir) / f"{dataset_id}.json" if cache_dir else default_orientation_cache_dir() / f"{dataset_id}.json"
+def _cache_path(cache_dir: Optional[str | Path], dataset_id: str) -> Optional[Path]:
+    try:
+        base = Path(cache_dir) if cache_dir else default_orientation_cache_dir()
+        return base / f"{dataset_id}.json"
+    except (StorageError, OSError):
+        # This cache is advisory. Unavailable managed storage must not
+        # prevent the underlying orientation analysis.
+        return None
 
 
 def _empty_cache(dataset_id: str) -> dict:
@@ -187,7 +194,9 @@ def _dataset_fingerprint(dataset_root: Optional[str]) -> dict:
     return result
 
 
-def _read_cache(path: Path, dataset_id: str) -> dict:
+def _read_cache(path: Optional[Path], dataset_id: str) -> dict:
+    if path is None:
+        return _empty_cache(dataset_id)
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
@@ -795,7 +804,7 @@ def resolve_mask_orientation(
             0.0,
         )
 
-    if image_path or mask_path:
+    if path is not None and (image_path or mask_path):
         with _CACHE_LOCK:
             latest = _read_cache(path, dataset_id)
             if latest.get("dataset_fingerprint") not in (None, dataset_fingerprint):

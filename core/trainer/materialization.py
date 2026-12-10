@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 import hashlib
@@ -82,8 +83,11 @@ def _capture_selected(session, request):
     captured = []
     for member in spec.members:
         try:
-            evidence = capture_app_output(binding.dataset_root, member.normalized_rel_path,
-                                          binding.labels, read_context=context)
+            with dataset_lifecycle_lock(binding.dataset_root):
+                evidence = capture_app_output(binding.dataset_root, member.normalized_rel_path,
+                                              binding.labels, read_context=context)
+                status = service._status_from_identity(member.normalized_rel_path, evidence.identity,
+                                                       read_context=context)
         except RawOutputValidationError as exc:
             code = "unsafe_path" if exc.code == "unsafe_path" else (
                 "source_member_missing" if exc.code == "missing_image" else "source_changed"
@@ -94,7 +98,6 @@ def _capture_selected(session, request):
                 or raw.annotation_count != member.annotation_count
                 or raw.class_map_digest != spec.class_map_digest):
             raise MaterializationError("source_changed", "Selected source evidence differs from the spec.")
-        status = service.status(member.normalized_rel_path, read_context=context)
         if (not status.eligible or status.state != "approved"
                 or status.current_raw_identity != member.current_raw_identity
                 or status.adopted_identity != member.adopted_identity
@@ -104,7 +107,7 @@ def _capture_selected(session, request):
                 or status.class_map_digest != spec.class_map_digest):
             raise MaterializationError("approval_changed", "Current approval or eligibility differs from the spec.")
         captured.append(evidence)
-        context.release_file_bytes(binding.dataset_root / member.normalized_rel_path)
+        context.release_member_buffers(member.normalized_rel_path)
     context.verify_cached_inputs()
     _check_binding(session, binding, spec)
     return tuple(captured), context
@@ -188,18 +191,35 @@ def _verify_produced(path, snapshot_id):
         raise MaterializationError("snapshot_verification_failed", "Produced snapshot verification failed.") from exc
 
 
-def materialize_snapshot(session, spec: SnapshotSpec, *, root=None, project=None, publication_guard=None):
+def materialize_snapshot(session, spec: SnapshotSpec, *, root=None, project=None, publication_guard=None, expected_binding=None):
     """Realize an inert spec; publication_guard must coordinate backend writers.
 
     Default writes register project storage. An explicit root remains a low-level
     realization locator for fixtures and callers deliberately choosing that root.
     Final snapshots are never replaced.
     """
+    return _realize(session, spec, root=root, project=project,
+                    publication_guard=publication_guard, expected_binding=expected_binding)
+
+
+def materialize_held_out_selection(session, *, dataset_binding, members, root=None, project=None,
+                                   publication_guard=None):
+    """Freeze a bounded explicit test selection without a redundant spec read."""
+    if type(members) not in (list, tuple) or not 1 <= len(members) <= 95:
+        raise MaterializationError("invalid_spec", "Select between 1 and 95 held-out members.")
+    return _realize(session, None, root=root, project=project, publication_guard=publication_guard,
+                    expected_binding=dataset_binding, selection=members)
+
+
+def _realize(session, spec, *, root, project, publication_guard, expected_binding, selection=None):
     try:
-        validate_snapshot_spec(spec)
+        if selection is None:
+            validate_snapshot_spec(spec)
         binding = capture_session_binding(session)
         if binding is None:
             raise MaterializationError("no_dataset", "No dataset loaded.")
+        if expected_binding is not None and binding.binding != expected_binding:
+            raise MaterializationError("dataset_changed", "The active source context changed.")
         if root is not None and project is not None:
             raise MaterializationError("unsafe_path", "Trainer storage selectors conflict.")
         if root is None:
@@ -214,8 +234,15 @@ def materialize_snapshot(session, spec: SnapshotSpec, *, root=None, project=None
         else:
             root = validate_training_root(root, dataset_root=binding.dataset_root)
         with _root_lock(root):
-            request = MaterializationRequest(spec, binding)
-            captured = _capture_selected(session, request)
+            if selection is not None:
+                from .snapshot_spec import _selected_spec
+                spec, captured = _selected_spec(session, dataset_binding=expected_binding,
+                                                members=selection, binding=binding, capture=True)
+                validate_snapshot_spec(spec)
+                request = MaterializationRequest(spec, binding)
+            else:
+                request = MaterializationRequest(spec, binding)
+                captured = _capture_selected(session, request)
             with snapshot_publication_lock(root):
                 return _materialize(session, request, root, publication_guard, captured)
     except MaterializationError:
@@ -252,8 +279,8 @@ def _materialize(session, request, root, publication_guard, captured):
         raise MaterializationError("snapshot_write_failed", "Staging ownership could not be established.")
     owner = (owner_info.st_dev, owner_info.st_ino)
     try:
-        files, members = [], []
-        for selected, captured in zip(request.spec.members, evidence):
+        def stage_member(pair):
+            selected, captured = pair
             prefix = "m/" + selected.stable_image_id
             image_path, annotation_path = prefix + "/image.bin", prefix + "/annotation.json"
             _copy_image(request.binding, selected, captured, stage / image_path)
@@ -261,12 +288,23 @@ def _materialize(session, request, root, publication_guard, captured):
             if image_descriptor.sha256 != captured.image_sha256:
                 raise MaterializationError("snapshot_verification_failed", "Copied image integrity mismatch.")
             _write_file(stage / annotation_path, canonical_json(canonical_annotation(request.spec, selected, captured)))
-            files.extend((image_descriptor, _descriptor(stage, annotation_path)))
-            members.append(MaterializedSnapshotMember(
+            return (image_descriptor, _descriptor(stage, annotation_path)), MaterializedSnapshotMember(
                 selected.stable_image_id, selected.normalized_rel_path, selected.current_raw_identity,
                 captured.identity.source_layout, selected.approval_state, selected.annotation_count,
                 captured.identity.annotation_digest, image_path, annotation_path,
-            ))
+            )
+
+        pairs = tuple(zip(request.spec.members, evidence))
+        # Allocate the common staging directory before starting disjoint writes.
+        # The pool joins all workers before any verification, rename or cleanup.
+        ensure_directory(stage / "m")
+        if len(pairs) >= 8:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                staged = tuple(pool.map(stage_member, pairs))
+        else:
+            staged = tuple(map(stage_member, pairs))
+        files = [descriptor for descriptors, _ in staged for descriptor in descriptors]
+        members = [member for _, member in staged]
         _write_file(stage / "spec.json", canonical_json(request.spec.to_dict()))
         files.append(_descriptor(stage, "spec.json"))
         manifest = build_manifest(request.spec, members, files)

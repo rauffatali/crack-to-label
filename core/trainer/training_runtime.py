@@ -385,7 +385,15 @@ def _owner(directory, value, *, expected_identity=None):
         names = {entry.name for entry in directory.path.iterdir()}
     else:
         names = set(os.listdir(directory.fd))
-    if names != {"owner.json"}:
+    expected_names = {"owner.json"}
+    watch = value["launch"].get("recovery_watch")
+    if watch is not None and watch["method"] == "windows_job":
+        from .training_recovery_watch import RECEIPT
+        expected_names.add(RECEIPT)
+        with directory.file(RECEIPT, os.O_RDONLY) as fd:
+            if _identity(os.fstat(fd)) != watch["receipt_identity"]:
+                d._fail("runtime_conflict")
+    if names != expected_names:
         d._fail("runtime_conflict")
     return RuntimeBinding(encoded)
 

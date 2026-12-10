@@ -1,4 +1,5 @@
 import hashlib
+import os
 from contextlib import contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,7 +17,11 @@ class ModelLakeTests(TestCase):
         root = Path(temporary.name)
         source = root / "source"
         source.mkdir()
-        self.app = ApplicationStorage.initialize(root_override=root / "storage")
+        # This fixture owns an explicit temporary root. Do not let a
+        # qualification-wide environment selector conflict with it.
+        with patch.dict(os.environ):
+            os.environ.pop("CRACK_TO_LABEL_APP_ROOT", None)
+            self.app = ApplicationStorage.initialize(root_override=root / "storage")
         self.project = self.app.register_project(source)
         from core.trainer.model_lake import ModelLake
         self.lake = ModelLake(self.project)
@@ -70,6 +75,173 @@ class ModelLakeTests(TestCase):
         for version in (best, last):
             with self.lake.checkpoint(version["id"]) as stream:
                 self.assertEqual(stream.read(), self.data)
+
+    def test_unregister_preserves_evidence_and_can_register_same_identity_again(self):
+        from core.trainer.model_lake import ModelLake, ModelLakeError
+        from core.trainer.training_run_store import TrainingRunStore
+
+        TrainingRunStore.initialize(project=self.project)
+        item = self.register()
+        evidence = self.add_evidence(item, 0.4)
+        version = item["id"]
+        with patch("core.trainer.model_lake.capture_training", self.capture):
+            with self.assertRaisesRegex(ModelLakeError, "stale_revision"):
+                self.lake.unregister(version, revision=1)
+            removed = self.lake.unregister(version, revision=2)
+            self.assertEqual(removed["status"], "unregistered")
+            self.assertIn(evidence, removed["evaluations"])
+            reopened = ModelLake(self.project)
+            state = reopened.snapshot()
+            self.assertEqual(state["events"][-1]["action"], "unregister")
+            self.assertEqual(state["versions"][version]["source"], item["source"])
+            self.assertEqual((reopened.root / (self.digest + ".pt")).read_bytes(), self.data)
+            with self.assertRaisesRegex(ModelLakeError, "version_not_found"):
+                reopened.registered_initialization(version, "best")
+            with self.assertRaisesRegex(ModelLakeError, "version_not_found"):
+                reopened.get(version)
+            restored = reopened.register(self.run_id, "best")
+            self.assertEqual(restored["id"], version)
+            self.assertEqual(restored["status"], "candidate")
+            self.assertIn(evidence, restored["evaluations"])
+            self.assertEqual(reopened.snapshot()["events"][-1]["action"], "reregister")
+            self.assertEqual(reopened.register(self.run_id, "best"), restored)
+            self.assertEqual(reopened.snapshot()["revision"], 4)
+
+    def test_withdrawn_candidates_release_run_deletion_guards_but_keep_audit_evidence(self):
+        from core.trainer.training_history_deletion import _blockers
+        from core.trainer.training_run_store import TrainingRunStore
+
+        TrainingRunStore.initialize(project=self.project)
+        best, last = self.register(), self.register("last")
+        best_evidence = self.add_evidence(best, .4)
+        last_evidence = self.add_evidence(last, .5)
+        initial = self.lake.snapshot()
+        best_run = initial["versions"][best["id"]]["evaluations"][best_evidence]["result"]["run_id"]
+        last_run = initial["versions"][last["id"]]["evaluations"][last_evidence]["result"]["run_id"]
+        def entry(run_id):
+            return {"kind": "run", "id": run_id, "revision": 8, "run_id": None, "run_revision": None}
+        selected = [entry(self.run_id), entry(best_run), entry(last_run)]
+        def guards(entries=selected, runs=()):
+            return {(row["code"], row["id"]) for row in
+                    _blockers(runs, (), self.lake.snapshot(), entries, {"revision":0, "entries":[]})}
+
+        self.assertEqual(guards(), {
+            ("registered_checkpoint", best["id"]), ("registered_checkpoint", last["id"]),
+            ("registered_evaluation_evidence", best_evidence),
+            ("registered_evaluation_evidence", last_evidence)})
+        with patch("core.trainer.model_lake.capture_training", self.capture):
+            self.lake.unregister(best["id"], revision=4)
+            self.assertEqual(guards([entry(best_run)]), set())
+            self.assertEqual(guards(), {("registered_checkpoint", last["id"]),
+                                       ("registered_evaluation_evidence", last_evidence)})
+            self.lake.unregister(last["id"], revision=5)
+            self.assertEqual(guards(), set())
+            self.assertEqual(guards([entry(self.run_id)], runs=[{
+                "run_id":best_run, "state":"SUCCEEDED", "plan":best["source"]["plan"],
+                "evaluation":{"source_run_id":self.run_id}}]),
+                {("dependent_evaluation", best_run)})
+            withdrawn = self.lake.snapshot()
+            for item in (best, last):
+                actual = withdrawn["versions"][item["id"]]
+                self.assertEqual(actual["status"], "unregistered")
+                self.assertEqual(actual["source"], initial["versions"][item["id"]]["source"])
+                self.assertEqual(actual["evaluations"], initial["versions"][item["id"]]["evaluations"])
+            self.assertEqual((self.lake.root / (self.digest + ".pt")).read_bytes(), self.data)
+            self.lake.register(self.run_id, "best")
+            self.assertEqual(guards(), {("registered_checkpoint", best["id"]),
+                                       ("registered_evaluation_evidence", best_evidence)})
+
+    def test_unregister_refuses_dependencies_and_unverified_source(self):
+        from core.trainer.model_lake import ModelLakeError
+        from core.trainer.training_run_store import TrainingRunStore
+
+        TrainingRunStore.initialize(project=self.project)
+        item = self.register()
+        version = item["id"]
+        def loaded():
+            raise ModelLakeError("unregister_loaded")
+        with patch("core.trainer.model_lake.capture_training", self.capture):
+            with self.assertRaisesRegex(ModelLakeError, "unregister_loaded"):
+                self.lake.unregister(version, revision=1, check_runtime=loaded)
+            for runs, receipts in (
+                ([{"plan": {"initialization": {"kind": "registered_parent", "version_id": version}}}], []),
+                ([], [{"intent": {"registered_parent": {"version_id": version}}, "phase": "preparing"}]),
+                ([], [{"intent": {"model_version_id": version}, "phase": "accepted"}]),
+            ):
+                with patch("core.trainer.storage_resources._run_state", return_value=(runs, receipts)):
+                    with self.assertRaisesRegex(ModelLakeError, "unregister_dependency"):
+                        self.lake.unregister(version, revision=1)
+            with patch("core.trainer.model_lake.capture_training", side_effect=ModelLakeError("training_source_unverified")):
+                with self.assertRaisesRegex(ModelLakeError, "training_source_unverified"):
+                    self.lake.unregister(version, revision=1)
+            evidence = self.add_evidence(item, 0.4)
+            self.lake.set_baseline(version, evidence, revision=2, replace=False, reason="Protect reference")
+            with self.assertRaisesRegex(ModelLakeError, "unregister_ineligible"):
+                self.lake.unregister(version, revision=3)
+            self.assertEqual(self.lake.snapshot()["revision"], 3)
+
+    def test_cleared_training_config_recovery_is_bound_to_original_bytes(self):
+        from core.trainer import provider_dataset_publication as publication
+        from core.trainer import storage_reclamation, training_run as domain, training_runtime as native
+        from core.trainer import training_workspace as workspace, training_workspace_reclamation as cleanup
+        from core.trainer.model_lake import ModelLakeError, _training_dataset_config
+        from core.trainer.training_run_store import TrainingRunStore
+        from core.trainer.training_verified_output import VerifiedRunOutput
+
+        with self.capture(self.project, self.run_id, "best") as (source, _):
+            plan = source["plan"]
+        config = {"train": "train.txt", "val": "validation.txt", "names": ["crack"]}
+        encoded = publication.canonical(config)
+        digest = publication.digest(encoded)
+        TrainingRunStore.initialize(project=self.project)
+        destination = self.project.provider_dataset_destination()
+        publication_id = "a" * 64
+        dataset = publication.publish(destination, publication_id, provenance={
+            "preparation_contract": "ultralytics-png-vectors-v1", "plan": plan,
+            "class_order": [{"class_id": 0, "label": "crack"}],
+        }, assets=(("data.yaml", encoded),), include_assets=False)
+        execution = {"publication_id": publication_id, "manifest_sha256": publication.digest(dataset.manifest),
+                     "plan": plan, "files": [["data.yaml", len(encoded), digest]]}
+
+        with TemporaryDirectory() as temporary:
+            home = Path(temporary)
+            (home / "inputs").mkdir()
+            (home / "artifacts").mkdir()
+            (home / "inputs" / "data.yaml").write_bytes(encoded)
+            (home / "artifacts" / "best.pt").write_bytes(self.data)
+            with native._pin(home) as directory:
+                owner = {"scope_id": self.project.scope_id, "store_id": source["store_id"],
+                         "run_id": self.run_id, "launch_nonce": "00000000000040008000000000000003",
+                         "controller_id": "00000000000040008000000000000004",
+                         "request_sha256": "e" * 64, "identity": directory.identity}
+                workspace._write(directory, "owner.json", domain._canonical(owner))
+                run = {"run_id": self.run_id, "scope_id": owner["scope_id"], "store_id": owner["store_id"],
+                       "revision": 7, "state": "SUCCEEDED", "execution_kind": domain.PROVIDER_KIND,
+                       "launch": {"nonce": owner["launch_nonce"], "controller_id": owner["controller_id"]},
+                       "executor_identity": {"request_sha256": owner["request_sha256"]},
+                       "result": {"output_sha256": cleanup._digest(workspace.inventory(directory))}}
+                output = VerifiedRunOutput(directory, workspace.inventory(directory))
+                self.assertEqual(_training_dataset_config(self.project, output, execution), config)
+                receipt, leaves = cleanup._capture(directory, run, preserve_weights=True)
+                storage_reclamation._publish_marker(directory, cleanup.STARTED, receipt, pending=cleanup.PENDING)
+                for path, *binding in leaves:
+                    with cleanup._file_parent(directory, path) as (parent, name):
+                        storage_reclamation._remove_asset(parent, name, *binding)
+                storage_reclamation._publish_marker(directory, cleanup.COMPLETE, receipt, pending=cleanup.PENDING)
+                proof = cleanup.proof(directory, run)
+                output = VerifiedRunOutput(directory, proof[2], proof)
+                self.assertEqual(_training_dataset_config(self.project, output, execution), config)
+                self.assertFalse((home / "inputs" / "data.yaml").exists())
+                with self.assertRaisesRegex(domain.TrainingRunError, "provider_output_invalid"):
+                    _training_dataset_config(self.project, VerifiedRunOutput(directory, proof[2]), execution)
+                for changed in (
+                    {**execution, "manifest_sha256": "f" * 64},
+                    {**execution, "files": [["data.yaml", len(encoded), "f" * 64]]},
+                    {**execution, "publication_id": "b" * 64},
+                ):
+                    with self.subTest(changed=changed), self.assertRaisesRegex(ModelLakeError, "training_source_unverified"):
+                        _training_dataset_config(self.project, output, changed)
+                self.assertEqual((home / "artifacts" / "best.pt").read_bytes(), self.data)
 
     def test_concurrent_duplicate_creates_one_event(self):
         with patch("core.trainer.model_lake.capture_training", self.capture):
@@ -171,7 +343,7 @@ class ModelLakeTests(TestCase):
                 validate_parent_output(parent, {**proof, **changes})
 
     def test_linked_retry_refuses_replaced_parent_descriptor_with_equal_bytes(self):
-        from types import SimpleNamespace
+        from gui.web.backend.schemas import TrainerStartRequest
 
         from core.trainer.training_initialization import describe_parent
         from gui.web.backend.services import training_submissions
@@ -183,9 +355,14 @@ class ModelLakeTests(TestCase):
             **item["source"]["plan"], "initialization": parent,
             "checkpoint_identity": checkpoint_wire(len(self.data), self.digest),
         })
-        body = SimpleNamespace(model="yolov8n.pt", device="cpu", profile=training_submissions.TRUSTED,
-                               workload="smoke", epochs=1, batch_size=2,
-                               registered_parent=SimpleNamespace(version_id=item["id"], role="best"))
+        body = TrainerStartRequest(
+            project_scope=self.project.scope_id, submission_id="11111111111141118111111111111111",
+            snapshot_id=original["snapshot_id"], model="yolov8n.pt", device="cpu",
+            profile=training_submissions.TRUSTED, workload="smoke", epochs=1, batch_size=2, training_seed=1,
+            split={"kind": "explicit", "policy_version": 1,
+                   "train_member_ids": original["split_plan"]["train_member_ids"],
+                   "validation_member_ids": original["split_plan"]["validation_member_ids"]},
+            registered_parent={"version_id": item["id"], "role": "best"})
         with patch.object(training_submissions, "capabilities", return_value={"profiles": {body.profile: ["cpu"]}}):
             with patch.object(type(self.lake), "registered_initialization",
                               return_value=({**parent, "source_plan_digest": "9" * 64}, self.data)):

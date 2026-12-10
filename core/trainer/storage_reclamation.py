@@ -53,7 +53,7 @@ def _capture(directory, publication_id, scope):
             or manifest.get("publication_id") != publication_id):
         _fail("reclamation_object_changed")
     assets = manifest["files"]
-    if type(assets) is not list or not 1 <= len(assets) <= publications.RESEARCH_FILES:
+    if type(assets) is not list or not 1 <= len(assets) <= publications.file_limit_for_charge(reservation["charge"]):
         _fail("reclamation_object_changed")
     names = set()
     present = publications._entries(directory)

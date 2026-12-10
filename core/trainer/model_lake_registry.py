@@ -21,7 +21,7 @@ _VERSION = ("id", "status", "source", "parent", "name", "description", "evaluati
 _ACTIVATION = ("version_id", "previous_active", "reason")
 _BASELINE = ("baseline", "previous_baseline", "reason")
 _FIELDS = {
-    "register": ("version_id",), "attach_evaluation": ("version_id", "evaluation_id", "run_id"),
+    "register": ("version_id",), "unregister": ("version_id",), "reregister": ("version_id",), "attach_evaluation": ("version_id", "evaluation_id", "run_id"),
     "establish_baseline": _BASELINE, "replace_baseline": _BASELINE, "set_policy": ("policy",),
     "assess": ("assessment",), "promote": (*_ACTIVATION, "assessment_id"),
     "select": _ACTIVATION, "rollback": _ACTIVATION, "reject": ("version_id", "reason"),
@@ -114,7 +114,7 @@ def _policy(value):
 def _reference(state, reference):
     _fields(reference, ("version_id", "evaluation_id"))
     version = state["versions"][reference["version_id"]]
-    _require(version["status"] != "rejected" and reference["evaluation_id"] in version["evaluations"])
+    _require(version["status"] not in {"rejected", "unregistered"} and reference["evaluation_id"] in version["evaluations"])
 
 
 def _apply(lake, replay, versions, event, prior):
@@ -126,13 +126,22 @@ def _apply(lake, replay, versions, event, prior):
         item = versions[version_id]
         parent = parent_of(item["source"]["plan"])
         if parent is not None:
-            _require(item["parent"] in current)
+            _require(item["parent"] in current and current[item["parent"]]["status"] != "unregistered")
             _same(parent, describe_parent(replay["scope"], current[item["parent"]]))
         current[version_id] = {**item, "status": "candidate", "evaluations": {}}
+    elif action == "unregister":
+        item = current[event["version_id"]]
+        _require(lake._can_unregister(replay, item))
+        item["status"] = "unregistered"
+    elif action == "reregister":
+        item = current[event["version_id"]]
+        _require(item["status"] == "unregistered")
+        _require(item["parent"] is None or current[item["parent"]]["status"] != "unregistered")
+        item["status"] = "candidate"
     elif action == "attach_evaluation":
         item = current[event["version_id"]]
         evidence_id = event["evaluation_id"]
-        _require(item["status"] != "rejected" and evidence_id not in item["evaluations"])
+        _require(item["status"] not in {"rejected", "unregistered"} and evidence_id not in item["evaluations"])
         entry = versions[event["version_id"]]["evaluations"][evidence_id]
         _require(event["run_id"] == entry["result"]["run_id"])
         item["evaluations"][evidence_id] = entry
@@ -162,7 +171,7 @@ def _apply(lake, replay, versions, event, prior):
     else:
         item = current[event["version_id"]]
         previous = replay["active"]
-        _require(previous == event["previous_active"] and previous != item["id"] and item["status"] != "rejected")
+        _require(previous == event["previous_active"] and previous != item["id"] and item["status"] not in {"rejected", "unregistered"})
         if action == "promote":
             report = prior.get("assessment") if prior is not None else None
             _require(report is not None and report["eligible"] and
@@ -208,6 +217,7 @@ def validate_state(lake, state):
         if "reason" in event:
             lake._reason(event["reason"])
         _apply(lake, replay, versions, event, prior)
+        replay["events"].append(event)
         prior = event
     for key in ("active", "baseline", "policy", "versions"):
         _same(replay[key], state[key])

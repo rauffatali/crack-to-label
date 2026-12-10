@@ -3,6 +3,7 @@
 from collections import defaultdict
 import os
 import re
+import shutil
 import stat
 
 from core.storage import paths
@@ -13,14 +14,15 @@ from .model_lake import ModelLake
 from .materialized_snapshot import load_materialized_snapshot
 from .training_output_broker import JOURNAL, PUBLISHED_NAMES
 from .training_run_store import TrainingRunStore
-from . import training_workspace as workspace
+from . import storage_dataset_catalog as catalog
+from . import training_workspace as workspace, training_runtime as native
 
 
 _DIGEST = re.compile(r"[a-f0-9]{64}\Z")
 _RUN = re.compile(r"[a-f0-9]{32}\Z")
 _ACTIVE = {"CREATED", "STARTING", "RUNNING", "CANCEL_REQUESTED"}
 _MAX_OBJECTS = 40000
-_MAX_RESOURCE_DIRS = 256
+_MAX_RESOURCE_DIRS = 512
 
 
 class StorageResourceError(ValueError):
@@ -115,42 +117,60 @@ def _references(runs, receipts, lake):
         live = active or retry
         reason = "active_execution" if active else "linked_retry" if retry else "historical_plan"
         publication = (run.get("submission") or {}).get("publication_id")
-        if not publication and active and run["execution_kind"] == domain.PROVIDER_KIND:
+        if not publication and (active or run["state"] == "SUCCEEDED") and run["execution_kind"] == domain.PROVIDER_KIND:
             active_provider = True
-        add("snapshot", run["plan"]["snapshot_id"], "run", run_id, reason, live)
-        add("provider_publication", publication, "run", run_id, reason, live)
+        add("snapshot", run["plan"]["snapshot_id"], "run", run_id, reason if live else "retained_run_snapshot", True)
+        # A retained successful run still needs its exact publication for
+        # validation/evaluation and registration, regardless of registration.
+        add("provider_publication", publication, "run", run_id,
+            "retained_evaluation_dataset" if run["state"] == "SUCCEEDED" else reason,
+            live or run["state"] == "SUCCEEDED")
         evaluation = run.get("evaluation")
         if evaluation:
             selection = evaluation.get("selection") or {}
-            add("snapshot", selection.get("snapshot_id"), "run", run_id, reason, active)
+            add("snapshot", selection.get("snapshot_id"), "run", run_id, "retained_evaluation_snapshot", True)
             add("workspace", evaluation["source_run_id"], "run", run_id, "evaluation_source", active)
         parent = (run["plan"].get("initialization") or {}).get("version_id")
         add("model_version", parent, "run", run_id, "registered_parent", live)
+        from .training_continuation import continuation_of
+        if continuation := continuation_of(run["plan"]):
+            add("workspace", continuation["source_run_id"], "run", run_id, "continuation_source", True)
     for receipt in receipts:
         intent = receipt["intent"]
         live = receipt["phase"] in {"accepted", "preparing"}
         reason = "pending_preparation" if live else "historical_submission"
         prep = receipt.get("preparation") or {}
-        add("snapshot", intent.get("snapshot_id"), "submission", receipt["submission_id"], reason, live)
+        add("snapshot", intent.get("snapshot_id"), "submission", receipt["submission_id"],
+            reason if live else "retained_submission_snapshot", True)
         publication = prep.get("publication_id") or receipt["publication_id"]
         if live and not publication:
             active_provider = True
         add("provider_publication", publication,
             "submission", receipt["submission_id"], reason, live)
+        if continuation := intent.get("resume_source"):
+            add("workspace", continuation["source_run_id"], "submission", receipt["submission_id"], "continuation_source", live)
         if receipt["kind"] == "retry":
             add("workspace", receipt["retry_of"], "submission", receipt["submission_id"], "linked_retry", live)
         if receipt["kind"] == "evaluation":
             add("workspace", intent.get("source_run_id"), "submission", receipt["submission_id"], "pending_evaluation", live)
             add("snapshot", (intent.get("selection") or {}).get("snapshot_id"),
-                "submission", receipt["submission_id"], reason, live)
+                "submission", receipt["submission_id"], reason if live else "retained_submission_snapshot", True)
     for version_id, version in lake["versions"].items():
         source = version["source"]
         add("model_artifact", source["sha256"], "model_version", version_id, "registered_checkpoint_custody", True)
-        add("provider_publication", source["publication_id"], "model_version", version_id, "registered_evaluation_dataset", True)
+        registered = version.get("status") != "unregistered"
+        add("provider_publication", source["publication_id"], "model_version", version_id, "registered_evaluation_dataset", registered)
+        add("snapshot", (source.get("plan") or {}).get("snapshot_id"), "model_version", version_id,
+            "registered_model_snapshot", registered)
         add("workspace", source["run_id"], "model_version", version_id, "registered_checkpoint_custody", False)
         add("model_version", version["parent"], "model_version", version_id, "registered_child", True)
         for evidence_id, evidence in version["evaluations"].items():
-            add("workspace", evidence["result"]["run_id"], "evaluation_evidence", evidence_id, "portable_evidence", False)
+            result = evidence["result"]
+            add("workspace", result["run_id"], "evaluation_evidence", evidence_id, "portable_evidence", False)
+            add("snapshot", (result.get("provenance") or {}).get("snapshot_id"), "model_version", version_id,
+                "registered_model_snapshot", registered)
+            add("snapshot", ((result.get("evaluation") or {}).get("selection") or {}).get("snapshot_id"),
+                "model_version", version_id, "registered_model_snapshot", registered)
     add("model_version", lake["active"], "model_lake", lake["active"], "active_selection", True)
     if baseline := lake["baseline"]:
         add("model_version", baseline["version_id"], "model_lake", baseline["evaluation_id"],
@@ -165,13 +185,24 @@ def inventory(project, *, store=None, lake_state=None):
     root = project.trainer_root
     scope = project.scope_id
     runs, receipts = _run_state(project, store)
+    from .training_history_archive import snapshot, deleted_ids, HistoryArchiveError
+
+    try:
+        history = snapshot(project, store=store)
+    except HistoryArchiveError:
+        _fail("storage_object_changed")
+    deleted, deleted_receipts = deleted_ids({"deleted": history.get("deleted", [])})
+    pending, _ = deleted_ids({"deleted": history.get("pending_deletion", [])})
     lake = ModelLake(project).snapshot() if lake_state is None else lake_state
-    references, active_provider = _references(runs, receipts, lake)
+    references, active_provider = _references(
+        [run for run in runs if run["run_id"] not in deleted],
+        [record for record in receipts if record["submission_id"] not in deleted_receipts], lake)
+    labels = catalog.DatasetCatalog(runs, receipts, lake)
     budget = [_MAX_OBJECTS]
     items = []
 
     def add(kind, id, *, path=None, logical=None, reserved=0, state="retained", blockers=(), details=None):
-        refs = references.get((kind, id), [])
+        refs = labels.references(references.get((kind, id), []))
         blocking = set(blockers) | {edge["reason"] for edge in refs if edge["live"]}
         if logical is None:
             measured = _measurement(path, budget)
@@ -180,9 +211,9 @@ def inventory(project, *, store=None, lake_state=None):
         items.append({"kind": kind, "id": id, "state": state, **measured, "reserved_bytes": reserved,
                       "retained_bytes": measured["logical_bytes"] if state in {"retained", "reclaimed"} else 0,
                       "references": refs, "blocking_reasons": sorted(blocking),
-                      "reclaimable": kind in {"provider_publication", "workspace"}
+                      "reclaimable": kind in {"snapshot", "provider_publication", "workspace"}
                                      and state in {"retained", "interrupted"} and not blocking,
-                      "details": details})
+                      "details": details or labels.describe("run" if kind in ("workspace","execution_workspace") else kind, id)})
 
     base = root / "snapshots" / "v1"
     for name in _entries(base):
@@ -191,7 +222,15 @@ def inventory(project, *, store=None, lake_state=None):
                 add("snapshot_preparation", stage, path=base / name / stage, state="incomplete",
                     blockers=("unverified_preparation_owner",))
         elif _DIGEST.fullmatch(name):
-            add("snapshot", name, path=base / name, blockers=("snapshot_reclamation_unavailable",))
+            from .snapshot_reclamation import describe
+            try:
+                status, spec = describe(base / name, name, scope)
+                details = labels.snapshot(name, spec)
+                blockers = ()
+            except (ValueError, OSError, TypeError, KeyError, AttributeError, OverflowError):
+                details = {"name": "Frozen dataset", "metadata_unavailable": True}
+                status, blockers = "intervention", ("snapshot_metadata_unverified",)
+            add("snapshot", name, path=base / name, state=status, blockers=blockers, details=details)
         else:
             _fail("storage_object_unsafe")
 
@@ -203,14 +242,63 @@ def inventory(project, *, store=None, lake_state=None):
                     continue
                 publications._id(name)
                 with directory.child(name) as publication:
-                    _, reservation = publications._record(publication, name, scope)
+                    size, reservation = publications._record(publication, name, scope)
                     known = "owner.json" in publications._entries(publication)
+                    try:
+                        metadata = catalog.publication_metadata(publication, name, scope) if known else {}
+                    except (ValueError, OSError, TypeError, KeyError, AttributeError, OverflowError):
+                        metadata = {"metadata_unavailable": True}
+                    details = labels.publication(name, metadata)
                 reclaimed = reservation.get("reclamation")
                 add("provider_publication", name, path=provider_root / name,
-                    reserved=0 if reclaimed == "reclaimed" else reservation["charge"],
+                    reserved=0 if reclaimed == "reclaimed" else
+                        (size if known and not reclaimed and reservation["charge"] == publications.LOCAL_DATA_BYTES
+                         else reservation.get("reserved_bytes", reservation["charge"])),
                     state=reclaimed or ("retained" if known else "incomplete"),
                     blockers=("active_publication_identity_unknown",) if known and active_provider else
-                             ("unverified_preparation_owner",) if not known else ())
+                             ("unverified_preparation_owner",) if not known else (), details=details)
+
+    # A snapshot is protected independently of the run history by frozen
+    # partitions and generated publications. Unknown legacy dependencies fail closed.
+    counts = defaultdict(int)
+    unknown_publications = False
+    for item in items:
+        if item["kind"] != "provider_publication" or item["state"] == "reclaimed":
+            continue
+        detail = item.get("details") or {}
+        identifier = detail.get("snapshot_id")
+        if not identifier:
+            unknown_publications = True
+            continue
+        if item["state"] == "retained":
+            counts[identifier] += 1
+        for bound in {identifier, detail.get("source_snapshot_id")} - {None}:
+            references[("snapshot",bound)].append({
+                "kind":"provider_publication", "id":item["id"], "reason":"retained_prepared_dataset",
+                "live":True, "name":detail.get("name") or "Prepared dataset"})
+    unknown_partitions = False
+    if any(item["kind"] == "snapshot" for item in items):
+        from . import partition_store
+        try:
+            for plan in partition_store.list_plans(project):
+                for field in ("population_snapshot_id","training_snapshot_id","test_snapshot_id"):
+                    references[("snapshot",plan[field])].append({
+                        "kind":"partition", "id":plan["partition_id"], "reason":"frozen_partition_snapshot",
+                        "live":True, "name":"Frozen partition ("+field.removesuffix("_snapshot_id")+")"})
+        except (ValueError, OSError, TypeError, KeyError, AttributeError, OverflowError):
+            unknown_partitions = True
+    for item in items:
+        if item["kind"] != "snapshot":
+            continue
+        item["details"]["prepared_publications"] = counts[item["id"]]
+        item["references"] = labels.references(references[("snapshot",item["id"])])
+        blockers = set(item["blocking_reasons"]) | {ref["reason"] for ref in item["references"] if ref["live"]}
+        if unknown_publications:
+            blockers.add("snapshot_publication_dependency_unverified")
+        if unknown_partitions:
+            blockers.add("snapshot_partition_dependency_unverified")
+        item["blocking_reasons"] = sorted(blockers)
+        item["reclaimable"] = item["state"] in {"retained","interrupted"} and not blockers
 
     run_records = {run["run_id"]: run for run in runs}
     registered_runs = {version["source"]["run_id"] for version in lake["versions"].values()}
@@ -222,7 +310,11 @@ def inventory(project, *, store=None, lake_state=None):
             run = run_records.get(id)
             run_state = run["state"] if run else None
             home = base / id
-            if run_state in _ACTIVE:
+            if id in deleted:
+                status, blockers = "deleted", ("durable_operation_identity",)
+            elif id in pending:
+                status, blockers = "deletion_pending", ("manual_intervention",)
+            elif run_state in _ACTIVE:
                 status, blockers = "active", ("active_execution",)
             elif run_state in ("INTERRUPTED", None):
                 status, blockers = "intervention", ("manual_intervention",)
@@ -231,14 +323,18 @@ def inventory(project, *, store=None, lake_state=None):
                 blockers = () if id in registered_runs else ("registered_copy_required",)
             else:
                 status, blockers = "retained", ("retained_run_workspace",)
-            add(kind, id, path=home, reserved=workspace.MAX_BYTES if kind == "workspace" and status != "reclaimed" else 0,
+            reserved=0
+            if kind=="workspace" and status not in {"reclaimed", "deleted"}:
+                with native._pin(home) as pinned:
+                    reserved=workspace.workspace_limits(pinned)[0]
+            add(kind, id, path=home, reserved=reserved,
                 state=status, blockers=blockers)
             if kind == "workspace":
                 journal = home / "config" / JOURNAL
                 if paths.inspect_path(journal) is not None:
                     add("output_broker_journal", id, path=journal, blockers=("verified_run_history",),
                         details={"workspace": id})
-                for role in ("checkpoint", "best", "last"):
+                for role in ("checkpoint", "best", "last", "resume"):
                     artifact = home / "artifacts" / PUBLISHED_NAMES[role]
                     if paths.inspect_path(artifact) is not None:
                         add("retained_checkpoint", f"{id}:{role}", path=artifact,
@@ -246,7 +342,8 @@ def inventory(project, *, store=None, lake_state=None):
                             details={"workspace": id, "role": role})
     for receipt in receipts:
         add("submission", receipt["submission_id"], logical=len(domain._canonical(receipt)),
-            state=receipt["phase"], blockers=("durable_operation_identity",))
+            state="deleted" if receipt["submission_id"] in deleted_receipts else receipt["phase"],
+            blockers=("durable_operation_identity",))
         if prep := receipt.get("preparation"):
             add("preparation_journal", receipt["submission_id"], logical=len(domain._canonical(prep)),
                 state=prep["phase"], blockers=("durable_preparation_evidence",), details=prep)
@@ -266,10 +363,15 @@ def inventory(project, *, store=None, lake_state=None):
                 blockers=("registered_or_unverified_custody",))
 
     return {"project_scope": scope, "items": items,
-            "limits": {"provider_reservations": publications.MAX_RESERVATIONS,
-                       "provider_bytes": publications.RESEARCH_TOTAL_BYTES - 1,
-                       "workspace_bytes": workspace.MAX_BYTES, "workspace_slots": workspace.MAX_WORKSPACES,
-                       "project_workspace_bytes": workspace.PROJECT_WORKSPACE_BYTES,
+            "limits": {"local_dynamic_capacity": True,
+                       "local_available_bytes": max(0, shutil.disk_usage(root).free - publications.LOCAL_DISK_HEADROOM),
+                       "local_publication_count_limit": publications.MAX_LOCAL_RESERVATIONS,
+                       "local_workspace_count_limit": workspace.MAX_LOCAL_WORKSPACES,
+                       "local_publication_bytes": publications.LOCAL_DATA_BYTES,
+                       "provider_reservations": publications.MAX_RESERVATIONS,
+                       "provider_bytes": publications.LOCAL_TOTAL_BYTES - 1,
+                       "workspace_bytes": workspace.LOCAL_WORKSPACE_BYTES, "workspace_slots": workspace.MAX_WORKSPACES,
+                       "project_workspace_bytes": workspace.LOCAL_PROJECT_BYTES,
                        "submissions": submissions.MAX_RECORDS,
                        "model_artifact_bytes": lake.get("capacity", {}).get("limit_bytes")}}
 
@@ -288,7 +390,12 @@ def _workspace_status(path, run):
 def snapshot_details(project, snapshot_id):
     domain._sha(snapshot_id)
     snapshot = load_materialized_snapshot(project.trainer_root, snapshot_id)
+    runs, receipts = _run_state(project, None)
+    labels = catalog.DatasetCatalog(runs, receipts, {"versions": {}})
     return {"project_scope": project.scope_id, "snapshot_id": snapshot_id,
+            "summary": snapshot.spec.summary.to_dict(),
+            "details": labels.snapshot(snapshot_id, snapshot.spec),
+            "previous_splits": labels.previous_splits(snapshot_id, snapshot.spec),
             "class_map": [item.to_dict() for item in snapshot.spec.class_map],
             "members": [{"stable_image_id": member.stable_image_id, "normalized_rel_path": member.normalized_source_path,
                          "annotation_count": member.annotation_count, "approval_state": member.approval_state}

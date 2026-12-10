@@ -70,6 +70,46 @@ def synthetic_payloads():
 
 
 class SchemaTests(unittest.TestCase):
+    def test_preparation_resource_diagnostics_preserve_rejection_boundaries(self):
+        from types import SimpleNamespace
+        from core.trainer.preparation_diagnostics import capture, valid
+        from core.trainer.training_gpu import HOST_MEMORY, LOCAL_HOST_RESERVE
+        gib = 1 << 30
+        values = {"data_bytes": gib//2, "model": "yolov8n.pt", "batch": 2,
+                  "image_size": 160, "accelerated": True, "retain_resume": True}
+        with tempfile.TemporaryDirectory() as root:
+            required_ram = 2*values["data_bytes"] + HOST_MEMORY + LOCAL_HOST_RESERVE
+            envelope = c.production_envelope(values["model"])
+            required_disk = (2*values["data_bytes"] + envelope.staging + 2*envelope.checkpoint
+                             + 3*envelope.file + gib)
+            with patch("psutil.virtual_memory", return_value=SimpleNamespace(available=required_ram-1)):
+                with self.assertRaises(d.TrainingRunError) as memory:
+                    c.local_resource_preflight(root, **values)
+            ram = capture(memory.exception)
+            self.assertEqual(ram["available_bytes"], required_ram-1)
+            self.assertTrue(valid(ram, "local_insufficient_memory"))
+            self.assertFalse(valid({**ram, "available_bytes": required_ram}, ram["code"]))
+            self.assertFalse(valid({**ram, "available_bytes": True}, ram["code"]))
+            self.assertFalse(valid({**ram, "raw_traceback": "private"}, ram["code"]))
+            self.assertFalse(valid(ram, "provider_preflight_failed"))
+            with patch("psutil.virtual_memory", return_value=SimpleNamespace(available=required_ram)), \
+                    patch("shutil.disk_usage", return_value=SimpleNamespace(free=required_disk-1)):
+                with self.assertRaises(d.TrainingRunError) as disk:
+                    c.local_resource_preflight(root, **values)
+            self.assertEqual(capture(disk.exception), {"schema_version": 1,
+                "code": "local_insufficient_disk", "kind": "disk",
+                "required_bytes": required_disk, "available_bytes": required_disk-1})
+            with patch("psutil.virtual_memory", return_value=SimpleNamespace(available=required_ram)), \
+                    patch("shutil.disk_usage", return_value=SimpleNamespace(free=required_disk)):
+                c.local_resource_preflight(root, **values)
+            with self.assertRaises(d.TrainingRunError) as dataset:
+                c.local_resource_preflight(root, **{**values, "data_bytes": c.LOCAL_DATA_BYTES+1})
+            self.assertEqual(capture(dataset.exception)["limit_bytes"], c.LOCAL_DATA_BYTES)
+            with patch("core.trainer.training_gpu.training_working_memory_mib", return_value=8192):
+                with self.assertRaises(d.TrainingRunError) as cpu:
+                    c.local_resource_preflight(root, **{**values, "accelerated": False})
+            self.assertEqual(capture(cpu.exception)["kind"], "cpu_memory")
+
     def test_extended_workload_uses_immutable_plan_at_each_core_admission(self):
         from core.trainer.training_submission_intent import validate_intent
         from core.trainer.training_trusted_local import validate_request

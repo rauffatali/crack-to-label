@@ -124,6 +124,40 @@ class TrainerInventoryApiTests(unittest.TestCase):
         self.assertEqual(beyond.items, [])
         self.assertEqual(beyond.summary.candidate_images, len(self.images))
 
+    def test_candidate_gallery_includes_all_states_and_same_inventory_token(self) -> None:
+        baseline = self.inventory(page_size=1)
+        app = FastAPI()
+        app.include_router(trainer.router)
+        with patch.object(trainer, "get_session", return_value=self.session), TestClient(app) as client:
+            response = client.get("/api/trainer/training-candidates")
+        self.assertEqual(response.status_code, 200, response.text)
+        data = response.json()
+        self.assertEqual(data["inventory_token"], baseline.inventory_token)
+        self.assertEqual(data["matched_count"], 5)
+        self.assertEqual(len(data["items"]), 5)
+        self.assertEqual(data["summary"]["eligible"], 2)
+        self.assertEqual(sum(row["eligible"] for row in data["items"]), 2)
+        self.assertEqual([row["normalized_rel_path"] for row in data["items"]],
+                         ["images/b.png", "images/empty.png", "images/needs.png", "images/stale.png", "images/z.png"])
+        self.assertNotIn(str(self.root), response.text)
+
+    def test_scoped_revoke_cannot_follow_a_changed_project(self) -> None:
+        image_id = self.images.index("images/b.png")
+        identity = self.identity("images/b.png")
+        self.session.is_loaded = lambda: True
+        app = FastAPI()
+        app.include_router(trainer.router)
+        with patch.object(trainer, "get_session", return_value=self.session), TestClient(app) as client:
+            path = f"/api/trainer/images/{image_id}/approval"
+            denied = client.request("DELETE", path, params={"project_scope": "0"*64},
+                                    json={"expected_raw_identity": identity})
+            self.assertEqual(denied.status_code, 404, denied.text)
+            self.assertTrue(self.service.status("images/b.png").eligible)
+            good = client.request("DELETE", path, params={"project_scope": trainer._dataset_scope(self.root)},
+                                  json={"expected_raw_identity": identity})
+            self.assertEqual(good.status_code, 200, good.text)
+        self.assertFalse(self.service.status("images/b.png").eligible)
+
     def test_all_first_n_and_explicit_selection_modes(self) -> None:
         token = self.inventory().inventory_token
         all_rows = self.selection(inventory_token=token, mode="all_eligible")

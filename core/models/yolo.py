@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 from core.models.weights import ensure_weights_dir
+from core.models.ultralytics_config import bind_ultralytics_weights, configure_ultralytics
 
 
 def _resolve_yolo_family(name_lower: str) -> str:
@@ -46,7 +47,9 @@ def default_weights_path(descriptor, size_override: str | None = None) -> str:
         return str(local_path)
 
     try:
+        config = configure_ultralytics()
         from ultralytics.utils.downloads import attempt_download_asset
+        bind_ultralytics_weights(config)
     except Exception as exc:
         raise RuntimeError("Ultralytics download helper is unavailable.") from exc
 

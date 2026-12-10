@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import hashlib
 import json
+from json.encoder import encode_basestring
 import re
 from types import MappingProxyType
 
@@ -103,7 +104,7 @@ def _wire_guard(value):
         if size > _MAX_BYTES:
             _fail("training_plan_too_large")
 
-    def visit(item, depth):
+    def visit(item, depth, path=()):
         if type(item) is dict or type(item) is list:
             if depth > _MAX_DEPTH or len(item) > _MAX_BYTES:
                 _fail("training_plan_too_large")
@@ -114,17 +115,21 @@ def _wire_guard(value):
                         _fail()
                     visit(key, depth)
                     add(1)
-                    visit(child, depth + 1)
+                    visit(child, depth + 1, (*path,key))
             else:
                 for child in item:
-                    visit(child, depth + 1)
+                    visit(child, depth + 1, (*path,None))
         elif type(item) is str:
             if len(item) > _MAX_BYTES:
                 _fail("training_plan_too_large")
             try:
-                add(len(_canonical(item).encode("utf-8")))
+                add(len(encode_basestring(item).encode("utf-8")))
             except UnicodeError:
                 _fail()
+        elif type(item) is bool and path==("research_settings","amp"):
+            # Only the versioned precision field admits a boolean. Its owner
+            # validates exact settings keys and schema after this bound check.
+            add(4 if item else 5)
         elif type(item) is int:
             if abs(item) >= _INTEGER_LIMIT:
                 _fail("training_plan_too_large")
@@ -183,7 +188,7 @@ def _nominal_resource_guard(value):
             if len(item) > _MAX_BYTES:
                 _fail("training_plan_too_large")
             try:
-                add(len(_canonical(item).encode("utf-8")))
+                add(len(encode_basestring(item).encode("utf-8")))
             except UnicodeError:
                 pass
         elif cls is int:

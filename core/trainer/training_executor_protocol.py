@@ -12,6 +12,10 @@ from core.trainer import training_run as d
 MAX_PAYLOAD = 4096
 MAX_FRAMES = 8
 MAX_TOTAL = 32768
+PROVIDER_BOOTSTRAP_LIMIT=8<<20
+PROVIDER_LOCAL_FRAMES=20000
+PROVIDER_RECOVERY_FRAMES=500
+PROVIDER_LOCAL_TOTAL=16<<20
 DOMAIN = b"crack_to_label_training_executor_protocol_v1\0"
 CONTROLLER = b"controller-to-worker\0"
 WORKER = b"worker-to-controller\0"
@@ -52,10 +56,11 @@ def pack(value):
 class FrameDecoder:
     """Buffers at most one length prefix and one bounded payload."""
 
-    def __init__(self, *, provider=False):
+    def __init__(self, *, provider=False, local=False, bootstrap=False):
         self._payload_limit = 65536 if provider else MAX_PAYLOAD
-        self._frame_limit = 2048 if provider else MAX_FRAMES
-        self._total_limit = 2097152 if provider else MAX_TOTAL
+        self._bootstrap = provider and bootstrap
+        self._frame_limit = PROVIDER_LOCAL_FRAMES + PROVIDER_RECOVERY_FRAMES if provider and (local or bootstrap) else 2048 if provider else MAX_FRAMES
+        self._total_limit = PROVIDER_LOCAL_TOTAL if provider and (local or bootstrap) else 2097152 if provider else MAX_TOTAL
         self._depth_limit = 12 if provider else 5
         self._buffer = bytearray()
         self._length = None
@@ -79,11 +84,13 @@ class FrameDecoder:
                 if self._length is None:
                     self._length = struct.unpack(">I", self._buffer)[0]
                     self._buffer.clear()
-                    if (not 1 <= self._length <= self._payload_limit or self._count == self._frame_limit
+                    limit = PROVIDER_BOOTSTRAP_LIMIT if self._bootstrap and not self._count else self._payload_limit
+                    if (not 1 <= self._length <= limit or self._count == self._frame_limit
                             or self._total + self._length > self._total_limit):
                         _bad()
                 else:
-                    values.append(_canonical(bytes(self._buffer), limit=self._payload_limit,
+                    limit = PROVIDER_BOOTSTRAP_LIMIT if self._bootstrap and not self._count else self._payload_limit
+                    values.append(_canonical(bytes(self._buffer), limit=limit,
                                              depth=self._depth_limit))
                     self._count += 1
                     self._total += self._length
@@ -258,15 +265,23 @@ class ProviderBootstrap:
         try:
             if type(encoded) is not bytes:
                 _bad()
-            value = _canonical(encoded, limit=65536, depth=12)
+            value = _canonical(encoded, limit=PROVIDER_BOOTSTRAP_LIMIT, depth=12)
             d._fields(value, ("v", *_BINDINGS, "key", "request"))
             _bindings(value, 2)
             d._sha(value["key"])
             request = value["request"]
             from .training_trusted_local import is_trusted_local
+            from .training_capacity import local_research
+            if not local_research(request.get("execution",{})) and len(encoded)>65536:
+                _bad()
             fields = ("request_sha256", "binding", "epochs", "duration_seconds", "workspace", "execution")
             if is_trusted_local(request.get("execution")):
                 fields += ("trusted_stage",)
+            if "recovery_enabled" in request:
+                from .training_interruption import enabled
+                if request["recovery_enabled"] is not True or not enabled(request.get("execution", {})):
+                    _bad()
+                fields += ("recovery_enabled",)
             d._fields(request, fields)
             d._sha(request["request_sha256"])
             d._integer(request["epochs"], 1, 500)
@@ -285,11 +300,17 @@ class ProviderBootstrap:
             if _retained_output(request["execution"]):
                 from .training_capacity import (
                     PRODUCTION_RUNTIME_LIMIT_SECONDS, PRODUCTION_STAGING_INODES, production_envelope,
+                    retained_staging_bytes,
                 )
                 from .training_producer_staging import StagingIntent
                 intent = StagingIntent.from_dict(request["execution"]["producer_staging"])
                 envelope = production_envelope(request["execution"]["model"]["resource_name"])
-                if (intent.capacity_bytes, intent.inode_limit) != (envelope.staging, PRODUCTION_STAGING_INODES):
+                resume = request["execution"]["artifact_policy"]["schema_version"] == 5
+                if resume and (not is_trusted_local(request["execution"]) or not local_research(request["execution"])
+                               or "evaluation" in request["execution"]):
+                    _bad()
+                if (intent.capacity_bytes, intent.inode_limit) != (
+                        retained_staging_bytes(envelope, resume=resume), PRODUCTION_STAGING_INODES):
                     _bad()
                 duration_limit = PRODUCTION_RUNTIME_LIMIT_SECONDS
             d._integer(request["duration_seconds"], 1, duration_limit)
@@ -298,7 +319,7 @@ class ProviderBootstrap:
             _bad()
 
     def request(self):
-        return _canonical(self._encoded, limit=65536, depth=12)["request"]
+        return _canonical(self._encoded, limit=PROVIDER_BOOTSTRAP_LIMIT, depth=12)["request"]
 
     def frame(self):
         self.decode(self._encoded)
@@ -314,20 +335,52 @@ class ProviderProtocol(Protocol):
     def __init__(self, bootstrap):
         if type(bootstrap) is not ProviderBootstrap:
             _bad()
-        value = self._decode(ProviderBootstrap.decode(bootstrap._encoded)._encoded)
+        value = _canonical(ProviderBootstrap.decode(bootstrap._encoded)._encoded,limit=PROVIDER_BOOTSTRAP_LIMIT,depth=12)
         self._key = bytes.fromhex(value.pop("key"))
         self.request = value.pop("request")
+        from .training_capacity import local_research
+        if local_research(self.request["execution"]):
+            self.frame_limit=PROVIDER_LOCAL_FRAMES
+            self.total_limit=PROVIDER_LOCAL_TOTAL
         self.retained_output = _retained_output(self.request["execution"])
         self._binding = value
         self._sequence = {CONTROLLER: 0, WORKER: 0}
         self._total = {CONTROLLER: 0, WORKER: 0}
         self._phase, self._admission, self._completed = "initial", None, 0
         self._output_sequence, self._output_pending = 0, None
+        self._live_epoch, self._live_elapsed = 0, 0
+        self._live_previous = None
+        self.recovery_enabled = self.request.get("recovery_enabled") is True
+        if self.recovery_enabled:
+            self.frame_limit += PROVIDER_RECOVERY_FRAMES
+        self._recovery_pending, self._recovery_epoch = None, 0
 
     def _validate_bindings(self, value):
         _bindings(value, 2)
 
     def _next(self, direction, kind, payload):
+        if kind == "recovery_checkpoint":
+            from .training_interruption import validate_fact
+            validate_fact(payload)
+            if (not self.recovery_enabled or direction != WORKER or self._phase != "ack"
+                    or self._recovery_pending is not None or payload["phase_epoch"] != self._completed
+                    or not self._recovery_epoch < self._completed < self.request["epochs"]
+                    or payload["bytes"] > self.request["execution"]["artifact_policy"]["roles"]["resume"]):
+                _bad()
+            self._recovery_pending = payload.copy()
+            return "ack", self._admission
+        if kind == "recovery_ack":
+            if (not self.recovery_enabled or direction != CONTROLLER or self._phase != "ack"
+                    or self._recovery_pending is None or payload != self._recovery_pending):
+                _bad()
+            from .training_interruption import validate_fact
+            validate_fact(payload)
+            self._recovery_epoch, self._recovery_pending = payload["phase_epoch"], None
+            return "ack", self._admission
+        if self._recovery_pending is not None:
+            if direction != CONTROLLER or kind != "cancel":
+                _bad()
+            self._recovery_pending = None
         if self.retained_output and kind in ("output", "output_ack", "result"):
             _bad()
         if direction == WORKER and kind == "output" and self._phase == "ack" and self._output_pending is None:
@@ -358,8 +411,23 @@ class ProviderProtocol(Protocol):
                     _bad()
                 return "result", self._admission
             if kind == "heartbeat":
-                d._fields(payload, ("completed",))
                 d._integer(payload["completed"], self._completed, self._completed)
+                if "live" in payload:
+                    from .training_live_monitor import enabled, validate_sample
+                    d._fields(payload, ("completed", "live"))
+                    if not self.retained_output or not enabled(self.request["execution"]):
+                        _bad()
+                    live = payload["live"]
+                    validate_sample(live, completed=self._completed, total=self.request["epochs"],
+                                    duration_seconds=self.request["duration_seconds"],
+                                    previous_epoch=self._live_epoch, previous_elapsed=self._live_elapsed,
+                                    previous=self._live_previous)
+                    self._live_elapsed = live["elapsed_ms"]
+                    self._live_previous = live
+                    if live["phase"] == "epoch_complete":
+                        self._live_epoch = live["epoch"]
+                else:
+                    d._fields(payload, ("completed",))
                 return "ack", self._admission
             if kind == "progress":
                 d._fields(payload, ("completed", "total"))

@@ -18,7 +18,7 @@ from . import training_run as d
 
 PROFILE = "trusted-local-v1"
 CONTEXT_PREFIX = PROFILE + ":"
-_SHARING_RETRY_DELAYS = (.025, .05, .1, .2, .4)
+_SHARING_RETRY_DELAYS = (.025, .05, .1, .2, .4, 1, 2)
 
 
 def is_trusted_local(value):
@@ -30,7 +30,7 @@ def validate_request(value, plan, *, historical=False):
     from .training_capacity import (
         SMOKE_RECIPE, RESEARCH_RECIPES, PRODUCTION_STAGING_INODES, TRUSTED_RESEARCH_RECIPE,
         TRUSTED_RESEARCH_EPOCHS, TRUSTED_RESEARCH_BATCH, EXTENDED_RESEARCH_RECIPE, EXTENDED_RESEARCH_EPOCHS,
-        validate_extended_plan,
+        validate_extended_plan, LOCAL_RESEARCH_RECIPE, LOCAL_MAX_EPOCHS, LOCAL_MAX_BATCH, validate_local_workload,
     )
     from .training_gpu import validate_request as validate_gpu
     from models.ultralytics.train.model_support import resolve_model_target
@@ -52,9 +52,12 @@ def validate_request(value, plan, *, historical=False):
         validate_extended_plan(plan, profile=value["execution_profile"], accelerated="accelerator" in value)
     elif extended and "accelerator" in value:
         d._fail("provider_preflight_failed")
-    max_epochs = EXTENDED_RESEARCH_EPOCHS if extended else TRUSTED_RESEARCH_EPOCHS if research else 3
+    local=value["recipe_profile"] == LOCAL_RESEARCH_RECIPE
+    if local:
+        validate_local_workload(len(plan.split_plan.train_member_ids)+len(plan.split_plan.validation_member_ids),plan.training_config.epochs,plan.training_config.batch_size,profile=value["execution_profile"])
+    max_epochs = LOCAL_MAX_EPOCHS if local else EXTENDED_RESEARCH_EPOCHS if extended else TRUSTED_RESEARCH_EPOCHS if research else 3
     if (plan.training_config.epochs > max_epochs
-            or plan.training_config.batch_size > (TRUSTED_RESEARCH_BATCH if research or extended else 2)):
+            or plan.training_config.batch_size > (LOCAL_MAX_BATCH if local else TRUSTED_RESEARCH_BATCH if research or extended else 2)):
         d._fail("provider_quota_exceeded")
     if "accelerator" in value:
         validate_gpu(value, plan)
@@ -90,10 +93,14 @@ def windows_system_environment():
 
 
 def capacity_context(value, profile):
-    return CONTEXT_PREFIX + profile if is_trusted_local(value) else profile
+    from .training_capacity import local_research, LOCAL_CONTEXT_PREFIX
+    return LOCAL_CONTEXT_PREFIX + profile if local_research(value) else CONTEXT_PREFIX + profile if is_trusted_local(value) else profile
 
 
 def base_context(context):
+    from .training_capacity import LOCAL_CONTEXT_PREFIX
+    if type(context) is str and context.startswith(LOCAL_CONTEXT_PREFIX):
+        return context[len(LOCAL_CONTEXT_PREFIX):]
     return context[len(CONTEXT_PREFIX):] if type(context) is str and context.startswith(CONTEXT_PREFIX) else context
 
 

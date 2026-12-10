@@ -51,7 +51,8 @@ def parse_labels(data, *, classes, segmentation):
 
 
 def read_population(execution, read_asset, *, segmentation):
-    members = evaluation_members(execution)
+    members = (evaluation_members(execution) if "evaluation" in execution else
+               tuple(execution["plan"]["split_plan"]["validation_member_ids"]))
     files = {name: digest for name, _, digest in execution["files"]}
     try:
         config = json.loads(read_asset("data.yaml"))

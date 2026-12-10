@@ -693,6 +693,24 @@ for _ in range(3):
         "snapshot_id": str, "return": MaterializedSnapshot}
 ''')
 
+    def test_guard_string_size_matches_canonical_utf8_without_whole_json_encoder(self):
+        strings = ["plain", 'quote" and slash\\', "line\n\t\x00", "\u00e9\u4e2d\U0001f642"]
+        original = plan._canonical
+        def canonical_container(value):
+            if type(value) is str:
+                raise AssertionError("Primitive string needs no container encoder")
+            return original(value)
+        for item in strings:
+            size = len(canonical(item).encode("utf-8"))
+            with patch.object(plan, "_canonical", side_effect=canonical_container):
+                with patch.object(plan, "_MAX_BYTES", size):
+                    plan._wire_guard(item)
+                    plan._nominal_resource_guard(item)
+                with patch.object(plan, "_MAX_BYTES", size - 1):
+                    self.error("training_plan_too_large", lambda: plan._wire_guard(item))
+                    self.error("training_plan_too_large", lambda: plan._nominal_resource_guard(item))
+        self.error("invalid_training_plan", lambda: plan._wire_guard("\ud800"))
+
     def test_guards_serialization_no_io_network_process(self):
         before = dict(os.environ)
         with ExitStack() as stack:

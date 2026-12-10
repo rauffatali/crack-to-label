@@ -40,6 +40,31 @@ class WorkspaceTests(Fixture, unittest.TestCase):
         self.assertTrue(retained.exists())
         self.assertEqual(self.store.get(runtime_cap._binding["run_id"]).to_dict()["execution_kind"], d.PROVIDER_KIND)
 
+    def test_local_research_workspace_retains_six_hundred_pairs(self):
+        inputs = tuple((f"{index:064x}.{ext}", b"fixture")
+                       for index in range(600) for ext in ("png", "txt"))
+        with self.capability() as runtime_cap:
+            with w.provision(runtime_cap, request_sha256="a"*64, inputs=inputs,
+                             research=True, local=True) as cap:
+                descriptor = cap.descriptor()
+                self.assertEqual(w.workspace_limits(cap._directory)[0], w.LOCAL_WORKSPACE_BYTES)
+                with w.open_admitted(descriptor, runtime_cap._binding, "a"*64, local=True) as directory:
+                    self.assertEqual(sum(row[0].startswith("inputs/") for row in w.inventory(directory)), 1200)
+                with self.assertRaises(d.TrainingRunError):
+                    with w.open_admitted(descriptor, runtime_cap._binding, "a"*64):
+                        self.fail("large workspace admitted under legacy charge")
+
+    def test_local_workspace_admission_uses_disk_not_restricted_project_charge(self):
+        with self.capability() as runtime_cap, patch.object(w, "PROJECT_WORKSPACE_BYTES", 1), patch.object(w, "LOCAL_PROJECT_BYTES", 1):
+            with w.provision(runtime_cap, request_sha256="a"*64, inputs=(("fixture.txt", b"fixture"),),
+                             research=True, local=True):
+                pass
+        with self.capability() as runtime_cap, patch.object(w.shutil, "disk_usage", return_value=type("Disk", (), {"free": 0})()):
+            with self.assertRaises(d.TrainingRunError) as caught:
+                with w.provision(runtime_cap, request_sha256="a"*64, inputs=(), research=True, local=True):
+                    self.fail("disk headroom was not enforced")
+            self.assertEqual(caught.exception.code, "local_insufficient_disk")
+
     def test_input_content_change_is_rejected_by_parent_and_authenticated_child(self):
         with self.capability() as runtime_cap:
             with w.provision(runtime_cap, request_sha256="a" * 64, inputs=(("fixture.txt", b"fixture"),)) as cap:

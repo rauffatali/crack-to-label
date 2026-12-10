@@ -8,12 +8,27 @@ DEFAULT_SETTINGS = {"image_size": 160, "batch_size": 2, "confidence_ppm": 1000, 
 
 
 def validate_settings(value):
-    domain._fields(value, tuple(DEFAULT_SETTINGS))
+    fields = tuple(DEFAULT_SETTINGS)
+    if type(value) is dict and "shape_metrics" in value:
+        fields += ("shape_metrics",)
+        validate_shape_profile(value["shape_metrics"])
+    domain._fields(value, fields)
     for key, low, high in (("image_size", 96, 320), ("batch_size", 1, 2),
                            ("confidence_ppm", 1, 1000000), ("iou_ppm", 1, 1000000),
                            ("max_detections", 1, 300), ("seed", 0, 4294967295)):
         domain._integer(value[key], low, high)
     if value["image_size"] % 32 or value["precision"] != "fp32":
+        domain._fail("provider_preflight_failed")
+
+
+def validate_shape_profile(value):
+    domain._fields(value, ("schema_version", "boundary_tolerance_pixels", "cldice_labels"))
+    domain._integer(value["schema_version"], 1, 1)
+    domain._integer(value["boundary_tolerance_pixels"], 1, 10)
+    labels = value["cldice_labels"]
+    if (type(labels) is not list or len(labels) > 16
+            or any(type(label) is not str or not 1 <= len(label) <= 256 or label.strip() != label for label in labels)
+            or labels != sorted(set(labels))):
         domain._fail("provider_preflight_failed")
 
 
@@ -58,6 +73,8 @@ def validate_intent(value):
         elif value["dataset"] != "training_validation" or value["selection"] is not None:
             domain._fail("provider_preflight_failed")
     validate_settings(value["settings"])
+    if "shape_metrics" in value["settings"] and (value["schema_version"] < 2 or value.get("pixel_mode") != "per_class"):
+        domain._fail("provider_preflight_failed")
 
 
 def evaluation_members(execution):

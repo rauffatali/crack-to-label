@@ -47,6 +47,10 @@ def validate(value, plan):
     if value.get("kind") == OFFICIAL:
         domain._fields(value, ("kind", "schema_version"))
         return
+    from .training_continuation import KIND, validate as validate_continuation
+    if value.get("kind") == KIND:
+        validate_continuation(value, plan)
+        return
     domain._fields(value, ("kind", "schema_version", *_PARENT_FIELDS))
     for key in ("project_scope", "version_id", "checkpoint_sha256", "source_output_sha256",
                 "source_plan_digest", "model_digest", "class_map_digest"):
@@ -71,7 +75,8 @@ def validate_pinned_origin(plan, resource):
     from models.ultralytics.train.checkpoint_catalog import matches
 
     identity = plan["checkpoint_identity"]
-    if parent_of(plan) is None and not matches(resource, identity["byte_count"], identity["sha256"]):
+    from .training_continuation import continuation_of
+    if parent_of(plan) is None and continuation_of(plan) is None and not matches(resource, identity["byte_count"], identity["sha256"]):
         domain._fail("provider_preflight_failed")
 
 

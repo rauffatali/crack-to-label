@@ -40,7 +40,7 @@ def validate_uuid(value):
 def validate_identity(value):
     if type(value) is not dict or any(type(k) is not str for k in value) or set(value) != {"platform", "device", "inode"}:
         fail("invalid_storage_value")
-    if type(value["platform"]) is not str or value["platform"] not in ("windows", "linux"):
+    if type(value["platform"]) is not str or value["platform"] not in ("windows", "linux", "macos"):
         fail("invalid_storage_value")
     for name in ("device", "inode"):
         item = value[name]
@@ -54,7 +54,7 @@ def validate_marker(value, kind):
     _fields(value, _APP_FIELDS if kind == "application" else _PROJECT_FIELDS)
     validate_uuid(value["application_id"])
     platform = value["platform"]
-    if type(platform) is not str or platform not in ("windows", "linux"):
+    if type(platform) is not str or platform not in ("windows", "linux", "macos"):
         fail("invalid_storage_value")
     key = "root_path" if kind == "application" else "project_root"
     if type(value[key]) is not str:
@@ -237,18 +237,22 @@ def initialization_lock(root, *, create=False, passive=False):
                 if time.monotonic() >= deadline:
                     fail("storage_busy")
                 time.sleep(0.01)
+        # A waiter must not enter using a detached/replaced lock inode.
+        current = inspect_path(path)
+        locked = os.fstat(fd)
+        if (current is None or not stat.S_ISREG(locked.st_mode) or locked.st_nlink != 1
+                or _file_state(current) != _file_state(locked)):
+            fail("unsafe_path")
         if passive:
-            current = inspect_path(path)
-            if (current is None or _file_state(current) != _file_state(before)
-                    or _file_state(os.fstat(fd)) != _file_state(before)):
+            if _file_state(locked) != _file_state(before):
                 fail("unsafe_path")
-            os.lseek(fd, 0, os.SEEK_SET)
-            if os.read(fd, 2) != b"\0":
-                fail("application_binding_mismatch")
-        elif os.fstat(fd).st_size == 0:
+        elif locked.st_size == 0:
             os.lseek(fd, 0, os.SEEK_SET)
             os.write(fd, b"\0")
             os.fsync(fd)
+        os.lseek(fd, 0, os.SEEK_SET)
+        if os.read(fd, 2) != b"\0":
+            fail("application_binding_mismatch")
         yield
         if passive:
             current = inspect_path(path)

@@ -292,13 +292,37 @@ class InventoryReadContext:
         self._missing_inputs.pop(key, None)
         return value
 
+    def read_bytes_with_digest(self, path, dataset_root=None):
+        """Return the digest of the exact byte buffer just verified/read."""
+        value = self.read_bytes(path, dataset_root)
+        return value, self._file_bytes[self._key(path)].digest
+
     def release_file_bytes(self, path: str | os.PathLike[str]) -> None:
         """Keep the content proof while releasing a member's image buffer."""
         key = self._key(path)
         if key in self._file_bytes:
             self._file_bytes[key] = replace(self._file_bytes[key], value=None)
 
-    def verify_cached_inputs(self) -> None:
+    def release_member_buffers(self, rel_path: str) -> None:
+        self.release_file_bytes(self.dataset_root / rel_path)
+        for root in self.output_roots(rel_path):
+            candidate = self.output_candidates.pop((self._key(root), rel_path), None)
+            if candidate is None:
+                continue
+            _discovered, files, _empty = candidate
+            for path in files:
+                # Shared COCO and metadata documents keep their request-local
+                # parse indexes. Large per-image masks and labels do not.
+                if path.suffix.lower() == ".json":
+                    continue
+                self.release_file_bytes(path)
+                key = self._key(path)
+                for kind in ("mask", "yolo", "voc"):
+                    self._annotation_parses.pop((key, kind), None)
+
+    def verify_cached_inputs(self, *, check_cancel=None) -> None:
+        if check_cancel is not None:
+            check_cancel()
         cached_files = tuple(self._file_bytes.items())
         missing_files = tuple(self._missing_inputs.items())
         parent_paths: dict[str, Path] = {}
@@ -310,6 +334,8 @@ class InventoryReadContext:
         }
 
         for key, cached in cached_files:
+            if check_cancel is not None:
+                check_cancel()
             self.operation_counts["verification_reads"] += 1
             signature, _value, digest = self._read_cached_file_in_verified_parent(
                 cached.path
@@ -322,6 +348,8 @@ class InventoryReadContext:
                 signature, cached.digest, cached.value, cached.path
             )
         for _key, path in missing_files:
+            if check_cancel is not None:
+                check_cancel()
             try:
                 self._safe_signature(path)
             except FileNotFoundError:
@@ -702,8 +730,13 @@ def _build_inventory(
                 )
                 if not candidate:
                     continue
-                status = service.status(rel_path, read_context=context)
-                rows.append(_item(image_id, rel_path, status))
+                try:
+                    status = service.status(rel_path, read_context=context)
+                    rows.append(_item(image_id, rel_path, status))
+                finally:
+                    # Preserve the digest for the final full verification, not
+                    # the original compressed image for every dataset member.
+                    context.release_member_buffers(rel_path)
 
         rows = ordered_inventory_rows(rows)
         counts = {state: 0 for state in LIFECYCLE_STATES}

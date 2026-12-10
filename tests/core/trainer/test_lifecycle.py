@@ -54,6 +54,82 @@ class AppOutputLifecycleTests(unittest.TestCase):
         self.service.approve(self.rel_path, expected_raw_identity=identity, state=state)
         return identity
 
+    def _write_original_pr_records(self, *, change=None):
+        # Original PR #1 persisted annotation/class summaries, not image-bound
+        # identities. Use the actual v1 structure, not a downgraded v2 payload.
+        content = content_record_path(self.root, self.rel_path)
+        manifest = approval_manifest_path(self.root, self.rel_path)
+        content.parent.mkdir(parents=True, exist_ok=True)
+        record = {"schema_version": 1, "rel_path": self.rel_path,
+                  "annotation_digest": "a" * 64, "class_map_digest": "b" * 64,
+                  "annotation_count": 1, "box_count": 1, "polygon_count": 0,
+                  "class_count": 1, "class_instance_counts": {"crack": 1},
+                  "has_unresolved_review": False, "invalid_labels": []}
+        if change:
+            record.update(change)
+        content.write_text(json.dumps(record), encoding="utf-8")
+        manifest.write_text(json.dumps({"schema_version": 1, "approvals": {
+            self.rel_path: {"annotation_digest": "a" * 64, "class_map_digest": "b" * 64,
+                            "reviewed_at": "2026-01-01T00:00:00Z", "reviewer": "",
+                            "state": APPROVED_FOR_TRAINING},
+            "images/other.png": {"annotation_digest": "c" * 64, "class_map_digest": "b" * 64,
+                                 "reviewed_at": "2026-01-01T00:00:00Z", "reviewer": "",
+                                 "state": APPROVED_FOR_TRAINING}
+        }}), encoding="utf-8")
+        return content, manifest
+
+    def test_original_pr_content_can_be_explicitly_readopted_but_not_implicitly_approved(self):
+        content, manifest = self._write_original_pr_records()
+        original = (content.read_bytes(), manifest.read_bytes(), self.output.read_bytes())
+        identity = self.identity()
+        status = self.service.status(self.rel_path)
+        self.assertEqual(status.state, "requires_adoption")
+        self.assertEqual(status.reason_code, "legacy_content_reapproval_required")
+        self.assertEqual(status.current_raw_identity, identity)
+        self.assertFalse(status.eligible)
+        self.assertIsNone(status.approved_identity)
+        self.assertEqual((content.read_bytes(), manifest.read_bytes(), self.output.read_bytes()), original)
+        with self.assertRaises(LifecycleError):
+            self.service.approve(self.rel_path, expected_raw_identity=identity, state=APPROVED_FOR_TRAINING)
+        with self.assertRaises(LifecycleConflictError):
+            self.service.adopt(self.rel_path, expected_raw_identity="0"*64)
+        self.assertEqual((content.read_bytes(), manifest.read_bytes(), self.output.read_bytes()), original)
+        adopted = self.service.adopt(self.rel_path, expected_raw_identity=identity)
+        self.assertEqual(adopted.state, "awaiting_approval")
+        self.assertFalse(adopted.eligible)
+        self.assertEqual(json.loads(content.read_text())["schema_version"], 2)
+        approvals = json.loads(manifest.read_text())["approvals"]
+        self.assertNotIn(self.rel_path, approvals)
+        self.assertEqual(approvals["images/other.png"]["annotation_digest"], "c"*64)
+        self.assertEqual(approvals["images/other.png"]["schema_version"], 1)
+        approved = self.service.approve(self.rel_path, expected_raw_identity=identity, state=APPROVED_FOR_TRAINING)
+        self.assertTrue(approved.eligible)
+        self.assertEqual(self.output.read_bytes(), original[2])
+
+    def test_malformed_or_foreign_v1_content_still_requires_repair(self):
+        for change in ({"rel_path": "images/other.png"}, {"annotation_digest": "bad"},
+                       {"schema_version": True}, {"schema_version": 3},
+                       {"box_count": 2}, {"has_unresolved_review": "false"},
+                       {"raw_identity_digest": "a"*64}):
+            with self.subTest(change=change):
+                content, manifest = self._write_original_pr_records(change=change)
+                before = content.read_bytes(), manifest.read_bytes()
+                self.assertEqual(self.service.status(self.rel_path).reason_code, "repair_required")
+                with self.assertRaises(LifecycleError):
+                    self.service.adopt(self.rel_path, expected_raw_identity=self.identity())
+                self.assertEqual((content.read_bytes(), manifest.read_bytes()), before)
+
+    def test_legacy_recovery_clears_even_a_matching_v2_approval_before_replacing_content(self):
+        content, manifest = self._write_original_pr_records()
+        identity = self.identity()
+        manifest.write_text(json.dumps({"schema_version":2,"approvals":{
+            self.rel_path: {"schema_version":2,"state":APPROVED_FOR_TRAINING,
+                            "approved_at":"2026-01-01T00:00:00Z","approved_identity_digest":identity}
+        }}),encoding="utf-8")
+        self.assertFalse(self.service.status(self.rel_path).eligible)
+        self.assertFalse(self.service.adopt(self.rel_path,expected_raw_identity=identity).eligible)
+        self.assertNotIn(self.rel_path,json.loads(manifest.read_text())["approvals"])
+
     def test_valid_output_without_record_requires_adoption(self) -> None:
         status = self.service.status(self.rel_path)
         self.assertEqual(status.state, "requires_adoption")

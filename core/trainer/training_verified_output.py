@@ -12,10 +12,15 @@ from .training_initialization import parent_of, validate_parent_output
 
 
 class VerifiedRunOutput:
-    def __init__(self, directory, rows, reclamation=None):
+    def __init__(self, directory, rows, reclamation=None, *, artifact_cleanup_state=None):
         self.directory = directory
         self.rows = {name: (size, sha) for name, size, sha in rows}
         self.reclamation = reclamation
+        self.artifact_cleanup_state = artifact_cleanup_state
+        if reclamation:
+            from .training_workspace_reclamation import preserves_weights
+            if preserves_weights(reclamation[1]):
+                self.artifact_cleanup_state = "cleared" if reclamation[0] == "reclaimed" else "interrupted"
 
     def artifacts(self):
         items = []
@@ -84,10 +89,11 @@ class VerifiedRunOutput:
         entry = self.rows.get("config/" + JOURNAL)
         if entry is None:
             return None
-        lines = self.read("config", JOURNAL, limit=METADATA_RESERVATION).splitlines()
+        limit = workspace.LOCAL_METADATA_BYTES if workspace.workspace_limits(self.directory)[0] == workspace.LOCAL_WORKSPACE_BYTES else METADATA_RESERVATION
+        lines = self.read("config", JOURNAL, limit=limit).splitlines()
         if not lines:
             domain._fail("provider_output_invalid")
-        record = domain._decode(lines[0], limit=METADATA_RESERVATION, depth=20)
+        record = domain._decode(lines[0], limit=limit, depth=20)
         if record.get("event") != "open":
             domain._fail("provider_output_invalid")
         execution = record["payload"]["execution"]
@@ -108,13 +114,34 @@ def verify_workspace_owner(directory, run):
         domain._fail("ownership_unverified")
 
 
+def verify_parent_evidence(output, run):
+    from .training_continuation import continuation_of, validate_output
+
+    parent = parent_of(run["plan"])
+    continuation = continuation_of(run["plan"])
+    source = parent or continuation
+    if source is not None and "evaluation" not in run:
+        execution = output.execution(run)
+        if (execution is None or any(execution.get("software", {}).get(key) != source[key]
+                                     for key in ("ultralytics_version", "torch_version"))
+                or continuation is not None and execution.get("artifact_policy", {}).get("schema_version") != 5):
+            domain._fail("provider_output_invalid")
+        summary = domain._decode(output.read("artifacts", "summary.json", limit=16384))
+        validate_parent_output(parent, summary.get("parent_checkpoint"))
+        validate_output(continuation, summary.get("continuation"),
+                        run["result"]["completed_epochs"] if continuation is not None else 0)
+
+
 @contextmanager
 def open_verified_output(store, run, *, allow_reclaimed=False):
     from .storage_resources import StorageResourceError
-    from .training_workspace_reclamation import proof
+    from .training_workspace_reclamation import proof, preserves_weights
+
+    from .training_history_archive import assert_retained
 
     if run["state"] != "SUCCEEDED" or run["execution_kind"] != domain.PROVIDER_KIND:
         domain._fail("run_not_found")
+    assert_retained(store, run_id=run["run_id"])
     with native._pin(store._root) as root, root.child("work") as work, work.child(run["run_id"]) as directory:
         verify_workspace_owner(directory, run)
         try:
@@ -127,16 +154,9 @@ def open_verified_output(store, run, *, allow_reclaimed=False):
             if digest != run["result"]["output_sha256"]:
                 domain._fail("provider_output_invalid")
         else:
-            if not allow_reclaimed:
+            if not allow_reclaimed and not preserves_weights(reclamation[1]):
                 domain._fail("provider_output_invalid")
             rows = reclamation[2]
         output = VerifiedRunOutput(directory, rows, reclamation)
-        parent = parent_of(run["plan"])
-        if parent is not None and "evaluation" not in run:
-            execution = output.execution(run)
-            if (execution is None or any(execution.get("software", {}).get(key) != parent[key]
-                                         for key in ("ultralytics_version", "torch_version"))):
-                domain._fail("provider_output_invalid")
-            summary = domain._decode(output.read("artifacts", "summary.json", limit=16384))
-            validate_parent_output(parent, summary.get("parent_checkpoint"))
+        verify_parent_evidence(output, run)
         yield output

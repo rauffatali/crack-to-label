@@ -5,7 +5,7 @@ from typing import Any
 import torch
 
 from models.base import BaseModelRunner
-from core.models.weights import ensure_weights_dir
+from core.models.weights import get_huggingface_cache_dir
 
 
 def require_transformers() -> Any:
@@ -40,9 +40,7 @@ class HuggingFaceModelRunner(BaseModelRunner):
 
     def _cache_dir(self) -> str:
         """Return this app's local Hugging Face cache directory."""
-        cache_dir = ensure_weights_dir() / "huggingface" / "hub"
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        return str(cache_dir)
+        return str(get_huggingface_cache_dir(create=True))
 
     def _checkpoint_for_source(self, weights_source: str, custom_path: str) -> str:
         if weights_source == "custom":

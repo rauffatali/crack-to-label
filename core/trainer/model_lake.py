@@ -111,6 +111,46 @@ def _inspect_artifact(directory, name, source):
         _fail("artifact_invalid")
 
 
+def _training_dataset_config(project, output, execution):
+    """Recover only intentionally cleared input metadata from its committed publication."""
+    key = "inputs/data.yaml"
+    if key in output.rows or output.reclamation is None or not output.artifact_cleanup_state:
+        return json.loads(output.read("inputs", "data.yaml", limit=1 << 20))
+
+    from . import provider_dataset_publication as publication
+    from .training_capacity import local_research
+    from models.ultralytics.train.dataset_preparation import matches_preparation
+
+    original = {name: (size, digest) for name, size, digest in output.reclamation[3]}
+    expected = original.get(key)
+    inputs = {name: (size, digest) for name, size, digest in execution["files"]}
+    if expected is None or not 1 <= expected[0] <= 1 << 20 or inputs.get("data.yaml") != expected:
+        _fail("training_source_unverified")
+    try:
+        dataset = publication.read_publication(project.provider_dataset_destination(), execution["publication_id"],
+                                               include_assets=False)
+        if dataset is None or publication.digest(dataset.manifest) != execution["manifest_sha256"]:
+            _fail("training_source_unverified")
+        manifest = json.loads(dataset.manifest)
+        provenance = manifest["provenance"]
+        if not matches_preparation(provenance, execution["plan"], local=local_research(execution)):
+            _fail("training_source_unverified")
+        classes = provenance["class_order"]
+        if (type(classes) is not list or not 1 <= len(classes) <= 1000
+                or [item["class_id"] for item in classes] != list(range(len(classes)))):
+            _fail("training_source_unverified")
+        config = {"train": "train.txt", "val": "validation.txt", "names": [item["label"] for item in classes]}
+        encoded = publication.canonical(config)
+        facts = {row["name"]: (row["size"], row["sha256"]) for row in manifest["files"]}
+        if (len(encoded), publication.digest(encoded)) != expected or facts.get("data.yaml") != expected:
+            _fail("training_source_unverified")
+        return config
+    except (publication.PublicationError, KeyError, TypeError, ValueError) as error:
+        if isinstance(error, ModelLakeError):
+            raise
+        raise ModelLakeError("training_source_unverified") from error
+
+
 @contextmanager
 def capture_training(project, run_id, role):
     from models.ultralytics.train.model_support import resolve_model_target
@@ -123,7 +163,7 @@ def capture_training(project, run_id, role):
         _fail("training_source_required")
     with open_verified_output(store, run) as output:
         execution = output.execution(run)
-        if execution is None or execution.get("artifact_policy", {}).get("schema_version") != 4:
+        if execution is None or execution.get("artifact_policy", {}).get("schema_version") not in (4, 5):
             _fail("historical_checkpoint_unsupported")
         name = PUBLISHED_NAMES[role]
         identity = output.rows.get("artifacts/" + name)
@@ -139,7 +179,7 @@ def capture_training(project, run_id, role):
         if (execution["model"]["resource_name"] != target.resource_name
                 or not 1 <= size <= production_envelope(target.resource_name).checkpoint):
             _fail("training_source_unverified")
-        config = json.loads(output.read("inputs", "data.yaml", limit=1 << 20))
+        config = _training_dataset_config(project, output, execution)
         labels = config.get("names")
         if (type(labels) is not list or not 1 <= len(labels) <= 1000
                 or any(type(label) is not str or not 1 <= len(label) <= 256 for label in labels)
@@ -321,6 +361,12 @@ class ModelLake:
                 source = item["source"]
                 if (source["run_id"], source["role"]) == (run_id, role):
                     _inspect_artifact(directory, _artifact_name(source), source)
+                    if item["status"] == "unregistered":
+                        self._verify_original(item)
+                        if item["parent"] is not None:
+                            self._version(state, item["parent"])
+                        item["status"] = "candidate"
+                        self._commit(directory, state, "reregister", version_id=item["id"])
                     return item
             if len(state["versions"]) >= MAX_VERSIONS or state["revision"] >= MAX_EVENTS:
                 _fail("registry_capacity")
@@ -374,7 +420,7 @@ class ModelLake:
         if type(version_id) is not str or domain._SHA.fullmatch(version_id) is None:
             _fail("version_not_found")
         item = state["versions"].get(version_id)
-        if item is None:
+        if item is None or item["status"] == "unregistered":
             _fail("version_not_found")
         return item
 
@@ -565,6 +611,59 @@ class ModelLake:
                 _fail("promotion_ineligible")
             item = self._version(state, version_id)
             return self._activate(directory, state, item, "promote", reason, assessment_id=assessment_id)
+
+    def _verify_original(self, item):
+        source = item["source"]
+        with capture_training(self.project, source["run_id"], source["role"]) as (current, _):
+            if canonical_json(current) != canonical_json(source):
+                _fail("training_source_unverified")
+
+    @staticmethod
+    def _can_unregister(state, item):
+        version_id = item["id"]
+        return (item["status"] == "candidate" and state["active"] != version_id
+                and (state["baseline"] or {}).get("version_id") != version_id
+                and not any(other["parent"] == version_id for other in state["versions"].values())
+                and not any((event.get("baseline") or {}).get("version_id") == version_id
+                            or (event.get("previous_baseline") or {}).get("version_id") == version_id
+                            or event.get("previous_active") == version_id
+                            for event in state["events"]))
+
+    def unregister(self, version_id, *, revision, check_runtime=lambda: None):
+        """Withdraw an unused candidate without deleting custody or scientific history."""
+        from . import training_submission_store as submissions
+        from .storage_resources import _run_state, StorageResourceError
+
+        # The submission lease serializes admission, preparation and history deletion.
+        # Keep the same lock order as the storage services.
+        store = TrainingRunStore.open(project=self.project, inspect_pending=True)
+        with submissions.lease(store), self._change(revision) as (directory, state):
+            item = self._version(state, version_id)
+            if not self._can_unregister(state, item):
+                _fail("unregister_ineligible")
+            try:
+                runs, receipts = _run_state(self.project, store)
+            except StorageResourceError as error:
+                raise ModelLakeError("unregister_dependency_unknown") from error
+            for run in runs:
+                parent = parent_of(run["plan"])
+                if parent and parent["version_id"] == version_id:
+                    _fail("unregister_dependency")
+                if ((run.get("evaluation") or {}).get("model_version_id") == version_id
+                        and run["state"] in {"CREATED", "STARTING", "RUNNING", "CANCEL_REQUESTED", "INTERRUPTED"}):
+                    _fail("unregister_dependency")
+            for record in receipts:
+                intent = record["intent"]
+                if ((intent.get("registered_parent") or {}).get("version_id") == version_id
+                        or (intent.get("model_version_id") == version_id
+                            and record["phase"] in {"accepted", "preparing"})):
+                    _fail("unregister_dependency")
+            self._verify_version(directory, item)
+            self._verify_original(item)
+            check_runtime()
+            item["status"] = "unregistered"
+            self._commit(directory, state, "unregister", version_id=version_id)
+            return item
 
     def reject(self, version_id, *, revision, reason):
         self._reason(reason)

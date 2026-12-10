@@ -23,6 +23,16 @@ def _device(profile, device):
 
 
 def validate_new_training_workload(intent):
+    from .training_capacity import validate_expanded_configuration, validate_local_workload
+    split = intent["split"]
+    local=intent["workload"]=="local_research"
+    if local:
+        validate_local_workload(len(split["train_member_ids"])+len(split["validation_member_ids"]),intent["epochs"],intent["batch_size"],profile=intent["profile"])
+    validate_expanded_configuration(model=intent["model"], settings=intent.get("research_settings"),
+        batch=intent["batch_size"], epochs=intent["epochs"],
+        images=len(split["train_member_ids"]) + len(split["validation_member_ids"]),
+        profile=intent["profile"], accelerated=intent["device"] != "cpu",
+        extended=intent["workload"] == "extended_research", local=local)
     if intent["workload"] == "extended_research":
         from .training_capacity import validate_extended_workload
 
@@ -42,11 +52,14 @@ def validate_recorded_intent(kind, intent):
     common = ("project_scope", "submission_id")
     if kind == "training":
         registered = type(intent) is dict and "registered_parent" in intent
+        resumed = type(intent) is dict and "resume_source" in intent
+        if registered and resumed:
+            _fail()
         custom = type(intent) is dict and "research_settings" in intent
         metadata = tuple(key for key in ("experiment_name", "experiment_description", "prepare_only")
                          if type(intent) is dict and key in intent)
         domain._fields(intent, common + ("snapshot_id", "split", "model", "profile", "workload",
-                                          "device", "registered_parent" if registered else "checkpoint_reference",
+                                          "device", "resume_source" if resumed else "registered_parent" if registered else "checkpoint_reference",
                                           "epochs", "batch_size", "training_seed")
                                           + (("research_settings",) if custom else ()) + metadata)
         for key, limit in (("experiment_name", 80), ("experiment_description", 500)):
@@ -59,7 +72,26 @@ def validate_recorded_intent(kind, intent):
         domain._sha(intent["snapshot_id"])
         if type(intent["model"]) is not str or not _MODEL.fullmatch(intent["model"]):
             _fail()
-        if registered:
+        if resumed:
+            source = intent["resume_source"]
+            hash_key = "source_recovery_sha256" if type(source) is dict and "source_recovery_sha256" in source else "source_output_sha256"
+            expanded = type(source) is dict and any(key in source for key in ("source_partition_id", "target_partition_id"))
+            fields = ("source_run_id", hash_key)
+            if expanded:
+                if hash_key != "source_output_sha256":
+                    _fail()
+                fields += ("source_partition_id", "target_partition_id")
+            domain._fields(source, fields)
+            if expanded:
+                for key in ("source_partition_id", "target_partition_id"):
+                    domain._sha(source[key])
+                if source["source_partition_id"] == source["target_partition_id"]:
+                    _fail()
+            domain._uuid(source["source_run_id"])
+            domain._sha(source[hash_key])
+            if intent["workload"] != "local_research" or intent["profile"] != TRUSTED:
+                _fail()
+        elif registered:
             parent = intent["registered_parent"]
             domain._fields(parent, ("version_id", "role"))
             domain._sha(parent["version_id"])
@@ -67,10 +99,11 @@ def validate_recorded_intent(kind, intent):
                 _fail()
         elif type(intent["checkpoint_reference"]) is not str or not _MANAGED.fullmatch(intent["checkpoint_reference"]):
             _fail()
-        from .training_capacity import EXTENDED_RESEARCH_EPOCHS, EXTENDED_RESEARCH_IMAGES
+        from .training_capacity import EXTENDED_RESEARCH_EPOCHS, EXTENDED_RESEARCH_IMAGES, LOCAL_MAX_IMAGES, LOCAL_MAX_EPOCHS, LOCAL_MAX_BATCH
 
         extended = intent["workload"] == "extended_research"
-        if intent["workload"] not in ("smoke", "research", "extended_research"):
+        local=intent["workload"]=="local_research"
+        if intent["workload"] not in ("smoke", "research", "extended_research","local_research") or local and intent["profile"]!=TRUSTED:
             _fail()
         if custom:
             from .training_research_settings import validate
@@ -78,10 +111,12 @@ def validate_recorded_intent(kind, intent):
             if intent["workload"] == "smoke":
                 _fail()
             validate(intent["research_settings"])
+            if intent["research_settings"]["schema_version"]==3 and not (local and intent["profile"]==TRUSTED and intent["device"]!="cpu"):
+                _fail()
         if extended and (intent["profile"], intent["device"]) != (TRUSTED, "cpu"):
             _fail()
-        domain._integer(intent["epochs"], 1, EXTENDED_RESEARCH_EPOCHS if extended else 20)
-        domain._integer(intent["batch_size"], 1, 4)
+        domain._integer(intent["epochs"], 1, LOCAL_MAX_EPOCHS if local else EXTENDED_RESEARCH_EPOCHS if extended else 20)
+        domain._integer(intent["batch_size"], 1, LOCAL_MAX_BATCH if local else 4)
         domain._integer(intent["training_seed"], 0, 2147483647)
         split = intent["split"]
         keys = ("train_member_ids", "validation_member_ids")
@@ -92,14 +127,14 @@ def validate_recorded_intent(kind, intent):
         members = set()
         for key in keys:
             ids = split[key]
-            if type(ids) is not list or not 1 <= len(ids) <= (EXTENDED_RESEARCH_IMAGES - 1 if extended else 95):
+            if type(ids) is not list or not 1 <= len(ids) <= (LOCAL_MAX_IMAGES-1 if local else EXTENDED_RESEARCH_IMAGES - 1 if extended else 95):
                 _fail()
             for value in ids:
                 domain._sha(value)
                 if value in members:
                     _fail()
                 members.add(value)
-        if extended and len(members) > EXTENDED_RESEARCH_IMAGES:
+        if local and len(members)>LOCAL_MAX_IMAGES or extended and len(members) > EXTENDED_RESEARCH_IMAGES:
             _fail()
     elif kind == "evaluation":
         from .evaluation import validate_settings
@@ -171,8 +206,9 @@ def admission_from_request(request, header, publication_id):
 
 
 def validate_plan_binding(kind, intent, header):
-    from .training_capacity import EXTENDED_RESEARCH_RECIPE, RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE
+    from .training_capacity import EXTENDED_RESEARCH_RECIPE, RESEARCH_RECIPE, SMOKE_RECIPE, TRUSTED_RESEARCH_RECIPE, LOCAL_RESEARCH_RECIPE
     from .training_initialization import parent_of, validate_pinned_origin
+    from .training_continuation import continuation_of, resume_selection
     from models.ultralytics.train import model_support
 
     if intent["project_scope"] != header["scope_id"]:
@@ -187,7 +223,16 @@ def validate_plan_binding(kind, intent, header):
         resource = model_support.resolve_model_target(model).resource_name
         parent = parent_of(plan)
         selection = intent.get("registered_parent")
-        if selection is None:
+        continuation = continuation_of(plan)
+        resume = intent.get("resume_source")
+        if continuation is not None or resume is not None:
+            if (continuation is None or resume is None or parent is not None or selection is not None
+                    or continuation["project_scope"] != header["scope_id"]
+                    or continuation["device"] != intent["device"]
+                    or intent["profile"] != TRUSTED or intent["workload"] != "local_research"
+                    or resume != resume_selection(continuation)):
+                _fail()
+        elif selection is None:
             if parent is not None:
                 _fail()
             try:
@@ -206,6 +251,7 @@ def validate_plan_binding(kind, intent, header):
                 or any(intent[key] != plan["training_config"][key] for key in ("epochs", "batch_size", "training_seed"))):
             _fail()
         recipe = (SMOKE_RECIPE if intent["workload"] == "smoke"
+                  else LOCAL_RESEARCH_RECIPE if intent["workload"]=="local_research"
                   else EXTENDED_RESEARCH_RECIPE if intent["workload"] == "extended_research"
                   else TRUSTED_RESEARCH_RECIPE if intent["profile"] == TRUSTED else RESEARCH_RECIPE)
         if admission and admission["recipe"] != recipe:

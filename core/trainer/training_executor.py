@@ -180,7 +180,10 @@ def _launch(runtime, bootstrap, deadline, *, verified):
                 probe()
             except ContainmentUnavailable:
                 d._fail("executor_unavailable")
-    deadline = min(_deadline(deadline), time.monotonic() + READY_SECONDS)
+    from .training_capacity import local_research, production_timing
+    local = type(bootstrap) is p.ProviderBootstrap and local_research(bootstrap.request()["execution"])
+    ready_seconds = production_timing(bootstrap.request()["execution"]).startup if local else READY_SECONDS
+    deadline = min(_deadline(deadline), time.monotonic() + ready_seconds)
     command = _command_for_runtime(runtime)
     if verified:
         runtime._consume(bootstrap)
@@ -229,11 +232,14 @@ class OwnedChild:
         self._native = native
         self._provider = type(bootstrap) is p.ProviderBootstrap
         self._protocol = p.ProviderProtocol(bootstrap) if self._provider else p.Protocol(bootstrap)
-        self._decoder = p.FrameDecoder(provider=self._provider)
+        from .training_capacity import local_research, production_timing
+        local = self._provider and local_research(bootstrap.request()["execution"])
+        ready_seconds = production_timing(bootstrap.request()["execution"]).startup if local else READY_SECONDS
+        self._decoder = p.FrameDecoder(provider=self._provider, local=local)
         self._queue = []
-        self._hard = time.monotonic() + (bootstrap.request()["duration_seconds"] + ADMISSION_SECONDS + READY_SECONDS
+        self._hard = time.monotonic() + (bootstrap.request()["duration_seconds"] + ADMISSION_SECONDS + ready_seconds
                                          if self._provider else LIFETIME_SECONDS)
-        self._phase_deadline = min(self._hard, time.monotonic() + ADMISSION_SECONDS)
+        self._phase_deadline = min(self._hard, time.monotonic() + max(ADMISSION_SECONDS, ready_seconds))
         self._closed = False
         self._thread = threading.get_ident()
         self.creation_identity = native.identity.copy()
@@ -297,6 +303,8 @@ class OwnedChild:
             d._fail("worker_protocol_mismatch")
         terminal = "staged_result" if retained else "result"
         expected = ("progress", "heartbeat", terminal, "failed") + (() if retained else ("output",))
+        if self._protocol.recovery_enabled:
+            expected += ("recovery_checkpoint",)
         while True:
             message = self.receive(deadline=deadline, expected=expected,
                                    poll=lambda: observe("poll", {}))
@@ -306,6 +314,9 @@ class OwnedChild:
                 self._send("output_ack", output(message["payload"]), deadline)
                 continue
             observe(message["kind"], message["payload"])
+            if message["kind"] == "recovery_checkpoint":
+                self._send("recovery_ack", message["payload"], deadline)
+                continue
             if message["kind"] == "failed":
                 d._fail(message["payload"]["code"])
             if message["kind"] == terminal:

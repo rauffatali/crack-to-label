@@ -63,6 +63,65 @@ class ExecutionTargetTests(unittest.TestCase):
                     self.assertAlmostEqual(actual, expected, places=12)
             self.assertEqual(annotation, before)
 
+    def imported_grouped_annotation(self):
+        # COCO object boundaries are authoritative; zero IDs mean missing
+        # sidecar identities, not a shared instance.
+        a=self.annotation(segment=True)
+        a["semantics"]={
+            "boxes":[{"label":"crack","instance_id":0,"geometry":[24,3,34,9]},
+                     {"label":"crack","instance_id":0,"geometry":[4,2,20,10]}],
+            "polygons":[{"label":"crack","instance_id":0,"geometry":[[4.4,2.2],[20.7,2.2],[20.7,10.9],[4.4,10.9]]},
+                        {"label":"crack","instance_id":0,"geometry":[[24.2,3.4],[34.9,3.4],[34.9,9.8],[24.2,9.8]]}]}
+        a["semantics"]["coco_instance_groups"]=[{"label":p["label"],"rings":[copy.deepcopy(p["geometry"])]}
+                                                   for p in reversed(a["semantics"]["polygons"])]
+        return a
+
+    def test_legacy_grouped_detection_preserves_each_box_once(self):
+        plan=create_training_plan(**intent_values())
+        a=self.imported_grouped_annotation()
+        original=copy.deepcopy(a)
+        rows=[list(map(float,row.split())) for row in serialize_labels(plan,a,{"crack":0}).decode().splitlines()]
+        self.assertEqual(len(rows),2)
+        expected=[[0,.725,.3,.25,.3],[0,.3,.3,.4,.4]]
+        for row,target in zip(rows,expected):
+            for value,want in zip(row,target):
+                self.assertAlmostEqual(value,want)
+        self.assertEqual(a,original)
+
+    def test_legacy_grouped_segmentation_preserves_each_original_ring(self):
+        plan=create_training_plan(**intent_values(head="instance_segment"))
+        a=self.imported_grouped_annotation()
+        rows=[list(map(float,row.split())) for row in serialize_labels(plan,a,{"crack":0}).decode().splitlines()]
+        self.assertEqual(len(rows),2)
+        for row,polygon in zip(rows,a["semantics"]["polygons"]):
+            actual=[v*([40,20][i%2]) for i,v in enumerate(row[1:])]
+            for got,want in zip(actual,[v for point in polygon["geometry"] for v in point]):
+                self.assertAlmostEqual(got,want)
+
+    def test_legacy_ungrouped_segmentation_allows_redundant_box_subset(self):
+        plan=create_training_plan(**intent_values(head="instance_segment"))
+        a=self.annotation(segment=True)
+        a["semantics"]["boxes"]=[self.annotation(segment=False)["semantics"]["boxes"][0]]
+        a["semantics"]["polygons"].append({"label":"crack","instance_id":2,
+                                           "geometry":[[24,3],[34,3],[34,9],[24,9]]})
+        self.assertEqual(len(serialize_labels(plan,a,{"crack":0}).splitlines()),2)
+
+    def test_legacy_grouping_fails_closed_for_unmatched_ambiguous_or_multipart(self):
+        for segment in (False,True):
+            plan=create_training_plan(**intent_values(head="instance_segment" if segment else "detect"))
+            a=self.imported_grouped_annotation()
+            def mutations():
+                x=copy.deepcopy(a);x["semantics"]["boxes"][0]["geometry"][2]+=2;yield x
+                x=copy.deepcopy(a);x["semantics"]["boxes"][0]=copy.deepcopy(x["semantics"]["boxes"][1]);yield x
+                x=copy.deepcopy(a);x["semantics"]["boxes"][0]["label"]="other";yield x
+                x=copy.deepcopy(a);x["semantics"]["boxes"].pop();yield x
+                x=copy.deepcopy(a);x["semantics"]["coco_instance_groups"].pop();yield x
+                x=copy.deepcopy(a);g=x["semantics"]["coco_instance_groups"];g[0]["rings"]+=g[1]["rings"];g.pop();yield x
+                x=copy.deepcopy(a);x["semantics"]["boxes"][0]["instance_id"]=5;x["semantics"]["polygons"][1]["instance_id"]=6;yield x
+            for bad in mutations():
+                with self.subTest(segment=segment,bad=bad),self.assertRaises(ValueError):
+                    serialize_labels(plan,bad,{"crack":0,"other":1})
+
     def test_masks_groups_invalid_and_ambiguous_geometry_rejected(self):
         plan = create_training_plan(**intent_values(head="instance_segment"))
         valid = self.annotation(segment=True)

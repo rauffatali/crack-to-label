@@ -5,7 +5,7 @@ import json
 
 from core.trainer import provider_dataset_publication as publication
 from core.trainer import training_plan as plans
-from .dataset_preparation import _target
+from .dataset_preparation import _target, matches_preparation
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +58,7 @@ def validate_execution_request(request, *, project):
     from core.trainer import training_run as run
     from core.trainer import training_workspace as workspace
     from core.trainer.training_initialization import parent_of
+    from core.trainer.training_continuation import continuation_of, validate_source
     from .model_support import resolve_model_target
     if type(request) is not workspace.ExecutionRequest:
         run._fail("provider_preflight_failed")
@@ -74,8 +75,10 @@ def validate_execution_request(request, *, project):
         checkpoint = inputs.pop(target.resource_name, None)
         dataset = publication.read_publication(project.provider_dataset_destination(), value["publication_id"],
                                                expected_assets=tuple(inputs.items()), include_assets=False)
+        from core.trainer.training_capacity import local_research
         if (dataset is None or publication.digest(dataset.manifest) != value["manifest_sha256"]
-                or json.loads(dataset.manifest)["provenance"]["plan"] != value["plan"]):
+                or not matches_preparation(json.loads(dataset.manifest)["provenance"], value["plan"],
+                    local=local_research(value), selection=(value.get("evaluation") or {}).get("selection"))):
             run._fail("provider_preflight_failed")
         from core.trainer.evaluation import checkpoint_binding
         size, digest = checkpoint_binding(value)
@@ -91,11 +94,13 @@ def validate_execution_request(request, *, project):
                 if preflight_pixels(value, inputs) != evaluation["max_image_pixels"]:
                     run._fail("provider_preflight_failed")
             _validate_evaluation_source(project, value)
+        elif continuation_of(value["plan"]) is not None:
+            validate_source(project, value)
         elif parent := parent_of(value["plan"]):
             from core.trainer.model_lake import ModelLake
 
             descriptor, _ = ModelLake(project).registered_initialization(parent["version_id"], parent["role"])
-            if (descriptor != parent or value.get("artifact_policy", {}).get("schema_version") != 4
+            if (descriptor != parent or value.get("artifact_policy", {}).get("schema_version") not in workspace.SCIENTIFIC_POLICY_VERSIONS
                     or any(value.get("software", {}).get(key) != parent[key]
                            for key in ("ultralytics_version", "torch_version"))):
                 run._fail("provider_preflight_failed")
@@ -160,6 +165,8 @@ def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_
             capacity.validate_extended_plan(plan, profile=trusted.PROFILE if trusted_local else None,
                                             accelerated=device_uuid is not None)
         target = resolve_model_target(plan.model_identity)
+        retain_resume = (trusted_local and scientific_results and evaluation is None
+                         and recipe_profile == capacity.LOCAL_RESEARCH_RECIPE)
         wire = plan.to_dict()
         identity = wire["checkpoint_identity"]
         validate_pinned_origin(wire, target.resource_name)
@@ -167,8 +174,22 @@ def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_
         digest = identity["sha256"] if evaluation is None else evaluation["checkpoint_sha256"]
         if type(checkpoint) is not bytes or len(checkpoint) != size or hashlib.sha256(checkpoint).hexdigest() != digest:
             run._fail("provider_preflight_failed")
-        dataset = publication.read_publication(project.provider_dataset_destination(), publication_id)
-        if dataset is None or json.loads(dataset.manifest)["provenance"]["plan"] != wire:
+        destination = project.provider_dataset_destination()
+        if recipe_profile == capacity.LOCAL_RESEARCH_RECIPE:
+            metadata_only = publication.read_publication(destination, publication_id, include_assets=False)
+            if metadata_only is None:
+                run._fail("provider_preflight_failed")
+            from core.trainer.training_research_settings import effective_image_size
+            settings = wire.get("research_settings")
+            image_size = effective_image_size(settings)
+            capacity.local_resource_preflight(project.trainer_root,
+                data_bytes=sum(row["size"] for row in json.loads(metadata_only.manifest)["files"]),
+                model=target.resource_name, batch=wire["training_config"]["batch_size"],
+                image_size=image_size, accelerated=device_uuid is not None, retain_resume=retain_resume)
+        dataset = publication.read_publication(destination, publication_id)
+        if dataset is None or not matches_preparation(json.loads(dataset.manifest)["provenance"], wire,
+                local=recipe_profile == capacity.LOCAL_RESEARCH_RECIPE,
+                selection=(evaluation or {}).get("selection")):
             run._fail("provider_preflight_failed")
         manifest_sha256 = publication.digest(dataset.manifest)
         inputs = tuple(sorted((*dataset.assets, (target.resource_name, checkpoint))))
@@ -176,6 +197,8 @@ def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_
         roles = capacity.PRODUCTION_ROLE_CEILINGS | {"checkpoint": envelope.checkpoint}
         if scientific_results:
             roles = capacity.scientific_roles(envelope.checkpoint)
+        if retain_resume:
+            roles["resume"] = envelope.file
         if evaluation is not None:
             roles = {role: roles[role] for role in ("metrics", "summary")}
         value = {
@@ -185,14 +208,16 @@ def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_
             "recipe": wire["training_config"], "recipe_profile": recipe_profile,
             "files": [[name, len(data), hashlib.sha256(data).hexdigest()] for name, data in inputs],
             "artifact_policy": {
-                "schema_version": 4 if scientific_results else 3, "roles": roles, "aggregate_bytes": sum(roles.values()),
-                "max_artifacts": len(roles), "required_roles": ["metrics", "summary"] if scientific_results else sorted(roles),
+                "schema_version": 5 if retain_resume else 4 if scientific_results else 3,
+                "roles": roles, "aggregate_bytes": sum(roles.values()),
+                "max_artifacts": len(roles), "required_roles": (["last", "metrics", "resume", "summary"] if retain_resume
+                    else ["metrics", "summary"] if scientific_results else sorted(roles)),
                 "checkpoint_selection": "none" if evaluation is not None else
                 "framework_roles" if scientific_results else "opaque_bytes",
                 "binding": {"plan_digest": wire["plan_digest"], "publication_id": publication_id,
                             "manifest_sha256": manifest_sha256, "checkpoint_sha256": digest},
             },
-            "producer_staging": {"schema_version": 1, "capacity_bytes": envelope.staging,
+            "producer_staging": {"schema_version": 1, "capacity_bytes": capacity.retained_staging_bytes(envelope, resume=retain_resume),
                                  "inode_limit": capacity.PRODUCTION_STAGING_INODES},
         }
         if scientific_results:
@@ -242,7 +267,7 @@ def _validate_evaluation_source(project, value):
     with open_verified_output(store, source) as verified:
         execution = verified.execution(source)
         name = PUBLISHED_NAMES[intent["checkpoint_role"]]
-        if (execution is None or execution["artifact_policy"]["schema_version"] != 4
+        if (execution is None or execution["artifact_policy"]["schema_version"] not in (4, 5)
                 or verified.rows.get(f"artifacts/{name}") != (intent["checkpoint_bytes"], intent["checkpoint_sha256"])):
             run._fail("provider_preflight_failed")
     _validate_evaluation_population(project, value, execution)
@@ -257,22 +282,24 @@ def _validate_evaluation_population(project, value, execution):
             run._fail("provider_preflight_failed")
     else:
         plan = plans.training_plan_from_dict(value["plan"])
-        dataset, selection = _independent_dataset(project, plan, execution, intent["selection"]["snapshot_id"])
+        dataset, selection = _independent_dataset(project, plan, execution, intent["selection"]["snapshot_id"],
+                                                  expected_id=value["publication_id"])
         if (selection != intent["selection"] or dataset.publication_id != value["publication_id"]
                 or publication.digest(dataset.manifest) != value["manifest_sha256"]):
             run._fail("provider_preflight_failed")
 
 
-def _independent_dataset(project, plan, source, snapshot_id):
+def _independent_dataset(project, plan, source, snapshot_id, *, expected_id=None):
     from .dataset_preparation import prepare_independent_dataset
-    from core.trainer.training_capacity import RESEARCH_RECIPES
+    from core.trainer.training_capacity import RESEARCH_RECIPES, LOCAL_RESEARCH_RECIPE
     from core.trainer import training_run as run
 
-    source_dataset = publication.read_publication(project.provider_dataset_destination(), source["publication_id"])
+    source_dataset = publication.read_publication(project.provider_dataset_destination(), source["publication_id"], include_assets=False)
     if source_dataset is None or publication.digest(source_dataset.manifest) != source["manifest_sha256"]:
         run._fail("provider_preflight_failed")
     return prepare_independent_dataset(plan, project=project, snapshot_id=snapshot_id, source_dataset=source_dataset,
-        research=source["recipe_profile"] in RESEARCH_RECIPES)
+        research="local" if source["recipe_profile"]==LOCAL_RESEARCH_RECIPE else source["recipe_profile"] in RESEARCH_RECIPES,
+        expected_id=expected_id)
 
 
 def create_evaluation_request(*, project, source_run_id, role, dataset, settings, profile, device,
@@ -299,7 +326,7 @@ def create_evaluation_request(*, project, source_run_id, role, dataset, settings
         target = resolve_model_target(plan.model_identity)
         with open_verified_output(store, source) as output:
             execution = output.execution(source)
-            if (execution is None or execution.get("artifact_policy", {}).get("schema_version") != 4
+            if (execution is None or execution.get("artifact_policy", {}).get("schema_version") not in (4, 5)
                     or trusted != is_trusted_local(execution) or (not trusted and device != "cpu")):
                 run._fail("provider_preflight_failed")
             filename = PUBLISHED_NAMES[role]

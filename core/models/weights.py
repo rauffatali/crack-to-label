@@ -2,19 +2,23 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from core.storage.resources import resource_directory
+
 
 def get_repo_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
 def get_weights_dir() -> Path:
-    return get_repo_root() / "weights"
+    return resource_directory("pretrained")
 
 
 def ensure_weights_dir() -> Path:
-    weights_dir = get_weights_dir()
-    weights_dir.mkdir(parents=True, exist_ok=True)
-    return weights_dir
+    return resource_directory("pretrained", create=True)
+
+
+def get_huggingface_cache_dir(*, create: bool = False) -> Path:
+    return resource_directory("huggingface", create=create)
 
 
 def ensure_download(url: str, filename: str | None = None) -> Path:

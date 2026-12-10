@@ -335,13 +335,14 @@ def _create(command, deadline, *, runtime, _creation_token=None):
         namespace = getattr(runtime, "_namespace_mount", None)
         trusted = getattr(runtime, "_trusted_stage", None)
         scope = None
+        if trusted is not None:
+            from .training_gpu import WorkerScope, host_memory_limit
+            scope = WorkerScope(memory_limit=host_memory_limit(trusted.request.to_dict()))
         process = (_atomic_spawn(command, read_in, write_out, write_err, parent, trusted=True)
                    if trusted is not None else _atomic_spawn(command, read_in, write_out, write_err, parent) if namespace is None
                    else namespace.launch_provider(command, (read_in, write_out, write_err), deadline))
         pidfd = process.pidfd
-        if trusted is not None:
-            from .training_gpu import WorkerScope
-            scope = WorkerScope()
+        if scope is not None:
             scope.attach(process.pid)
         for fd in (read_in, write_out, write_err):
             fds.remove(fd)

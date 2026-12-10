@@ -12,7 +12,7 @@ STARTED = ".cleanup.json"
 COMPLETE = ".cleanup-complete.json"
 PENDING = ".cleanup.pending"
 MARKERS = frozenset((STARTED, COMPLETE, PENDING))
-MAX_MARKER_BYTES = 65536
+MAX_MARKER_BYTES = workspace.LOCAL_METADATA_BYTES
 MAX_RECLAIMED = 128
 
 
@@ -20,7 +20,12 @@ def _fail(code):
     raise StorageResourceError(code)
 
 
-def _redundant(name):
+def _redundant(name, *, preserve_weights=False, evaluation=False):
+    if preserve_weights:
+        # Evaluation input pixels/labels are part of scientific result
+        # verification. Training results use retained metrics and checkpoint
+        # commitments; only their redundant input copies may be removed.
+        return name.startswith("cache/") or (not evaluation and name.startswith("inputs/"))
     return name.startswith("inputs/") or name in {
         "artifacts/checkpoint.pt", "artifacts/best.pt", "artifacts/last.pt",
     }
@@ -30,16 +35,18 @@ def _digest(rows):
     return hashlib.sha256(domain._canonical([list(row) for row in rows])).hexdigest()
 
 
-def _binding(directory, run):
-    if run["state"] != "SUCCEEDED" or "evaluation" in run or run["execution_kind"] != domain.PROVIDER_KIND:
+def _binding(directory, run, *, preserve_weights=False):
+    if (run["state"] != "SUCCEEDED" or (not preserve_weights and "evaluation" in run)
+            or run["execution_kind"] != domain.PROVIDER_KIND):
         _fail("reclamation_unavailable")
-    return {"schema_version": 1, "scope_id": run["scope_id"], "store_id": run["store_id"],
+    return {"schema_version": 2 if preserve_weights else 1, "scope_id": run["scope_id"], "store_id": run["store_id"],
             "run_id": run["run_id"], "revision": run["revision"], "directory": directory.identity,
             "output_sha256": run["result"]["output_sha256"]}
 
 
-def _validate_rows(rows):
-    if type(rows) is not list or not 1 <= len(rows) <= workspace.MAX_FILES:
+def _validate_rows(rows, *, limits=(workspace.MAX_BYTES,workspace.MAX_FILES,workspace.MAX_OBJECTS)):
+    byte_limit,file_limit,_=limits
+    if type(rows) is not list or not 1 <= len(rows) <= file_limit:
         _fail("reclamation_object_changed")
     values = {}
     for row in rows:
@@ -49,15 +56,21 @@ def _validate_rows(rows):
         if (type(name) is not str or name in values or name in MARKERS
                 or not all(workspace._LEAF.fullmatch(part) and part not in (".", "..") for part in name.split("/"))):
             _fail("reclamation_object_changed")
-        domain._integer(size, 0, workspace.MAX_BYTES)
+        domain._integer(size, 0, byte_limit)
         domain._sha(digest)
         values[name] = (name, size, digest)
-    if sum(size for _, size, _ in values.values()) > workspace.MAX_BYTES:
+    if sum(size for _, size, _ in values.values()) > byte_limit:
         _fail("reclamation_object_changed")
     return values
 
 
-def proof(directory, run):
+def preserves_weights(encoded):
+    # Used only after proof() has validated the full marker and output digest.
+    return domain._decode(encoded, limit=MAX_MARKER_BYTES, depth=6)["schema_version"] == 2
+
+
+def proof_metadata(directory, run):
+    """Verify marker and original output commitment without claiming custody."""
     markers = workspace._names(directory) & MARKERS
     if not markers:
         return None
@@ -67,22 +80,34 @@ def proof(directory, run):
     if any(workspace._read(directory, name, MAX_MARKER_BYTES) != encoded for name in markers):
         _fail("reclamation_object_changed")
     wire = domain._decode(encoded, limit=MAX_MARKER_BYTES, depth=6)
-    binding = _binding(directory, run)
+    preserve_weights = wire.get("schema_version") == 2
+    binding = _binding(directory, run, preserve_weights=preserve_weights)
     domain._fields(wire, (*binding, "rows"))
     if domain._canonical(wire) != encoded or any(wire[key] != value for key, value in binding.items()):
         _fail("reclamation_object_changed")
-    expected = _validate_rows(wire["rows"])
+    expected = _validate_rows(wire["rows"],limits=workspace.workspace_limits(directory))
     if _digest(expected.values()) != binding["output_sha256"]:
         _fail("reclamation_object_changed")
+    return ("reclaimed" if COMPLETE in markers else "interrupted", encoded, tuple(expected.values()))
+
+
+def proof(directory, run):
+    metadata = proof_metadata(directory, run)
+    if metadata is None:
+        return None
+    state, encoded, original = metadata
+    preserve_weights = preserves_weights(encoded)
+    expected = {row[0]: row for row in original}
     rows = workspace.inventory(directory, exclude=MARKERS)
     actual = {name: (name, size, digest) for name, size, digest in rows}
     if any(expected.get(name) != item for name, item in actual.items()):
         _fail("reclamation_object_changed")
     missing = expected.keys() - actual.keys()
-    if (any(not _redundant(name) for name in missing)
-            or COMPLETE in markers and any(_redundant(name) for name in actual)):
+    evaluation = "evaluation" in run
+    if (any(not _redundant(name, preserve_weights=preserve_weights, evaluation=evaluation) for name in missing)
+            or state == "reclaimed" and any(_redundant(name, preserve_weights=preserve_weights, evaluation=evaluation) for name in actual)):
         _fail("reclamation_object_changed")
-    return ("reclaimed" if COMPLETE in markers else "interrupted", encoded, rows, tuple(expected.values()))
+    return (state, encoded, rows, original)
 
 
 @contextmanager
@@ -100,7 +125,7 @@ def _file_parent(directory, relative):
         yield directory, leaf
 
 
-def _capture(directory, run):
+def _capture(directory, run, *, preserve_weights=False):
     from .storage_reclamation import _read_bound
     from .training_verified_output import verify_workspace_owner
 
@@ -108,7 +133,7 @@ def _capture(directory, run):
     existing = proof(directory, run)
     if existing is None:
         rows = workspace.inventory(directory)
-        binding = _binding(directory, run)
+        binding = _binding(directory, run, preserve_weights=preserve_weights)
         if _digest(rows) != binding["output_sha256"]:
             _fail("reclamation_object_changed")
         encoded = domain._canonical({**binding, "rows": [list(row) for row in rows]})
@@ -116,11 +141,11 @@ def _capture(directory, run):
             _fail("reclamation_metadata_capacity")
     else:
         state, encoded, rows, _ = existing
-        if state != "interrupted":
+        if state != "interrupted" or preserves_weights(encoded) != preserve_weights:
             _fail("reclamation_unavailable")
     pending = []
     for name, size, digest in rows:
-        if _redundant(name):
+        if _redundant(name, preserve_weights=preserve_weights, evaluation="evaluation" in run):
             with _file_parent(directory, name) as (parent, leaf):
                 pending.append((name, size, digest, _read_bound(parent, leaf, size, digest)))
     return encoded, pending

@@ -1,6 +1,7 @@
 """SQLite run authority with atomic facts, strict replay and explicitly owned recovery."""
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import os
@@ -274,7 +275,32 @@ def _decode_blob(blob, limit):
     return value
 
 
+_READ_MEMO = ContextVar("trainer_read_memo", default=None)
+
+
+@contextmanager
+def _memoized_read(connection):
+    # A memo lives only inside one validated read transaction. No cached
+    # authority survives connection close, mutation, or recovery.
+    token = _READ_MEMO.set((connection, {}))
+    try:
+        yield
+    finally:
+        _READ_MEMO.reset(token)
+
+
 def _load(connection, run_id, marker, *, verify_retry=True):
+    context = _READ_MEMO.get()
+    if context is None or context[0] is not connection:
+        return _load_uncached(connection, run_id, marker, verify_retry=verify_retry)
+    cache = context[1]
+    key = (marker, run_id, verify_retry)
+    if key not in cache:
+        cache[key] = _load_uncached(connection, run_id, marker, verify_retry=verify_retry)
+    return cache[key]
+
+
+def _load_uncached(connection, run_id, marker, *, verify_retry=True):
     lengths = connection.execute("SELECT length(header),length(projection) FROM runs WHERE run_id=?", (run_id,)).fetchone()
     if lengths is None:
         d._fail("run_not_found")
@@ -287,15 +313,10 @@ def _load(connection, run_id, marker, *, verify_retry=True):
         h, projection = _decode_blob(row[1], 2097152), _decode_blob(row[3], 16384)
         d._fields(h, d.header_fields(h))
         d._fields(projection, d.PROJECTION_FIELDS)
-        run = d.training_run_from_dict({**h, **projection})
         if h["run_id"] != run_id or row[0] != run_id or row[2] != d._header_hash(h):
             d._fail("run_record_corrupt")
         owner = p._decode_marker(marker)
         if h["store_id"] != owner["store_id"] or h["scope_id"] != owner["scope_id"]:
-            d._fail("run_record_corrupt")
-        launch = projection["launch"]
-        if launch is not None and any(launch[field] is not None and launch[field]["platform"] != owner["platform"]
-                                      for field in ("runtime_identity", "worker_identity")):
             d._fail("run_record_corrupt")
         if (row[5], row[6]) != (projection["revision"], projection["last_event_sequence"]):
             d._fail("run_record_corrupt")
@@ -306,25 +327,31 @@ def _load(connection, run_id, marker, *, verify_retry=True):
                                      "WHERE run_id=? ORDER BY sequence LIMIT 65536", (run_id,)).fetchall()
         if len(history) != row[5]:
             d._fail("run_record_corrupt")
-        replay = d._initial(h)
+        replay = d._Replay(h)
         previous = "0" * 64
         for sequence, (seq, blob, prior, digest) in enumerate(history, 1):
             event = _decode_blob(blob, 16384)
-            d._event_from_dict(event)
             if (seq != sequence or event["sequence"] != sequence or event["run_id"] != run_id
                     or prior != previous or digest != d._event_hash(event, previous)):
                 d._fail("run_record_corrupt")
             if sequence == 1:
+                d._validate_event(event)
                 if (event["kind"] != "created" or event["payload"] != {"header_sha256": row[2]}
                         or event["timestamp"] != h["created_at"]):
                     d._fail("run_record_corrupt")
             else:
-                old_revision = replay.revision
-                replay = d._reduce(replay, event["kind"], event["payload"], event["timestamp"])
-                if replay.revision != old_revision + 1:
-                    d._fail("run_record_corrupt")
+                replay.advance(event)
             previous = digest
-        if (run != replay or row[7] != previous or row[4] != d._projection_hash(projection, row[2], previous)):
+        run = replay.finish()
+        # The replay validates the complete header and every projection.
+        # Exact canonical equality also rejects type substitutions (e.g. true
+        # for 1) without separately reconstructing the same immutable plan.
+        if (run._encoded != d._canonical({**h, **projection}) or row[7] != previous
+                or row[4] != d._projection_hash(projection, row[2], previous)):
+            d._fail("run_record_corrupt")
+        launch = projection["launch"]
+        if launch is not None and any(launch[field] is not None and launch[field]["platform"] != owner["platform"]
+                                      for field in ("runtime_identity", "worker_identity")):
             d._fail("run_record_corrupt")
         submissions.validate_run_binding(connection, marker, h)
         if verify_retry and (h.get("submission") or {}).get("retry_of") is not None:
@@ -409,6 +436,23 @@ class TrainingRunStore:
             pass
         return value
 
+    @classmethod
+    def _read_context(cls, *, project):
+        """Defer database validation to the immediately following read session."""
+        if cls is not TrainingRunStore:
+            d._fail()
+        root = p._root(project)
+        return _context(project, root, p._verify(project, root), False, inspect_pending=True)
+
+    @classmethod
+    @contextmanager
+    def _read_transaction(cls, *, project):
+        # A newly verified context enters the same coordinated session
+        # immediately. Reopening an existing context still verifies afresh.
+        store = cls._read_context(project=project)
+        with store._checked_session(write=False, inspect_pending=True) as connection:
+            yield store, connection
+
     @contextmanager
     def _session(self, *, write=False, inspect_pending=False):
         if type(self) is not TrainingRunStore:
@@ -416,6 +460,15 @@ class TrainingRunStore:
         if write and not self._writable:
             d._fail("run_store_read_only")
         p._verify(self._project, self._root, self._marker)
+        with self._checked_session(write=write, inspect_pending=inspect_pending) as connection:
+            yield connection
+
+    @contextmanager
+    def _checked_session(self, *, write, inspect_pending):
+        if type(self) is not TrainingRunStore:
+            d._fail()
+        if write and not self._writable:
+            d._fail("run_store_read_only")
         with _sqlite_errors(), p._mutex(self._root), p._lock(self._root):
             p._verify(self._project, self._root, self._marker, coordinated=True)
             if (inspect_pending or self._inspect_pending) and not write:
@@ -456,6 +509,60 @@ class TrainingRunStore:
             ids = connection.execute("SELECT run_id FROM runs WHERE run_id>? ORDER BY run_id LIMIT ?",
                                      (after_run_id or "", limit)).fetchall()
             return tuple(_load(connection, run_id, self._marker) for (run_id,) in ids)
+
+    def list_recent_runs(self, *, after_run_id=None, limit=100):
+        """Read a bounded page in insertion order, newest recorded runs first.
+
+        The UUID cursor anchors the same validated store; row IDs are only
+        internal ordering keys and never substitute for run identity.
+        """
+        d._integer(limit, 1, 1000)
+        if after_run_id is not None:
+            d._uuid(after_run_id)
+        with self._session() as connection:
+            return self._recent_page(connection, after_run_id, limit)
+
+    def _recent_page(self, connection, after_run_id, limit):
+        if after_run_id is None:
+            rows = connection.execute("SELECT run_id FROM runs ORDER BY rowid DESC LIMIT ?", (limit,))
+        else:
+            index = connection.execute("SELECT rowid FROM runs WHERE run_id=?", (after_run_id,)).fetchone()
+            if index is None:
+                d._fail("run_conflict")
+            rows = connection.execute("SELECT run_id FROM runs WHERE rowid<? ORDER BY rowid DESC LIMIT ?",
+                                      (index[0], limit))
+        return tuple(_load(connection, run_id, self._marker) for (run_id,) in rows.fetchall())
+
+    def _test_evaluation_page(self, connection, source_run_id, after_run_id, limit, *, include_validation=False):
+        """Locate a bounded source-specific page, then replay every selected run.
+
+        Header JSON is only a selection hint, never a substitute for the
+        committed header, event chain, or scientific output verification.
+        """
+        d._uuid(source_run_id)
+        d._integer(limit, 1, 1000)
+        datasets = ("independent_test", "training_validation") if include_validation else ("independent_test",)
+        where = ("json_extract(CAST(header AS TEXT), '$.evaluation.source_run_id')=? "
+                 "AND json_extract(CAST(header AS TEXT), '$.evaluation.dataset') IN (" +
+                 ",".join("?" for _ in datasets) + ")")
+        parameters = [source_run_id, *datasets]
+        if after_run_id is not None:
+            cursor = _load(connection, after_run_id, self._marker).to_dict()
+            intent = cursor.get("evaluation") or {}
+            if intent.get("source_run_id") != source_run_id or intent.get("dataset") not in datasets:
+                d._fail("run_conflict")
+            index = connection.execute("SELECT rowid FROM runs WHERE run_id=?", (after_run_id,)).fetchone()
+            where += " AND rowid<?"
+            parameters.append(index[0])
+        parameters.append(limit)
+        rows = connection.execute(f"SELECT run_id FROM runs WHERE {where} ORDER BY rowid DESC LIMIT ?",
+                                  parameters).fetchall()
+        selected = tuple(_load(connection, run_id, self._marker) for (run_id,) in rows)
+        for record in selected:
+            intent = record.to_dict().get("evaluation") or {}
+            if intent.get("source_run_id") != source_run_id or intent.get("dataset") not in datasets:
+                d._fail("run_record_corrupt")
+        return selected
 
     def events(self, run_id, *, after_sequence=0, limit=100):
         d._uuid(run_id)
@@ -498,7 +605,8 @@ class TrainingRunStore:
                         d._fail("run_conflict")
                 elif launch is None or (nonce, controller_id) != (launch["nonce"], launch["controller_id"]):
                     d._fail("run_conflict")
-                if kind in ("worker_admitted", "progress_updated", "process_exit_observed") or (
+                if kind in ("worker_admitted", "progress_updated", "process_exit_observed", "recovery_checkpoint_committed",
+                            "recovery_watch_registered", "recovery_cessation_observed") or (
                         kind == "execution_terminal" and launch is not None and launch["worker_identity"] is not None):
                     d._guard(worker_identity)
                     d._worker(worker_identity)
@@ -552,6 +660,24 @@ class TrainingRunStore:
         if type(progress) not in (d.TrainingRunProgress, d.ProviderProgress):
             d._fail()
         return self._fact(run_id, expected_revision, "progress_updated", {"progress": progress.to_dict()},
+                          nonce=nonce, controller_id=controller_id, worker_identity=worker_identity)
+
+    def _register_recovery_watch(self, run_id, *, expected_revision, nonce, controller_id, worker_identity, watch):
+        return self._fact(run_id, expected_revision, "recovery_watch_registered", {"watch": watch},
+                          nonce=nonce, controller_id=controller_id, worker_identity=worker_identity)
+
+    def _record_recovery_cessation(self, run_id, *, expected_revision, nonce, controller_id,
+                                   worker_identity, watch_sha256, recovery_sha256, lease):
+        from .training_runtime import _ExecutorLease
+        if type(lease) is not _ExecutorLease:
+            d._fail("runtime_conflict")
+        lease.check(self)
+        return self._fact(run_id, expected_revision, "recovery_cessation_observed",
+                          {"watch_sha256": watch_sha256, "recovery_sha256": recovery_sha256},
+                          nonce=nonce, controller_id=controller_id, worker_identity=worker_identity)
+
+    def _commit_recovery_checkpoint(self, run_id, *, expected_revision, nonce, controller_id, worker_identity, recovery_checkpoint):
+        return self._fact(run_id, expected_revision, "recovery_checkpoint_committed", {"recovery_checkpoint": recovery_checkpoint},
                           nonce=nonce, controller_id=controller_id, worker_identity=worker_identity)
 
     def _terminal(self, run_id, *, expected_revision, nonce, controller_id, worker_identity=None, state, result=None, error=None):

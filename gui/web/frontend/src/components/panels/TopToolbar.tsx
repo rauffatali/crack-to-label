@@ -189,7 +189,8 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
         </ToolBtn>
 
         <ToolBtn label="Trainer" onClick={() => navigate('/trainer')}>
-          Trainer
+          <IcoRobot />
+          <span className="hidden sm:inline">Trainer</span>
         </ToolBtn>
 
         <span className="flex-1" />

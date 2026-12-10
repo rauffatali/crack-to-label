@@ -1,67 +1,62 @@
-import { useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '../api/client'
 
-type Candidate = Awaited<ReturnType<typeof api.getTrainerApprovalCandidates>>[number]
-
-export default function TrainingApprovalPanel({ scope, onApproval }: { scope: string; onApproval: () => Promise<void> }) {
-  const [rows, setRows] = useState<Candidate[]>([])
-  const [loaded, setLoaded] = useState(false)
+export default function TrainingSourceImport({ scope, onImported, onBusyChange }: {
+  scope: string; onImported: () => void; onBusyChange: (busy: boolean) => void
+}) {
   const [busy, setBusy] = useState(false)
   const [message, setMessage] = useState('')
+  const [confirmImport, setConfirmImport] = useState(false)
+  const [progress, setProgress] = useState('')
+  const request = useRef<AbortController | null>(null)
+  useEffect(() => () => { request.current?.abort(); onBusyChange(false) }, [onBusyChange])
+  function setPending(value: boolean) { setBusy(value); onBusyChange(value) }
 
-  async function reload() {
-    setBusy(true)
+  async function syncExisting() {
+    if (busy || !confirmImport) return
+    setConfirmImport(false)
+    setPending(true)
+    setMessage('')
+    const controller = new AbortController()
+    request.current?.abort()
+    request.current = controller
     try {
-      setRows(await api.getTrainerApprovalCandidates())
-      setLoaded(true)
-      setMessage('')
-    } catch {
-      setMessage('Annotation readiness could not be loaded.')
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function update(row: Candidate, action: 'adopt' | 'approve') {
-    if (!row.current_raw_identity || busy) return
-    setBusy(true)
-    try {
-      if (action === 'adopt') {
-        await api.adoptTrainerOutput(scope, row.image_id, row.current_raw_identity)
-      } else {
-        await api.approveTrainerOutput(scope, row.image_id, row.current_raw_identity, row.annotation_mode === 'empty')
-        await onApproval()
+      if (await api.getTrainerProject(controller.signal) !== scope) throw new Error('Project changed.')
+      const { job_id } = await api.syncExport(['yolo_bbox', 'yolo_seg', 'metadata_json'], false, scope)
+      for (let attempt = 0; attempt < 900; attempt++) {
+        if (controller.signal.aborted) return
+        const status = await api.getExportStatus(job_id)
+        if (controller.signal.aborted) return
+        setProgress(status.message || 'Preparing saved annotations...')
+        if (status.done) {
+          if (status.error) throw new Error('Export did not complete successfully.')
+          if (await api.getTrainerProject(controller.signal) !== scope) throw new Error('Project changed.')
+          setMessage('Current annotations saved. Select reviewed images below to approve them for training.')
+          setProgress('')
+          await onImported()
+          return
+        }
+        await new Promise(resolve => setTimeout(resolve, 1000))
       }
-      await reload()
+      setMessage('Export status is still pending. Check the Annotator export status before retrying.')
     } catch {
-      setMessage('The annotation changed or is no longer available. Reload before continuing.')
+      if (!controller.signal.aborted) setMessage('Could not complete the annotation export. Check the Annotator for unresolved review or export errors.')
     } finally {
-      setBusy(false)
+      if (!controller.signal.aborted) { setProgress(''); setPending(false) }
     }
   }
 
-  return (
-    <details className="rounded border border-gray-700 p-3">
-      <summary className="cursor-pointer">Review dataset approvals</summary>
-      <p className="my-2 text-sm text-gray-400">Review annotations in the annotator before approving them for training.</p>
-      <button type="button" className="btn-secondary" disabled={busy} onClick={() => { void reload() }}>
-        {loaded ? 'Reload pending images' : 'Show pending images'}
-      </button>
-      {message && <p role="status" className="my-2 text-amber-300">{message}</p>}
-      {loaded && !rows.length && <p className="my-2">No pending images found.</p>}
-      <ul className="mt-2 max-h-52 overflow-y-auto">
-        {rows.map(row => <li key={row.stable_image_id} className="flex flex-wrap items-center justify-between gap-2 p-2">
-          <span className="break-all text-sm">{row.normalized_rel_path} · {row.state.replace(/_/g, ' ')}</span>
-          {row.current_raw_identity && (row.state === 'requires_adoption' || row.state === 'stale') &&
-            <button type="button" className="btn-secondary" disabled={busy} onClick={() => { void update(row, 'adopt') }}>
-              Adopt current annotations
-            </button>}
-          {row.current_raw_identity && row.state === 'awaiting_approval' && row.annotation_mode !== 'unknown' &&
-            <button type="button" className="btn-secondary" disabled={busy} onClick={() => { void update(row, 'approve') }}>
-              {row.annotation_mode === 'empty' ? 'Confirm reviewed empty image' : 'Approve reviewed annotations'}
-            </button>}
-        </li>)}
-      </ul>
-    </details>
-  )
+  return <div className="mt-3 space-y-3 rounded-lg border border-gray-700 bg-gray-900/50 p-3">
+    <p className="text-sm text-gray-300">Direct source training is not yet available in the current Trainer. Source annotations can be imported into Saved App Output, then reviewed and approved.</p>
+    <button type="button" className="btn-secondary" disabled={busy} onClick={() => setConfirmImport(!confirmImport)}>Import existing dataset annotations</button>
+    {confirmImport && <div className="space-y-2 rounded border border-amber-700/70 bg-gray-900/50 p-3">
+      <p className="text-sm">Sync current annotations to app output. Source files are not changed; existing app-output files may be regenerated. Saved edits take precedence. Review and approve the exported images afterward.</p>
+      <div className="flex flex-wrap gap-2">
+        <button type="button" className="btn-primary" disabled={busy} onClick={() => { void syncExisting() }}>Confirm annotation export</button>
+        <button type="button" className="btn-secondary" disabled={busy} onClick={() => setConfirmImport(false)}>Cancel</button>
+      </div>
+    </div>}
+    {progress && <p role="status" className="text-sm text-blue-200">{progress}</p>}
+    {message && <p role="status" className="text-sm text-amber-200">{message}</p>}
+  </div>
 }

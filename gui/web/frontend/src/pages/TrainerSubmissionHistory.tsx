@@ -1,24 +1,28 @@
 import axios from 'axios'
-import { useEffect, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
-import { api, type TrainerCapabilities, type TrainerRun, type TrainerSubmission } from '../api/client'
-import { pendingTrainerOperations, type PendingTrainerOperation } from '../api/trainerPending'
-
-const labels: Record<TrainerSubmission['status'], string> = {
-  preparing: 'Preparing',
-  running: 'Executing',
-  cancel_requested: 'Cancellation requested',
-  finished: 'Finished',
-  failed: 'Failed',
-  cancelled: 'Cancelled',
-  preparation_unverified: 'Preparation ownership unverified',
-  preparation_ready: 'Preparation complete',
-  run_associated: 'Run created before launch',
-  interrupted: 'Preparation interrupted',
-  requires_intervention: 'Manual intervention required',
-}
+import { useState } from 'react'
+import { api, type TrainerRun } from '../api/client'
 
 const messages: Record<string, string> = {
+  provider_training_timeout: 'Framework execution reached its time limit.',
+  provider_heartbeat_timeout: 'The framework stopped reporting progress within its heartbeat window.',
+  provider_native_exit_timeout: 'The worker did not exit within its deadline after reporting results.',
+  provider_staging_verification_timeout: 'Verifying staged output reached its time limit.',
+  cancellation_requires_intervention: 'Trainer could not complete execution or cleanup safely. Check recovery status.',
+  unsupported_preparation_geometry: "Dataset preparation could not safely reconcile the annotation geometry. Review ambiguous box/polygon pairs, multipart masks or unsupported image formats.", ambiguous_training_geometry_representations: "Some images contain mixed geometry without a unique instance correspondence.", invalid_training_source_geometry: "A selected annotation contains invalid geometry. Correct it and create a new snapshot.", duplicate_instance: "Some selected annotations have conflicting instance identities.",
+
+  cuda_out_of_memory: "CUDA ran out of memory. Reduce batch size or image size, or enable AMP in a new experiment.",
+  cuda_amp_incompatible: "The offline AMP compatibility check failed. Use full precision in a new experiment.",
+  local_insufficient_memory: 'Insufficient available RAM for the sealed dataset and training worker.',
+  local_worker_memory_limit: 'The requested model, resolution and batch exceed the native CPU worker memory budget.',
+  local_insufficient_disk: 'Insufficient free space for the prepared dataset, workspace and checkpoints. Review Manage storage; existing results need not be deleted.',
+  publication_capacity: 'Prepared dataset capacity reached for this execution profile. Review Manage storage for unreferenced datasets.',
+  reclamation_preview_stale: 'Storage or experiment dependencies changed. Review a new cleanup preview.',
+  reclamation_interrupted: 'Cleanup was interrupted. Preview the remaining artifacts to resume safely.',
+  reclamation_unavailable: 'This run is not eligible for artifact cleanup.',
+  checkpoint_payload_previously_reclaimed: 'Checkpoint payload was previously reclaimed under the advanced storage action.',
+  pending_preparation: 'Finish or cancel the pending preparation first.',
+  local_dataset_storage_limit: 'The sealed dataset exceeds the current 8 GiB local publication limit.',
+
   preparation_abandoned: 'The preparation owner stopped before a run was associated.',
   ownership_unverified: 'This backend cannot verify execution ownership. Check recovery in run history.',
   submission_busy: 'A preparation owner holds the project lock. Check again after it completes.',
@@ -31,158 +35,27 @@ const messages: Record<string, string> = {
   retry_execution_changed: 'Trainer could not reconstruct the original execution commitment.',
   retry_initialization_changed: 'The original initialization has changed.',
   submission_capacity_exhausted: 'The project has reached its submission history limit.',
+  history_deletion_stale: 'History changed. Review a new deletion preview.',
+  history_deletion_preview_stale: 'The reviewed files or dependencies changed. Preview again before deleting.',
+  history_deletion_object_changed: 'A run-owned file or directory changed. No unreviewed files will be removed.',
+  history_deletion_output_unavailable: 'The original output directory is unavailable; deletion cannot be verified.',
+  history_deletion_output_unverified: 'The retained output no longer matches the committed result. Deletion is blocked.',
+  history_deletion_ownership_unverified: 'Trainer cannot verify ownership of the output directory.',
+  history_deletion_pending: 'Finish the pending deletion before changing other history.',
+  history_deletion_interrupted: 'Deletion was interrupted. Preview the remaining files to resume it safely.',
+  history_deletion_capacity: 'The batch exceeds the durable deletion history limit. Try fewer attempts.',
+  trainer_busy: 'Stop or finish the active Trainer operation before deleting its files.',
 }
 
-function describe(code: string | null) {
+export function describe(code: string | null) {
   return code ? messages[code] ?? code.replace(/_/g, ' ') : ''
 }
 
-function failureMessage(error: unknown) {
+export function failureMessage(error: unknown) {
   return axios.isAxiosError(error) ? describe(error.response?.data?.detail?.code ?? null) : ''
 }
 
-export function TrainerSubmissionHistory({ scope, follow }: { scope: string; follow: (id: string) => void }) {
-  const cap = useRef<TrainerCapabilities | null>(null)
-  const [loaded, setLoaded] = useState(false)
-  const [items, setItems] = useState<TrainerSubmission[]>([])
-  const [loadError, setLoadError] = useState('')
-  const [actionError, setActionError] = useState('')
-  const [pending, setPending] = useState<string | null>(null)
-  const [refresh, setRefresh] = useState(0)
-  const [after, setAfter] = useState<string | null>(null)
-  const [next, setNext] = useState<string | null>(null)
-  const [unconfirmed, setUnconfirmed] = useState(() => pendingTrainerOperations(scope))
-
-  useEffect(() => {
-    const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout>
-    async function read() {
-      setUnconfirmed(pendingTrainerOperations(scope))
-      try {
-        const credentials = cap.current ?? await api.getTrainerCapabilities()
-        if (controller.signal.aborted || credentials.project_scope !== scope) return
-        const page = await api.getTrainerSubmissions(credentials, controller.signal, after)
-        if (controller.signal.aborted || page.project_scope !== scope) return
-        cap.current = credentials
-        setItems(page.items.filter(item => item.scope_id === scope))
-        setNext(page.next_after_submission_id)
-        setLoaded(true)
-        setLoadError('')
-      } catch (error) {
-        if (controller.signal.aborted) return
-        if (axios.isAxiosError(error) && error.response?.status === 403) cap.current = null
-        setLoadError('Submission history is currently unavailable.')
-      }
-      if (!controller.signal.aborted) timer = setTimeout(read, 5000)
-    }
-    void read()
-    return () => { controller.abort(); clearTimeout(timer) }
-  }, [scope, refresh, after])
-
-  async function recover(receipt: TrainerSubmission) {
-    const credentials = cap.current
-    if (pending || credentials?.project_scope !== scope) return
-    setPending(receipt.submission_id)
-    setActionError('')
-    try {
-      await api.acknowledgeTrainerSubmission(credentials, receipt)
-    } catch (error) {
-      setActionError(failureMessage(error) || 'Recovery could not be confirmed.')
-    } finally {
-      setPending(null)
-      setRefresh(value => value + 1)
-    }
-  }
-
-  async function continuePreparation(receipt: TrainerSubmission, launch: boolean) {
-    setPending(receipt.submission_id)
-    setActionError('')
-    try {
-      const current = await api.getTrainerCapabilities()
-      if (current.project_scope !== scope) return
-      await api.continueTrainerPreparation(current, receipt, launch)
-    } catch (error) {
-      setActionError(failureMessage(error) || 'The preparation action could not be confirmed.')
-    } finally {
-      setPending(null)
-      setRefresh(value => value + 1)
-    }
-  }
-
-  function page(cursor: string | null) {
-    setItems([])
-    setLoaded(false)
-    setNext(null)
-    setAfter(cursor)
-  }
-
-  async function resolve(operation: PendingTrainerOperation, submit: boolean) {
-    setPending(operation.intent.submission_id)
-    setActionError('')
-    try {
-      const credentials = await api.getTrainerCapabilities()
-      if (credentials.project_scope !== scope) return
-      const receipt = await api.recoverTrainerOperation(credentials, operation, submit)
-      if (receipt.run_id) follow(receipt.run_id)
-    } catch {
-      setActionError('The request remains unconfirmed. Its saved operation ID can be used again.')
-    } finally {
-      setPending(null)
-      setRefresh(value => value + 1)
-    }
-  }
-
-  return <section aria-label="Trainer submissions" className="space-y-2">
-    <h2 className="text-xl font-semibold">Submission history</h2>
-    {loadError && <p role="status">{loadError}</p>}
-    {actionError && <p role="status">{actionError}</p>}
-    {unconfirmed.map(operation => <article key={operation.intent.submission_id}
-      className="rounded border border-gray-700 p-3 text-sm">
-      <p>Unconfirmed {operation.kind} request <code>{operation.intent.submission_id}</code></p>
-      <button className="btn-secondary mt-2" disabled={pending !== null}
-        onClick={() => { void resolve(operation, false) }}>Check saved receipt</button>
-      <button className="btn-secondary ml-2" disabled={pending !== null}
-        onClick={() => { void resolve(operation, true) }}>Resend original request</button>
-    </article>)}
-    {loaded && items.length === 0 && <p>No durable submissions for this project.</p>}
-    {items.map(receipt => (
-      <article key={receipt.submission_id} className="rounded border border-gray-700 p-3 text-sm">
-        <div className="font-semibold">{receipt.kind === 'retry' ? 'Training retry' :
-          receipt.kind === 'training' ? 'Training' : 'Evaluation'} · {labels[receipt.status]}</div>
-        <code className="text-xs">{receipt.submission_id}</code>
-        <p>Created {new Date(receipt.created_at).toLocaleString()} · Updated {new Date(receipt.updated_at).toLocaleString()}</p>
-        {receipt.preparation && <p>{receipt.preparation.completed} of {receipt.preparation.total} dataset files processed</p>}
-        {receipt.error && <p className="text-amber-300">{describe(receipt.error)}</p>}
-        {receipt.run_id && <button className="btn-secondary mt-2" onClick={() => follow(receipt.run_id!)}>
-          Find associated run
-        </button>}
-        {receipt.retry_of && <button className="btn-secondary ml-2" onClick={() => follow(receipt.retry_of!)}>
-          Find previous attempt
-        </button>}
-        {receipt.prepare_only && <Link className="btn-secondary" to={`/trainer?view=new&submission=${receipt.submission_id}`}>
-          {receipt.experiment_name || 'Open experiment'}
-        </Link>}
-        {!receipt.prepare_only && receipt.kind === 'training' && (receipt.status === 'preparation_unverified' || receipt.status === 'preparation_ready') &&
-          <button type="button" className="btn-secondary mt-2" disabled={pending !== null}
-            onClick={() => { void continuePreparation(receipt, receipt.status === 'preparation_ready') }}>
-            {receipt.status === 'preparation_ready' ? 'Start prepared training' : 'Resume dataset preparation'}
-          </button>}
-        {(receipt.status === 'preparation_unverified' || receipt.status === 'run_associated') &&
-          <div className="mt-2">
-            <p>Trainer checks whether the project owner has stopped before recording prelaunch recovery.</p>
-            <button type="button" className="btn-secondary" disabled={pending !== null}
-              onClick={() => { void recover(receipt) }}>
-              {receipt.status === 'run_associated' ? 'Cancel unstarted run' : 'Record interrupted preparation'}
-            </button>
-          </div>}
-      </article>
-    ))}
-    {after && <button className="btn-secondary" onClick={() => page(null)}>Newest submissions</button>}
-    {next && <button className="btn-secondary ml-2" onClick={() => page(next)}>Older submissions</button>}
-  </section>
-}
-
-export function TrainerRetry({ scope, run, follow }: { scope: string; run: TrainerRun; follow: (id: string) => void }) {
+export function TrainerRetry({ scope, run, follow, onChanged }: { scope: string; run: TrainerRun; follow: (id: string) => void; onChanged?:()=>void }) {
   const [id, setId] = useState<string | null>(null)
   const [pending, setPending] = useState(false)
   const [message, setMessage] = useState('')
@@ -208,6 +81,7 @@ export function TrainerRetry({ scope, run, follow }: { scope: string; run: Train
       setMessage(failureMessage(error) || 'Retry could not be confirmed. Check submission history.')
     } finally {
       setPending(false)
+      onChanged?.()
     }
   }
 

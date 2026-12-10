@@ -1,249 +1,35 @@
-import axios from 'axios'
-import { useEffect, useState } from 'react'
-import { Link, useSearchParams } from 'react-router-dom'
-import { api, type TrainerRun, type TrainerRunRecovery, type TrainerSubmission } from '../api/client'
+import { useEffect, useState, useRef } from 'react'
+import { Link, useLocation, useSearchParams } from 'react-router-dom'
+import AnnotatorLink from '../components/AnnotatorLink'
+import { api } from '../api/client'
 import { useStore } from '../store'
 import TrainingStartForm from './TrainingStartForm'
+import TrainerResumeSetup from './TrainerResumeSetup'
 import TrainerRunResults from './TrainerRunResults'
-import { TrainerRetry, TrainerSubmissionHistory } from './TrainerSubmissionHistory'
+import TrainerExperimentHistory from './TrainerExperimentHistory'
 import { TrainerStoragePanel } from './TrainerStoragePanel'
 import { ProjectLake } from './ModelLakePage'
-
-const stateLabel: Record<TrainerRun['state'], string> = {
-  CREATED: 'Created',
-  STARTING: 'Starting',
-  RUNNING: 'Running',
-  CANCEL_REQUESTED: 'Cancellation requested',
-  SUCCEEDED: 'Succeeded',
-  FAILED: 'Failed',
-  CANCELLED: 'Cancelled',
-  INTERRUPTED: 'Interrupted',
-}
-
-const recoveryLabel: Record<TrainerRunRecovery['status'], string> = {
-  not_started: 'Execution has not started.',
-  terminal: 'The run has a recorded terminal state.',
-  busy: 'Another operation holds the Trainer lock. Check again after it completes.',
-  unverified: 'Worker ownership could not be verified. Manual intervention is required.',
-  alive_unowned: 'The recorded worker is alive, but the current Trainer does not own it.',
-  cessation_observed: 'The recorded worker has stopped. Manual intervention is required.',
-  requires_intervention: 'Runtime or output evidence is incomplete. Manual intervention is required.',
-}
-
-const errorLabel: Record<string, string> = {
-  provider_training_timeout: 'Framework execution reached its time limit.',
-  provider_heartbeat_timeout: 'The framework stopped reporting progress within its heartbeat window.',
-  provider_native_exit_timeout: 'The worker did not exit within its deadline after reporting results.',
-  provider_staging_verification_timeout: 'Verifying staged output reached its time limit.',
-  cancellation_requires_intervention: 'Trainer could not complete execution or cleanup safely. Check recovery status.',
-}
-
-function RunRecovery({ scope, run }: { scope: string; run: TrainerRun }) {
-  const [message, setMessage] = useState('')
-  const [checking, setChecking] = useState(false)
-
-  async function check() {
-    setChecking(true)
-    setMessage('')
-    try {
-      const observed = await api.checkTrainerRunRecovery(scope, run)
-      if (observed.project_scope !== scope || observed.run_id !== run.run_id || observed.revision !== run.revision) {
-        setMessage('Run status changed. Refresh the run before checking again.')
-        return
-      }
-      setMessage(recoveryLabel[observed.status])
-    } catch (failure) {
-      setMessage(axios.isAxiosError(failure) && failure.response?.status === 409
-        ? 'Recovery could not be verified. Check the latest run state and try again.'
-        : 'Recovery status is currently unavailable.')
-    } finally {
-      setChecking(false)
-    }
-  }
-
-  return <div className="mt-2">
-    <button type="button" className="btn-secondary" disabled={checking} onClick={() => { void check() }}>
-      {checking ? 'Checking recovery…' : 'Check recovery'}
-    </button>
-    {message && <p role="status" className="mt-1 text-gray-300">{message}</p>}
-  </div>
-}
-
-function RunHistory({ submittedRun, follow }: { submittedRun: string | null; follow: (id: string) => void }) {
-  const [cursors, setCursors] = useState<(string | null)[]>([null])
-  const [page, setPage] = useState<Awaited<ReturnType<typeof api.getTrainerRuns>> | null>(null)
-  const [error, setError] = useState('')
-  const [projectScope, setProjectScope] = useState<string | null>(null)
-  const [cancelPending, setCancelPending] = useState<string | null>(null)
-  const [cancelMessage, setCancelMessage] = useState('')
-  const [selected, setSelected] = useState<TrainerRun | null>(null)
-  const cursor = cursors[cursors.length - 1]
-
-  useEffect(() => {
-    const controller = new AbortController()
-    let timer: ReturnType<typeof setTimeout> | undefined
-    async function refresh() {
-      try {
-        if (projectScope === null) {
-          const scope = await api.getTrainerProject(controller.signal)
-          if (!controller.signal.aborted) setProjectScope(scope)
-          return
-        }
-        const value = await api.getTrainerRuns(projectScope, cursor, controller.signal)
-        if (submittedRun && cursor === null && !value.items.some(run => run.run_id === submittedRun)) {
-          value.items.unshift(await api.getTrainerRun(projectScope, submittedRun, controller.signal))
-        }
-        if (controller.signal.aborted) return
-        setPage(previous => ({
-          ...value,
-          items: value.items.map(run => previous?.items.find(item =>
-            item.run_id === run.run_id && item.revision > run.revision) ?? run),
-        }))
-        setError('')
-      } catch (failure) {
-        if (controller.signal.aborted) return
-        if (axios.isAxiosError(failure) && failure.response?.status === 404) {
-          setPage({ items: [], next_after_run_id: null })
-          setError('')
-        } else {
-          setError('Training history is currently unavailable.')
-        }
-      }
-      if (!controller.signal.aborted) timer = setTimeout(refresh, 3000)
-    }
-    void refresh()
-    return () => {
-      controller.abort()
-      clearTimeout(timer)
-    }
-  }, [cursor, projectScope, submittedRun])
-
-  function findRun(id: string) {
-    setCursors([null])
-    follow(id)
-  }
-
-  async function cancel(run: TrainerRun) {
-    if (projectScope === null || cancelPending !== null) return
-    setCancelPending(run.run_id)
-    setCancelMessage('')
-    try {
-      const updated = await api.cancelTrainerRun(projectScope, run)
-      setPage(previous => previous && ({
-        ...previous,
-        items: previous.items.map(item =>
-          item.run_id === updated.run_id && item.revision <= updated.revision ? updated : item),
-      }))
-    } catch {
-      setCancelMessage('Cancellation could not be confirmed. Check the current run state before retrying.')
-    } finally {
-      setCancelPending(null)
-    }
-  }
-
-  const next = page?.next_after_run_id
-  return (
-    <>
-      {error && <p role="status" className="text-amber-300">{error}</p>}
-      {cancelMessage && <p role="status" className="text-amber-300">{cancelMessage}</p>}
-      {!page && !error && <p role="status">Loading training historyâ€¦</p>}
-      {page && page.items.length === 0 && <p>No recorded runs for this project.</p>}
-      {page && page.items.length > 0 && (
-        <div className="overflow-x-auto">
-          <table className="w-full text-left text-sm">
-            <thead className="text-gray-400">
-              <tr>
-                <th scope="col" className="p-3">Run</th>
-                <th scope="col" className="p-3">State</th>
-                <th scope="col" className="p-3">Progress</th>
-                <th scope="col" className="p-3">Result</th>
-              </tr>
-            </thead>
-            <tbody>
-              {page.items.map((run) => (
-                <tr key={run.run_id} className="border-t border-gray-700 align-top">
-                  <th scope="row" className="p-3 font-normal">
-                    <div>{run.evaluation_source_run_id ? 'Checkpoint evaluation' : run.execution_kind === 'contract_probe' ? 'Contract probe' : 'Ultralytics training'}</div>
-                    <div className="text-gray-400">{new Date(run.created_at).toLocaleString()}</div>
-                    <code className="text-xs text-gray-400">{run.run_id}</code>
-                    {run.retry_of && <button className="btn-secondary mt-2" onClick={() => findRun(run.retry_of!)}>
-                      Find previous attempt
-                    </button>}
-                  </th>
-                  <td className="p-3">
-                    <div>{stateLabel[run.state]}</div>
-                    {run.execution_kind === 'ultralytics_train_v1' &&
-                     (run.state === 'CREATED' || run.state === 'STARTING' || run.state === 'RUNNING') && (
-                      <button type="button" className="btn-secondary mt-2"
-                        disabled={cancelPending !== null} onClick={() => { void cancel(run) }}>
-                        {cancelPending === run.run_id ? 'Requesting cancellationâ€¦' : 'Cancel run'}
-                      </button>
-                    )}
-                  </td>
-                  <td className="p-3">
-                    {run.progress.completed} / {run.progress.total}
-                    {run.evaluation_source_run_id ? ' evaluation steps' :
-                      run.execution_kind === 'ultralytics_train_v1' ? ' epochs' : ''}
-                    {run.evaluation_source_run_id && run.state === 'RUNNING' && (
-                      <div className="text-gray-400">
-                        {run.progress.completed === 0 ? 'Verifying inputs and loading the model' :
-                          run.progress.completed === run.progress.total ? 'Verifying retained evidence' :
-                          'Evaluating the selected dataset'}
-                      </div>
-                    )}
-                  </td>
-                  <td className="p-3">
-                    {run.result?.kind === 'ultralytics_train_v1' && (
-                      <>
-                        <button type="button" className="btn-secondary"
-                          aria-expanded={selected?.run_id === run.run_id}
-                          onClick={() => setSelected(selected?.run_id === run.run_id ? null : run)}>
-                          {selected?.run_id === run.run_id ? 'Hide results' : 'View verified results'}
-                        </button>
-                      </>
-                    )}
-                    {run.error && <p className="break-words text-xs text-amber-300" title={run.error.code}>
-                      {errorLabel[run.error.code] ?? run.error.code}
-                    </p>}
-                    {projectScope && run.execution_kind === 'ultralytics_train_v1' && run.state !== 'SUCCEEDED' &&
-                      <RunRecovery key={`recovery-${run.revision}`} run={run} scope={projectScope} />}
-                    {projectScope && <TrainerRetry key={`retry-${run.revision}`} scope={projectScope} run={run} follow={findRun} />}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      {selected && projectScope && <TrainerRunResults key={selected.run_id}
-        run={selected} scope={projectScope} peers={page?.items ?? []} follow={follow} />}
-      {(cursors.length > 1 || next) && (
-        <nav aria-label="Training runs pages" className="mt-4 flex gap-3">
-          <button type="button" className="btn-secondary" disabled={cursors.length === 1} onClick={() => {
-            setPage(null)
-            setCursors(cursors.slice(0, -1))
-          }}>Previous</button>
-          <button type="button" className="btn-secondary" disabled={!next} onClick={() => {
-            if (next) {
-              setPage(null)
-              setCursors([...cursors, next])
-            }
-          }}>Next</button>
-        </nav>
-      )}
-      {projectScope && <TrainerSubmissionHistory key={projectScope} scope={projectScope} follow={findRun} />}
-    </>
-  )
-}
+import { IcoPlus, IcoSettings } from '../components/icons/Icons'
 
 export default function TrainingRunsPage() {
   const datasetPath = useStore((store) => store.datasetPath)
+  const [query] = useSearchParams()
+  const main = useRef<HTMLElement>(null)
+  const view = query.get('view')
+  const resultId = view === 'results' ? query.get('run') : null
+  useEffect(() => { main.current?.scrollTo({top:0}) }, [view,resultId])
   return (
-    <main className="h-full overflow-y-auto bg-gray-900 p-6 text-gray-100">
-      <div className="mx-auto max-w-6xl space-y-5">
-        <header className="flex flex-wrap items-center justify-between gap-3">
-          <h1 className="text-2xl font-semibold">Trainer</h1>
-          <Link className="btn-secondary" to={datasetPath ? '/annotate' : '/'}>Back to project</Link>
+    <main ref={main} className={`h-[100dvh] overflow-y-auto overflow-x-hidden bg-gray-900 text-gray-200 px-4 ${query.get('view') === 'new' ? 'scroll-pt-36 scroll-pb-28' : ''}`}>
+      <div className="max-w-[1400px] mx-auto space-y-5 pt-6 pb-12">
+        <nav className="flex flex-wrap items-center gap-3" aria-label="Primary pages">
+          <AnnotatorLink />
+          <Link to="/collector" className="btn-ghost text-sm text-gray-400 py-1.5 px-2">Collector</Link>
+          <Link to="/analytics" className="btn-ghost text-sm text-gray-400 py-1.5 px-2">Analytics</Link>
+          <Link to="/setup" className="btn-ghost text-sm text-gray-500 py-1.5 px-2">Setup</Link>
+        </nav>
+        <header>
+          <h1 className="text-3xl font-semibold text-gray-100">Trainer</h1>
+          <p className="mt-1 text-sm text-gray-400">Your models first. Technical training details stay one click away.</p>
         </header>
         {datasetPath ? <ProjectTraining key={datasetPath} /> : <p>Open a project to view its training history.</p>}
       </div>
@@ -251,64 +37,79 @@ export default function TrainingRunsPage() {
   )
 }
 
+const advancedPages = [
+  ['storage','Manage storage','Inspect retained resources and preview safe cleanup.'],
+  ['compute','Compute information','Review available execution profiles and devices.'],
+  ['lifecycle','Model lifecycle settings','Configure baseline, evaluation policy and promotion.'],
+] as const
+
+function TrainerAdvancedMenu({view}:{view:string}){
+  const [open,setOpen]=useState(false)
+  const button=useRef<HTMLButtonElement>(null)
+  const location=useLocation()
+  useEffect(()=>setOpen(false),[location.key])
+  return <div className="sm:relative" onBlur={event=>{
+    if(!event.currentTarget.contains(event.relatedTarget as Node|null))setOpen(false)
+  }} onKeyDown={event=>{
+    if(event.key==='Escape'){event.preventDefault();setOpen(false);button.current?.focus()}
+  }}>
+    <button ref={button} type="button" className={`btn-secondary min-h-11 ${advancedPages.some(([id])=>id===view)?'border-blue-400 text-blue-200':''}`}
+      aria-expanded={open} aria-controls="trainer-advanced-links" onClick={()=>setOpen(value=>!value)}>
+      <IcoSettings/> Advanced <span aria-hidden="true" className="text-gray-400">{open?'▴':'▾'}</span>
+    </button>
+    {open&&<div id="trainer-advanced-links" className="absolute left-0 right-0 top-full z-30 mt-2 space-y-1 rounded-lg border border-gray-700 bg-gray-800 p-2 shadow-xl sm:left-auto sm:w-72">
+      {advancedPages.map(([id,label,description])=><Link key={id} className="block rounded-md p-3 hover:bg-gray-700 focus-visible:ring-2 focus-visible:ring-blue-400"
+        to={`/trainer?view=${id}`} aria-label={label} aria-current={view===id?'page':undefined} onClick={()=>setOpen(false)}>
+        <span className="block text-sm font-medium">{label}</span><span className="mt-1 block text-xs text-gray-400">{description}</span>
+      </Link>)}
+    </div>}
+  </div>
+}
+
 function ProjectTraining() {
   const [query, setQuery] = useSearchParams()
+  const location = useLocation()
+  // In-place wizard transitions retain their instance; external navigation restores a new one.
+  const wizardKey = typeof location.state?.trainerWizardKey === 'string'
+    ? location.state.trainerWizardKey : location.key
   const run = query.get('run')
   const view = query.get('view') ?? (run ? 'runs' : 'models')
   const follow = (id: string) => setQuery({ view: 'runs', run: id })
   return <>
-    <nav aria-label="Trainer workspace" className="flex flex-wrap gap-2 border-b border-gray-700 pb-3">
-      {([['models', 'Models'], ['runs', 'Training runs'], ['storage', 'Data & storage'], ['compute', 'Compute']]).map(([id, label]) =>
-        <Link key={id} to={id === 'models' ? '/trainer' : `/trainer?view=${id}`}
-          aria-current={view === id ? 'page' : undefined}
-          className={view === id ? 'btn-primary' : 'btn-secondary'}>{label}</Link>)}
-      <Link to="/trainer?view=new" className="btn-primary sm:ml-auto">Start new training</Link>
-    </nav>
-    {view === 'models' && <><RecentExperiments /><ProjectLake key={query.toString()} /></>}
-    {view === 'runs' && <RunHistory key={run ?? ''} submittedRun={run} follow={follow} />}
+    <div className="relative flex flex-wrap items-center gap-3 border-b border-gray-700 pb-3">
+      {view === 'results' ? <nav aria-label="Trainer workspace" className="flex flex-wrap items-center gap-2 text-sm">
+        <Link to="/trainer?view=runs" className="btn-ghost min-h-11">Training runs</Link>
+        <span aria-hidden="true" className="text-gray-500">/</span>
+        <span aria-current="page" className="font-medium text-gray-100">Results</span>
+        <Link to="/trainer" className="btn-ghost min-h-11">Models</Link>
+      </nav> : view === 'new' ? <nav aria-label="Trainer workspace" className="flex flex-wrap items-center gap-2 text-sm">
+        <Link to="/trainer" className="btn-ghost min-h-11">Models</Link>
+        <span aria-hidden="true" className="text-gray-500">/</span>
+        <span aria-current="page" className="font-medium text-gray-100">{query.has('resume')?'Resume training':'New training'}</span>
+      </nav> : <nav aria-label="Trainer workspace" className="flex flex-wrap gap-1 rounded-lg border border-gray-700 bg-gray-800 p-1">
+        {([['models', 'Models'], ['runs', 'Training runs']]).map(([id, label]) =>
+          <Link key={id} to={id === 'models' ? '/trainer' : `/trainer?view=${id}`}
+            aria-current={view === id ? 'page' : undefined}
+            className={['rounded-md px-3 py-2 text-sm font-medium outline-none',
+              'focus-visible:ring-2 focus-visible:ring-blue-400 focus-visible:ring-offset-2 focus-visible:ring-offset-gray-900',
+              view === id ? 'bg-blue-600 text-white' : 'text-gray-300 hover:bg-gray-700 hover:text-white'].join(' ')}>{label}</Link>)}
+      </nav>}
+      {view !== 'new' && view !== 'results' && <TrainerAdvancedMenu view={view}/>}
+      {view !== 'new' && view !== 'results' && <Link to="/trainer?view=new" className="btn-primary min-h-11 px-4 sm:ml-auto">
+        <IcoPlus />
+        Start new training
+      </Link>}
+      {view === 'new' && <Link to="/trainer?view=runs" className="btn-ghost min-h-11 sm:ml-auto">Training runs</Link>}
+    </div>
+    {view === 'models' && <ProjectLake key={query.toString()} />}
+    {view === 'runs' && <TrainerExperimentHistory key={run ?? ''} submittedRun={run} follow={follow} />}
+    {view === 'results' && <TrainerRunResults key={run ?? ''} id={run} follow={follow} />}
     {view === 'storage' && <TrainerStoragePanel />}
     {view === 'compute' && <TrainerCompute />}
-    {view === 'new' && <TrainingStartForm onRun={follow} />}
+    {view === 'lifecycle' && <ProjectLake key={query.toString()} lifecycleOnly/>}
+    {view === 'new' && (query.has('resume')&&!query.has('submission')?<TrainerResumeSetup key={query.get('resume')!} runId={query.get('resume')!}/>:<TrainingStartForm key={wizardKey} wizardKey={wizardKey} onRun={follow}
+      onResults={id=>setQuery({view:'results',run:id})} />)}
   </>
-}
-
-function RecentExperiments() {
-  const [items, setItems] = useState<TrainerSubmission[]>([])
-  useEffect(() => {
-    const request = new AbortController()
-    let timer: ReturnType<typeof setTimeout>
-    async function read() {
-      try {
-        const cap = await api.getTrainerCapabilities()
-        if (request.signal.aborted) return
-        const page = await api.getTrainerSubmissions(cap, request.signal, null)
-        if (!request.signal.aborted && page.project_scope === cap.project_scope) {
-          setItems(page.items.filter(item => item.scope_id === cap.project_scope && (
-            item.experiment_name || ['preparing', 'running', 'cancel_requested', 'preparation_ready',
-              'preparation_unverified', 'requires_intervention'].includes(item.status)
-          )).slice(0, 4))
-        }
-      } catch {
-        if (!request.signal.aborted) setItems([])
-      }
-      if (!request.signal.aborted) timer = setTimeout(read, 5000)
-    }
-    void read()
-    return () => { request.abort(); clearTimeout(timer) }
-  }, [])
-  if (!items.length) return null
-  return <section aria-label="Recent experiments" className="space-y-2">
-    <h2 className="text-lg font-semibold">Recent experiments</h2>
-    <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">{items.map(item => <li key={item.submission_id}>
-      <Link className="block rounded border border-gray-700 bg-gray-800 p-3 hover:border-blue-400"
-        to={item.run_id ? `/trainer?view=runs&run=${item.run_id}` : item.prepare_only
-          ? `/trainer?view=new&submission=${item.submission_id}` : '/trainer?view=runs'}>
-        <span className="block break-words font-medium">{item.experiment_name ??
-          (item.kind === 'evaluation' ? 'Evaluation' : 'Training experiment')}</span>
-        <span className="text-sm text-gray-300">{item.status.replace(/_/g, ' ')}</span>
-      </Link>
-    </li>)}</ul>
-  </section>
 }
 
 function TrainerCompute() {
@@ -321,10 +122,10 @@ function TrainerCompute() {
     return () => { active = false }
   }, [])
   if (!cap) return <p role="status">{failed ? 'Compute capabilities are unavailable.' : 'Checking compute capabilities…'}</p>
-  return <section><h2 className="text-xl font-semibold">Compute</h2>
+  return <section className="panel p-4"><h2 className="text-lg font-semibold text-gray-100">Compute information</h2>
     <p>{cap.framework_available ? 'Trainer framework available' : 'Trainer framework unavailable'}</p>
     <ul className="mt-3 space-y-2">{Object.entries(cap.profiles).map(([profile, devices]) =>
-      <li key={profile}>{profile === 'trusted-local-v1' ? 'Trusted local' : 'Strict Linux CPU'} · {
+      <li key={profile}>{profile === 'trusted-local-v1' ? 'Local' : profile === 'strict-linux-cpu-v1' ? 'Local (isolated Linux CPU)' : profile} · {
         devices.map(id => cap.devices.find(device => device.id === id)?.label ?? id).join(', ') || 'Unavailable'}</li>)}</ul>
   </section>
 }

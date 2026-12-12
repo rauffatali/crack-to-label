@@ -333,6 +333,12 @@ export interface AICategory {
   available: boolean;
 }
 
+export type InferenceDevice = 'auto' | 'cpu' | 'cuda' | 'mps'
+export interface DeviceCapabilities {
+  available: Exclude<InferenceDevice, 'auto'>[]
+  cuda_name: string | null
+}
+
 export interface AIModelInfo {
   name: string;
   provider?: string;
@@ -346,6 +352,7 @@ export interface AIModelInfo {
   size_labels: Record<string, string>;
   checkpoint_ids?: Record<string, string>;
   supported_devices: string[];
+  explicit_devices?: string[];
   gated?: boolean;
   auth_provider?: string | null;
   repository_id?: string | null;
@@ -357,6 +364,7 @@ export interface AIModelInfo {
 }
 
 export interface AIConfig {
+  device?: InferenceDevice;
   category: string;
   model: string;
   provider?: string;
@@ -371,6 +379,7 @@ export interface AIConfig {
 }
 
 export interface AIRuntimeIdentity {
+  requested_device?: InferenceDevice | null;
   display_name?: string | null;
   source_type?: string | null;
   source_label?: string | null;

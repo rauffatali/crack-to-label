@@ -56,7 +56,7 @@ class HFDETRModelRunner(HuggingFaceModelRunner):
         try:
             outputs = self._forward(rgb)
         except torch.OutOfMemoryError as exc:
-            if self.device.type != "cuda" or not self._fallback_to_cpu_on_oom():
+            if self.device.type != "cuda" or self.strict_device or not self._fallback_to_cpu_on_oom():
                 raise RuntimeError(
                     "CUDA ran out of memory during Hugging Face DETR inference. "
                     "Reduce Max Input Size in AI Settings, select a smaller model, "

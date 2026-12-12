@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
+import type { InferenceDevice } from '../../types'
 import { Link } from 'react-router-dom'
 import { api, modelLakeError, type AnnotationModel } from '../../api/client'
 import { rememberModel } from '../../lib/sessionPersistence'
@@ -6,6 +7,8 @@ import { useStore } from '../../store'
 
 type Catalog = Awaited<ReturnType<typeof api.getAnnotationCatalog>>
 type Props = {
+  enabled: boolean
+  device: InferenceDevice
   initial?: string
   onSelect: (reference: string) => void
   busy: boolean
@@ -39,7 +42,7 @@ function Provenance({ row }: { row: AnnotationModel }) {
   </details>
 }
 
-export default function RegisteredModels({ initial, onSelect, busy, setBusy }: Props) {
+export function useRegisteredModels({ enabled, device, initial, onSelect, busy, setBusy }: Props) {
   const status = useStore(s => s.aiStatus)
   const loaded = status?.loaded_model
   const refreshStatus = useStore(s => s.loadAIStatus)
@@ -50,11 +53,14 @@ export default function RegisteredModels({ initial, onSelect, busy, setBusy }: P
   const [search, setSearch] = useState('')
   const [project, setProject] = useState('')
   const [task, setTask] = useState('')
-  const [device, setDevice] = useState('cpu')
   const [trust, setTrust] = useState('')
   const pending = busy || Boolean(status?.loading)
 
   useEffect(() => {
+    if (!enabled) {
+      setCatalog(undefined)
+      return
+    }
     const controller = new AbortController()
     setCatalog(undefined)
     setError('')
@@ -62,7 +68,6 @@ export default function RegisteredModels({ initial, onSelect, busy, setBusy }: P
     api.getAnnotationCatalog(controller.signal).then(data => {
       if (controller.signal.aborted) return
       setCatalog(data)
-      setDevice('cpu')
       setProject('')
       setTask('')
       setSearch('')
@@ -70,7 +75,9 @@ export default function RegisteredModels({ initial, onSelect, busy, setBusy }: P
       if (!controller.signal.aborted) setError(modelLakeError(issue))
     })
     return () => controller.abort()
-  }, [revision])
+  }, [enabled, revision])
+
+  useEffect(() => { setTrust('') }, [enabled, device])
 
   const rows = useMemo(() => [...(catalog?.versions ?? [])].sort((a, b) =>
     Number(Boolean(a.compatibility_error)) - Number(Boolean(b.compatibility_error))
@@ -130,7 +137,9 @@ export default function RegisteredModels({ initial, onSelect, busy, setBusy }: P
         if (current.loaded && actual?.generation === result.attempt_id && actual.version_id === selected.id
           && actual.project_scope === selected.source_scope && actual.destination_scope === catalog.destination_scope
           && actual.dataset_generation === catalog.dataset_generation && actual.checkpoint_sha256 === selected.sha256
-          && actual.preview === preview && actual.device === device) return
+          && actual.preview === preview && actual.requested_device === device
+          && actual.device && catalog.devices.some(kind => kind === actual.device)
+          && (device === 'auto' || actual.device === device)) return
         break
       }
       setError('Could not confirm this load. Check the current model before predicting.')
@@ -142,7 +151,7 @@ export default function RegisteredModels({ initial, onSelect, busy, setBusy }: P
     }
   }
 
-  return <section aria-label="My Models" className="space-y-3 text-sm">
+  const content = <section aria-label="My Models" className="space-y-3 text-sm">
     <div className="flex items-center justify-between gap-2">
       <Link className="text-blue-300 underline underline-offset-2" to="/trainer?view=models">Manage models in Trainer</Link>
       <button type="button" className="btn-ghost text-xs" disabled={pending} onClick={() => refresh(v => v + 1)}>Refresh</button>
@@ -158,7 +167,7 @@ export default function RegisteredModels({ initial, onSelect, busy, setBusy }: P
       {!rows.length && !catalog.issues.length && !catalog.truncated && <p className="py-4 text-gray-300">
         No registered models yet. In Trainer, choose a completed run and register its best or last checkpoint.</p>}
       {rows.length > 0 && <>
-        <div className="grid grid-cols-2 gap-2 sm:grid-cols-[1.3fr_1fr_1fr]">
+        <fieldset disabled={pending} className="grid min-w-0 grid-cols-2 gap-2 sm:grid-cols-[1.3fr_1fr_1fr]">
           <input className="input col-span-2 sm:col-span-1" type="search" placeholder="Search models" aria-label="Search models"
             value={search} onChange={event => { setSearch(event.target.value); setTrust('') }} />
           <select className="input min-w-0" aria-label="Filter by project" value={project}
@@ -171,7 +180,7 @@ export default function RegisteredModels({ initial, onSelect, busy, setBusy }: P
             <option value="">All tasks</option>
             {[...new Set(rows.map(row => row.task))].map(value => <option key={value} value={value}>{taskName(value)}</option>)}
           </select>
-        </div>
+        </fieldset>
         {!visible.length ? <p>No matches. Clear the search or filters.</p> :
           <div className="max-h-[30vh] divide-y divide-gray-700 overflow-y-auto rounded-md border border-gray-600 bg-gray-900/60">
             {visible.map(row => {
@@ -199,20 +208,15 @@ export default function RegisteredModels({ initial, onSelect, busy, setBusy }: P
                 onChange={event => setTrust(event.target.checked ? consent : '')}/>
               <span className="min-w-0 break-words">I trust the {selected.role} checkpoint from {projectName(selected.source_scope)}. PyTorch checkpoints can execute serialized code.</span>
             </label>
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <label className="flex items-center gap-2 text-xs">Inference device
-                <select className="input w-auto" disabled={pending} value={device}
-                  onChange={event => { setDevice(event.target.value); setTrust('') }}>
-                  {catalog.devices.map(value => <option key={value} value={value}>{value.toUpperCase()}</option>)}
-                </select>
-              </label>
-              <button type="button" disabled={pending || trust !== consent} className="btn-primary" onClick={() => void load()}>
-                {pending ? 'Loading…' : preview ? 'Preview model' : 'Load model'}
-              </button>
-            </div>
           </>}
         </>}
       </>}
     </>}
   </section>
+
+  const readiness = !catalog ? (error ? 'Catalog unavailable' : 'Checking models…')
+    : !selected ? 'Select a registered model'
+    : selected.compatibility_error ? 'Selected model is incompatible'
+    : trust !== consent ? 'Confirm checkpoint trust to continue' : ''
+  return { content, load, preview, readiness, supported: selected && !selected.compatibility_error ? selected.supported_devices : catalog?.devices }
 }

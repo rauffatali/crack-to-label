@@ -37,6 +37,7 @@ from fastapi import (
 
 from ..schemas import (
     AICategory,
+    InferenceDevices,
     AIConfigRequest,
     AIModelInfo,
     AIRuntimeIdentity,
@@ -49,6 +50,7 @@ from ..schemas import (
     SuccessResponse,
 )
 from ..session import get_session
+from ..services import inference_devices as devices
 from core.services.huggingface_auth import (
     HFErrorCode,
     HFAuthError,
@@ -535,7 +537,7 @@ def _set_safe_load_error(
     exc: BaseException,
     previous_config: Optional[Dict] = None,
 ) -> None:
-    if isinstance(exc, RestrictedCheckpointError):
+    if isinstance(exc, (RestrictedCheckpointError, devices.DeviceError)):
         error_code = exc.code
         safe_message = exc.safe_message
     else:
@@ -549,7 +551,7 @@ def _set_safe_load_error(
         session.ai_loading_progress = 0.0
         session.ai_error_code = error_code
         session.ai_loading_message = safe_message
-        if isinstance(exc, RestrictedCheckpointError):
+        if isinstance(exc, (RestrictedCheckpointError, devices.DeviceError)):
             session.ai_config = previous_config
 
 
@@ -608,7 +610,8 @@ def _load_model_thread(
         if not _REGISTRY_OK:
             raise RuntimeError("core.models.registry is not importable.")
 
-        runner = create_model_runner(descriptor, model_params=model_params or None)
+        selected = devices.resolve(descriptor, config.get("requested_device", "auto"))
+        runner = create_model_runner(descriptor, device=selected, model_params=model_params or None)
         if runner is None:
             raise RuntimeError(f"No runner available for model '{descriptor.name}'.")
         logger.info(
@@ -617,6 +620,9 @@ def _load_model_thread(
             getattr(runner, "device", "unknown"),
         )
 
+        if selected:
+            runner.strict_device = True
+            devices.verify(runner, selected)
         setattr(runner, "hf_token", resolve_token(session).token)
         with session._lock:
             current = session.is_current_ai_attempt(attempt_id)
@@ -627,8 +633,7 @@ def _load_model_thread(
             return
         runner.load_weights(weights_source, custom_path)
 
-        # Keep model params/tensors on the same device
-        runner.ensure_model_device()
+        devices.move(runner, selected, runner.ensure_model_device)
 
         with session._lock:
             current = session.ai_attempt_id == attempt_id
@@ -652,7 +657,8 @@ def _load_model_thread(
         )
     except Exception as exc:
         _dispose_runner(runner)
-        if isinstance(exc, RestrictedCheckpointError):
+        exc = devices.load_error(exc)
+        if isinstance(exc, (RestrictedCheckpointError, devices.DeviceError)):
             error_code = exc.code
         else:
             error_code = classify_hf_exception(exc).code.value
@@ -667,6 +673,12 @@ def _load_model_thread(
 # ---------------------------------------------------------------------------
 # GET /api/ai/categories
 # ---------------------------------------------------------------------------
+
+
+@router.get("/devices", response_model=InferenceDevices)
+def inference_devices() -> InferenceDevices:
+    available = devices.available_devices()
+    return InferenceDevices(available=available, cuda_name=devices.cuda_name() if "cuda" in available else None)
 
 
 @router.get("/categories", response_model=List[AICategory])
@@ -721,6 +733,7 @@ def ai_models(
                 size_labels=dict(d.size_labels or {}),
                 checkpoint_ids=dict(d.checkpoint_ids or {}),
                 supported_devices=list(d.supported_devices or []),
+                explicit_devices=devices.supported(d),
                 gated=bool(getattr(d, "gated", False)),
                 auth_provider=getattr(d, "auth_provider", None),
                 repository_id=getattr(d, "repository_id", None),
@@ -962,7 +975,13 @@ def set_ai_config(body: AIConfigRequest) -> SuccessResponse:
     ):
         raise _checkpoint_trust_error()
 
+    try:
+        devices.resolve(descriptor, body.device)
+    except devices.DeviceError as error:
+        raise HTTPException(409, detail={"code": error.code, "message": error.safe_message}) from error
+
     config: Dict = {
+        "requested_device": body.device,
         "category": body.category,
         "model": body.model,
         "provider": descriptor.provider,
@@ -1054,7 +1073,7 @@ def _runtime_identity(config, generation, device=None):
         task=config.get("model_task") or config.get("category"), version_id=config.get("model_version_id"),
         checkpoint_sha256=config.get("checkpoint_sha256"), project_scope=config.get("model_lake_scope"),
         preview=bool(config.get("model_lake_preview")), generation=generation,
-        device=str(device) if device is not None else None,
+        device=devices.kind(device), requested_device=config.get("requested_device"),
     )
 
 
@@ -1165,7 +1184,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         cfg = dict(session.ai_active_config or (session.ai_config if not loading else None) or {})
         if cfg.get("registered_classes") and not session._runner_classes_current():
             raise HTTPException(409, detail={"code": "annotation_class_mapping_changed"})
-        provenance = _runtime_identity(cfg, session.ai_loaded_generation, getattr(runner, "device", None))
+        generation = session.ai_loaded_generation
         dataset = session.dataset_path
         images = session.images
 
@@ -1443,6 +1462,20 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
 
     # Run inference
     predictions: List[Any] = []
+    provenance = None
+
+    def predict_on_device(operation, *args):
+        nonlocal provenance
+        expected = cfg.get("resolved_device") or cfg.get("requested_device")
+        try:
+            devices.verify(runner, expected)
+            prediction = operation(pil_image, *args)
+            devices.verify(runner, expected, weights=True)
+        except devices.DeviceError as error:
+            raise HTTPException(409, detail={"code": error.code, "message": error.safe_message}) from error
+        provenance = _runtime_identity(cfg, generation, getattr(runner, "device", None))
+        return prediction
+
     prediction_lock = session.prediction_lock_for(runner)
     if not session.is_current_runner(runner, attempt_id):
         raise _stale_prediction_error("Prediction request is stale; reload the active model.")
@@ -1476,12 +1509,12 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
                 with prediction_lock:
                     if not session.is_current_runner(runner, attempt_id):
                         raise _stale_prediction_error("Prediction request is stale; reload the active model.")
-                    predictions.append(runner.prompt_predict(pil_image, prompt_item))
+                    predictions.append(predict_on_device(runner.prompt_predict, prompt_item))
         else:
             with prediction_lock:
                 if not session.is_current_runner(runner, attempt_id):
                     raise _stale_prediction_error("Prediction request is stale; reload the active model.")
-                predictions.append(runner.predict(pil_image))
+                predictions.append(predict_on_device(runner.predict))
             if label_filter and _MODEL_UTILS_OK and filter_prediction_by_label is not None:
                 filtered = filter_prediction_by_label(predictions[-1], label_filter)
                 if filtered is None:
@@ -1502,7 +1535,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
             with prediction_lock:
                 if not session.is_current_runner(runner, attempt_id):
                     raise _stale_prediction_error("Prediction request is stale; reload the active model.")
-                predictions = [runner.predict(pil_image)]
+                predictions = [predict_on_device(runner.predict)]
             if label_filter and _MODEL_UTILS_OK and filter_prediction_by_label is not None:
                 filtered = filter_prediction_by_label(predictions[-1], label_filter)
                 if filtered is None:
@@ -1512,6 +1545,8 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
                     predictions[-1].mask = None
                 else:
                     predictions[-1] = filtered
+        except HTTPException:
+            raise
         except Exception as exc:
             logger.exception("runner.predict failed")
             raise HTTPException(

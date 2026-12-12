@@ -1,18 +1,12 @@
 import { useState, useEffect } from 'react'
-import RegisteredModels from './RegisteredModels'
-import { modelPreference, rememberModel, type ModelSource } from '../../lib/sessionPersistence'
+import { useRegisteredModels } from './RegisteredModels'
+import InferenceFooter from './InferenceFooter'
+import { devicePreference, rememberDevice, modelPreference, rememberModel, type ModelSource } from '../../lib/sessionPersistence'
 import { modelLakeError } from '../../api/client'
 import ModalShell from './ModalShell'
 import { useStore } from '../../store'
 import { api, isCheckpointTrustAckError } from '../../api/client'
 import type { AICategory, AIModelInfo, AIConfig } from '../../types'
-
-function formatDevices(devices: string[]): string {
-  return (devices || [])
-    .map((d) => String(d).trim().toUpperCase())
-    .filter(Boolean)
-    .join(' / ')
-}
 
 function formatBackend(backend?: string): string {
   const value = String(backend || 'native').trim().toLowerCase()
@@ -50,6 +44,7 @@ interface AIModelDialogProps {
 
 export default function AIModelDialog({ onClose, initialModel }: AIModelDialogProps) {
   const [preference] = useState(modelPreference)
+  const [device, setDevice] = useState(devicePreference)
   const [source, setSource] = useState<ModelSource>(initialModel ? 'registered' : preference.source)
   const [reference, setReference] = useState(initialModel ?? preference.reference)
   const addToast = useStore((s) => s.addToast)
@@ -134,7 +129,7 @@ export default function AIModelDialog({ onClose, initialModel }: AIModelDialogPr
 
   useEffect(() => {
     setTrustAcknowledged(false)
-  }, [category, modelName, size, weights, customPath])
+  }, [category, modelName, size, weights, customPath, device, backendFilter])
 
   useEffect(() => {
     if (!selectedModel) return
@@ -175,6 +170,8 @@ export default function AIModelDialog({ onClose, initialModel }: AIModelDialogPr
         }
         if (s.loaded && s.loaded_model?.generation === attemptId && s.loaded_model.model === body.model
             && s.loaded_model.scale === body.size && !s.loaded_model.version_id
+            && s.loaded_model.requested_device === body.device && s.loaded_model.device
+            && (body.device === 'auto' || body.device === s.loaded_model.device)
             && (body.weights === 'custom') === ['external_local', 'managed_upload'].includes(s.loaded_model.source_type ?? '')) {
           rememberModel(weights)
           setAIConfigStore(body)
@@ -206,6 +203,7 @@ export default function AIModelDialog({ onClose, initialModel }: AIModelDialogPr
     }
 
     const body: AIConfig = {
+      device,
       category,
       model: modelName,
       size,
@@ -224,7 +222,9 @@ export default function AIModelDialog({ onClose, initialModel }: AIModelDialogPr
       await waitForModelLoad(body, result.load_attempt_id)
       return
     } catch (err: unknown) {
-      const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to apply AI config'
+      const code = (err as {response?: {data?: {detail?: {code?: string}}}})?.response?.data?.detail?.code
+      const msg = code?.startsWith('annotation_device_') ? modelLakeError(err)
+        : (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to apply AI config'
       addToast(msg, isCheckpointTrustAckError(err) ? 'warning' : 'error', 10_000)
     } finally {
       setApplying(false)
@@ -256,9 +256,9 @@ export default function AIModelDialog({ onClose, initialModel }: AIModelDialogPr
       if (result.account) {
         addToast(`Authenticated Hugging Face account: ${result.account}`, 'success', 5000)
       }
-      setAuthOpen(false)
       setApplying(true)
       const retry = await api.setAIConfig({ ...pendingBody, load_attempt_id: authAttemptId ?? undefined })
+      setAuthOpen(false)
       if (!result.persistence_confirmed) {
         addToast(result.message, 'warning', 10_000)
       }
@@ -276,7 +276,14 @@ export default function AIModelDialog({ onClose, initialModel }: AIModelDialogPr
   const current = aiStatus?.loaded_model
   const requested = aiStatus?.requested_model
   const registered = source === 'registered'
-  const locked = applying || Boolean(aiStatus?.loading)
+  const locked = applying || Boolean(aiStatus?.loading) || authOpen || uploadingWeights
+  const lake = useRegisteredModels({enabled: registered, device, initial: reference, onSelect: setReference,
+    busy: locked, setBusy: setApplying})
+  const providerReadiness = loading ? 'Loading catalog…' : canApply ? ''
+    : !selectedModel || !categoryOk ? 'Select an available model'
+    : weights === 'custom' && !customPath.trim() ? 'Choose a checkpoint file'
+    : weights === 'custom' && !trustAcknowledged ? 'Confirm checkpoint trust to continue'
+    : 'Select a model size'
   const sourceName = current?.version_id ? current.source_label : current?.source_type === 'managed_upload'
     || current?.source_type === 'external_local' ? 'Custom file' : 'Pretrained'
 
@@ -309,22 +316,15 @@ export default function AIModelDialog({ onClose, initialModel }: AIModelDialogPr
       onClose={onClose}
       containFocus={!authOpen}
       widthClass="w-[min(620px,95vw)]"
-      footer={registered ? null : (
-        <>
-          <button type="button" className="btn-secondary" onClick={onClose} disabled={applying}>
-            Cancel
-          </button>
-          <button
-            type="button"
-            className="btn-primary"
-            onClick={() => void handleApply()}
-            disabled={locked || loading || !canApply}
-            title={!categoryOk ? 'This category has no models in this environment' : undefined}
-          >
-            {applying ? 'Applying…' : 'Apply & load'}
-          </button>
-        </>
-      )}
+      footer={<InferenceFooter device={device} select={value => {
+        setDevice(value)
+        rememberDevice(value)
+        setTrustAcknowledged(false)
+      }}
+        supported={registered ? lake.supported : selectedModel?.supported_devices}
+        explicit={registered ? lake.supported : selectedModel?.explicit_devices ?? selectedModel?.supported_devices}
+        readiness={registered ? lake.readiness : providerReadiness}
+        busy={locked} preview={registered && lake.preview} load={registered ? lake.load : handleApply} close={onClose} />}
     >
       <div className="mb-3 flex items-center justify-between gap-3 rounded-md border border-gray-700 bg-gray-900/60 px-3 py-2 text-xs leading-5">
         <div role="status" className="min-w-0 break-words text-gray-300">
@@ -337,6 +337,7 @@ export default function AIModelDialog({ onClose, initialModel }: AIModelDialogPr
           </> : aiStatus && !aiStatus.loaded ? 'No model loaded' : 'Model status unavailable'}
           {(aiStatus?.loading || aiStatus?.error_code) && <p className="text-amber-200">
             {aiStatus.loading ? 'Loading' : 'Load failed'} · {requested?.display_name || requested?.model}
+            {requested?.requested_device && ' · ' + requested.requested_device.toUpperCase()}
             {aiStatus.error_code && ' · ' + modelLakeError({ response: { data: { detail: { code: aiStatus.error_code } } } })}
           </p>}
           {aiStatus?.loading && <progress aria-label="Loading model" className="w-full" max={1}
@@ -347,16 +348,16 @@ export default function AIModelDialog({ onClose, initialModel }: AIModelDialogPr
       </div>
       <div className="mb-3 grid grid-cols-3 gap-1 rounded-md bg-gray-900 p-1" role="group" aria-label="Model source">
         {([['pretrained', 'Pretrained'], ['registered', 'My Models'], ['custom', 'Custom File']] as const).map(([key, label]) =>
-          <button key={key} type="button" aria-pressed={key === source} disabled={applying}
+          <button key={key} type="button" aria-pressed={key === source} disabled={locked}
             className="min-h-9 rounded px-1 text-xs font-semibold text-gray-300 hover:bg-gray-700 aria-pressed:bg-blue-600 aria-pressed:text-white sm:text-sm"
             onClick={() => { setSource(key); setTrustAcknowledged(false) }}>{label}</button>)}
       </div>
-      {registered ? <RegisteredModels initial={reference} onSelect={setReference} busy={applying} setBusy={setApplying} /> : loading ? (
+      {registered ? lake.content : loading ? (
         <p className="text-sm text-gray-400 flex items-center gap-2">
           <span className="spinner-sm" /> Loading catalog…
         </p>
       ) : (
-        <div className="space-y-3 text-sm">
+        <fieldset className="min-w-0 space-y-3 text-sm" disabled={locked}>
           {!category && <p role="alert" className="text-amber-200">No provider catalog available.</p>}
           {category && !categoryOk && (
             <p className="text-xs text-amber-200/90 bg-amber-950/50 border border-amber-800/60 rounded px-2 py-2 leading-snug">
@@ -440,11 +441,6 @@ export default function AIModelDialog({ onClose, initialModel }: AIModelDialogPr
                 )}
               </p>
             )}
-            {selectedModel?.supported_devices?.length ? (
-              <p className="text-[10px] text-gray-500 mt-1">
-                Supported on: {formatDevices(selectedModel.supported_devices)}
-              </p>
-            ) : null}
           </div>
 
           <div>
@@ -499,6 +495,8 @@ export default function AIModelDialog({ onClose, initialModel }: AIModelDialogPr
                     onChange={(e) => {
                       const f = e.target.files?.[0] ?? null
                       setWeightsFile(f)
+                      setTrustAcknowledged(false)
+                      setCustomPath('')
                     }}
                   />
                   <button
@@ -549,7 +547,7 @@ export default function AIModelDialog({ onClose, initialModel }: AIModelDialogPr
               </div>
             </div>
           )}
-        </div>
+        </fieldset>
       )}
     </ModalShell>
     {authOpen && pendingBody && (
@@ -557,6 +555,7 @@ export default function AIModelDialog({ onClose, initialModel }: AIModelDialogPr
         title="Hugging Face access required"
         containFocus
         onClose={() => {
+          if (authBusy) return
           setAuthOpen(false)
           setAuthToken('')
           setShowAuthToken(false)

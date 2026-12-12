@@ -15,6 +15,7 @@ from core.trainer.annotation_use import hold
 from core.trainer.model_identity import training_model_identity_from_dict
 from core.trainer.model_lake import ModelLakeError
 from models.ultralytics.train.model_support import resolve_model_target
+from . import inference_devices as devices
 from .annotation_loading import LOAD_SLOT, available_memory, registered_budget
 
 
@@ -92,10 +93,11 @@ def _runner(lake, entry, descriptor, target, device, model_params):
     try:
         if runner is None or str(runner.device) != device:
             raise ModelLakeError("annotation_device_unavailable")
+        runner.strict_device = True
         with tempfile.TemporaryFile(mode="w+b") as checkpoint:
             _frozen_checkpoint(lake, entry, checkpoint)
             runner.load_registered_weights(checkpoint, target, entry["source"]["classes"])
-        runner._model.to(device)
+        devices.move(runner, device, lambda: runner._model.to(device))
         return runner
     except BaseException:
         from ..api.ai import _dispose_runner
@@ -207,7 +209,10 @@ def _load(session, lake, entry, descriptor, target, device, params, config, atte
     try:
         if not session.is_current_ai_attempt(attempt):
             return
-        runner = _runner(lake, entry, descriptor, target, device, params)
+        resolved = devices.resolve(descriptor, device, registered=True)
+        runner = _runner(lake, entry, descriptor, target, resolved, params)
+        devices.verify(runner, resolved, weights=True)
+        config = {**config, "resolved_device": resolved}
         with lake._change(revision) as (directory, state):
             current = lake._version(state, entry["id"])
             if current != entry:
@@ -233,7 +238,7 @@ def _load(session, lake, entry, descriptor, target, device, params, config, atte
                 _dispose_runner(previous)
                 session.discard_prediction_lock(previous, lock)
     except Exception as error:
-        _load_failed(session, attempt, getattr(error, "code", "annotation_load_failed"))
+        _load_failed(session, attempt, getattr(devices.load_error(error), "code", "annotation_load_failed"))
     finally:
         try:
             _dispose_runner(runner)

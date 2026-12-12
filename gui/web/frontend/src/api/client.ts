@@ -15,6 +15,7 @@ import type {
   ImageDetail,
   AnnotationData,
   AICategory,
+  DeviceCapabilities,
   AIModelInfo,
   HFAuthStatus,
   HFAuthValidation,
@@ -1233,6 +1234,7 @@ export interface LakeVersion {
 }
 
 export interface AnnotationModel extends LakeVersion {
+  supported_devices: string[];
   source_scope: string;
   source_label: string;
   revision: number;
@@ -1359,6 +1361,8 @@ export function modelLakeError(error: unknown) {
     artifact_capacity: 'This checkpoint would exceed the project storage limit.',
     evaluation_checkpoint_mismatch: 'The evaluation is bound to a different checkpoint.',
     annotation_checkpoint_incompatible: 'The checkpoint does not match the registered model or classes.',
+    annotation_device_unsupported: 'This model cannot use the selected device. Choose Auto or a supported device.',
+    annotation_device_mismatch: 'The runner changed devices. The requested device could not be confirmed.',
     annotation_device_unavailable: 'The selected inference device is unavailable.',
     annotation_class_mapping_changed: 'The annotator labels no longer match the registered model.',
   };
@@ -1674,6 +1678,10 @@ async function getAICategories(backendFilter = 'all'): Promise<AICategory[]> {
   return data;
 }
 
+async function getInferenceDevices(signal: AbortSignal) {
+  return (await http.get<DeviceCapabilities>('/ai/devices', {signal})).data
+}
+
 async function getAIModels(category: string, backendFilter = 'all'): Promise<AIModelInfo[]> {
   const { data } = await http.get<AIModelInfo[]>('/ai/models', {
     params: { category, backend_filter: backendFilter },
@@ -1958,6 +1966,7 @@ export const api = {
   // AI
   getAICategories,
   getAIModels,
+  getInferenceDevices,
   getAIConfig,
   setAIConfig,
   getAIAuthStatus,

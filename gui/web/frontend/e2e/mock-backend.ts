@@ -89,6 +89,10 @@ export async function installMockBackend(
           return json(raw ?? defaultSettings)
         }
 
+        if (p === '/api/ai/devices' && method === 'GET') {
+          return json({ available: ['cpu'], cuda_name: null })
+        }
+
         if (p === '/api/ai/config' && method === 'GET') {
           return json({ config: null })
         }

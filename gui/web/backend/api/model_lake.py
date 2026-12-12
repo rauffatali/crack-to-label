@@ -12,7 +12,7 @@ from core.trainer.model_lake import ModelLake, ModelLakeError, empty_snapshot
 from core.trainer.model_lake_metrics import epoch_validation_scores
 from core.trainer.training_run import TrainingRunError
 from .trainer import _raise_storage_error, _submission_control, _submission_project, _trainer_scope
-from ..services import model_lake_inference as inference
+from ..services import inference_devices, model_lake_inference as inference
 from ..session import get_session
 
 
@@ -122,6 +122,7 @@ def _summary(item):
 
 
 class CatalogLoad(Load):
+    device: Literal["auto", "cpu", "cuda"]
     source_scope: Digest
     version_id: Digest
     sha256: Digest
@@ -158,7 +159,12 @@ def _catalog_row(project, state, item, verification, labels):
                             "images": result["metrics"]["images"],
                             "scores": {k: v for k, v in evidence["observations"].items()
                                        if k in {"box.map50", "box.map50_95", "mask.map50", "mask.map50_95"}}})
-    return {**summary, "source_scope": project.scope_id, "source_label": project.project_root.name,
+    supported = []
+    if not summary["compatibility_error"]:
+        descriptor, _ = inference.descriptor_for(item)
+        supported = inference_devices.supported(descriptor, registered=True)
+    return {**summary, "supported_devices": supported, "source_scope": project.scope_id,
+            "source_label": project.project_root.name,
             "revision": state["revision"], "classes": source["classes"], "verification": verification,
             "baseline": (state["baseline"] or {}).get("version_id") == item["id"],
             "backend": "ultralytics", "evaluations": evaluations}
@@ -179,13 +185,7 @@ def catalog(request: Request, response: Response, project_scope: Digest, x_train
         result = _call(discover, lambda *args: _catalog_row(*args, labels))
     finally:
         _transfer_slots.release()
-    devices = ["cpu"]
-    try:
-        import torch
-        if torch.cuda.is_available():
-            devices.append("cuda")
-    except (ImportError, RuntimeError, OSError):
-        pass
+    devices = [kind for kind in inference_devices.available_devices() if kind in inference_devices.REGISTERED]
     if _trainer_scope() != project_scope or not session.is_current_dataset_load_attempt(generation):
         raise HTTPException(409, detail={"code": "project_changed"})
     return {**result, "destination_scope": project_scope, "dataset_generation": generation, "devices": devices}

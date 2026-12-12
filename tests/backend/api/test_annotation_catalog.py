@@ -262,6 +262,26 @@ class AnnotationCatalog(fixtures.ApplicationFixture, unittest.TestCase):
             self.assertEqual(status.loaded_model.task, "Object Detection")
             self.assertEqual(status.requested_model.task, "Instance Segmentation")
 
+    def test_auto_resolves_within_registered_contract_and_rejects_device_drift(self):
+        self.register()
+        row, = self.catalog()["versions"]
+        for cuda, expected in ((False, "cpu"), (True, "cuda")):
+            runner = Runner()
+            runner.device = expected
+            with patch("torch.cuda.is_available", return_value=cuda), patch.object(
+                    inference, "_runner", return_value=runner) as make:
+                self.load(row, device="auto")
+                actual = self.wait().loaded_model
+            self.assertEqual(make.call_args.args[4], expected)
+            self.assertEqual(actual.requested_device, "auto")
+            self.assertEqual(actual.device, expected)
+        self.load(row, 422, device="mps")
+        with patch("torch.cuda.is_available", return_value=True), patch.object(inference, "_runner", return_value=Runner()):
+            self.load(row, device="cuda")
+            failed = self.wait()
+        self.assertEqual(failed.error_code, "annotation_device_mismatch")
+        self.assertEqual(failed.loaded_model, actual)
+
     def test_device_and_framework_failures_cannot_install_a_model(self):
         self.register()
         row, = self.catalog()["versions"]

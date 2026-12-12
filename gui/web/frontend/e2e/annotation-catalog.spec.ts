@@ -7,7 +7,7 @@ test('the Annotator binds trust to the selected project and verifies the actual 
   const source = 'b'.repeat(64)
   const row = { name: 'Pavement study', id: 'c'.repeat(64), source_scope: source, source_label: 'Roads',
     status: 'candidate', family: 'yolo11', scale: 'n', task: 'detect', role: 'best', classes: ['crack'],
-    backend: 'ultralytics', revision: 3, sha256: 'd'.repeat(64), evaluations: [], created_at: '2026-01-01' }
+    backend: 'ultralytics', supported_devices: ['cpu'], revision: 3, sha256: 'd'.repeat(64), evaluations: [], created_at: '2026-01-01' }
   const other = { ...row, source_label: 'Bridges', source_scope: 'e'.repeat(64), task: 'segment',
     status: 'superseded', id: 'f'.repeat(64) }
   const versions = [row, other]
@@ -20,7 +20,7 @@ test('the Annotator binds trust to the selected project and verifies the actual 
   await page.route('**/api/model-lake/catalog/load?*', async route => {
     expect(route.request().headers()['x-trainer-control']).toBe('token')
     expect(route.request().postDataJSON()).toEqual({source_scope:source, version_id:row.id, revision:3,
-      sha256:row.sha256, mode:'preview', device:'cpu', dataset_generation:5, trust_acknowledged:true})
+      sha256:row.sha256, mode:'preview', device:'auto', dataset_generation:5, trust_acknowledged:true})
     loads++
     status={loaded:true,loading:false,load_attempt_id:'attempt',loaded_model:{model:'Other', generation:'prior'}}
     await route.fulfill({status:202,json:{attempt_id:'attempt',version_id:row.id}})
@@ -79,7 +79,7 @@ test('late configuration cannot overwrite a provider choice or carry file trust 
   await custom.click()
   await dialog.getByLabel('Checkpoint path').fill('fixture.pt')
   await dialog.getByRole('checkbox',{name:/I trust/}).check()
-  await expect(dialog.getByRole('button',{name:'Apply & load'})).toBeEnabled()
+  await expect(dialog.getByRole('button',{name:'Load model'})).toBeEnabled()
   await dialog.getByRole('button',{name:'My Models'}).click()
   await custom.click()
   await expect(dialog.getByRole('checkbox',{name:/I trust/})).not.toBeChecked()

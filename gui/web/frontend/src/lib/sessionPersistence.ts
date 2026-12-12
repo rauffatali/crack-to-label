@@ -3,6 +3,22 @@
  * Server session is ephemeral; client triggers POST /dataset/load again on bootstrap.
  */
 
+import type { InferenceDevice } from '../types'
+
+const DEVICE_KEY = 'crackToLabel.web.inferenceDevice.v1'
+
+export function devicePreference(): InferenceDevice {
+  try {
+    const value = localStorage.getItem(DEVICE_KEY)
+    if (value === 'cpu' || value === 'cuda' || value === 'mps') return value
+  } catch { /* Storage may be disabled. */ }
+  return 'auto'
+}
+
+export function rememberDevice(value: InferenceDevice) {
+  try { localStorage.setItem(DEVICE_KEY, value) } catch { /* Preferences are optional. */ }
+}
+
 const STORAGE_KEY = 'crackToLabel.web.session.v1'
 
 const MODEL_KEY = 'crackToLabel.web.model.v1'

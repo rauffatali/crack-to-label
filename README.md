@@ -43,6 +43,11 @@ Local-first web stack.
 
 ## AI-assisted annotation
 Models are selectable in the UI (AI Model button) and run locally with PyTorch.
+The Web/Electron model selector provides **Pretrained**, **My Models** (registered
+Model Lake checkpoints), and **Custom File** sources with a shared inference
+device selector. Registration, candidate preview, session loading and scientific
+promotion remain separate explicit actions. See the
+[user guide](docs/user-guide.md#load-a-model) for device and checkpoint compatibility.
 
 Object detection:
 - YOLOv8, YOLO11, YOLO26 (Ultralytics)

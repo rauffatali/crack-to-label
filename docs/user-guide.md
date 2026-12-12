@@ -421,14 +421,45 @@ Do not label lane markings, tar streaks, shadows, water, or other non-damage cue
 
 ### Load a model
 
-Open `AI Model`, then choose the available backend, category, model, and size or checkpoint. Availability depends on installed optional dependencies and the local environment.
+Open **AI Model** in Web/Electron and select a source:
+
+- **Pretrained:** choose the available backend, category, model, and size or
+  repository checkpoint.
+- **My Models:** browse registered Model Lake versions, including compatible
+  checkpoints owned by another project. Search or filter by source project and
+  task, review the checkpoint and evaluation details, and acknowledge trust
+  before loading. Use **Refresh** to read current catalog metadata.
+- **Custom File:** choose the model and size and supply a trusted local or
+  uploaded checkpoint file.
+
+The catalog is fetched when the dialog opens. Switching sources does not load a
+model or restart the catalog read. Discovery is bounded to 128 project entries,
+512 model rows, 8 MiB of model-row metadata and a 2 GiB checkpoint-verification
+budget; reported omissions and deferred verification are not successful
+verification. Every registered load revalidates its exact checkpoint.
+
+Use the shared **Inference device** control before selecting **Load model** or
+**Preview model**. Auto follows the compatible provider's automatic device
+policy; registered Auto selects among available CPU and CUDA devices.
+Explicit CPU, GPU (CUDA), and supported Apple MPS choices require the selected
+runner device to be confirmed rather than silently selecting another device.
+Native RF-DETR is Auto-only. Unavailable or incompatible choices are disabled.
+Device preference is retained without automatically loading a model. Changing
+the device requires renewed checkpoint consent where applicable.
+
+Availability depends on installed optional dependencies and the local
+environment. Model load failures retain the previous usable runner where
+possible. The loaded-model status reports the actual runtime device.
 
 Supported families include:
 
 - Object detection: YOLOv8, YOLO11, YOLO26, Faster R-CNN, and RF-DETR.
 - Instance segmentation: SAM, SAM 2.1, SAM 3, YOLO segmentation models, Mask R-CNN, and RF-DETR segmentation.
 
-The model dialog can load built-in or repository weights and can accept a local `.pt` or `.pth` checkpoint. Load only checkpoints from trusted sources: PyTorch checkpoint files may contain serialized objects that can execute code when loaded.
+Load only checkpoints from trusted sources: PyTorch `.pt` and `.pth`
+checkpoint files may contain serialized objects that can execute code when
+loaded. Registration and integrity verification do not establish trust in the
+code contained in a checkpoint.
 
 ### Detect all or prompt a class
 
@@ -837,11 +868,28 @@ action. Changes to the registry expire that assessment.
 The annotation panel shows the scientific baseline, persistent active version
 and actual loaded version. Use **Load active model** or **Preview candidate**
 with explicit checkpoint trust acknowledgement. Restore active loads the
-persistent selection. Choose CPU or CUDA. This release's registered loader
-requires PyTorch 2.8.0+cu126 and Ultralytics 8.4.2 and checks the registered
-YOLOv8, YOLO11 or YOLO26 task, scale and class mapping. A failed load reports an
-error while retaining the prior runner when it is still available.
-Roll back to an eligible prior selection through the version details.
+persistent selection. **Open in Annotator** on an eligible registered version
+opens the **My Models** selector with that version selected, without loading it.
+
+A candidate is available for explicit preview. An active or previously approved
+superseded version can be loaded for the annotation session without changing
+the persistent selection or scientific baseline. Rejected, unregistered,
+incompatible and invalid versions cannot be loaded. Cross-project loading
+keeps custody and scientific history in the source project and requires
+unambiguous destination labels containing every registered class by name.
+The source dataset need not remain available when the registered checkpoint
+and provenance are still valid.
+
+Choose Auto, CPU or CUDA for registered inference. This release's registered
+loader requires PyTorch 2.8.0+cu126 and Ultralytics 8.4.2 and checks the
+registered YOLOv8, YOLO11 or YOLO26 detection/segmentation task, scale and class
+mapping. The backend rechecks source/destination authority, registry revision,
+checkpoint bytes and current session before installing the runner. Pending and
+loaded registered versions are protected against rejection or unregistration
+by cooperating updated application processes. **Unload** retires the loaded
+registered model; a failed replacement retains the prior runner when it is
+still available. Roll back the persistent selection to an eligible prior
+version through the version details.
 
 To fine-tune a registered version, choose **Registered Model Lake checkpoint**
 under **Initialization** in the training form and select the exact version.

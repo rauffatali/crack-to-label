@@ -28,6 +28,15 @@ import { orderSamPreviewPolygons } from '../lib/samPreviewGeometry';
 
 const MAX_HISTORY = 50;
 let navigateRequestSeq = 0;
+let indexRequest: AbortController | undefined;
+
+function invalidateIndex() {
+  indexRequest?.abort();
+  indexRequest = undefined;
+  return { reviewStatus: 'idle' as const };
+}
+
+const comparisonDefaults = { pins: [] as number[], page: 0, scroll: 0, crop: true, others: false, size: 240 };
 
 function uuid(): string {
   return crypto.randomUUID();
@@ -47,6 +56,7 @@ const DEFAULT_REPAIR_CONDITION = 'unknown';
 const DEFAULT_CRACK_TYPE = 'unknown';
 const DEFAULT_REVIEW_STATUS: 'reviewed' | 'not_reviewed' = 'not_reviewed';
 const DEFAULT_FILTERS: AnnotationFilterState = {
+  search: '',
   classLabel: '__all__',
   reviewStatus: 'all',
   severity: 'all',
@@ -104,10 +114,13 @@ function isDefaultFilterState(filters: AnnotationFilterState): boolean {
 }
 
 function imageMatchesFilters(
-  _imageId: number,
+  image: ImageInfo,
   summary: ReviewImageSummary | undefined,
   filters: AnnotationFilterState,
 ): boolean {
+  const query = (filters.search ?? '').trim().toLowerCase().replace(/\\/g, '/');
+  if (query && !image.filename.toLowerCase().includes(query)
+      && !image.rel_path.toLowerCase().replace(/\\/g, '/').includes(query)) return false;
   if (isDefaultFilterState(filters)) return true;
   const labels = summary?.labels || [];
   if (
@@ -458,7 +471,7 @@ function synthesizeInstanceBoxes(boxes: BoxAnnotation[], polygons: PolygonAnnota
 }
 
 /** Convert backend AnnotationData → client BoxAnnotation[] + PolygonAnnotation[] */
-function fromBackend(data: AnnotationData, allowedLabels: string[] | null): ClientAnnotations {
+export function fromBackend(data: AnnotationData, allowedLabels: string[] | null): ClientAnnotations {
   const allowed = allowedLabels && allowedLabels.length ? new Set(allowedLabels) : null;
   const norm = (lbl: string) => {
     const x = (lbl ?? '').toString();
@@ -880,6 +893,11 @@ export interface AppStore {
   defaultDrawCandidateClasses: string[];
   stats: DatasetStats | null;
   datasetVersion: number;
+  reviewGeneration?: string;
+  reviewStatus: 'idle' | 'loading' | 'refreshing' | 'ready' | 'error';
+  comparison: typeof comparisonDefaults;
+  polygonDraft: boolean;
+  invalidateReviewSession: () => void;
   reviewFilters: AnnotationFilterState;
   reviewIndexByImageId: Record<number, ReviewImageSummary>;
 
@@ -958,6 +976,7 @@ export interface AppStore {
     labels: string[],
     sourceLabels: string[],
     stats: DatasetStats | null,
+    generation?: string,
   ) => void;
   /** Refresh image list/stats after external dataset changes (collector). */
   rescanDataset: () => Promise<void>;
@@ -978,14 +997,14 @@ export interface AppStore {
   resetReviewFilters: () => void;
 
   // ── Actions: navigation ──
-  navigateTo: (id: number) => Promise<void>;
+  navigateTo: (id: number, reviewSignal?: AbortSignal) => Promise<boolean>;
   navigatePrev: () => Promise<void>;
   navigateNext: () => Promise<void>;
 
   // ── Actions: annotations ──
   setAnnotations: (data: AnnotationData) => void;
   markDirty: () => void;
-  saveCurrentAnnotations: () => Promise<boolean>;
+  saveCurrentAnnotations: (reviewToken?: string) => Promise<boolean>;
   loadBoxesFromFiles: () => Promise<void>;
   loadPolygonsFromFiles: () => Promise<void>;
   generateBoxesFromMask: () => Promise<void>;
@@ -1106,6 +1125,18 @@ export const useStore = create<AppStore>()(
     defaultDrawCandidateClasses: [],
     stats: null,
     datasetVersion: 0,
+    reviewStatus: 'idle',
+    comparison: comparisonDefaults,
+    polygonDraft: false,
+    invalidateReviewSession: () => {
+      navigateRequestSeq++;
+      invalidateIndex();
+      set((s) => ({
+        datasetVersion: s.datasetVersion + 1, reviewGeneration: undefined, reviewStatus: 'error',
+        reviewIndexByImageId: {}, comparison: comparisonDefaults,
+        loadingImage: false, loadingAnnotations: false, savingAnnotations: false,
+      }));
+    },
     reviewFilters: { ...DEFAULT_FILTERS },
     reviewIndexByImageId: {},
 
@@ -1156,7 +1187,7 @@ export const useStore = create<AppStore>()(
 
     // ── Dataset ────────────────────────────────────────────────────────────
 
-    setDataset: (path, images, labels, sourceLabels, stats) => {
+    setDataset: (path, images, labels, sourceLabels, stats, generation) => {
       const nextVersion = get().datasetVersion + 1;
       navigateRequestSeq += 1; // invalidate in-flight navigateTo responses from previous dataset
       persistDatasetLoaded(path, labels);
@@ -1167,6 +1198,10 @@ export const useStore = create<AppStore>()(
         sourceLabels,
         stats,
         datasetVersion: nextVersion,
+        ...invalidateIndex(),
+        reviewGeneration: generation,
+        comparison: comparisonDefaults,
+        polygonDraft: false,
         defaultDrawLabel: '',
         defaultDrawSeverity: DEFAULT_SEVERITY,
         defaultDrawVisibility: DEFAULT_VISIBILITY,
@@ -1216,12 +1251,19 @@ export const useStore = create<AppStore>()(
         return
       }
       try {
+        const before = get()
+        if (comparisonBlocker(before) || hasUnsavedChangesFromState(before)) {
+          get().addToast('Finish editing and save before refreshing the dataset.', 'warning')
+          return
+        }
         const res = await api.rescanDataset()
+        if (get().datasetVersion !== before.datasetVersion) return
         if (!res.success) {
           get().addToast(res.message || 'Dataset rescan failed', 'error')
           return
         }
-        // Keep current image id if it still exists, else clamp to first.
+        navigateRequestSeq++
+        invalidateIndex()
         const prevId = get().currentImageId
         set((s) => {
           const nextLabels = res.labels ?? s.labels
@@ -1232,6 +1274,9 @@ export const useStore = create<AppStore>()(
           }
           return {
             images: res.images,
+            reviewGeneration: res.review_generation,
+            reviewStatus: 'idle' as const,
+            comparison: comparisonDefaults,
             stats: res.stats ?? null,
             datasetVersion: s.datasetVersion + 1,
             labels: nextLabels,
@@ -1241,9 +1286,11 @@ export const useStore = create<AppStore>()(
           }
         })
 
+        void get().loadReviewIndex()
         const nextImages = res.images || []
         const stillValid =
-          prevId !== null && nextImages.some((im) => im.id === prevId)
+          prevId !== null && nextImages.some((im) =>
+            im.id === prevId && im.rel_path === before.currentImageDetail?.rel_path)
         if (!stillValid) {
           if (nextImages.length) {
             await get().navigateTo(nextImages[0].id)
@@ -1274,7 +1321,7 @@ export const useStore = create<AppStore>()(
         if (s.datasetPath) {
           persistDatasetLoaded(s.datasetPath, labels)
         }
-        return { labels, defaultDrawLabel: stillValid ? s.defaultDrawLabel : '' }
+        return { ...invalidateIndex(), labels, defaultDrawLabel: stillValid ? s.defaultDrawLabel : '' }
       }),
 
     propagateLabelRenames: (log) => {
@@ -1350,10 +1397,17 @@ export const useStore = create<AppStore>()(
         }
         return snap
       })
-      if (!changed && !sourceChanged && !reviewChanged && !historyChanged) return
+      const filters = get().reviewFilters
+      const classLabel = relabel(filters.classLabel)
+      if (!changed && !sourceChanged && !reviewChanged && !historyChanged && classLabel === filters.classLabel) {
+        set(invalidateIndex())
+        return
+      }
       set({
         boxes: nextBoxes,
         polygons: nextPolys,
+        ...invalidateIndex(),
+        reviewFilters: { ...filters, classLabel },
         sourceLabels: sourceChanged ? nextSourceLabels : sourceLabels,
         history: historyChanged ? nextHistory : history,
         historyIndex,
@@ -1390,32 +1444,50 @@ export const useStore = create<AppStore>()(
     setDefaultDrawCandidateClasses: (values) => set({ defaultDrawCandidateClasses: normalizeCandidateClasses(values) }),
 
     loadReviewIndex: async () => {
+      if (indexRequest) return;
+      const { datasetVersion, images, reviewGeneration } = get();
+      const request = indexRequest = new AbortController();
+      set({ reviewStatus: get().reviewStatus === 'ready' ? 'refreshing' : 'loading' });
       try {
-        const data = await api.getReviewIndex();
+        const data = await api.getReviewIndex(request.signal);
+        if (request !== indexRequest || get().datasetVersion !== datasetVersion) return;
         const map: Record<number, ReviewImageSummary> = {};
-        for (const item of data.images || []) {
-          map[item.image_id] = item;
+        for (const item of data.images) map[item.image_id] = item;
+        if (!reviewGeneration || data.review_generation !== reviewGeneration ||
+            data.total_images !== images.length || data.images.length !== images.length ||
+            images.some(img => !map[img.id]?.review_token ||
+              map[img.id].rel_path !== img.rel_path.replace(/\\/g, '/'))) {
+          throw new Error('Incomplete or mismatched review index');
         }
-        set({ reviewIndexByImageId: map });
-      } catch (err: unknown) {
-        const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to load review index';
-        get().addToast(msg, 'error');
+        set({ reviewIndexByImageId: map, reviewStatus: 'ready' });
+      } catch {
+        if (request === indexRequest) set({ reviewStatus: 'error' });
+      } finally {
+        if (request === indexRequest) indexRequest = undefined;
       }
     },
     setReviewFilters: (patch) => {
       set((s) => ({
+        comparison: { ...s.comparison, page: 0, scroll: 0 },
         reviewFilters: {
           ...s.reviewFilters,
           ...patch,
         },
       }));
     },
-    resetReviewFilters: () => set({ reviewFilters: { ...DEFAULT_FILTERS } }),
+    resetReviewFilters: () => get().setReviewFilters(DEFAULT_FILTERS),
 
     // ── Navigation ────────────────────────────────────────────────────────
 
-    navigateTo: async (id: number) => {
+    navigateTo: async (id, reviewSignal) => {
       const state = get();
+
+      const target = state.images.find(img => img.id === id);
+      const token = state.reviewIndexByImageId[id]?.review_token;
+      if (!target) return false;
+      if (reviewSignal && (reviewSignal.aborted || !token || state.reviewStatus !== 'ready'
+          || comparisonBlocker(state) || hasUnsavedChangesFromState(state)
+          || !selectFilteredImages(state).includes(target))) return false;
 
       // Auto-commit Smart preview before leaving the image.
       if (
@@ -1430,16 +1502,17 @@ export const useStore = create<AppStore>()(
       if (get().currentImageId !== null && hasUnsavedChangesFromState(get())) {
         if ((get().selectedExportFormats || []).length === 0) {
           get().addToast('Select at least one export format before saving annotations.', 'warning');
-          return;
+          return false;
         }
         const saved = await get().saveCurrentAnnotations();
-        if (!saved) return;
+        if (!saved) return false;
       }
 
+      if (get().datasetVersion !== state.datasetVersion) return false;
       const requestSeq = ++navigateRequestSeq;
       const datasetVersion = state.datasetVersion;
 
-      set({
+      if (!reviewSignal) set({
         loadingImage: true,
         loadingAnnotations: true,
         currentImageId: id,
@@ -1454,21 +1527,32 @@ export const useStore = create<AppStore>()(
       });
 
       try {
-        // Load image detail and annotations in parallel
-        const [detail, annotationData] = await Promise.all([
-          api.getImageInfo(id, datasetVersion),
-          api.getAnnotations(id, datasetVersion),
-        ]);
+        // Comparison leaves the editor untouched until both reads are verified.
+        const [detail, annotationData] = reviewSignal && token
+          ? await api.getReviewPreview(target, token, reviewSignal).then(r => [r.detail, r.annotations] as const)
+          : await Promise.all([
+              api.getImageInfo(id, datasetVersion),
+              api.getAnnotations(id, datasetVersion),
+            ]);
 
         // Ignore stale responses (newer navigation or dataset switch started).
         if (requestSeq !== navigateRequestSeq || get().datasetVersion !== datasetVersion) {
-          return;
+          return false;
         }
 
         const { boxes, polygons } = fromBackend(annotationData, get().labels);
+        if (reviewSignal) {
+          const current = get();
+          if (reviewSignal.aborted || current.reviewStatus !== 'ready' || comparisonBlocker(current)
+              || current.reviewIndexByImageId[id]?.review_token !== token
+              || !selectFilteredImages(current).includes(target) || hasUnsavedChangesFromState(current)) return false;
+          if (current.currentImageId === id && current.currentImageDetail?.rel_path === detail.rel_path
+              && annotationFingerprint(boxes, polygons) === annotationFingerprint(current.boxes, current.polygons)) return true;
+        }
         const initial = snapshot(boxes, polygons);
 
         set({
+          currentImageId: id,
           currentImageDetail: detail,
           boxes,
           polygons,
@@ -1488,21 +1572,23 @@ export const useStore = create<AppStore>()(
           samEditTargetImageId: null,
         });
         persistCurrentImage(get().datasetPath, id);
+        return true;
       } catch (err: unknown) {
         if (requestSeq !== navigateRequestSeq || get().datasetVersion !== datasetVersion) {
-          return;
+          return false;
         }
+        if (reviewSignal) return false;
         const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to load image';
         get().addToast(msg, 'error');
         set({ loadingImage: false, loadingAnnotations: false });
+        return false;
       }
     },
 
     navigatePrev: async () => {
-      const { images, currentImageId, reviewIndexByImageId, reviewFilters } = get();
+      const { images, currentImageId } = get();
       if (!images.length || currentImageId === null) return;
-      const activeImages = images.filter((img) => imageMatchesFilters(img.id, reviewIndexByImageId[img.id], reviewFilters));
-      const sequence = activeImages;
+      const sequence = selectFilteredImages(get());
       if (sequence.length === 0) return;
       const direct =
         currentImageId >= 0 &&
@@ -1517,10 +1603,9 @@ export const useStore = create<AppStore>()(
     },
 
     navigateNext: async () => {
-      const { images, currentImageId, reviewIndexByImageId, reviewFilters } = get();
+      const { images, currentImageId } = get();
       if (!images.length || currentImageId === null) return;
-      const activeImages = images.filter((img) => imageMatchesFilters(img.id, reviewIndexByImageId[img.id], reviewFilters));
-      const sequence = activeImages;
+      const sequence = selectFilteredImages(get());
       if (sequence.length === 0) return;
       const direct =
         currentImageId >= 0 &&
@@ -1589,8 +1674,12 @@ export const useStore = create<AppStore>()(
       return generated;
     },
 
-    saveCurrentAnnotations: async () => {
-      const { currentImageId, boxes, polygons, selectedExportFormats, saveSeverityAnnotations, images } = get();
+    saveCurrentAnnotations: async (reviewToken) => {
+      const {
+        currentImageId, boxes, polygons, selectedExportFormats, saveSeverityAnnotations,
+        images, datasetVersion, savingAnnotations,
+      } = get();
+      if (savingAnnotations) return false;
       if (currentImageId === null) return false;
       if ((selectedExportFormats || []).length === 0) {
         get().addToast('Select at least one export format before saving annotations.', 'warning');
@@ -1598,18 +1687,29 @@ export const useStore = create<AppStore>()(
       }
       set({ savingAnnotations: true });
       try {
-        await api.saveAnnotations(
+        const result = await api.saveAnnotations(
           currentImageId,
           toBackend(boxes, polygons),
           selectedExportFormats,
           saveSeverityAnnotations,
+          reviewToken,
         );
+        const current = get();
+        if (current.datasetVersion !== datasetVersion) return false;
+        if (!result.success) throw new Error('Save was declined');
+        if (current.currentImageId !== currentImageId || current.boxes !== boxes || current.polygons !== polygons
+            || current.selectedExportFormats !== selectedExportFormats || current.saveSeverityAnnotations !== saveSeverityAnnotations) {
+          set({ ...invalidateIndex(), savingAnnotations: false });
+          return false;
+        }
         const relPath = images.find((img) => img.id === currentImageId)?.rel_path ?? '';
         const summary = summarizeImageFromShapes(currentImageId, relPath, boxes, polygons);
         const saved = snapshot(boxes, polygons);
+        const invalidated = invalidateIndex();
         set((s) => ({
           dirtyAnnotations: false,
           savingAnnotations: false,
+          ...invalidated,
           history: [saved],
           historyIndex: 0,
           reviewIndexByImageId: {
@@ -1619,6 +1719,12 @@ export const useStore = create<AppStore>()(
         }));
         return true;
       } catch (err: unknown) {
+        if (get().datasetVersion !== datasetVersion) return false;
+        if (reviewToken && (err as { response?: { status?: number } }).response?.status === 409) {
+          set({ ...invalidateIndex(), savingAnnotations: false });
+          get().addToast('Review data changed. Check the image before saving again.', 'warning');
+          return false;
+        }
         const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to save annotations';
         get().addToast(msg, 'error');
         set({ savingAnnotations: false });
@@ -1634,6 +1740,8 @@ export const useStore = create<AppStore>()(
         const prev = get();
         const base = prev.history[0] ?? snapshot(prev.boxes, prev.polygons);
         const data = await api.loadBoxesFromFiles(currentImageId);
+        if (get().datasetVersion !== prev.datasetVersion || get().currentImageId !== currentImageId) return;
+        set(invalidateIndex());
         const { boxes } = fromBackend(data, get().labels);
         const loaded = snapshot(boxes, prev.polygons);
         set({
@@ -1669,6 +1777,8 @@ export const useStore = create<AppStore>()(
         const prev = get();
         const base = prev.history[0] ?? snapshot(prev.boxes, prev.polygons);
         const data = await api.loadPolygonsFromFiles(currentImageId);
+        if (get().datasetVersion !== prev.datasetVersion || get().currentImageId !== currentImageId) return;
+        set(invalidateIndex());
         const { polygons } = fromBackend(data, get().labels);
         const loaded = snapshot(prev.boxes, polygons);
         set({
@@ -1706,6 +1816,8 @@ export const useStore = create<AppStore>()(
         const prev = get();
         const base = prev.history[0] ?? snapshot(prev.boxes, prev.polygons);
         const data = await api.generateBoxesFromMask(currentImageId);
+        if (get().datasetVersion !== prev.datasetVersion || get().currentImageId !== currentImageId) return;
+        set(invalidateIndex());
         const { boxes } = fromBackend(data, get().labels);
         for (const box of boxes) {
           if (!box.provenance || box.provenance.origin === 'unknown') {
@@ -2853,7 +2965,7 @@ let _filteredImagesCacheFilterKey = '';
 let _filteredImagesCacheResult: ImageInfo[] = [];
 
 function _filterKey(filters: AnnotationFilterState): string {
-  return `${filters.classLabel}|${filters.reviewStatus}|${filters.severity}|${filters.confidence}`;
+  return JSON.stringify(filters);
 }
 
 export const selectFilteredImages = (s: AppStore): ImageInfo[] => {
@@ -2865,7 +2977,7 @@ export const selectFilteredImages = (s: AppStore): ImageInfo[] => {
   ) {
     return _filteredImagesCacheResult;
   }
-  const filtered = s.images.filter((img) => imageMatchesFilters(img.id, s.reviewIndexByImageId[img.id], s.reviewFilters));
+  const filtered = s.images.filter((img) => imageMatchesFilters(img, s.reviewIndexByImageId[img.id], s.reviewFilters));
   _filteredImagesCacheImagesRef = s.images;
   _filteredImagesCacheIndexRef = s.reviewIndexByImageId;
   _filteredImagesCacheFilterKey = key;
@@ -2885,3 +2997,13 @@ export const selectSelectedPolygons = (s: AppStore): PolygonAnnotation[] =>
 
 export const selectHasSelection = (s: AppStore): boolean =>
   s.boxes.some((b) => b.selected) || s.polygons.some((p) => p.selected);
+
+
+export function comparisonBlocker(s: AppStore): string | null {
+  if (s.polygonDraft || s.pendingPolygonMerge) return 'Finish or cancel the polygon in Annotator first.';
+  if (s.samPromptStack.length || s.samPreview || s.samPreviewPending || s.samEditTargetPolygonId)
+    return 'Finish or clear Smart prompts and previews in Annotator first.';
+  if (s.savingAnnotations || s.loadingImage || s.loadingAnnotations || s.runningPrediction)
+    return 'Wait for the current operation to finish.';
+  return null;
+}

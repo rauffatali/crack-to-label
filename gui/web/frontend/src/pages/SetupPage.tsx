@@ -633,7 +633,7 @@ export default function SetupPage({
         // LeftPanel refreshes observed class counts after the annotator opens.
         const initialSourceLabels = result.source_labels ?? []
         const stats = result.stats ?? (validationPassed ? validatedStats : null)
-        setDataset(datasetPath.trim(), result.images, finalLabels, initialSourceLabels, stats)
+        setDataset(datasetPath.trim(), result.images, finalLabels, initialSourceLabels, stats, result.review_generation)
         setStatus('success', result.message || 'Dataset loaded successfully.')
         setTimeout(() => navigate('/annotate'), 400)
       } else {

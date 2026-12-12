@@ -1633,13 +1633,16 @@ async function saveAnnotations(
   annotationData: AnnotationData,
   exportFormats?: string[],
   saveSeverityAnnotations?: boolean,
+  reviewToken?: string,
 ): Promise<{ success: boolean }> {
   const payload = {
     ...annotationData,
     export_formats: exportFormats && exportFormats.length > 0 ? exportFormats : [],
     save_severity_annotations: Boolean(saveSeverityAnnotations),
   };
-  const { data } = await http.put<{ success: boolean }>(`/images/${id}/annotations`, payload);
+  const { data } = await http.put<{ success: boolean }>(`/images/${id}/annotations`, payload, {
+    params: reviewToken ? { review_token: reviewToken } : undefined,
+  });
   return data;
 }
 
@@ -1662,8 +1665,27 @@ async function generateBoxesFromMask(id: number): Promise<AnnotationData> {
   return data;
 }
 
-async function getReviewIndex(): Promise<ReviewIndexResponse> {
+async function getReviewPreview(image: ImageInfo, token: string, signal: AbortSignal) {
+  const { data } = await http.get<{ detail: ImageDetail; annotations: AnnotationData }>(
+    `/images/${image.id}/review-preview`, { params: { token }, signal },
+  );
+  const { detail } = data;
+  if (detail.id !== image.id || detail.rel_path !== image.rel_path ||
+      !Number.isSafeInteger(detail.width) || !Number.isSafeInteger(detail.height) ||
+      detail.width <= 0 || detail.height <= 0) throw new Error('Review image changed');
+  return data;
+}
+
+async function getReviewThumbnail(id: number, token: string, size: number, signal: AbortSignal) {
+  const { data } = await http.get<Blob>(`/images/${id}/review-thumbnail`, {
+    params: { token, size }, responseType: 'blob', signal,
+  });
+  return data;
+}
+
+async function getReviewIndex(signal?: AbortSignal): Promise<ReviewIndexResponse> {
   const { data } = await http.get<ReviewIndexResponse>('/annotations/review-index', {
+    signal,
     timeout: 120_000,
   });
   return data;
@@ -1962,6 +1984,8 @@ export const api = {
   loadPolygonsFromFiles,
   generateBoxesFromMask,
   getReviewIndex,
+  getReviewPreview,
+  getReviewThumbnail,
 
   // AI
   getAICategories,

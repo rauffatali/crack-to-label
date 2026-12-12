@@ -1603,8 +1603,11 @@ def _load_dataset(body: DatasetLoadRequest, session, attempt_id: int) -> Dataset
                         status_code=409, detail="Dataset load superseded by a newer request."
                 )
                 if body.reset_annotations:
+                    session.review_generation = uuid.uuid4().hex
+                    session.review_cleared.clear()
                     current_state.annotations.clear()
                     session.invalidate_class_counts()
+                response.review_generation = session.review_generation
                 if labels_provided:
                     session.labels = list(next_labels)
                     session.source_labels = list(source_labels_fast)
@@ -1714,8 +1717,10 @@ def _load_dataset(body: DatasetLoadRequest, session, attempt_id: int) -> Dataset
         stats=stats,
     )
 
+    response.review_generation = uuid.uuid4().hex
     if not session.replace_dataset(
         attempt_id,
+        review_generation=response.review_generation,
         app_state=app_state,
         controller=controller,
         source_labels=source_labels,
@@ -2886,7 +2891,9 @@ def rescan_dataset() -> DatasetLoadResponse:
     if not session.is_loaded():
         raise HTTPException(status_code=400, detail="No dataset loaded.")
 
-    dataset_path = Path(str(session.dataset_path))
+    with session._lock:
+        previous_generation = session.review_generation
+        dataset_path = Path(str(session.dataset_path))
 
     # Re-validate and build fresh stats from index (single scan).
     try:
@@ -2914,44 +2921,33 @@ def rescan_dataset() -> DatasetLoadResponse:
     stats = _build_dataset_stats_from_index(index)
     stats = _apply_precise_annotated_count(stats, dataset_path, images)
 
-    # Dataset composition changed; force class-count recompute.
-    session.invalidate_class_counts()
-
-    # Update session + app_state
-    session.images = images
     try:
-        session.source_labels = list(extract_dataset_labels(str(dataset_path)) or [])
+        source_labels = list(extract_dataset_labels(str(dataset_path)) or [])
     except Exception:
-        session.source_labels = []
-    session.label_aliases = _load_persisted_label_aliases(dataset_path)
-    session.label_aliases = _sanitize_aliases_for_active_labels(
-        session.label_aliases,
-        list(session.labels or []),
-    )
-    session.source_labels = _apply_aliases_to_label_list(
-        _normalize_labels(list(getattr(session, "source_labels", []) or [])),
-        session.label_aliases,
-    )
-    session.labels = _apply_aliases_to_label_list(
-        list(session.labels or []),
-        session.label_aliases,
-    )
-    if session.app_state is not None:
-        session.app_state.images = images
-        session.app_state.dataset_path = dataset_path
-        session.app_state.class_labels = list(session.labels or [])
-
-        # Drop in-memory annotation entries for removed images
-        try:
-            abs_set = {str(dataset_path / rel) for rel in images}
+        source_labels = []
+    aliases = _load_persisted_label_aliases(dataset_path)
+    abs_set = {str(dataset_path / rel) for rel in images}
+    with session._lock:
+        if session.review_generation != previous_generation or session.dataset_path != dataset_path:
+            raise HTTPException(status_code=409, detail="Dataset changed during rescan.")
+        session.images = images
+        session.review_generation = generation = uuid.uuid4().hex
+        session.label_aliases = _sanitize_aliases_for_active_labels(aliases, list(session.labels or []))
+        session.source_labels = _apply_aliases_to_label_list(_normalize_labels(source_labels), session.label_aliases)
+        session.labels = _apply_aliases_to_label_list(list(session.labels or []), session.label_aliases)
+        session.review_cleared.intersection_update(abs_set)
+        if session.app_state is not None:
+            session.app_state.images = images
+            session.app_state.dataset_path = dataset_path
+            session.app_state.class_labels = list(session.labels or [])
             session.app_state.annotations = {
                 k: v for k, v in (session.app_state.annotations or {}).items() if k in abs_set
             }
-        except Exception:
-            pass
+        session.invalidate_class_counts()
 
     return DatasetLoadResponse(
         success=True,
+        review_generation=generation,
         message=f"Rescanned dataset. Found {len(images)} image(s).",
         images=_build_image_list(images),
         labels=list(session.labels or []),

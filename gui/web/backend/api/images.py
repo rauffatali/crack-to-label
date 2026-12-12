@@ -14,6 +14,7 @@ from fastapi import APIRouter, HTTPException, Query, Response
 
 from ..schemas import ImageInfo, ImageMetadata, SuccessResponse
 from ..session import get_session
+from ..services.annotation_review import review_image
 
 logger = logging.getLogger(__name__)
 
@@ -188,7 +189,10 @@ def list_images() -> List[ImageInfo]:
 @router.get("/{image_id}", response_model=ImageMetadata)
 def image_metadata(image_id: int) -> ImageMetadata:
     """Return image metadata (dimensions + sidecar/mask presence)."""
-    session = _require_session()
+    return _image_metadata(_require_session(), image_id)
+
+
+def _image_metadata(session, image_id: int) -> ImageMetadata:
     rel_path = _get_rel_path(session, image_id)
     payload = _load_payload(session, rel_path)
 
@@ -301,9 +305,20 @@ def image_thumbnail(
     ),
 ) -> Response:
     """Return a square-fit JPEG thumbnail (largest edge = size)."""
+    return _thumbnail(_require_session(), image_id, size)
+
+
+@router.get("/{image_id}/review-thumbnail")
+def review_thumbnail(image_id: int, token: str, size: int = Query(640, ge=16, le=2048)) -> Response:
+    with review_image(_require_session(), image_id, token) as snapshot:
+        response = _thumbnail(snapshot, image_id, size)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+
+def _thumbnail(session, image_id: int, size: int) -> Response:
     from PIL import Image
 
-    session = _require_session()
     rel_path = _get_rel_path(session, image_id)
     payload = _load_payload(session, rel_path)
 

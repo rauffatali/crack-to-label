@@ -367,7 +367,7 @@ function NavigationSection({ currentIndex }: { currentIndex: number }) {
   const hasNext  = currentIndex < total - 1
   const isLoading = loadingImage
 
-  const currentImage =
+  const currentImage = currentIndex < 0 ? currentImageDetail :
     currentImageId !== null &&
     currentImageId >= 0 &&
     currentImageId < images.length &&
@@ -418,6 +418,14 @@ function NavigationSection({ currentIndex }: { currentIndex: number }) {
           </button>
         </div>
 
+        {currentIndex < 0 && currentImageId !== null && (
+          <div className="text-xs text-gray-300">
+            {total ? <button className="btn-secondary w-full text-xs" disabled={isLoading} onClick={handleNext}>
+              Go to first match ({total})
+            </button> : 'No matching images'}
+          </div>
+        )}
+
         {/* Current filename */}
         {currentImage && (
           <div
@@ -466,7 +474,7 @@ interface ImageJumperProps {
   currentIndex: number
   total: number
   images: { id: number; filename: string; rel_path: string }[]
-  onNavigate: (id: number) => Promise<void>
+  onNavigate: (id: number) => Promise<boolean>
   disabled: boolean
 }
 

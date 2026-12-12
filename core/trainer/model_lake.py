@@ -271,8 +271,9 @@ class ModelLake:
         if directory is None:
             return empty
         if paths.inspect_path(self.root / REGISTRY) is None:
-            if workspace._names(directory) - {".storage.lock", PENDING_REGISTRY}:
-                _fail("registry_invalid")
+            with os.scandir(directory.fd if directory.fd is not None else directory.path) as entries:
+                if any(entry.name not in {".storage.lock", PENDING_REGISTRY} for entry in entries):
+                    _fail("registry_invalid")
             return empty
         try:
             raw = workspace._read(directory, REGISTRY, MAX_REGISTRY_BYTES)
@@ -677,8 +678,10 @@ class ModelLake:
             self._verify_version(directory, item)
             self._verify_original(item)
             check_runtime()
-            item["status"] = "unregistered"
-            self._commit(directory, state, "unregister", version_id=version_id)
+            from .annotation_use import hold
+            with hold(self.project, version_id, exclusive=True):
+                item["status"] = "unregistered"
+                self._commit(directory, state, "unregister", version_id=version_id)
             return item
 
     def reject(self, version_id, *, revision, reason):
@@ -687,8 +690,10 @@ class ModelLake:
             item = self._version(state, version_id)
             if item["status"] != "candidate" or (state["baseline"] or {}).get("version_id") == version_id:
                 _fail("rejection_ineligible")
-            item["status"] = "rejected"
-            self._commit(directory, state, "reject", version_id=version_id, reason=reason)
+            from .annotation_use import hold
+            with hold(self.project, version_id, exclusive=True):
+                item["status"] = "rejected"
+                self._commit(directory, state, "reject", version_id=version_id, reason=reason)
             return item
 
     def select(self, version_id, *, revision, reason):

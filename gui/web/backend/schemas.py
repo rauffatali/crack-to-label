@@ -571,6 +571,13 @@ class PredictRequest(BaseModel):
 
 
 class AIRuntimeIdentity(BaseModel):
+    display_name: str | None = None
+    source_type: str | None = None
+    source_label: str | None = None
+    role: str | None = None
+    destination_scope: str | None = None
+    dataset_generation: int | None = None
+    selection_mode: Literal["active", "session", "preview"] | None = None
     model: str
     scale: str | None = None
     family: str | None = None

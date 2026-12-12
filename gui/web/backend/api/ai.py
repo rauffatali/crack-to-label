@@ -557,7 +557,15 @@ def _dispose_runner(runner: Any) -> None:
     """Best-effort cleanup for a runner no longer usable."""
     from models.base import dispose_model_runner
 
-    dispose_model_runner(runner, logger=logger)
+    try:
+        dispose_model_runner(runner, logger=logger)
+    finally:
+        lease = getattr(runner, "_annotation_lease", None)
+        if lease is not None:
+            try:
+                lease.close()
+            except Exception:
+                logger.exception("Could not release the retired annotation runner's storage lease")
 
 
 def _stale_prediction_error(message: str) -> HTTPException:
@@ -1038,8 +1046,12 @@ def _runtime_identity(config, generation, device=None):
     if not config or not config.get("model"):
         return None
     return AIRuntimeIdentity(
+        display_name=config.get("display_name"), source_type=config.get("source_type"),
+        source_label=config.get("source_label"), role=config.get("checkpoint_role"),
+        destination_scope=config.get("destination_scope"), dataset_generation=config.get("dataset_generation"),
+        selection_mode=config.get("selection_mode"),
         model=config["model"], scale=config.get("size"), family=config.get("model_family"),
-        task=config.get("model_task"), version_id=config.get("model_version_id"),
+        task=config.get("model_task") or config.get("category"), version_id=config.get("model_version_id"),
         checkpoint_sha256=config.get("checkpoint_sha256"), project_scope=config.get("model_lake_scope"),
         preview=bool(config.get("model_lake_preview")), generation=generation,
         device=str(device) if device is not None else None,
@@ -1063,7 +1075,7 @@ def _status(session):
         requested_model = _runtime_identity(requested, attempt_id, (requested or {}).get("requested_device"))
 
     identity = loaded_model if loaded else requested_model
-    model_label = f"{identity.model} ({identity.scale})" if identity else None
+    model_label = (identity.display_name or f"{identity.model} ({identity.scale})") if identity else None
 
     caps = {
         "prompt_family": "none",
@@ -1151,6 +1163,8 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         loading = session.ai_loading
         attempt_id = session.ai_attempt_id
         cfg = dict(session.ai_active_config or (session.ai_config if not loading else None) or {})
+        if cfg.get("registered_classes") and not session._runner_classes_current():
+            raise HTTPException(409, detail={"code": "annotation_class_mapping_changed"})
         provenance = _runtime_identity(cfg, session.ai_loaded_generation, getattr(runner, "device", None))
         dataset = session.dataset_path
         images = session.images

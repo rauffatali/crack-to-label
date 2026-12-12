@@ -21,6 +21,97 @@ class ModelLakeAdmission(trainer_tests.ApplicationFixture, unittest.TestCase):
         self.assertFalse((self.project_storage.root / "model-lake-v1").exists())
         self.assertEqual(self.client.get("/api/model-lake", params=self.params).status_code, 403)
 
+    def test_first_use_inventory_before_storage_exists(self):
+        import os
+        from core.storage import ApplicationStorage
+        from gui.web.backend.api import ai
+
+        # The real application imports AI before serving requests. Do the same
+        # while the fixture-owned app root is active: optional model imports
+        # can initialize resource storage during application startup.
+        self.client.app.include_router(ai.router)
+
+        # A new annotation project has a scope but no Trainer publications.
+        # Cover both a fresh app root and an existing app without this project.
+        for initialized in (False, True):
+            with self.subTest(initialized=initialized):
+                root = self.workspace / f"first-use-{initialized}"
+                with patch.dict(os.environ, {"CRACK_TO_LABEL_APP_ROOT": str(root)}):
+                    if initialized:
+                        ApplicationStorage.initialize(root_override=root)
+                    project = root / "projects" / "v1" / self.scope
+                    response = self.client.get("/api/model-lake", headers=self.headers, params=self.params)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    state = response.json()
+                    self.assertEqual(state["scope"], self.scope)
+                    self.assertEqual(state["revision"], 0)
+                    self.assertEqual(state["versions"], [])
+                    for field in ("active", "baseline", "policy", "assessment", "comparison"):
+                        self.assertIsNone(state[field])
+                    self.assertEqual(state["capacity"]["artifact_bytes"], 0)
+                    self.assertEqual(state["capacity"]["artifact_count"], 0)
+                    self.assertEqual(state["capacity"]["limit_bytes"], 2 << 30)
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+                    self.assertFalse(project.exists())
+                    self.assertEqual(root.exists(), initialized)
+
+    def test_storage_inventory_before_project_registration(self):
+        import os
+        from core.storage import ApplicationStorage
+
+        for initialized in (False, True):
+            with self.subTest(initialized=initialized):
+                root = self.workspace / f"storage-first-use-{initialized}"
+                with patch.dict(os.environ, {"CRACK_TO_LABEL_APP_ROOT": str(root)}):
+                    if initialized:
+                        ApplicationStorage.initialize(root_override=root)
+                    response = self.client.get("/api/trainer/storage", headers=self.headers, params=self.params)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    state = response.json()
+                    self.assertEqual(state["project_scope"], self.scope)
+                    self.assertEqual(state["items"], [])
+                    self.assertGreaterEqual(state["limits"]["local_available_bytes"], 0)
+                    self.assertEqual(state["limits"]["model_artifact_bytes"], 2 << 30)
+                    self.assertEqual(response.headers["Cache-Control"], "no-store")
+                    self.assertFalse((root / "projects" / "v1" / self.scope).exists())
+                    self.assertEqual(root.exists(), initialized)
+
+    def test_registered_project_without_trainer_directory_has_empty_storage(self):
+        import os
+        from core.storage import ApplicationStorage
+
+        root = self.workspace / "marker-only-app"
+        with patch.dict(os.environ, {"CRACK_TO_LABEL_APP_ROOT": str(root)}):
+            project = ApplicationStorage.initialize(root_override=root).register_project(self.dataset)
+            self.assertFalse(project.trainer_root.exists())
+            response = self.client.get("/api/trainer/storage", headers=self.headers, params=self.params)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["items"], [])
+            self.assertFalse(project.trainer_root.exists())
+
+    def test_first_use_does_not_mask_incomplete_storage_or_bypass_admission(self):
+        import os
+        from core.storage import ApplicationStorage
+
+        for initialized in (False, True):
+            with self.subTest(initialized=initialized):
+                root = self.workspace / f"incomplete-{initialized}"
+                with patch.dict(os.environ, {"CRACK_TO_LABEL_APP_ROOT": str(root)}):
+                    if initialized:
+                        app = ApplicationStorage.initialize(root_override=root)
+                        (app.root / "projects" / "v1" / self.scope).mkdir(parents=True)
+                    else:
+                        root.mkdir()
+                    for endpoint in ("/api/model-lake", "/api/trainer/storage"):
+                        self.assertEqual(self.client.get(endpoint, params=self.params).status_code, 403)
+                        foreign = "a" * 64
+                        self.assertEqual(self.client.get(endpoint, params={"project_scope": foreign},
+                            headers={"X-Trainer-Control": self.jobs.token(foreign)}).status_code, 404)
+                        response = self.client.get(endpoint, params=self.params, headers=self.headers)
+                        self.assertEqual(response.status_code, 503, response.text)
+                        self.assertEqual(response.json()["detail"]["code"], "storage_unavailable")
+
+
     def test_unregister_and_reregister_http_lifecycle_with_verified_source_fixture(self):
         import hashlib
         from types import SimpleNamespace

@@ -217,6 +217,28 @@ def capture_training(project, run_id, role):
         yield source, lambda directory, pending: output.copy_checkpoint(role, directory, pending)
 
 
+def _empty_registry(scope):
+    paths.validate_scope_id(scope)
+    return {"schema_version": 1, "scope": scope, "revision": 0,
+            "versions": {}, "active": None, "baseline": None, "policy": None, "events": []}
+
+
+def _capacity_summary(state=None, *, used=0, pending=0, artifact_count=0, orphan=0, metadata=0):
+    return {"artifact_bytes": used, "pending_bytes": pending, "artifact_count": artifact_count,
+            "limit_bytes": MAX_PROJECT_BYTES,
+            "max_artifact_bytes": MAX_ARTIFACT_BYTES, "max_versions": MAX_VERSIONS,
+            "max_revisions": MAX_EVENTS, "max_registry_bytes": MAX_REGISTRY_BYTES,
+            "registry_bytes": metadata, "registry_bytes_remaining": max(0, MAX_REGISTRY_BYTES - metadata),
+            "orphan_artifact_bytes": orphan, "revisions_remaining": MAX_EVENTS - (state or {}).get("revision", 0),
+            "max_evaluations_per_version": 8}
+
+
+def empty_snapshot(scope):
+    """Noncreating inventory for a verified, not-yet-registered project scope."""
+    state = _empty_registry(scope)
+    return {**state, "capacity": _capacity_summary(state)}
+
+
 class ModelLake:
     def __init__(self, project):
         if type(project) is not ProjectStorage:
@@ -242,8 +264,7 @@ class ModelLake:
                     directory.check()
 
     def _empty(self):
-        return {"schema_version": 1, "scope": self.project.scope_id, "revision": 0,
-                "versions": {}, "active": None, "baseline": None, "policy": None, "events": []}
+        return _empty_registry(self.project.scope_id)
 
     def _read(self, directory):
         empty = self._empty()
@@ -332,13 +353,8 @@ class ModelLake:
                     artifact_count += 1
                     if known is not None and name not in known:
                         orphan += info.st_size
-        return {"artifact_bytes": used, "pending_bytes": pending, "artifact_count": artifact_count,
-                "limit_bytes": MAX_PROJECT_BYTES,
-                "max_artifact_bytes": MAX_ARTIFACT_BYTES, "max_versions": MAX_VERSIONS,
-                "max_revisions": MAX_EVENTS, "max_registry_bytes": MAX_REGISTRY_BYTES,
-                "registry_bytes": metadata, "registry_bytes_remaining": max(0, MAX_REGISTRY_BYTES - metadata),
-                "orphan_artifact_bytes": orphan, "revisions_remaining": MAX_EVENTS - (state or {}).get("revision", 0),
-                "max_evaluations_per_version": 8}
+        return _capacity_summary(state, used=used, pending=pending, artifact_count=artifact_count,
+                                 orphan=orphan, metadata=metadata)
 
     def snapshot(self):
         with self._locked() as directory:

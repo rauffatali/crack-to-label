@@ -1,5 +1,6 @@
+/// <reference types="vite/client" />
 import { api } from '../api/client'
-import { fromBackend } from '../store'
+import { fromBackend, useStore } from '../store'
 import type { ImageInfo } from '../types'
 
 export const PAGE_SIZE = 48
@@ -52,36 +53,104 @@ export function viewBox({ width, height }: Tile, targets: Shape[]) {
   return [left, top, Math.min(width, right + pad) - left, Math.min(height, bottom + pad) - top]
 }
 
-type Listener = (value: Tile | 'error' | null) => void
+type Geometry = ReturnType<typeof geometry>
+type PendingTile = { url: string; pending: true }
+export type TileValue = Tile | PendingTile | 'error' | null
+type Listener = (value: TileValue) => void
+type WarmTile = { geometry: Geometry; blob: Blob; weight: number }
+
+// Retain compressed bytes and exact display geometry, never object URLs.
+// The active page owns its URLs; a closed gallery has zero live URLs.
+const WARM_LIMIT = 32 * 1024 * 1024
+const WARM_COUNT = 128
+const warm = new Map<string, WarmTile>()
+let warmBytes = 0
+let warmEpoch = 0
+function clearWarm() {
+  warm.clear()
+  warmBytes = 0
+  warmEpoch++
+}
+const unsubscribe = useStore.subscribe((state, previous) => {
+  if (state.datasetVersion !== previous.datasetVersion ||
+      state.reviewGeneration !== previous.reviewGeneration ||
+      state.labels !== previous.labels ||
+      (state.reviewStatus !== previous.reviewStatus &&
+        ['idle', 'loading', 'error'].includes(state.reviewStatus))) clearWarm()
+})
+if (import.meta.hot) import.meta.hot.dispose(unsubscribe)
+
+function getWarm(token: string) {
+  const found = warm.get(token)
+  if (found) {
+    warm.delete(token)
+    warm.set(token, found)
+  }
+  return found
+}
+function putWarm(token: string, data: Geometry, blob: Blob) {
+  // Approximate JS geometry retention conservatively; also cap entry count.
+  const weight = blob.size + 256 + data.shapes.reduce(
+    (n, s) => n + 192 + 2 * (s.label.length + (s.points?.length ?? 0)), 0
+  )
+  if (weight > WARM_LIMIT) return
+  const existing = warm.get(token)
+  if (existing) { warmBytes -= existing.weight; warm.delete(token) }
+  while (warm.size && (warmBytes + weight > WARM_LIMIT || warm.size >= WARM_COUNT)) {
+    const oldest = warm.keys().next().value!
+    warmBytes -= warm.get(oldest)!.weight
+    warm.delete(oldest)
+  }
+  warm.set(token, { geometry: data, blob, weight })
+  warmBytes += weight
+}
+
 interface Entry {
   image: ImageInfo
   token: string
   mounts: number
   listeners: Set<Listener>
-  geometry?: ReturnType<typeof geometry>
+  priority: Map<Listener, number>
+  geometry?: Geometry
+  blob?: Blob
+  url?: string
   controller?: AbortController
   value: Tile | 'error' | null
 }
 
 // One entry per mounted image, shared by pins and the current page.
-// Each worker performs metadata, thumbnail and decode sequentially.
 export class TilePool {
   private entries = new Map<string, Entry>()
   private active = 0
+  private scheduled = false
 
-  constructor(private labels: string[]) {}
+  constructor(private labels: string[], private version: number) {}
+
+  private publish(entry: Entry) {
+    const value = entry.value ?? (entry.url ? { url: entry.url, pending: true as const } : null)
+    entry.listeners.forEach(listen => listen(value))
+  }
 
   observe(image: ImageInfo, token: string, listen: Listener) {
-    const entry: Entry = this.entries.get(token) ?? { image, token, mounts: 0, listeners: new Set(), value: null }
+    const entry: Entry = this.entries.get(token) ?? {
+      image, token, mounts: 0, listeners: new Set(), priority: new Map(), value: null
+    }
     entry.mounts++
     this.entries.set(token, entry)
     let disposed = false
     const observer = new IntersectionObserver(changes => {
       if (disposed) return
-      if (changes[changes.length - 1].isIntersecting) {
+      const change = changes[changes.length - 1]
+      if (change.isIntersecting) {
         entry.listeners.add(listen)
-        listen(entry.value)
-        this.pump()
+        const rect = change.boundingClientRect
+        const visible = rect.bottom > 0 && rect.top < window.innerHeight
+        entry.priority.set(listen, visible ? Math.max(0, rect.top) : 100000 + Math.abs(rect.top))
+        this.publish(entry)
+        if (!this.scheduled) {
+          this.scheduled = true
+          requestAnimationFrame(() => { this.scheduled = false; this.pump() })
+        }
       } else {
         this.leave(entry, listen)
       }
@@ -92,31 +161,42 @@ export class TilePool {
       this.leave(entry, listen)
       if (--entry.mounts === 0) {
         this.entries.delete(token)
-        if (entry.value && entry.value !== 'error') URL.revokeObjectURL(entry.value.url)
+        this.release(entry)
       }
     } }
   }
 
+  private release(entry: Entry) {
+    if (entry.url) URL.revokeObjectURL(entry.url)
+    entry.url = undefined
+    entry.blob = undefined
+    entry.geometry = undefined
+  }
+
   private leave(entry: Entry, listen: Listener) {
     entry.listeners.delete(listen)
-    if (!entry.listeners.size) {
-      entry.controller?.abort()
-      entry.controller = undefined
-    }
+    entry.priority.delete(listen)
+    if (!entry.listeners.size) entry.controller?.abort()
   }
 
   retry(token: string) {
     const entry = this.entries.get(token)
     if (!entry || entry.value !== 'error') return
     entry.value = null
-    entry.listeners.forEach(listen => listen(null))
+    this.publish(entry)
     this.pump()
   }
 
   private pump() {
-    for (const entry of this.entries.values()) {
+    const state = useStore.getState()
+    if (state.datasetVersion !== this.version ||
+        !['ready', 'refreshing'].includes(state.reviewStatus)) return
+    const entries = [...this.entries.values()]
+      .filter(e => !e.value && !e.controller && e.listeners.size &&
+        state.reviewIndexByImageId[e.image.id]?.review_token === e.token)
+      .sort((a, b) => Math.min(...a.priority.values()) - Math.min(...b.priority.values()))
+    for (const entry of entries) {
       if (this.active >= 4) return
-      if (entry.value || entry.controller || !entry.listeners.size) continue
       const controller = entry.controller = new AbortController()
       this.active++
       void this.load(entry, controller.signal).finally(() => {
@@ -129,25 +209,49 @@ export class TilePool {
 
   private async load(entry: Entry, signal: AbortSignal) {
     const { image, token } = entry
+    const epoch = warmEpoch
+    const current = () => {
+      const state = useStore.getState()
+      return !signal.aborted && warmEpoch === epoch && state.datasetVersion === this.version &&
+        state.reviewIndexByImageId[image.id]?.review_token === token &&
+        ['ready', 'refreshing'].includes(state.reviewStatus)
+    }
     let url: string | undefined
     try {
-      const data = entry.geometry ?? geometry(await api.getReviewPreview(image, token, signal), this.labels)
-      if (signal.aborted) return
-      entry.geometry = data
-      const blob = await api.getReviewThumbnail(image.id, token, 768, signal)
-      if (signal.aborted) return
-      const media = new Image()
-      media.src = url = URL.createObjectURL(blob)
-      await media.decode()
-      if (signal.aborted) return
-      entry.value = { ...data, url }
-      url = undefined
+      const cached = getWarm(token)
+      if (cached) {
+        if (!entry.url) entry.url = URL.createObjectURL(cached.blob)
+        entry.geometry = cached.geometry
+        entry.blob = cached.blob
+      } else {
+        if (!entry.url) {
+          const blob = await api.getReviewThumbnail(image.id, token, 768, signal)
+          if (!current()) return
+          const media = new Image()
+          media.src = url = URL.createObjectURL(blob)
+          await media.decode()
+          if (!current()) return
+          entry.url = url
+          entry.blob = blob
+          url = undefined
+          // Display pixels promptly, but do not present incomplete overlays as final.
+          this.publish(entry)
+        }
+        const preview = await api.getReviewPreview(image, token, signal)
+        if (!current()) return
+        entry.geometry = geometry(preview, this.labels)
+        if (!current()) return
+      }
+      if (!current() || !entry.geometry || !entry.blob || !entry.url) return
+      entry.value = { ...entry.geometry, url: entry.url }
+      putWarm(token, entry.geometry, entry.blob)
     } catch {
-      if (signal.aborted) return
+      if (!current()) return
+      this.release(entry)
       entry.value = 'error'
     } finally {
       if (url) URL.revokeObjectURL(url)
     }
-    entry.listeners.forEach(listen => listen(entry.value))
+    this.publish(entry)
   }
 }

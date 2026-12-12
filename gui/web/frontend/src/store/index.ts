@@ -36,7 +36,7 @@ function invalidateIndex() {
   return { reviewStatus: 'idle' as const };
 }
 
-const comparisonDefaults = { pins: [] as number[], page: 0, scroll: 0, crop: true, others: false, size: 240 };
+const comparisonDefaults = { pins: [] as number[], page: 0, scroll: 0, crop: false, others: false, size: 240 };
 
 function uuid(): string {
   return crypto.randomUUID();
@@ -893,6 +893,7 @@ export interface AppStore {
   defaultDrawCandidateClasses: string[];
   stats: DatasetStats | null;
   datasetVersion: number;
+  rescanInProgress: boolean;
   reviewGeneration?: string;
   reviewStatus: 'idle' | 'loading' | 'refreshing' | 'ready' | 'error';
   comparison: typeof comparisonDefaults;
@@ -979,7 +980,7 @@ export interface AppStore {
     generation?: string,
   ) => void;
   /** Refresh image list/stats after external dataset changes (collector). */
-  rescanDataset: () => Promise<void>;
+  rescanDataset: () => Promise<boolean>;
   setLabels: (labels: string[]) => void;
   /** Apply ordered renames to all box/polygon labels (after LabelDialog renames). */
   propagateLabelRenames: (log: { from: string; to: string }[]) => void;
@@ -992,7 +993,7 @@ export interface AppStore {
   setDefaultDrawNeedsReview: (value: boolean) => void;
   setDefaultDrawReviewStatus: (value: 'reviewed' | 'not_reviewed') => void;
   setDefaultDrawCandidateClasses: (values: string[]) => void;
-  loadReviewIndex: () => Promise<void>;
+  loadReviewIndex: (refresh?: boolean) => Promise<void>;
   setReviewFilters: (patch: Partial<AnnotationFilterState>) => void;
   resetReviewFilters: () => void;
 
@@ -1125,6 +1126,7 @@ export const useStore = create<AppStore>()(
     defaultDrawCandidateClasses: [],
     stats: null,
     datasetVersion: 0,
+    rescanInProgress: false,
     reviewStatus: 'idle',
     comparison: comparisonDefaults,
     polygonDraft: false,
@@ -1132,7 +1134,7 @@ export const useStore = create<AppStore>()(
       navigateRequestSeq++;
       invalidateIndex();
       set((s) => ({
-        datasetVersion: s.datasetVersion + 1, reviewGeneration: undefined, reviewStatus: 'error',
+        datasetVersion: s.datasetVersion + 1, rescanInProgress: false, reviewGeneration: undefined, reviewStatus: 'error',
         reviewIndexByImageId: {}, comparison: comparisonDefaults,
         loadingImage: false, loadingAnnotations: false, savingAnnotations: false,
       }));
@@ -1198,6 +1200,7 @@ export const useStore = create<AppStore>()(
         sourceLabels,
         stats,
         datasetVersion: nextVersion,
+        rescanInProgress: false,
         ...invalidateIndex(),
         reviewGeneration: generation,
         comparison: comparisonDefaults,
@@ -1245,72 +1248,65 @@ export const useStore = create<AppStore>()(
     },
 
     rescanDataset: async () => {
-      const ds = get().datasetPath
-      if (!ds) {
-        get().addToast('No dataset loaded.', 'warning')
-        return
+      const before = get()
+      if (!before.datasetPath) {
+        before.addToast('No dataset loaded.', 'warning')
+        return false
       }
+      if (comparisonBlocker(before) || hasUnsavedChangesFromState(before)) {
+        before.addToast('Finish editing and save before refreshing the dataset.', 'warning')
+        return false
+      }
+      set({ rescanInProgress: true })
       try {
-        const before = get()
-        if (comparisonBlocker(before) || hasUnsavedChangesFromState(before)) {
-          get().addToast('Finish editing and save before refreshing the dataset.', 'warning')
-          return
-        }
         const res = await api.rescanDataset()
-        if (get().datasetVersion !== before.datasetVersion) return
+        if (get().datasetVersion !== before.datasetVersion) return false
         if (!res.success) {
           get().addToast(res.message || 'Dataset rescan failed', 'error')
-          return
+          return false
         }
         navigateRequestSeq++
         invalidateIndex()
-        const prevId = get().currentImageId
+        const nextImages = res.images || []
+        const target = nextImages.find(im => im.rel_path === before.currentImageDetail?.rel_path) ?? nextImages[0]
+        const stillValid = target && target.id === before.currentImageId &&
+          target.rel_path === before.currentImageDetail?.rel_path
         set((s) => {
           const nextLabels = res.labels ?? s.labels
-          const stillValid =
-            !!s.defaultDrawLabel && (nextLabels ?? []).includes(s.defaultDrawLabel)
-          if (s.datasetPath) {
-            persistDatasetLoaded(s.datasetPath, nextLabels)
-          }
+          const stillDrawLabel = !!s.defaultDrawLabel && nextLabels.includes(s.defaultDrawLabel)
+          if (s.datasetPath) persistDatasetLoaded(s.datasetPath, nextLabels)
           return {
-            images: res.images,
+            images: nextImages,
             reviewGeneration: res.review_generation,
             reviewStatus: 'idle' as const,
             comparison: comparisonDefaults,
             stats: res.stats ?? null,
             datasetVersion: s.datasetVersion + 1,
+            rescanInProgress: false,
             labels: nextLabels,
             sourceLabels: res.source_labels ?? s.sourceLabels,
-            defaultDrawLabel: stillValid ? s.defaultDrawLabel : '',
+            defaultDrawLabel: stillDrawLabel ? s.defaultDrawLabel : '',
             reviewIndexByImageId: {},
+            // Never pair stale geometry with a newly assigned numeric image ID.
+            ...(!stillValid ? {
+              currentImageId: null, currentImageDetail: null, boxes: [], polygons: [],
+              polygonVertexFocus: null, dirtyAnnotations: false,
+              instanceDrawMode: 'auto' as const, forcedInstanceId: null,
+              history: [], historyIndex: -1,
+            } : {}),
           }
         })
-
         void get().loadReviewIndex()
-        const nextImages = res.images || []
-        const stillValid =
-          prevId !== null && nextImages.some((im) =>
-            im.id === prevId && im.rel_path === before.currentImageDetail?.rel_path)
-        if (!stillValid) {
-          if (nextImages.length) {
-            await get().navigateTo(nextImages[0].id)
-          } else {
-            set({
-              currentImageId: null,
-              currentImageDetail: null,
-              boxes: [],
-              polygons: [],
-              instanceDrawMode: 'auto',
-              forcedInstanceId: null,
-              history: [],
-              historyIndex: -1,
-            })
-          }
-        }
+        if (!stillValid && target && !await get().navigateTo(target.id)) return false
+        if (get().datasetVersion !== before.datasetVersion + 1) return false
         get().addToast(res.message || 'Dataset refreshed.', 'success')
+        return true
       } catch (err: unknown) {
         const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Dataset rescan failed'
         get().addToast(msg, 'error')
+        return false
+      } finally {
+        if (get().datasetVersion === before.datasetVersion) set({ rescanInProgress: false })
       }
     },
 
@@ -1443,13 +1439,13 @@ export const useStore = create<AppStore>()(
     setDefaultDrawReviewStatus: (value) => set({ defaultDrawReviewStatus: normalizeReviewStatus(value) }),
     setDefaultDrawCandidateClasses: (values) => set({ defaultDrawCandidateClasses: normalizeCandidateClasses(values) }),
 
-    loadReviewIndex: async () => {
+    loadReviewIndex: async (refresh = false) => {
       if (indexRequest) return;
       const { datasetVersion, images, reviewGeneration } = get();
       const request = indexRequest = new AbortController();
-      set({ reviewStatus: get().reviewStatus === 'ready' ? 'refreshing' : 'loading' });
+      set({ reviewStatus: !refresh && get().reviewStatus === 'ready' ? 'refreshing' : 'loading' });
       try {
-        const data = await api.getReviewIndex(request.signal);
+        const data = await api.getReviewIndex(request.signal, refresh);
         if (request !== indexRequest || get().datasetVersion !== datasetVersion) return;
         const map: Record<number, ReviewImageSummary> = {};
         for (const item of data.images) map[item.image_id] = item;
@@ -1468,7 +1464,7 @@ export const useStore = create<AppStore>()(
     },
     setReviewFilters: (patch) => {
       set((s) => ({
-        comparison: { ...s.comparison, page: 0, scroll: 0 },
+        comparison: { ...s.comparison, page: 0, scroll: 0, crop: patch.classLabel === '__all__' ? false : s.comparison.crop },
         reviewFilters: {
           ...s.reviewFilters,
           ...patch,
@@ -1481,6 +1477,7 @@ export const useStore = create<AppStore>()(
 
     navigateTo: async (id, reviewSignal) => {
       const state = get();
+      if (state.rescanInProgress) return false;
 
       const target = state.images.find(img => img.id === id);
       const token = state.reviewIndexByImageId[id]?.review_token;
@@ -1677,9 +1674,9 @@ export const useStore = create<AppStore>()(
     saveCurrentAnnotations: async (reviewToken) => {
       const {
         currentImageId, boxes, polygons, selectedExportFormats, saveSeverityAnnotations,
-        images, datasetVersion, savingAnnotations,
+        images, datasetVersion, savingAnnotations, rescanInProgress,
       } = get();
-      if (savingAnnotations) return false;
+      if (savingAnnotations || rescanInProgress) return false;
       if (currentImageId === null) return false;
       if ((selectedExportFormats || []).length === 0) {
         get().addToast('Select at least one export format before saving annotations.', 'warning');
@@ -2892,7 +2889,8 @@ export const useStore = create<AppStore>()(
     setSettings: async (s: Settings) => {
       try {
         const saved = await api.saveSettings(s);
-        set({ settings: saved });
+        const maskChanged = JSON.stringify(get().settings.mask) !== JSON.stringify(saved.mask);
+        set({ settings: saved, ...(maskChanged && get().datasetPath ? invalidateIndex() : {}) });
       } catch (err: unknown) {
         const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to save settings';
         get().addToast(msg, 'error');
@@ -3003,7 +3001,7 @@ export function comparisonBlocker(s: AppStore): string | null {
   if (s.polygonDraft || s.pendingPolygonMerge) return 'Finish or cancel the polygon in Annotator first.';
   if (s.samPromptStack.length || s.samPreview || s.samPreviewPending || s.samEditTargetPolygonId)
     return 'Finish or clear Smart prompts and previews in Annotator first.';
-  if (s.savingAnnotations || s.loadingImage || s.loadingAnnotations || s.runningPrediction)
+  if (s.rescanInProgress || s.savingAnnotations || s.loadingImage || s.loadingAnnotations || s.runningPrediction)
     return 'Wait for the current operation to finish.';
   return null;
 }

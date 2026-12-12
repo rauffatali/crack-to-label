@@ -197,10 +197,12 @@ function ReviewRoute() {
   const dirty = useStore(selectHasUnsavedChanges)
   const blocker = useStore(comparisonBlocker)
   const version = useStore(s => s.datasetVersion)
+  const rescanning = useStore(s => s.rescanInProgress)
   // Loading the restored editor in the background is safe once already in Compare.
   const inGallery = useRef(false)
-  const showGallery = comparing && !dirty && (!blocker || inGallery.current)
+  const showGallery = !rescanning && comparing && !dirty && (!blocker || inGallery.current)
   useLayoutEffect(() => { inGallery.current = showGallery }, [showGallery])
+  if (rescanning) return <main role="status" className="min-h-screen bg-gray-900 flex items-center justify-center text-gray-300 text-sm">Refreshing dataset...</main>
   if (showGallery) return <ComparePage key={version} />
   return <>
     <AnnotatorPage />

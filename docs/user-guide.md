@@ -374,10 +374,10 @@ Filters apply to images. For example, an image with a low-severity crack and a h
 
 Choose **Compare matching images** for a read-only gallery in the same order. Finish or cancel polygon drafts and Smart prompts first. For unsaved edits, choose an export format and use **Save & Compare**, or close the dialog to keep editing.
 
-- **All classes** shows the whole image. Choose a class in **Filter images** to crop around its shapes or show other labels dimmed. The crop affects only the display.
+- **All classes** shows the whole image. Choose a class in **Filter images** to filter by that class. Enable **Crop to class** explicitly to crop around its shapes, or show other labels dimmed. Returning to **All classes** clears the crop option. The crop affects only the display.
 - Counts refer to shapes. A box and multiple polygon parts can belong to one instance. A class can appear in the index without drawable geometry in the editor.
-- Browse 48 images per page. Pin up to four for a larger view. Changing filters removes pins outside the matching set.
-- **Open** loads the chosen image for correction. Return through **Filter** to see saved changes. Filters and pins last for the current dataset session. **Refresh index** checks the current backend index and **Retry** retries a failed tile.
+- Browse 48 images per page. Pin up to four for a larger view. Thumbnails appear progressively while exact overlays load. Recent tiles are cached in memory for the current dataset session. Changing filters removes pins outside the matching set.
+- **Open** loads the chosen image for correction. Return through **Filter** to see saved changes. Filters and pins last for the current dataset session. **Refresh index** rebuilds review summaries and reloads previews; **Retry** retries a failed tile.
 
 The comparison workflow adapts [azaazaz’s Compare View contribution](https://github.com/rauffatali/crack-to-label/pull/46).
 

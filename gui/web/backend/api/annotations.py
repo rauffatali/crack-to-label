@@ -25,7 +25,7 @@ from fastapi import APIRouter, HTTPException
 from ..schemas import AnnotationData, SaveAnnotationRequest, SuccessResponse
 from ..session import get_session
 from ..services.annotation_review import image_token, require_current, review_image
-from .images import _image_metadata
+from .images import _image_metadata, _review_image_geometry
 from ..services.annotation_persistence.annotation_save_transaction import (
     AnnotationPersistenceError,
     AnnotationValidationError,
@@ -1666,7 +1666,19 @@ def _all_metadata_paths(dataset_path: str) -> List[str]:
     return out
 
 
-def _load_review_metadata_records(dataset_path: str, rel_path: str) -> Tuple[List[dict], List[dict]]:
+def _build_review_metadata_records_index(metadata_path: str) -> Dict[str, List[dict]]:
+    with open(metadata_path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    index: Dict[str, List[dict]] = {}
+    for record in payload.get("annotations", []) or []:
+        key = str(record.get("image_id", "")).replace("\\", "/")
+        index.setdefault(key, []).append(record)
+    return index
+
+
+def _load_review_metadata_records(
+    dataset_path: str, rel_path: str, *, read_cache=None
+) -> Tuple[List[dict], List[dict]]:
     """Return (box_records, polygon_records) for one image from its METADATA sidecar."""
     annotations: List[dict] = []
     image_key = rel_path.replace("\\", "/")
@@ -1674,16 +1686,22 @@ def _load_review_metadata_records(dataset_path: str, rel_path: str) -> Tuple[Lis
         if not os.path.exists(metadata_path):
             continue
         try:
-            with open(metadata_path, "r", encoding="utf-8") as f:
-                payload = json.load(f)
+            if read_cache is not None:
+                index = read_cache.documents.read(
+                    metadata_path, "metadata-records",
+                    lambda: _build_review_metadata_records_index(metadata_path),
+                )
+                matching = index.get(image_key, [])
+            else:
+                with open(metadata_path, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+                matching = [
+                    record for record in list(payload.get("annotations", []) or [])
+                    if str(record.get("image_id", "")).replace("\\", "/") == image_key
+                ]
         except Exception as exc:
             logger.warning("Failed to read metadata overlay '%s': %s", metadata_path, exc)
             continue
-        matching = [
-            record
-            for record in list(payload.get("annotations", []) or [])
-            if str(record.get("image_id", "")).replace("\\", "/") == image_key
-        ]
         if matching:
             annotations.extend(matching)
             break
@@ -2553,7 +2571,7 @@ def get_class_counts() -> dict:
 
 
 @router.get("/api/annotations/review-index")
-def get_review_index() -> dict:
+def get_review_index(refresh: bool = False) -> dict:
     """
     Return per-image review summary used by frontend image filters.
 
@@ -2566,6 +2584,9 @@ def get_review_index() -> dict:
         raise HTTPException(status_code=500, detail="core.state.app is not importable.")
     session = _require_session()
     with session._lock:
+        if refresh:
+            # An explicit refresh must never return cached annotation summaries or tokens.
+            session.invalidate_class_counts()
         cached_payload = session.get_review_index_cache()
         if cached_payload is not None:
             return cached_payload
@@ -2678,10 +2699,13 @@ def _build_review_index(session) -> dict:
 @router.get("/api/images/{image_id}/review-preview")
 def review_preview(image_id: int, token: str) -> dict:
     with review_image(_require_session(), image_id, token) as snapshot:
-        detail = _image_metadata(snapshot, image_id)
+        frame = _review_image_geometry(snapshot, image_id)
+        detail = _image_metadata(snapshot, image_id, geometry=frame)
         if detail.width <= 0 or detail.height <= 0:
             raise HTTPException(status_code=404, detail="Image could not be decoded.")
-        return {"detail": detail, "annotations": _read_annotations(snapshot, image_id, hydrate=False)}
+        return {"detail": detail, "annotations": _read_annotations(
+            snapshot, image_id, hydrate=False, image_geometry=frame
+        )}
 
 
 # ---------------------------------------------------------------------------
@@ -2703,7 +2727,7 @@ def get_annotations(image_id: int) -> AnnotationData:
     return _read_annotations(_require_session(), image_id, hydrate=True)
 
 
-def _read_annotations(session, image_id: int, *, hydrate: bool) -> AnnotationData:
+def _read_annotations(session, image_id: int, *, hydrate: bool, image_geometry=None) -> AnnotationData:
     if not _LOADER_OK or not _STATE_OK:
         raise HTTPException(
             status_code=500, detail="Required core modules are not importable."
@@ -2727,7 +2751,9 @@ def _read_annotations(session, image_id: int, *, hydrate: bool) -> AnnotationDat
     # ---- Load image dimensions (needed for YOLO de-normalisation) --------
     iw, ih, orientation, raw_size = 0, 0, 1, None
     try:
-        iw, ih, orientation, raw_size = _image_payload_geometry(dataset_path, rel_path)
+        iw, ih, orientation, raw_size = (
+            image_geometry if image_geometry is not None else _image_payload_geometry(dataset_path, rel_path)
+        )
     except Exception as exc:
         logger.warning("Could not get image dimensions for '%s': %s", rel_path, exc)
 
@@ -2739,11 +2765,15 @@ def _read_annotations(session, image_id: int, *, hydrate: bool) -> AnnotationDat
     # ---- Load from output-disk (resume priority) --------------------------
     # METADATA can be large; parse it once for id restoration and overlay.
     metadata_cache: Dict[str, Tuple[List[dict], List[dict]]] = {}
+    read_cache = session.review_reads if not hydrate else None
     ids_restored = [False]
 
     def _metadata_records() -> Tuple[List[dict], List[dict]]:
         if "records" not in metadata_cache:
-            metadata_cache["records"] = _load_review_metadata_records(dataset_path, rel_path)
+            metadata_cache["records"] = (
+                _load_review_metadata_records(dataset_path, rel_path, read_cache=read_cache)
+                if read_cache is not None else _load_review_metadata_records(dataset_path, rel_path)
+            )
         return metadata_cache["records"]
 
     def _restore_ids(b, bl, p, pl, ann_files):
@@ -2760,8 +2790,11 @@ def _read_annotations(session, image_id: int, *, hydrate: bool) -> AnnotationDat
         ids_restored[0] = restored is not None
         return restored
 
-    # One open reads each COCO file once (boxes, polygons, refinement).
-    with coco_annotation_cache():
+    # Preview requests reuse a bounded, file-versioned index across images.
+    scope = (coco_annotation_cache(
+        index_loader=lambda path, build: read_cache.documents.read(path, "coco-index", build)
+    ) if read_cache is not None else coco_annotation_cache())
+    with scope:
         ann = _load_from_disk(
             dataset_path=dataset_path,
             rel_path=rel_path,

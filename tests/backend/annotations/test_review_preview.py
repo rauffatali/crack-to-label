@@ -64,6 +64,120 @@ class ReviewPreviewTests(unittest.TestCase):
         self.assertEqual(self.client.get(path, params={"token": self.token()}).json()["annotations"]["boxes"], [])
         self.assertIs(self.session.app_state.annotations[str(self.root / "images/a.png")], empty)
 
+    def test_review_reads_do_not_decode_full_payload_for_geometry(self):
+        token = self.token()
+        with patch.object(annotations, "load_image_payload", wraps=annotations.load_image_payload) as ann_load:
+            result = self.client.get("/api/images/0/review-preview", params={"token": token})
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(result.json()["annotations"]["boxes"], [[20, 10, 60, 30]])
+        ann_load.assert_not_called()
+        self.assertEqual(self.session.app_state.annotations, {})
+
+    def test_thumbnail_reuse_does_not_load_masks_and_revalidates_file(self):
+        token = self.token()
+        with patch.object(images, "load_image_payload", wraps=images.load_image_payload) as payload, patch.object(
+            images, "_pil_to_jpeg_bytes", wraps=images._pil_to_jpeg_bytes
+        ) as encode:
+            url = "/api/images/0/review-thumbnail"
+            first = self.client.get(url, params={"token": token, "size": 32})
+            self.assertEqual(first.status_code, 200)
+            payload.assert_not_called()
+            self.session.invalidate_class_counts()
+            new_token = self.token()
+            second = self.client.get(url, params={"token": new_token, "size": 32})
+            self.assertEqual(second.content, first.content)
+            self.assertEqual(encode.call_count, 1)
+            Image.new("RGB", (80, 40), "white").save(self.root / "images/a.png")
+            third = self.client.get(url, params={"token": new_token, "size": 32})
+            self.assertEqual(third.status_code, 200)
+            self.assertNotEqual(third.content, first.content)
+            self.assertEqual(encode.call_count, 2)
+        self.assertEqual(self.session.app_state.annotations, {})
+
+    def test_shared_annotation_documents_are_reused_and_refresh_invalidates_tokens(self):
+        import json
+        from core.io import data_loader
+
+        polygon = [[2, 3], [12, 3], [7, 18]]
+        flat = [coordinate for point in polygon for coordinate in point]
+        coco = self.root / "output/instance/coco/_annotations.coco.json"
+        coco.parent.mkdir(parents=True)
+        coco.write_text(json.dumps({
+            "images": [{"id": i + 1, "file_name": path} for i, path in enumerate(self.session.images)],
+            "categories": [{"id": 1, "name": "crack"}],
+            "annotations": [{"id": i + 1, "image_id": i + 1, "category_id": 1,
+                             "segmentation": [flat], "bbox": [2, 3, 10, 15]}
+                            for i in range(2)],
+        }), encoding="utf-8")
+        meta = self.root / "output/METADATA.json"
+        meta.write_text(json.dumps({"annotations": [
+            {"image_id": path, "annotation_format": "polygon", "canonical_label": "crack",
+             "instance_id": 7, "geometry": {"polygon": polygon}}
+            for path in self.session.images
+        ]}), encoding="utf-8")
+        tokens = [self.token(i) for i in range(2)]
+        with patch.object(data_loader, "_build_coco_index", wraps=data_loader._build_coco_index) as parse, patch.object(
+            annotations, "_build_review_metadata_records_index", wraps=annotations._build_review_metadata_records_index
+        ) as metadata:
+            for i, token in enumerate(tokens):
+                result = self.client.get(f"/api/images/{i}/review-preview", params={"token": token})
+                self.assertEqual(result.status_code, 200)
+                self.assertEqual(result.json()["annotations"]["polygons"], [polygon])
+            self.assertEqual(parse.call_count, 1)
+            self.assertEqual(metadata.call_count, 1)
+            new_index = self.client.get("/api/annotations/review-index", params={"refresh": True}).json()
+            new_token = new_index["images"][0]["review_token"]
+            self.assertNotEqual(new_token, tokens[0])
+            url = "/api/images/0/review-preview"
+            self.assertEqual(self.client.get(url, params={"token": tokens[0]}).status_code, 409)
+            self.assertEqual(self.client.get(url, params={"token": new_token}).status_code, 200)
+            self.assertEqual(parse.call_count, 2)
+            self.assertEqual(metadata.call_count, 2)
+        self.assertEqual(self.session.app_state.annotations, {})
+
+    def test_mask_preview_preserves_editor_geometry(self):
+        from PIL import ImageDraw
+        path = self.root / "output/mask/binary_mask/a.png"
+        path.parent.mkdir(parents=True)
+        mask = Image.new("L", (80, 40))
+        ImageDraw.Draw(mask).polygon([(10, 10), (35, 12), (50, 25), (12, 30)], fill=255)
+        mask.save(path)
+        preview = self.client.get("/api/images/0/review-preview", params={"token": self.token()})
+        self.assertEqual(preview.status_code, 200)
+        self.assertTrue(preview.json()["annotations"]["polygons"])
+        self.assertEqual(self.session.app_state.annotations, {})
+        editing = self.client.get("/api/images/0/annotations")
+        self.assertEqual(preview.json()["annotations"], editing.json())
+
+    def test_review_cache_eviction_and_oversized_values(self):
+        from gui.web.backend.services.review_cache import ReviewFileCache
+
+        path = self.root / "images/a.png"
+        cache = ReviewFileCache(512, 2)
+        self.assertEqual(cache.read(path, "a", lambda: b"a" * 100), b"a" * 100)
+        cache.read(path, "b", lambda: b"b" * 100)
+        cache.read(path, "a", lambda: self.fail("LRU hit rebuilt"))
+        cache.read(path, "c", lambda: b"c" * 100)
+        self.assertEqual(len(cache._values), 2)
+        self.assertLessEqual(cache._bytes, 512)
+        rebuilt = []
+        cache.read(path, "b", lambda: rebuilt.append(True) or b"b" * 100)
+        self.assertEqual(rebuilt, [True])
+        cache.read(path, "large", lambda: b"x" * 1024)
+        self.assertLessEqual(cache._bytes, 512)
+        cache.read(path, "large", lambda: rebuilt.append(True) or b"x" * 1024)
+        self.assertEqual(rebuilt, [True, True])
+
+    def test_mask_settings_invalidate_review_geometry(self):
+        from gui.web.backend.api import settings
+        from gui.web.backend.schemas import MaskSettings
+
+        token = self.token()
+        with patch.object(settings, "get_session", return_value=self.session):
+            settings.update_mask_settings(MaskSettings(polygon_detail=0.7))
+        self.assertNotEqual(self.token(), token)
+        self.assertEqual(self.client.get("/api/images/0/review-preview", params={"token": token}).status_code, 409)
+
     def test_orientation_and_admission(self):
         token = self.token(1)
         for endpoint in ("review-preview", "review-thumbnail"):

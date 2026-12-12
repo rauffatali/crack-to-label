@@ -1683,8 +1683,8 @@ async function getReviewThumbnail(id: number, token: string, size: number, signa
   return data;
 }
 
-async function getReviewIndex(signal?: AbortSignal): Promise<ReviewIndexResponse> {
-  const { data } = await http.get<ReviewIndexResponse>('/annotations/review-index', {
+async function getReviewIndex(signal?: AbortSignal, refresh = false): Promise<ReviewIndexResponse> {
+  const { data } = await http.get<ReviewIndexResponse>('/annotations/review-index', { params: refresh ? { refresh: true } : undefined,
     signal,
     timeout: 120_000,
   });

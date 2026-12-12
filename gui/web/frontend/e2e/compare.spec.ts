@@ -9,7 +9,7 @@ async function start(page: Page, count = 7) {
   await page.route('**/api/dataset/load', route => route.fulfill({ json: {
     success: true, images, labels: ['Crack', 'Patch'], review_generation: 'a',
   } }))
-  await page.route('**/api/annotations/review-index', route => route.fulfill({ json: {
+  await page.route('**/api/annotations/review-index*', route => route.fulfill({ json: {
     review_generation: 'a', total_images: count,
     images: images.map(({ id, rel_path }) => ({
       image_id: id, rel_path, review_token: 'token' + id,
@@ -56,6 +56,8 @@ test('one image-level sequence for search, class and severity', async ({ page },
   await expect(page.getByText('3 of 7 images')).toBeVisible()
   await page.getByRole('button', {name:'Compare matching images'}).click()
   await expect(page.getByRole('article')).toHaveCount(3)
+  await expect(page.getByLabel('Crop to class')).toBeEnabled()
+  await expect(page.getByLabel('Crop to class')).not.toBeChecked()
   await expect(page.getByRole('article').locator('h3')).toHaveText(['North/road-1.png','North/road-3.png','North/road-5.png'])
   await page.goBack()
   await page.getByRole('button',{name:'Next image'}).click()
@@ -82,10 +84,14 @@ test('crop, linked shapes, metadata-only fallback, pins, keyboard and reset', as
   await expect(gallery(page).getByText('No target geometry')).toHaveCount(1)
   const first = gallery(page).getByRole('article').first()
   await expect(first).toContainText('2 shapes')
+  await expect(page.getByLabel('Crop to class')).not.toBeChecked()
+  await expect(first.locator('svg')).toHaveAttribute('viewBox','0 0 200 100')
+  await page.getByLabel('Crop to class').check()
   await expect(first.locator('svg')).toHaveAttribute('viewBox','4 14 52 52')
   await page.getByLabel('Show other labels').check()
   await expect(first.locator('rect')).toHaveCount(2)
   await page.getByLabel('Crop to class').uncheck()
+  await expect(first.locator('svg')).toHaveAttribute('viewBox','0 0 200 100')
   await page.getByLabel('Tile size').press('ArrowRight')
   for(let i=0;i<5;i++) await gallery(page).getByRole('article').nth(i).getByRole('button').first().press('Enter')
   await expect(page.getByText(/Four images are pinned/)).toBeVisible()
@@ -93,6 +99,7 @@ test('crop, linked shapes, metadata-only fallback, pins, keyboard and reset', as
   expect(previews).toBe(7)
   await page.setViewportSize({width:360,height:700})
   expect(await page.locator('main').evaluate(el=>el.scrollWidth<=el.clientWidth)).toBe(true)
+  await page.getByLabel('Crop to class').check()
   await button(page,'Filter images').click()
   await page.getByLabel('Filename or relative path').fill('nothing')
   await expect(page.getByText('Removed pins outside the current filters.')).toBeAttached()
@@ -101,6 +108,108 @@ test('crop, linked shapes, metadata-only fallback, pins, keyboard and reset', as
   await expect(gallery(page).getByRole('article')).toHaveCount(7)
   await expect(page.getByLabel('Crop to class')).toBeDisabled()
   await expect(button(page,'Clear pins')).toHaveCount(0)
+  await button(page,'Filter images').click()
+  await page.getByLabel('Class',{exact:true}).selectOption('Crack')
+  await button(page,'Apply').click()
+  await expect(page.getByLabel('Crop to class')).not.toBeChecked()
+})
+
+test('pixels appear before delayed overlays and exact open waits for geometry', async ({page}) => {
+  await start(page)
+  let release!: () => void
+  const wait = new Promise<void>(resolve => { release = resolve })
+  await page.route('**/review-preview?*', async route => {
+    await wait
+    await route.fallback().catch(() => {})
+  })
+  try {
+    await enter(page)
+    const first = gallery(page).getByRole('article').first()
+    await expect(first.locator('img')).toBeVisible()
+    await expect(first.getByText('Loading annotations…')).toBeVisible()
+    await expect(first.getByRole('button',{name:/^Open /})).toBeDisabled()
+    release()
+    await expect(first.locator('svg')).toBeVisible()
+    await expect(first.getByRole('button',{name:/^Open /})).toBeEnabled()
+  } finally {
+    release()
+  }
+})
+
+test('rescan blocks stale numeric-id operations and retains the exact image', async ({page}) => {
+  await start(page)
+  await button(page,'Apply').click()
+  await expect.poll(() => page.evaluate(() => {
+    const s = (window as any).__crackToLabelStore.getState()
+    return s.reviewStatus === 'ready' && !s.loadingImage && !s.loadingAnnotations
+  })).toBe(true)
+  const original = await page.evaluate(() => (window as any).__crackToLabelStore.getState().currentImageDetail.rel_path)
+  let release!: () => void
+  const pending = new Promise<void>(resolve => { release = resolve })
+  let writes = 0
+  page.on('request', r => { if (r.method() === 'PUT' && r.url().includes('/annotations')) writes++ })
+  const images = await page.evaluate(() => {
+    const { images } = (window as any).__crackToLabelStore.getState()
+    return images.map((im: any, i: number) => ({ ...im, id: i + 10 }))
+  })
+  await page.route('**/api/dataset/rescan', async route => {
+    await pending
+    await route.fulfill({json:{success:true,images,labels:['Crack','Patch'],review_generation:'b'}})
+  })
+  await page.route('**/api/annotations/review-index*', route => route.fulfill({json:{
+    review_generation:'b', total_images:images.length,
+    images:images.map((im:any)=>({image_id:im.id,rel_path:im.rel_path,review_token:'new'+im.id,labels:[]}))
+  }}))
+  await page.route(/\/api\/images\/\d+(\?|$)/, route => {
+    const id=Number(new URL(route.request().url()).pathname.split('/').pop())
+    return route.fulfill({json:{...images.find((im:any)=>im.id===id),width:200,height:100,has_mask:false}})
+  })
+  await page.evaluate(() => { void (window as any).__crackToLabelStore.getState().rescanDataset() })
+  try {
+    await expect(page.getByText('Refreshing dataset...', {exact:true})).toBeVisible()
+    const blocked = await page.evaluate(async () => {
+      const s = (window as any).__crackToLabelStore.getState()
+      return [await s.saveCurrentAnnotations(), await s.navigateTo(2)]
+    })
+    expect(blocked).toEqual([false,false])
+    expect(writes).toBe(0)
+  } finally { release() }
+  await expect.poll(() => page.evaluate(() => {
+    const s=(window as any).__crackToLabelStore.getState()
+    return s.reviewGeneration === 'b' && s.reviewStatus === 'ready' && !s.loadingImage
+  })).toBe(true)
+  expect(await page.evaluate(() => (window as any).__crackToLabelStore.getState().currentImageDetail.rel_path)).toBe(original)
+  expect(writes).toBe(0)
+})
+
+test('warm tiles survive filter changes and reopening without repeat requests', async ({page}) => {
+  let previews = 0, thumbnails = 0
+  page.on('request', req => {
+    if (req.url().includes('/review-preview?')) previews++
+    if (req.url().includes('/review-thumbnail?')) thumbnails++
+  })
+  await start(page)
+  await enter(page)
+  await expect(gallery(page).locator('svg')).toHaveCount(7)
+  const cold = { previews, thumbnails }
+  await button(page,'Filter images').click()
+  await page.getByLabel('Class',{exact:true}).selectOption('Crack')
+  await button(page,'Apply').click()
+  await expect(gallery(page).locator('svg')).toHaveCount(6)
+  await button(page,'Filter images').click()
+  await button(page,'Reset').click()
+  await button(page,'Apply').click()
+  await expect(gallery(page).locator('svg')).toHaveCount(7)
+  await page.getByRole('link',{name:'Annotator',exact:true}).click()
+  await button(page,'Filter images').click()
+  await enter(page)
+  await expect(gallery(page).locator('svg')).toHaveCount(7)
+  expect({ previews, thumbnails }).toEqual(cold)
+  console.log('Warm reuse', { cold, warm: { previews, thumbnails } })
+  await button(page,'Refresh index').click()
+  await expect(gallery(page).locator('svg')).toHaveCount(7)
+  expect(previews).toBe(cold.previews + 7)
+  expect(thumbnails).toBe(cold.thumbnails + 7)
 })
 
 test('save is explicit, blocked on drafts, and cannot route on rejected or superseded saves', async ({page}) => {
@@ -240,7 +349,7 @@ test('deep link, incomplete index, single retry and late same-id session changes
   let reads=0
   let release!:()=>void
   const waiting = new Promise<void>(resolve=>{release=resolve})
-  await page.route('**/api/annotations/review-index',async route=>{
+  await page.route('**/api/annotations/review-index*',async route=>{
     const n=++reads
     if(n===3) await waiting
     const generation=n>=4?'second':'first'
@@ -275,7 +384,7 @@ test('deep link, incomplete index, single retry and late same-id session changes
     state.setDataset('empty',[],[],[],null,'empty')
   })
   await expect(button(page,'Retry index')).toBeVisible()
-  await page.route('**/api/annotations/review-index',route=>route.fulfill({json:{review_generation:'empty',total_images:0,images:[]}}))
+  await page.route('**/api/annotations/review-index*',route=>route.fulfill({json:{review_generation:'empty',total_images:0,images:[]}}))
   await button(page,'Retry index').click()
   await expect(page.getByText('0 matching')).toBeVisible()
 })
@@ -315,7 +424,7 @@ test('saved geometry waits for a fresh index before gallery reads',async ({page}
   })
   let release!:()=>void
   const wait=new Promise<void>(resolve=>{release=resolve})
-  await page.route('**/api/annotations/review-index',async route=>{await wait;await route.fallback()})
+  await page.route('**/api/annotations/review-index*',async route=>{await wait;await route.fallback()})
   await button(page,'Save & Compare').click()
   await expect(page.getByText('Indexing…')).toBeVisible()
   const count=await page.getByRole('article').count()

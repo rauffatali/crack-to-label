@@ -192,15 +192,37 @@ def image_metadata(image_id: int) -> ImageMetadata:
     return _image_metadata(_require_session(), image_id)
 
 
-def _image_metadata(session, image_id: int) -> ImageMetadata:
-    rel_path = _get_rel_path(session, image_id)
-    payload = _load_payload(session, rel_path)
+def _review_image_geometry(session, image_id: int):
+    """Read the EXIF-corrected display frame without decoding pixels or masks."""
+    from PIL import Image
+    from core.io.image import get_exif_orientation
 
-    img = payload["image"]
-    width, height = img.size if img else (0, 0)
+    rel_path = _get_rel_path(session, image_id)
+    try:
+        with Image.open(session.dataset_path / rel_path) as raw:
+            raw_size = raw.size
+            orientation = int(get_exif_orientation(raw) or 1)
+            width, height = raw_size[::-1] if orientation in (5, 6, 7, 8) else raw_size
+            return width, height, orientation, raw_size
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Image is no longer available.") from exc
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail="Could not read review image.") from exc
+
+
+def _image_metadata(session, image_id: int, *, geometry=None) -> ImageMetadata:
+    rel_path = _get_rel_path(session, image_id)
+    if geometry is None:
+        payload = _load_payload(session, rel_path)
+        img = payload["image"]
+        width, height = img.size if img else (0, 0)
+        has_mask = payload.get("mask") is not None
+    else:
+        width, height = geometry[:2]
+        has_mask = False
     ann_files = find_source_annotation_files(rel_path, str(session.dataset_path))
 
-    has_mask = payload.get("mask") is not None or "IMAGE_MASK" in ann_files
+    has_mask = has_mask or "IMAGE_MASK" in ann_files
     has_box_source = any(
         key in ann_files for key in ("YOLO_BBOX", "VOC", "COCO")
     )
@@ -311,9 +333,29 @@ def image_thumbnail(
 @router.get("/{image_id}/review-thumbnail")
 def review_thumbnail(image_id: int, token: str, size: int = Query(640, ge=16, le=2048)) -> Response:
     with review_image(_require_session(), image_id, token) as snapshot:
-        response = _thumbnail(snapshot, image_id, size)
-        response.headers["Cache-Control"] = "no-store"
-        return response
+        path = snapshot.dataset_path / _get_rel_path(snapshot, image_id)
+        try:
+            data = snapshot.review_reads.thumbnails.read(
+                path, ("jpeg", size), lambda: _review_thumbnail_bytes(path, size)
+            )
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Image is no longer available.") from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail="Could not decode review thumbnail.") from exc
+        return Response(content=data, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+def _review_thumbnail_bytes(path: Path, size: int) -> bytes:
+    """Same EXIF transform and JPEG quality as the editor, without mask I/O."""
+    from PIL import Image
+    from core.io.image import exif_transpose
+
+    with Image.open(path) as raw:
+        img = exif_transpose(raw)
+        # Decode at original resolution, preserving existing thumbnail quality.
+        img.load()
+        img.thumbnail((size, size), Image.Resampling.LANCZOS)
+        return _pil_to_jpeg_bytes(img)
 
 
 def _thumbnail(session, image_id: int, size: int) -> Response:

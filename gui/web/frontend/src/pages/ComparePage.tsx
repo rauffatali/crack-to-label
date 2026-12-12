@@ -1,10 +1,11 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
+import AnnotatorLink from '../components/AnnotatorLink'
 import FilterDialog from '../components/dialogs/FilterDialog'
 import { labelToFill, labelToStroke } from '../lib/labelColors'
 import { selectFilteredImages, useStore } from '../store'
 import type { ImageInfo } from '../types'
-import { MAX_PINS, PAGE_SIZE, TilePool, viewBox, type Tile } from './reviewTiles'
+import { MAX_PINS, PAGE_SIZE, TilePool, viewBox, type TileValue } from './reviewTiles'
 
 type Options = ReturnType<typeof useStore.getState>['comparison']
 function update(patch: Partial<Options>) {
@@ -16,19 +17,21 @@ function ReviewTile({ image, token, pool, large, open, toggle, disabled }: {
   open: () => void; toggle: () => void; disabled: boolean
 }) {
   const ref = useRef<HTMLElement>(null)
-  const [tile, setTile] = useState<Tile | 'error' | null>(null)
+  const [tile, setTile] = useState<TileValue>(null)
   const { crop, others, pins } = useStore(s => s.comparison)
   const labels = useStore(s => s.labels)
   const active = useStore(s => s.reviewFilters.classLabel)
   const specific = active !== '__all__'
   const pinned = pins.includes(image.id)
   useEffect(() => {
+    setTile(null)
     const { observer, dispose } = pool.observe(image, token, setTile)
     observer.observe(ref.current!)
     return dispose
   }, [pool, image, token])
 
-  const data = tile && tile !== 'error' ? tile : null
+  const data = tile && tile !== 'error' && !('pending' in tile) ? tile : null
+  const pending = tile && tile !== 'error' && 'pending' in tile ? tile : null
   const targets = data?.shapes.filter(s => !specific || s.label === active) ?? []
   const view = data && viewBox(data, specific && crop ? targets : [])
   const dimmed = specific && others ? data?.shapes.filter(s => s.label !== active) ?? [] : []
@@ -51,6 +54,8 @@ function ReviewTile({ image, token, pool, large, open, toggle, disabled }: {
                 : <rect key={i} x={shape.x1} y={shape.y1} width={shape.x2 - shape.x1} height={shape.y2 - shape.y1} {...style} />
             })}
           </svg>
+        ) : pending ? (
+          <img src={pending.url} alt={image.filename} className="w-full h-full object-contain" />
         ) : tile === 'error' ? (
           <div className="text-center">Unavailable<br />
             <button className="btn-secondary mt-1 text-xs" onClick={() => pool.retry(token)}>Retry</button>
@@ -61,7 +66,7 @@ function ReviewTile({ image, token, pool, large, open, toggle, disabled }: {
         <h3 className="truncate text-gray-100 font-medium" title={image.rel_path}>{image.rel_path}</h3>
         <p className="h-5 text-gray-300 truncate">{data
           ? targets.length ? `${targets.length} shape${targets.length === 1 ? '' : 's'}` : specific ? 'No target geometry' : 'No valid shapes'
-          : ''}</p>
+          : pending ? 'Loading annotations…' : ''}</p>
         <div className="flex gap-1">
           <button className="btn-secondary flex-1 text-xs px-1 min-h-8" aria-label={action + ' ' + image.rel_path}
             aria-pressed={pinned} disabled={disabled} onClick={toggle}>{action}</button>
@@ -90,7 +95,8 @@ export default function ComparePage() {
   const request = useRef<AbortController | null>(null)
   const main = useRef<HTMLElement>(null)
   const pinsPanel = useRef<HTMLElement>(null)
-  const pool = useMemo(() => new TilePool(labels), [labels])
+  const datasetVersion = useStore(s => s.datasetVersion)
+  const pool = useMemo(() => new TilePool(labels, datasetVersion), [labels, datasetVersion])
   const pages = Math.max(1, Math.ceil(matches.length / PAGE_SIZE))
   const current = Math.min(page, pages - 1)
   const images = matches.slice(current * PAGE_SIZE, (current + 1) * PAGE_SIZE)
@@ -168,7 +174,7 @@ export default function ComparePage() {
 
   function tile(image: ImageInfo, large = false) {
     const token = display && index[image.id]?.review_token
-    return token && <ReviewTile key={token} image={image} pool={pool} token={token} large={large}
+    return token && <ReviewTile key={datasetVersion + ':' + token} image={image} pool={pool} token={token} large={large}
       disabled={busy} toggle={() => toggle(image.id)} open={() => void open(image)} />
   }
 
@@ -181,14 +187,14 @@ export default function ComparePage() {
     <main ref={main} tabIndex={-1} className="h-[100dvh] overflow-y-auto bg-gray-900 text-gray-200 text-sm outline-none">
       <header className="bg-gray-800 border-b border-gray-700 px-4 py-3 space-y-3">
         <div className="flex flex-wrap gap-2 items-center">
-          <Link className="btn-secondary" to="/annotate">← Annotator</Link>
+          <AnnotatorLink />
           <h1 className="font-semibold text-base">Compare images</h1>
           <span className="text-gray-300 tabular-nums">{ready ? matches.length + ' matching' : status === 'error' ? 'Index unavailable' : 'Indexing…'}</span>
           {pinned.length > 0 && <button className="btn-ghost text-xs text-sky-300" onClick={() => pinsPanel.current?.focus()}>
             {pinned.length} pinned
           </button>}
           <button className="btn-primary ml-auto" disabled={opening} onClick={() => setDialog(true)}>Filter images</button>
-          <button className="btn-secondary" disabled={opening || status === 'loading' || status === 'refreshing'} onClick={() => { setNotice(''); void load() }}>
+          <button className="btn-secondary" disabled={opening || status === 'loading' || status === 'refreshing'} onClick={() => { setNotice(''); void load(status === 'ready') }}>
             {status === 'error' ? 'Retry index' : 'Refresh index'}
           </button>
         </div>

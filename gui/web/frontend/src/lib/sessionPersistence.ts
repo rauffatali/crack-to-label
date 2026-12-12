@@ -3,7 +3,43 @@
  * Server session is ephemeral; client triggers POST /dataset/load again on bootstrap.
  */
 
+import type { InferenceDevice } from '../types'
+
+const DEVICE_KEY = 'crackToLabel.web.inferenceDevice.v1'
+
+export function devicePreference(): InferenceDevice {
+  try {
+    const value = localStorage.getItem(DEVICE_KEY)
+    if (value === 'cpu' || value === 'cuda' || value === 'mps') return value
+  } catch { /* Storage may be disabled. */ }
+  return 'auto'
+}
+
+export function rememberDevice(value: InferenceDevice) {
+  try { localStorage.setItem(DEVICE_KEY, value) } catch { /* Preferences are optional. */ }
+}
+
 const STORAGE_KEY = 'crackToLabel.web.session.v1'
+
+const MODEL_KEY = 'crackToLabel.web.model.v1'
+
+export type ModelSource = 'pretrained' | 'registered' | 'custom'
+
+export function modelPreference(): { source: ModelSource; reference?: string } {
+  try {
+    const value = JSON.parse(localStorage.getItem(MODEL_KEY) || 'null')
+    if (value?.source === 'registered' && /^[0-9a-f]{64}:[0-9a-f]{64}$/.test(value.reference))
+      return { source: 'registered', reference: value.reference }
+    if (value?.source === 'custom') return { source: 'custom' }
+  } catch { /* Storage may be disabled. */ }
+  return { source: 'pretrained' }
+}
+
+export function rememberModel(source: ModelSource, reference?: string) {
+  try {
+    localStorage.setItem(MODEL_KEY, JSON.stringify({ source, reference }))
+  } catch { /* Preferences are optional. */ }
+}
 
 export interface WebSessionSnapshot {
   datasetPath: string

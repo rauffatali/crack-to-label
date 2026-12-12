@@ -15,14 +15,14 @@ function named(state:LakeInventory,id:string|null|undefined){
 function loadedLabel(state:LakeInventory){
   const {runtime}=state
   const version=state.versions.find(item=>item.id===runtime.version_id)
-  const name=named(state,runtime.version_id)||runtime.loaded_model?.model
+  const name=runtime.loaded_model?.display_name||named(state,runtime.version_id)||runtime.loaded_model?.model
   const device=runtime.loaded_model?.device??runtime.device
   if(!name)return 'No model loaded'
-  return [name,version?.role,runtime.preview?'preview':!runtime.version_id?'external model':null,device?.toUpperCase()].filter(Boolean).join(' · ')
+  return [name,runtime.loaded_model?.source_label,version?.role??runtime.loaded_model?.role,runtime.preview?'preview':!runtime.version_id?'external model':null,device?.toUpperCase()].filter(Boolean).join(' · ')
 }
 function RuntimeStatus({state}:{state:LakeInventory}){
   const {runtime}=state
-  const requested=named(state,runtime.requested_version)||runtime.requested_model?.model
+  const requested=runtime.requested_model?.display_name||named(state,runtime.requested_version)||runtime.requested_model?.model
   return <>
     {runtime.loading&&<p role="status" className="text-sm text-sky-300">Loading {requested||'model'}{runtime.requested_model?.model&&runtime.requested_model.model!==requested?` · ${runtime.requested_model.model}`:''}{runtime.requested_model?.device?` · ${runtime.requested_model.device.toUpperCase()}`:''}…</p>}
     {runtime.error&&<p role="alert" className="text-sm text-amber-200">{requested?`${requested}: `:''}{runtime.error==='annotation_insufficient_memory'?
@@ -47,7 +47,7 @@ export function AnnotationSummary({state,busy,openVersion,perform,refresh}:{stat
       <div className="flex flex-wrap items-center gap-2">
         {active&&<button type="button" className="btn-secondary min-h-10 text-sm" disabled={busy||runtime.loading||!!active.compatibility_error}
           onClick={()=>openVersion(active.id,'annotation')}>{runtime.preview?'Restore active model':'Load active model'}</button>}
-        <button type="button" className="btn-ghost min-h-10 text-sm" disabled={busy||(!runtime.loading&&!runtime.version_id)}
+        <button type="button" className="btn-ghost min-h-10 text-sm" disabled={busy||(!runtime.loading&&!runtime.version_id)||Boolean(runtime.loaded_model?.project_scope&&runtime.loaded_model.project_scope!==state.scope)}
           onClick={()=>void perform('/unload',{})}>Unload</button>
         <TrainerRefreshButton disabled={busy} onRefresh={refresh}/>
       </div>
@@ -95,9 +95,10 @@ export function AnnotationControls({state,version,detail,busy,perform}:{state:La
       <p className="mt-1 break-all">{runtime.loaded_model.model} · generation {runtime.loaded_model.generation}</p></details>}
     {!allowed?<p className="text-sm text-amber-200">{!verified?'Checkpoint verification is required.':version.compatibility_error?readable(version.compatibility_error):'Rejected models cannot be used for annotation.'}</p>:
       <>
+        <Link className="btn-secondary inline-flex min-h-10" to="/annotate" state={{annotationModel:state.scope+':'+version.id}}>Open in Annotator</Link>
         {active?<p className="text-sm text-gray-400">This is the persistent active selection. Loading it is a separate, explicit action.</p>:
           preview?<p className="text-sm text-gray-400">Preview does not change the active selection or scientific baseline. To make a candidate active, use verified evaluation evidence and the scientific lifecycle controls.</p>:
-          <p className="text-sm text-gray-400">Select this eligible model first, then load it for annotation.</p>}
+          <p className="text-sm text-gray-400">Open in Annotator for session use, or change the persistent selection here.</p>}
         {selectable&&<div className="space-y-2 border-b border-gray-700 pb-3">
           <label className="block text-xs text-gray-400">Selection reason<input className="input mt-1 w-full" maxLength={500} value={reason} onChange={event=>setReason(event.target.value)}/></label>
           <button type="button" className="btn-primary min-h-10" disabled={loading||!reason.trim()} onClick={()=>{

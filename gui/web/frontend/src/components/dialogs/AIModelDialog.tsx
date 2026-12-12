@@ -1,15 +1,12 @@
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect } from 'react'
+import { useRegisteredModels } from './RegisteredModels'
+import InferenceFooter from './InferenceFooter'
+import { devicePreference, rememberDevice, modelPreference, rememberModel, type ModelSource } from '../../lib/sessionPersistence'
+import { modelLakeError } from '../../api/client'
 import ModalShell from './ModalShell'
 import { useStore } from '../../store'
 import { api, isCheckpointTrustAckError } from '../../api/client'
 import type { AICategory, AIModelInfo, AIConfig } from '../../types'
-
-function formatDevices(devices: string[]): string {
-  return (devices || [])
-    .map((d) => String(d).trim().toUpperCase())
-    .filter(Boolean)
-    .join(' / ')
-}
 
 function formatBackend(backend?: string): string {
   const value = String(backend || 'native').trim().toLowerCase()
@@ -42,11 +39,14 @@ const backendFilters = [
 
 interface AIModelDialogProps {
   onClose: () => void
-  anchorRect?: { left: number; top: number; width: number; height: number } | null
-  anchorAlign?: 'center' | 'right'
+  initialModel?: string
 }
 
-export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign = 'center' }: AIModelDialogProps) {
+export default function AIModelDialog({ onClose, initialModel }: AIModelDialogProps) {
+  const [preference] = useState(modelPreference)
+  const [device, setDevice] = useState(devicePreference)
+  const [source, setSource] = useState<ModelSource>(initialModel ? 'registered' : preference.source)
+  const [reference, setReference] = useState(initialModel ?? preference.reference)
   const addToast = useStore((s) => s.addToast)
   const loadAIStatus = useStore((s) => s.loadAIStatus)
   const setAIConfigStore = useStore((s) => s.setAIConfig)
@@ -61,7 +61,7 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
   const [category, setCategory] = useState('')
   const [modelName, setModelName] = useState('')
   const [size, setSize] = useState('')
-  const [weights, setWeights] = useState<'pretrained' | 'custom'>('pretrained')
+  const weights = source === 'custom' ? 'custom' : 'pretrained'
   const [customPath, setCustomPath] = useState('')
   const [trustAcknowledged, setTrustAcknowledged] = useState(false)
   const canBrowseWeights = typeof window !== 'undefined' && typeof window.ctl?.browseWeightsPath === 'function'
@@ -77,64 +77,45 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
   const [authAttemptId, setAuthAttemptId] = useState<string | null>(null)
   const [pendingBody, setPendingBody] = useState<AIConfig | null>(null)
 
-  const loadCategories = useCallback(async () => {
+  useEffect(() => { void loadAIStatus() }, [loadAIStatus])
+
+  useEffect(() => {
+    let cancelled = false
     setLoading(true)
-    try {
-      const cats = await api.getAICategories(backendFilter)
+    Promise.all([api.getAICategories(backendFilter), api.getAIConfig()]).then(([cats, existing]) => {
+      if (cancelled) return
       setCategories(cats)
-      const firstAvail = cats.find((c) => c.available)?.name ?? cats[0]?.name ?? ''
-      const existing = await api.getAIConfig()
-      setCategory((current) => {
-        if (existing?.category && cats.some((c) => c.name === existing.category && c.available)) {
-          return existing.category
-        }
-        if (current && cats.some((c) => c.name === current && c.available)) {
-          return current
-        }
-        return firstAvail
-      })
-    } catch (err: unknown) {
-      const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to load AI categories'
-      addToast(msg, 'error')
-    } finally {
-      setLoading(false)
-    }
+      const available = (value?: string) => cats.some(item => item.name === value && item.available)
+      setCategory(current => available(current) ? current : existing && available(existing.category)
+        ? existing.category : cats.find(item => item.available)?.name ?? cats[0]?.name ?? '')
+    }).catch(() => {
+      if (!cancelled) {
+        setCategories([])
+        setCategory('')
+        addToast('Failed to load AI categories', 'error')
+      }
+    }).finally(() => { if (!cancelled) setLoading(false) })
+    return () => { cancelled = true }
   }, [addToast, backendFilter])
 
   useEffect(() => {
-    void loadCategories()
-    void loadAIStatus()
-  }, [loadCategories, loadAIStatus])
-
-  useEffect(() => {
-    if (!category) return
     let cancelled = false
-    ;(async () => {
-      try {
-        const list = await api.getAIModels(category, backendFilter)
-        if (cancelled) return
-        setModels(list)
-        const cfg = await api.getAIConfig()
-        if (cfg && cfg.category === category && list.some((m) => m.name === cfg.model)) {
-          setModelName(cfg.model)
-          setSize(cfg.size)
-          setWeights(cfg.weights === 'custom' ? 'custom' : 'pretrained')
-          setCustomPath(cfg.custom_path ?? '')
-        } else if (list.length) {
-          const m = list[0]
-          setModelName(m.name)
-          setSize(m.default_size)
-          setWeights('pretrained')
-          setCustomPath('')
-        }
-      } catch {
-        setModels([])
-      }
-    })()
-    return () => {
-      cancelled = true
-    }
-  }, [category, backendFilter])
+    setModels([])
+    setModelName('')
+    setCustomPath('')
+    if (!category) return
+    // Publish options and defaults together so a late response cannot replace a user choice.
+    Promise.all([api.getAIModels(category, backendFilter), api.getAIConfig()]).then(([list, cfg]) => {
+      if (cancelled) return
+      const saved = cfg?.category === category && list.find(model => model.name === cfg.model)
+      const model = saved || list[0]
+      setModels(list)
+      setModelName(model?.name ?? '')
+      setSize(saved && cfg ? cfg.size : model?.default_size ?? '')
+      setCustomPath(saved && cfg?.weights === 'custom' ? cfg.custom_path ?? '' : '')
+    }).catch(() => { if (!cancelled) addToast('Failed to load AI models', 'error') })
+    return () => { cancelled = true }
+  }, [category, backendFilter, addToast])
 
   const selectedModel = models.find((m) => m.name === modelName)
   const selectedModelSource = selectedModel?.source || ''
@@ -142,13 +123,13 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
   const categoryMeta = categories.find((c) => c.name === category)
   const categoryOk = Boolean(categoryMeta?.available)
   const canApply =
-    Boolean(category && modelName && size) &&
+    Boolean(category && selectedModel?.sizes.includes(size)) &&
     categoryOk &&
     (weights !== 'custom' || (customPath.trim().length > 0 && trustAcknowledged))
 
   useEffect(() => {
     setTrustAcknowledged(false)
-  }, [category, modelName, size, weights, customPath])
+  }, [category, modelName, size, weights, customPath, device, backendFilter])
 
   useEffect(() => {
     if (!selectedModel) return
@@ -162,7 +143,7 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
     while (Date.now() < deadline) {
       await loadAIStatus()
       const status = useStore.getState().aiStatus
-      if (!status) {
+      if (!status || !attemptId || attemptId !== status.load_attempt_id) {
         addToast('Model status unavailable.', 'error', 10_000)
         return
       }
@@ -187,12 +168,17 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
           addToast(s.message || 'Model loading failed.', 'error', 10_000)
           return
         }
-        if (s.loaded) {
+        if (s.loaded && s.loaded_model?.generation === attemptId && s.loaded_model.model === body.model
+            && s.loaded_model.scale === body.size && !s.loaded_model.version_id
+            && s.loaded_model.requested_device === body.device && s.loaded_model.device
+            && (body.device === 'auto' || body.device === s.loaded_model.device)
+            && (body.weights === 'custom') === ['external_local', 'managed_upload'].includes(s.loaded_model.source_type ?? '')) {
+          rememberModel(weights)
           setAIConfigStore(body)
           addToast(`Model loaded: ${s.model ?? body.model}`, 'success', 4000)
           onClose()
         } else {
-          addToast(s.message || 'Model loading failed.', 'error', 10_000)
+          addToast('Could not confirm this load. Check the current model.', 'error', 10_000)
         }
         return
       }
@@ -203,7 +189,7 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
   }
 
   const handleApply = async () => {
-    if (!category || !modelName || !size) {
+    if (!canApply || !category || !modelName || !size) {
       addToast('Select category, model, and size.', 'warning')
       return
     }
@@ -217,6 +203,7 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
     }
 
     const body: AIConfig = {
+      device,
       category,
       model: modelName,
       size,
@@ -231,11 +218,13 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
 
     setApplying(true)
     try {
-      await api.setAIConfig(body)
-      await waitForModelLoad(body)
+      const result = await api.setAIConfig(body)
+      await waitForModelLoad(body, result.load_attempt_id)
       return
     } catch (err: unknown) {
-      const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to apply AI config'
+      const code = (err as {response?: {data?: {detail?: {code?: string}}}})?.response?.data?.detail?.code
+      const msg = code?.startsWith('annotation_device_') ? modelLakeError(err)
+        : (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to apply AI config'
       addToast(msg, isCheckpointTrustAckError(err) ? 'warning' : 'error', 10_000)
     } finally {
       setApplying(false)
@@ -267,13 +256,13 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
       if (result.account) {
         addToast(`Authenticated Hugging Face account: ${result.account}`, 'success', 5000)
       }
-      setAuthOpen(false)
       setApplying(true)
-      await api.setAIConfig({ ...pendingBody, load_attempt_id: authAttemptId ?? undefined })
+      const retry = await api.setAIConfig({ ...pendingBody, load_attempt_id: authAttemptId ?? undefined })
+      setAuthOpen(false)
       if (!result.persistence_confirmed) {
         addToast(result.message, 'warning', 10_000)
       }
-      await waitForModelLoad(pendingBody)
+      await waitForModelLoad(pendingBody, retry.load_attempt_id)
       return
     } catch (err: unknown) {
       const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Hugging Face authentication failed.'
@@ -284,73 +273,94 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
     }
   }
 
+  const current = aiStatus?.loaded_model
+  const requested = aiStatus?.requested_model
+  const registered = source === 'registered'
+  const locked = applying || Boolean(aiStatus?.loading) || authOpen || uploadingWeights
+  const lake = useRegisteredModels({enabled: registered, device, initial: reference, onSelect: setReference,
+    busy: locked, setBusy: setApplying})
+  const providerReadiness = loading ? 'Loading catalog…' : canApply ? ''
+    : !selectedModel || !categoryOk ? 'Select an available model'
+    : weights === 'custom' && !customPath.trim() ? 'Choose a checkpoint file'
+    : weights === 'custom' && !trustAcknowledged ? 'Confirm checkpoint trust to continue'
+    : 'Select a model size'
+  const sourceName = current?.version_id ? current.source_label : current?.source_type === 'managed_upload'
+    || current?.source_type === 'external_local' ? 'Custom file' : 'Pretrained'
+
+  useEffect(() => {
+    if (!aiStatus?.loading || applying) return
+    const timer = window.setInterval(() => void loadAIStatus(), 800)
+    return () => window.clearInterval(timer)
+  }, [aiStatus?.loading, applying, loadAIStatus])
+
+  async function unload() {
+    if (!current?.version_id || locked) return
+    setApplying(true)
+    try {
+      const authority = await api.getTrainerContext(undefined, false)
+      await api.updateModelLake(authority, '/catalog/unload', {
+        source_scope: current.project_scope, version_id: current.version_id, generation: current.generation,
+      })
+    } catch (error) {
+      addToast(modelLakeError(error), 'error')
+    } finally {
+      await loadAIStatus()
+      setApplying(false)
+    }
+  }
+
   return (
     <>
     <ModalShell
       title="AI model"
       onClose={onClose}
-      widthClass="w-[min(300px,95vw)]"
-      anchorRect={anchorRect}
-      anchorAlign={anchorAlign}
-      footer={
-        <>
-          <button type="button" className="btn-secondary" onClick={onClose} disabled={applying}>
-            Cancel
-          </button>
-          <button
-            type="button"
-            className="btn-primary"
-            onClick={() => void handleApply()}
-            disabled={applying || loading || !canApply}
-            title={!categoryOk ? 'This category has no models in this environment' : undefined}
-          >
-            {applying ? 'Applying…' : 'Apply & load'}
-          </button>
-        </>
-      }
+      containFocus={!authOpen}
+      widthClass="w-[min(620px,95vw)] h-[min(620px,85vh)]"
+      bodyClassName="flex flex-col overflow-hidden px-5 py-4"
+      footer={<InferenceFooter device={device} select={value => {
+        setDevice(value)
+        rememberDevice(value)
+        setTrustAcknowledged(false)
+      }}
+        supported={registered ? lake.supported : selectedModel?.supported_devices}
+        explicit={registered ? lake.supported : selectedModel?.explicit_devices ?? selectedModel?.supported_devices}
+        readiness={registered ? lake.readiness : providerReadiness}
+        busy={locked} preview={registered && lake.preview} load={registered ? lake.load : handleApply} close={onClose} />}
     >
-      {loading ? (
+      <div className="mb-3 flex shrink-0 items-center justify-between gap-3 rounded-md border border-gray-700 bg-gray-900/60 px-3 py-2 text-xs leading-5">
+        <div role="status" className="min-w-0 break-words text-gray-300">
+          {aiStatus?.loaded && current ? <>
+            <p className="font-semibold text-gray-100">
+              {current.preview ? 'Loaded preview' : 'Loaded'} · {current.display_name || current.model}
+            </p>
+            <p>{[sourceName, current.family ? current.family.toUpperCase() + (current.scale ?? '') : current.scale,
+              current.task, current.role, current.device?.toUpperCase()].filter(Boolean).join(' · ')}</p>
+          </> : aiStatus && !aiStatus.loaded ? 'No model loaded' : 'Model status unavailable'}
+          {(aiStatus?.loading || aiStatus?.error_code) && <p className="text-amber-200">
+            {aiStatus.loading ? 'Loading' : 'Load failed'} · {requested?.display_name || requested?.model}
+            {requested?.requested_device && ' · ' + requested.requested_device.toUpperCase()}
+            {aiStatus.error_code && ' · ' + modelLakeError({ response: { data: { detail: { code: aiStatus.error_code } } } })}
+          </p>}
+          {aiStatus?.loading && <progress aria-label="Loading model" className="w-full" max={1}
+            value={aiStatus.progress || undefined} />}
+        </div>
+        {current?.version_id && <button type="button" className="btn-secondary text-xs" disabled={locked}
+          onClick={() => void unload()}>Unload</button>}
+      </div>
+      <div className="mb-3 grid shrink-0 grid-cols-3 gap-1 rounded-md bg-gray-900 p-1" role="group" aria-label="Model source">
+        {([['pretrained', 'Pretrained'], ['registered', 'My Models'], ['custom', 'Custom File']] as const).map(([key, label]) =>
+          <button key={key} type="button" aria-pressed={key === source} disabled={locked}
+            className="min-h-9 rounded px-1 text-xs font-semibold text-gray-300 hover:bg-gray-700 aria-pressed:bg-blue-600 aria-pressed:text-white sm:text-sm"
+            onClick={() => { setSource(key); setTrustAcknowledged(false) }}>{label}</button>)}
+      </div>
+      <div key={registered ? 'registered' : 'provider'} className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
+      {registered ? lake.content : loading ? (
         <p className="text-sm text-gray-400 flex items-center gap-2">
           <span className="spinner-sm" /> Loading catalog…
         </p>
       ) : (
-        <div className="space-y-3 text-sm">
-          {aiStatus && (
-            <div className="rounded-md border border-gray-700 bg-gray-900/60 px-3 py-2">
-              <p className="text-[10px] uppercase tracking-wide text-gray-500 mb-1">Model load status</p>
-              {aiStatus.loaded_model && <div>Loaded model · {aiStatus.loaded_model.model}
-                {aiStatus.loaded_model.preview ? ' · preview' : ''}{aiStatus.loaded_model.device ? ` · ${aiStatus.loaded_model.device}` : ''}
-              </div>}
-              {aiStatus.requested_model && (aiStatus.loading || aiStatus.error_code) &&
-                <div>Requested model · {aiStatus.requested_model.model}</div>}
-              {aiStatus.loading && (
-                <div
-                  className="w-full h-2 bg-gray-800 rounded overflow-hidden mb-1.5"
-                  role="progressbar"
-                  aria-valuenow={Math.round((aiStatus.progress ?? 0) * 100)}
-                  aria-valuemin={0}
-                  aria-valuemax={100}
-                >
-                  <div
-                    className="h-full bg-blue-600 transition-[width] duration-300"
-                    style={{ width: `${Math.min(100, Math.max(0, Math.round((aiStatus.progress ?? 0) * 100)))}%` }}
-                  />
-                </div>
-              )}
-              <p className="text-xs text-gray-300 leading-snug">
-                {aiStatus.message ||
-                  (aiStatus.loaded && aiStatus.model
-                    ? `Ready: ${aiStatus.model}`
-                    : 'No model loaded')}
-              </p>
-              {aiStatus.supports_prompt !== undefined && (
-                <p className="text-[10px] text-gray-500 mt-1">
-                  Prompt guidance: {aiStatus.supports_prompt ? 'supported' : 'not supported'}
-                </p>
-              )}
-            </div>
-          )}
-
+        <fieldset className="min-w-0 space-y-3 text-sm" disabled={locked}>
+          {!category && <p role="alert" className="text-amber-200">No provider catalog available.</p>}
           {category && !categoryOk && (
             <p className="text-xs text-amber-200/90 bg-amber-950/50 border border-amber-800/60 rounded px-2 py-2 leading-snug">
               This category has no registered models in this Python environment (missing optional deps or empty
@@ -360,7 +370,7 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
 
           <div>
             <span className="label-text">Backend</span>
-            <select
+            <select aria-label="Backend"
               className="input mt-1"
               value={backendFilter}
               onChange={(e) => setBackendFilter(e.target.value)}
@@ -375,7 +385,7 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
 
           <div>
             <span className="label-text">Category</span>
-            <select
+            <select aria-label="Category"
               className="input mt-1"
               value={category}
               onChange={(e) => setCategory(e.target.value)}
@@ -391,7 +401,7 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
 
           <div>
             <span className="label-text">Model</span>
-            <select
+            <select aria-label="Model"
               className="input mt-1"
               value={modelName}
               onChange={(e) => setModelName(e.target.value)}
@@ -404,7 +414,7 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
               ))}
             </select>
             {selectedModel?.description && (
-              <p className="text-xs text-gray-500 mt-1">{selectedModel.description}</p>
+              <p className="text-xs text-gray-300 mt-1">{selectedModel.description}</p>
             )}
             {selectedModel?.gated && (
               <p className="text-xs text-amber-200/90 bg-amber-950/50 border border-amber-800/60 rounded px-2 py-2 mt-2 leading-snug">
@@ -433,16 +443,11 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
                 )}
               </p>
             )}
-            {selectedModel?.supported_devices?.length ? (
-              <p className="text-[10px] text-gray-500 mt-1">
-                Supported on: {formatDevices(selectedModel.supported_devices)}
-              </p>
-            ) : null}
           </div>
 
           <div>
             <span className="label-text">Size / checkpoint</span>
-            <select
+            <select aria-label="Size / checkpoint"
               className="input mt-1 font-mono text-xs"
               value={size}
               onChange={(e) => setSize(e.target.value)}
@@ -456,36 +461,13 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
             </select>
           </div>
 
-          <div>
-            <span className="label-text">Weights</span>
-            <div className="flex gap-4 mt-2">
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="radio"
-                  name="weights"
-                  checked={weights === 'pretrained'}
-                  onChange={() => setWeights('pretrained')}
-                />
-                Pretrained
-              </label>
-              <label className="flex items-center gap-2 cursor-pointer">
-                <input
-                  type="radio"
-                  name="weights"
-                  checked={weights === 'custom'}
-                  onChange={() => setWeights('custom')}
-                />
-                Custom file
-              </label>
-            </div>
-          </div>
-
           {weights === 'custom' && (
             <div>
               <span className="label-text">Path to .pt / .pth</span>
               <div className="flex gap-2 mt-1">
                 <input
                   type="text"
+                  aria-label="Checkpoint path"
                   className="input flex-1 font-mono text-xs"
                   placeholder="D:\models\weights.pth"
                   value={customPath}
@@ -509,11 +491,14 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
                 <div className="mt-2 flex flex-wrap items-center gap-2">
                   <input
                     type="file"
+                    aria-label="Upload checkpoint"
                     accept=".pt,.pth"
-                    className="text-xs text-gray-300"
+                    className="max-w-full text-xs text-gray-300"
                     onChange={(e) => {
                       const f = e.target.files?.[0] ?? null
                       setWeightsFile(f)
+                      setTrustAcknowledged(false)
+                      setCustomPath('')
                     }}
                   />
                   <button
@@ -564,13 +549,16 @@ export default function AIModelDialog({ onClose, anchorRect = null, anchorAlign 
               </div>
             </div>
           )}
-        </div>
+        </fieldset>
       )}
+      </div>
     </ModalShell>
     {authOpen && pendingBody && (
       <ModalShell
         title="Hugging Face access required"
+        containFocus
         onClose={() => {
+          if (authBusy) return
           setAuthOpen(false)
           setAuthToken('')
           setShowAuthToken(false)

@@ -710,6 +710,7 @@ function Checkpoints({result,scope,annotationRole}: {result:Exclude<TrainerResul
         run_id:result.run_id,role,name:modelName.trim(),description:modelDescription.trim(),
       })
       if(!/^[a-f0-9]{64}$/.test(version.id))throw new Error('Registration identity could not be verified.')
+      forgetTrainerCache(scope)
       setRegistered(previous=>({...previous,[role]:version.id}))
     }catch(issue){setError(modelLakeError(issue))}
     finally{setRegistering(null)}
@@ -743,6 +744,8 @@ function Checkpoints({result,scope,annotationRole}: {result:Exclude<TrainerResul
             </dl>
             <details className="mt-3 text-sm"><summary>SHA-256</summary><code className="mt-1 block break-all text-xs">{checkpoint.sha256}</code></details>
             <div className="mt-4">
+              {registered[role] && <Link className="btn-secondary mr-2 mb-2" to="/annotate"
+                state={{annotationModel: scope + ':' + registered[role]}}>Open in Annotator</Link>}
               {checkpoint.availability==='reclaimed'||result.workspace_state?
                 <p className="text-sm text-amber-200">{checkpoint.availability==='reclaimed'?'Workspace copy reclaimed.':'Workspace operation unavailable.'}</p>:
                 registered[role]?<Link className="btn-primary" to={`/trainer?view=models&version=${registered[role]}${annotationRole?'&annotation=1':''}`}>{annotationRole?'Continue to annotation controls':`Open ${role} in Model Lake`}</Link>:

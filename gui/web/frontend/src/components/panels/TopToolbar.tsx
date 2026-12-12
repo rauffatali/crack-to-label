@@ -1,5 +1,5 @@
 import React, { useState, useCallback } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { useStore, selectCanUndo, selectCanRedo, selectHasUnsavedChanges } from '../../store'
 import SettingsDialog from '../dialogs/SettingsDialog'
 import AIModelDialog from '../dialogs/AIModelDialog'
@@ -138,7 +138,15 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
 
   // Dialog open state
   const [showSettings,  setShowSettings]  = useState(false)
-  const [showAIModel,   setShowAIModel]   = useState(false)
+  const location = useLocation()
+  const [initialModel, setInitialModel] = useState<string | undefined>(() => {
+    const ref = location.state?.annotationModel
+    return typeof ref === 'string' && /^[a-f0-9]{64}:[a-f0-9]{64}$/.test(ref) ? ref : undefined
+  })
+  const [showAIModel, setShowAIModel] = useState(Boolean(initialModel))
+  React.useEffect(() => {
+    if (initialModel) navigate('/annotate', { replace: true, state: null })
+  }, [initialModel, navigate])
   const [showLabelDlg,  setShowLabelDlg]  = useState(false)
   const [showFilterDlg, setShowFilterDlg] = useState(false)
   const [dlgAnchor, setDlgAnchor] = useState<{ left: number; top: number; width: number; height: number } | null>(null)
@@ -389,6 +397,8 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
         >
           <IcoRobot />
           <span className="hidden sm:inline">AI&nbsp;Model</span>
+          {aiStatus?.loaded_model?.display_name && <span className="hidden max-w-32 truncate text-blue-200 lg:inline"
+            title={aiStatus.loaded_model.display_name}>{aiStatus.loaded_model.preview ? 'Preview · ' : ''}{aiStatus.loaded_model.display_name}</span>}
         </ToolBtn>
 
         {predictPanel && (
@@ -410,7 +420,7 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
       )}
 
       {showAIModel && (
-        <AIModelDialog onClose={() => setShowAIModel(false)} anchorRect={dlgAnchor} anchorAlign="right" />
+        <AIModelDialog initialModel={initialModel} onClose={() => { setInitialModel(undefined); setShowAIModel(false) }} />
       )}
 
       {showLabelDlg && (

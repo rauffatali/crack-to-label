@@ -186,6 +186,9 @@ function LibraryCard({experiment,entries,scope,inventory,selected,openVersion,gr
         <Link className="btn-secondary min-h-8 px-2.5 py-1 text-xs" to={`/trainer?view=models&version=${version.id}&test=1`} state={{trainerRegisteredTestSeed:registeredSeed}}>Evaluate on test set</Link>:
         <Link className="btn-secondary min-h-8 px-2.5 py-1 text-xs" to={`${resultsUrl}&section=evaluation&dataset=independent_test&checkpoint=${role}`}
           state={{trainerResultSeed:seed}}>Evaluate on test set</Link>)}
+      {version && version.status !== 'rejected' && !version.compatibility_error &&
+        <Link className="btn-secondary min-h-8 px-2.5 py-1 text-xs" to="/annotate"
+          state={{annotationModel: scope + ':' + version.id}}>Open in Annotator</Link>}
       {canResume&&
         <Link className="btn-secondary min-h-8 px-2.5 py-1 text-xs" to={`/trainer?view=new&resume=${runId}`}>Resume training</Link>}
       {version&&inventory&&version.status!=='rejected'&&!version.compatibility_error&&

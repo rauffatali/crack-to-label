@@ -12,7 +12,7 @@ from core.trainer.model_lake import ModelLake, ModelLakeError, empty_snapshot
 from core.trainer.model_lake_metrics import epoch_validation_scores
 from core.trainer.training_run import TrainingRunError
 from .trainer import _raise_storage_error, _submission_control, _submission_project, _trainer_scope
-from ..services import model_lake_inference as inference
+from ..services import inference_devices, model_lake_inference as inference
 from ..session import get_session
 
 
@@ -119,6 +119,95 @@ def _summary(item):
         "compatibility_error": compatibility, "evaluation_count": len(item["evaluations"]),
         "epoch": source["epoch"], "recorded_validation": epoch_validation_scores(source["metrics"]),
     }
+
+
+class CatalogLoad(Load):
+    device: Literal["auto", "cpu", "cuda"]
+    source_scope: Digest
+    version_id: Digest
+    sha256: Digest
+    mode: Literal["session", "preview"]
+    dataset_generation: int = Field(ge=0)
+
+
+class CatalogUnload(StrictBody):
+    source_scope: Digest
+    version_id: Digest
+    generation: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
+def _destination(request, token, scope):
+    _submission_control(request, token, scope)
+    if _trainer_scope() != scope:
+        raise HTTPException(409, detail={"code": "project_changed"})
+    return get_session()
+
+
+def _catalog_row(project, state, item, verification, labels):
+    summary = _summary(item)
+    source = item["source"]
+    if item["status"] == "rejected":
+        summary["compatibility_error"] = "version_rejected"
+    elif verification == "artifact_invalid":
+        summary["compatibility_error"] = verification
+    elif not inference.compatible_classes(source["classes"], labels):
+        summary["compatibility_error"] = "annotation_class_mapping_changed"
+    evaluations = []
+    for key, evidence in item["evaluations"].items():
+        result = evidence["result"]
+        evaluations.append({"id": key, "dataset": result["evaluation"]["dataset"],
+                            "images": result["metrics"]["images"],
+                            "scores": {k: v for k, v in evidence["observations"].items()
+                                       if k in {"box.map50", "box.map50_95", "mask.map50", "mask.map50_95"}}})
+    supported = []
+    if not summary["compatibility_error"]:
+        descriptor, _ = inference.descriptor_for(item)
+        supported = inference_devices.supported(descriptor, registered=True)
+    return {**summary, "supported_devices": supported, "source_scope": project.scope_id,
+            "source_label": project.project_root.name,
+            "revision": state["revision"], "classes": source["classes"], "verification": verification,
+            "baseline": (state["baseline"] or {}).get("version_id") == item["id"],
+            "backend": "ultralytics", "evaluations": evaluations}
+
+
+@router.get("/catalog")
+def catalog(request: Request, response: Response, project_scope: Digest, x_trainer_control: str = Header(default="")):
+    from core.trainer.model_catalog import discover
+
+    session = _destination(request, x_trainer_control, project_scope)
+    response.headers["Cache-Control"] = "no-store"
+    with session._lock:
+        labels = list(session.labels)
+        generation = session._dataset_load_attempt_id
+    if not _transfer_slots.acquire(blocking=False):
+        raise HTTPException(409, detail={"code": "model_lake_busy"})
+    try:
+        result = _call(discover, lambda *args: _catalog_row(*args, labels))
+    finally:
+        _transfer_slots.release()
+    devices = [kind for kind in inference_devices.available_devices() if kind in inference_devices.REGISTERED]
+    if _trainer_scope() != project_scope or not session.is_current_dataset_load_attempt(generation):
+        raise HTTPException(409, detail={"code": "project_changed"})
+    return {**result, "destination_scope": project_scope, "dataset_generation": generation, "devices": devices}
+
+
+@router.post("/catalog/load", status_code=202)
+def load_catalog(body: CatalogLoad, request: Request, project_scope: Digest, x_trainer_control: str = Header(default="")):
+    session = _destination(request, x_trainer_control, project_scope)
+    project = _call(lambda: ApplicationStorage.open().open_project(body.source_scope))
+    binding = inference.SessionBinding(project_scope, body.dataset_generation, body.sha256)
+    return _call(inference.start_load, session, ModelLake(project), version_id=body.version_id,
+                 revision=body.revision, device=body.device, trust_acknowledged=body.trust_acknowledged,
+                 preview=body.mode == "preview", binding=binding)
+
+
+@router.post("/catalog/unload")
+def unload_catalog(body: CatalogUnload, request: Request, project_scope: Digest,
+                   x_trainer_control: str = Header(default="")):
+    session = _destination(request, x_trainer_control, project_scope)
+    _call(inference.unload, session, body.source_scope, version_id=body.version_id,
+          generation=body.generation, destination=project_scope)
+    return inference.runtime(session)
 
 
 @router.get("")

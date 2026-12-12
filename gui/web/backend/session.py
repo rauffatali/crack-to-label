@@ -297,7 +297,16 @@ class SessionState:
                 and runner is self.ai_runner
                 and bool(attempt_id)
                 and attempt_id == self.ai_attempt_id
+                and self._runner_classes_current()
             )
+
+    def _runner_classes_current(self) -> bool:
+        classes = (self.ai_active_config or {}).get("registered_classes")
+        if not classes:
+            return True
+        from .services.model_lake_inference import compatible_classes
+
+        return compatible_classes(classes, self.labels)
 
     def discard_prediction_lock(
         self, runner: Any, lock: threading.Lock
@@ -519,9 +528,9 @@ class SessionState:
             # Inference may need the session lock to observe invalidation.
             try:
                 with retired_runner_lock:
-                    from models.base import dispose_model_runner
+                    from .api.ai import _dispose_runner
 
-                    dispose_model_runner(retired_runner, logger=logger)
+                    _dispose_runner(retired_runner)
             except Exception:
                 # Cleanup failure cannot undo the committed replacement.
                 logger.exception("Failed to dispose the retired inference runner")

@@ -421,6 +421,7 @@ class NativeModelLake(trainer_tests.ApplicationFixture, unittest.TestCase):
         app.include_router(ai.router)
         session = SessionState(dataset_path=self.dataset, labels=["crack"], images=self.session.images,
                                app_state=SimpleNamespace(dataset_path=self.dataset))
+        self.addCleanup(session.reset)
         session.settings["ai"]["confidence"] = 0.001
         self.enterContext(patch.object(model_lake, "get_session", return_value=session))
         self.enterContext(patch.object(trainer_tests.trainer, "get_session", return_value=session))
@@ -515,6 +516,7 @@ class NativeModelLake(trainer_tests.ApplicationFixture, unittest.TestCase):
         app.include_router(ai.ws_router)
         session = SessionState(dataset_path=self.dataset, labels=["crack"], images=self.session.images,
                                app_state=SimpleNamespace(dataset_path=self.dataset))
+        self.addCleanup(session.reset)
         session.settings["ai"]["confidence"] = 0.001
         self.enterContext(patch.object(model_lake, "get_session", return_value=session))
         self.enterContext(patch.object(ai, "get_session", return_value=session))

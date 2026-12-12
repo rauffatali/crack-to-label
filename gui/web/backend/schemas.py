@@ -10,6 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from pydantic import field_validator, model_serializer, model_validator
 import math
 
+from .services.inference_devices import Device, DevicePolicy
+
 # ---------------------------------------------------------------------------
 # Dataset
 # ---------------------------------------------------------------------------
@@ -500,6 +502,7 @@ class AIModelInfo(BaseModel):
     size_labels: Dict[str, str]
     checkpoint_ids: Dict[str, str] = Field(default_factory=dict)
     supported_devices: List[str] = Field(default_factory=list)
+    explicit_devices: list[Device] = Field(default_factory=list)
     gated: bool = False
     auth_provider: Optional[str] = None
     repository_id: Optional[str] = None
@@ -510,7 +513,13 @@ class AIModelInfo(BaseModel):
     repository_filenames: Dict[str, str] = Field(default_factory=dict)
 
 
+class InferenceDevices(BaseModel):
+    available: list[Device]
+    cuda_name: str | None = None
+
+
 class AIConfigRequest(BaseModel):
+    device: DevicePolicy = "auto"
     category: str
     model: str
     size: str
@@ -571,6 +580,14 @@ class PredictRequest(BaseModel):
 
 
 class AIRuntimeIdentity(BaseModel):
+    requested_device: DevicePolicy | None = None
+    display_name: str | None = None
+    source_type: str | None = None
+    source_label: str | None = None
+    role: str | None = None
+    destination_scope: str | None = None
+    dataset_generation: int | None = None
+    selection_mode: Literal["active", "session", "preview"] | None = None
     model: str
     scale: str | None = None
     family: str | None = None

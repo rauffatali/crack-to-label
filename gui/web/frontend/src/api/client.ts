@@ -15,6 +15,7 @@ import type {
   ImageDetail,
   AnnotationData,
   AICategory,
+  DeviceCapabilities,
   AIModelInfo,
   HFAuthStatus,
   HFAuthValidation,
@@ -1232,6 +1233,27 @@ export interface LakeVersion {
   recorded_validation?: {box: TrainerScores | null; mask: TrainerScores | null} | null;
 }
 
+export interface AnnotationModel extends LakeVersion {
+  supported_devices: string[];
+  source_scope: string;
+  source_label: string;
+  revision: number;
+  classes: string[];
+  baseline: boolean;
+  backend: string;
+  verification: 'verified' | 'artifact_invalid' | 'verify_on_load';
+  evaluations: { id: string; dataset: string; images: number; scores: Record<string, number | null> }[];
+}
+
+export interface AnnotationCatalog {
+  destination_scope: string;
+  dataset_generation: number;
+  devices: ('cpu' | 'cuda')[];
+  versions: AnnotationModel[];
+  issues: { source_scope: string | null; code: string }[];
+  truncated: boolean;
+}
+
 export interface LakeRule {
   metric: string;
   direction: 'maximize' | 'minimize';
@@ -1295,6 +1317,13 @@ function lakeConfig(capabilities: TrainerAuthority, signal?: AbortSignal) {
     params: { project_scope: capabilities.project_scope }, timeout: 120_000 };
 }
 
+async function getAnnotationCatalog(signal: AbortSignal) {
+  const authority = await getTrainerContext(signal, false);
+  const { data } = await http.get<AnnotationCatalog>('/model-lake/catalog', lakeConfig(authority, signal));
+  if (data.destination_scope !== authority.project_scope) throw new Error('Project changed');
+  return { authority, ...data };
+}
+
 async function getModelLake(capabilities: TrainerAuthority, signal?: AbortSignal) {
   return (await http.get<LakeInventory>('/model-lake', lakeConfig(capabilities, signal))).data;
 }
@@ -1311,11 +1340,14 @@ export function modelLakeError(error: unknown) {
   const err = error as { response?: { data?: { detail?: { code?: string } } } };
   const code = err.response?.data?.detail?.code;
   const messages: Record<string, string> = {
+    version_rejected: 'Rejected models cannot be loaded.',
+    project_changed: 'The dataset changed. Refresh My Models before loading.',
+    annotation_framework_unsupported: 'This installation does not match the checkpoint framework.',
     stale_revision: 'The registry changed. Review the current selection before retrying.',
     unregister_ineligible: 'Only an unused candidate can be unregistered. Baselines, active or historical selections, rejected models and parents of registered models are protected.',
     unregister_dependency: 'Another training or evaluation depends on this model. Unregistration is blocked.',
     unregister_dependency_unknown: 'Model dependencies could not be verified. Unregistration is blocked.',
-    unregister_loaded: 'Unload this model and finish any pending load before unregistering.',
+    unregister_loaded: 'Unload this model in Annotator and finish any pending load in all open sessions before continuing.',
     training_source_unverified: 'The original training checkpoint or its immutable provenance could not be verified.',
     stale_assessment: 'Run a new assessment before promoting this version.',
     registry_invalid: 'The Model Lake registry failed validation.',
@@ -1329,6 +1361,8 @@ export function modelLakeError(error: unknown) {
     artifact_capacity: 'This checkpoint would exceed the project storage limit.',
     evaluation_checkpoint_mismatch: 'The evaluation is bound to a different checkpoint.',
     annotation_checkpoint_incompatible: 'The checkpoint does not match the registered model or classes.',
+    annotation_device_unsupported: 'This model cannot use the selected device. Choose Auto or a supported device.',
+    annotation_device_mismatch: 'The runner changed devices. The requested device could not be confirmed.',
     annotation_device_unavailable: 'The selected inference device is unavailable.',
     annotation_class_mapping_changed: 'The annotator labels no longer match the registered model.',
   };
@@ -1644,6 +1678,10 @@ async function getAICategories(backendFilter = 'all'): Promise<AICategory[]> {
   return data;
 }
 
+async function getInferenceDevices(signal: AbortSignal) {
+  return (await http.get<DeviceCapabilities>('/ai/devices', {signal})).data
+}
+
 async function getAIModels(category: string, backendFilter = 'all'): Promise<AIModelInfo[]> {
   const { data } = await http.get<AIModelInfo[]>('/ai/models', {
     params: { category, backend_filter: backendFilter },
@@ -1851,6 +1889,7 @@ export const api = {
   cancelTrainerRun,
   checkTrainerRunRecovery,
   getTrainerResumeOptions,getTrainerLineage,
+  getAnnotationCatalog,
   getModelLake,
   getModelLakeDetails,
   updateModelLake,
@@ -1927,6 +1966,7 @@ export const api = {
   // AI
   getAICategories,
   getAIModels,
+  getInferenceDevices,
   getAIConfig,
   setAIConfig,
   getAIAuthStatus,

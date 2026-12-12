@@ -86,10 +86,11 @@ class BaseModelRunner(ABC):
     ):
         self.descriptor = descriptor
         self.device = resolve_runtime_device(descriptor, device)
+        self.strict_device = False
         self._model = None
     
     def ensure_model_device(self) -> bool:
-        """Try to move model to self.device; fall back to CPU if needed."""
+        """Place the model, preserving legacy CPU fallback for automatic callers."""
         model = getattr(self, "_model", None)
         if model is None:
             return False
@@ -104,7 +105,8 @@ class BaseModelRunner(ABC):
                     self._model = moved
                 return self.device != old_device
             except Exception:
-                pass
+                if self.strict_device:
+                    raise
 
         # If move fails, align to model's current device
         current_device = None

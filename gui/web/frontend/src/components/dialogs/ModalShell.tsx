@@ -7,6 +7,7 @@ interface ModalShellProps {
   footer?: ReactNode
   onClose: () => void
   widthClass?: string
+  bodyClassName?: string
   /** Optional anchor (near-button placement parity with CTk utilities). */
   anchorRect?: { left: number; top: number; width: number; height: number } | null
   /** How to align horizontally to anchor (default: center). */
@@ -20,6 +21,7 @@ export default function ModalShell({
   footer,
   onClose,
   widthClass = 'max-w-lg',
+  bodyClassName = 'overflow-y-auto px-5 py-4',
   anchorRect = null,
   anchorAlign = 'center',
 }: ModalShellProps) {
@@ -110,7 +112,7 @@ export default function ModalShell({
             ✕
           </button>
         </div>
-        <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
+        <div className={`min-h-0 flex-1 ${bodyClassName}`}>{children}</div>
         {footer != null && (
           <div className="px-5 py-3 border-t border-gray-700 flex-shrink-0 flex justify-end gap-2">
             {footer}

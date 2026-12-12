@@ -315,7 +315,8 @@ export default function AIModelDialog({ onClose, initialModel }: AIModelDialogPr
       title="AI model"
       onClose={onClose}
       containFocus={!authOpen}
-      widthClass="w-[min(620px,95vw)]"
+      widthClass="w-[min(620px,95vw)] h-[min(620px,85vh)]"
+      bodyClassName="flex flex-col overflow-hidden px-5 py-4"
       footer={<InferenceFooter device={device} select={value => {
         setDevice(value)
         rememberDevice(value)
@@ -326,7 +327,7 @@ export default function AIModelDialog({ onClose, initialModel }: AIModelDialogPr
         readiness={registered ? lake.readiness : providerReadiness}
         busy={locked} preview={registered && lake.preview} load={registered ? lake.load : handleApply} close={onClose} />}
     >
-      <div className="mb-3 flex items-center justify-between gap-3 rounded-md border border-gray-700 bg-gray-900/60 px-3 py-2 text-xs leading-5">
+      <div className="mb-3 flex shrink-0 items-center justify-between gap-3 rounded-md border border-gray-700 bg-gray-900/60 px-3 py-2 text-xs leading-5">
         <div role="status" className="min-w-0 break-words text-gray-300">
           {aiStatus?.loaded && current ? <>
             <p className="font-semibold text-gray-100">
@@ -346,12 +347,13 @@ export default function AIModelDialog({ onClose, initialModel }: AIModelDialogPr
         {current?.version_id && <button type="button" className="btn-secondary text-xs" disabled={locked}
           onClick={() => void unload()}>Unload</button>}
       </div>
-      <div className="mb-3 grid grid-cols-3 gap-1 rounded-md bg-gray-900 p-1" role="group" aria-label="Model source">
+      <div className="mb-3 grid shrink-0 grid-cols-3 gap-1 rounded-md bg-gray-900 p-1" role="group" aria-label="Model source">
         {([['pretrained', 'Pretrained'], ['registered', 'My Models'], ['custom', 'Custom File']] as const).map(([key, label]) =>
           <button key={key} type="button" aria-pressed={key === source} disabled={locked}
             className="min-h-9 rounded px-1 text-xs font-semibold text-gray-300 hover:bg-gray-700 aria-pressed:bg-blue-600 aria-pressed:text-white sm:text-sm"
             onClick={() => { setSource(key); setTrustAcknowledged(false) }}>{label}</button>)}
       </div>
+      <div key={registered ? 'registered' : 'provider'} className="min-h-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]">
       {registered ? lake.content : loading ? (
         <p className="text-sm text-gray-400 flex items-center gap-2">
           <span className="spinner-sm" /> Loading catalog…
@@ -549,6 +551,7 @@ export default function AIModelDialog({ onClose, initialModel }: AIModelDialogPr
           )}
         </fieldset>
       )}
+      </div>
     </ModalShell>
     {authOpen && pendingBody && (
       <ModalShell

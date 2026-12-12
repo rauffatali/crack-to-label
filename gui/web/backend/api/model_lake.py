@@ -8,10 +8,10 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from core.services.checkpoint_trust import TRUST_ACK_REQUIRED_CODE, CHECKPOINT_TRUST_WARNING
 from core.storage import ApplicationStorage, StorageError, paths
-from core.trainer.model_lake import ModelLake, ModelLakeError
+from core.trainer.model_lake import ModelLake, ModelLakeError, empty_snapshot
 from core.trainer.model_lake_metrics import epoch_validation_scores
 from core.trainer.training_run import TrainingRunError
-from .trainer import _submission_control, _trainer_scope
+from .trainer import _raise_storage_error, _submission_control, _submission_project, _trainer_scope
 from ..services import model_lake_inference as inference
 from ..session import get_session
 
@@ -124,8 +124,12 @@ def _summary(item):
 @router.get("")
 def inventory(request: Request, response: Response, project_scope: Digest,
               x_trainer_control: str = Header(default="")):
-    lake = _lake(request, project_scope, x_trainer_control)
-    state = _call(lake.snapshot)
+    _submission_control(request, x_trainer_control, project_scope)
+    try:
+        project = _submission_project(project_scope, allow_unregistered=True)
+    except StorageError as error:
+        _raise_storage_error(error)
+    state = empty_snapshot(project_scope) if project is None else _call(ModelLake(project).snapshot)
     response.headers["Cache-Control"] = "no-store"
     assessed = state["events"][-1].get("assessment") if state["events"] else None
     reference = state["baseline"]

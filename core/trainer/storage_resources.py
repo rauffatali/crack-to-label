@@ -10,7 +10,7 @@ from core.storage import paths
 
 from . import provider_dataset_publication as publications
 from . import training_run as domain, training_submission_store as submissions
-from .model_lake import ModelLake
+from .model_lake import ModelLake, empty_snapshot
 from .materialized_snapshot import load_materialized_snapshot
 from .training_output_broker import JOURNAL, PUBLISHED_NAMES
 from .training_run_store import TrainingRunStore
@@ -362,9 +362,24 @@ def inventory(project, *, store=None, lake_state=None):
             add("model_artifact", name[:-3], path=owned_models.root / name,
                 blockers=("registered_or_unverified_custody",))
 
+    return _inventory_response(scope, items, root, lake.get("capacity", {}).get("limit_bytes"))
+
+
+def empty_inventory(scope, root):
+    """Report first-use capacity without creating a project or Trainer directory."""
+    return _inventory_response(scope, [], root, empty_snapshot(scope)["capacity"]["limit_bytes"])
+
+
+def _inventory_response(scope, items, root, model_artifact_limit):
+    # An empty project's eventual destination can be absent. Measure the
+    # existing, verified ancestor on the intended storage volume, not cwd.
+    capacity_root = paths.canonical_directory(root, must_exist=False)
+    while paths.inspect_path(capacity_root) is None:
+        capacity_root = capacity_root.parent
+    paths.directory_identity(capacity_root)
     return {"project_scope": scope, "items": items,
             "limits": {"local_dynamic_capacity": True,
-                       "local_available_bytes": max(0, shutil.disk_usage(root).free - publications.LOCAL_DISK_HEADROOM),
+                       "local_available_bytes": max(0, shutil.disk_usage(capacity_root).free - publications.LOCAL_DISK_HEADROOM),
                        "local_publication_count_limit": publications.MAX_LOCAL_RESERVATIONS,
                        "local_workspace_count_limit": workspace.MAX_LOCAL_WORKSPACES,
                        "local_publication_bytes": publications.LOCAL_DATA_BYTES,
@@ -373,7 +388,7 @@ def inventory(project, *, store=None, lake_state=None):
                        "workspace_bytes": workspace.LOCAL_WORKSPACE_BYTES, "workspace_slots": workspace.MAX_WORKSPACES,
                        "project_workspace_bytes": workspace.LOCAL_PROJECT_BYTES,
                        "submissions": submissions.MAX_RECORDS,
-                       "model_artifact_bytes": lake.get("capacity", {}).get("limit_bytes")}}
+                       "model_artifact_bytes": model_artifact_limit}}
 
 
 def _workspace_status(path, run):

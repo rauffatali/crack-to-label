@@ -782,7 +782,7 @@ def _submission_project(scope, *, allow_unregistered=False):
         raise
 
 
-def _storage_resource_call(request, response, scope, token, operation, *args):
+def _storage_resource_call(request, response, scope, token, operation, *args, allow_unregistered=False):
     from core.trainer.model_lake import ModelLakeError
     from core.trainer.provider_dataset_publication import PublicationError
     from core.trainer.storage_resources import StorageResourceError
@@ -792,7 +792,7 @@ def _storage_resource_call(request, response, scope, token, operation, *args):
     _submission_control(request, token, scope)
     response.headers["Cache-Control"] = "no-store"
     try:
-        return operation(_submission_project(scope), *args)
+        return operation(_submission_project(scope, allow_unregistered=allow_unregistered), *args)
     except StorageError as exc:
         _raise_storage_error(exc)
     except MaterializationError as exc:
@@ -871,9 +871,12 @@ def get_partition(partition_id: str, request: Request, response: Response,
 @router.get("/storage")
 def read_training_storage(request: Request, response: Response, project_scope: str = Query(...),
                           x_trainer_control: str = Header(default="")):
-    from core.trainer.storage_resources import inventory
+    from core.trainer.storage_resources import empty_inventory, inventory
 
-    return _storage_resource_call(request, response, project_scope, x_trainer_control, inventory)
+    return _storage_resource_call(request, response, project_scope, x_trainer_control,
+        lambda project: inventory(project) if project is not None else
+            empty_inventory(project_scope, storage_paths.resolve_application_root()),
+        allow_unregistered=True)
 
 
 @router.get("/snapshot-library/{snapshot_id}")

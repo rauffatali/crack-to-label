@@ -1,6 +1,7 @@
 import React, { type ReactNode } from 'react'
 
 interface ModalShellProps {
+  containFocus?: boolean
   title: string
   children: ReactNode
   footer?: ReactNode
@@ -13,6 +14,7 @@ interface ModalShellProps {
 }
 
 export default function ModalShell({
+  containFocus = false,
   title,
   children,
   footer,
@@ -21,6 +23,44 @@ export default function ModalShell({
   anchorRect = null,
   anchorAlign = 'center',
 }: ModalShellProps) {
+  const dialog = React.useRef<HTMLDivElement>(null)
+  React.useEffect(() => {
+    if (!containFocus) return
+    const previous = document.activeElement
+    dialog.current?.focus()
+    return () => { if (previous instanceof HTMLElement) previous.focus() }
+  }, [containFocus])
+
+  React.useEffect(() => {
+    if (!containFocus) return
+    // A disabled submit button can leave focus on the document during a load.
+    function capture(event: KeyboardEvent) {
+      if (event.key === 'Escape') {
+        event.preventDefault()
+        event.stopPropagation()
+        onClose()
+      } else if (document.activeElement === document.body) {
+        dialog.current?.focus()
+        event.stopPropagation()
+      }
+    }
+    window.addEventListener('keydown', capture, true)
+    return () => window.removeEventListener('keydown', capture, true)
+  }, [containFocus, onClose])
+
+  function handleKey(event: React.KeyboardEvent) {
+    event.stopPropagation()
+    if (event.key !== 'Tab') return
+    const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(
+      'button:enabled, input:enabled, select:enabled, a[href], textarea:enabled, summary',
+    )).filter(item => item.getClientRects().length)
+    const first = items[0], last = items[items.length - 1]
+    if (event.target === (event.shiftKey ? first : last) || event.target === dialog.current) {
+      event.preventDefault()
+      const next = event.shiftKey ? last : first
+      next?.focus()
+    }
+  }
   const anchored = Boolean(anchorRect)
   const alignRight = anchored && anchorAlign === 'right'
   const style: React.CSSProperties | undefined =
@@ -50,6 +90,9 @@ export default function ModalShell({
         className={`modal-box flex flex-col ${widthClass} max-h-[85vh] ${anchored ? '' : ''}`}
         style={style}
         onClick={(e) => e.stopPropagation()}
+        ref={dialog}
+        tabIndex={containFocus ? -1 : undefined}
+        onKeyDown={containFocus ? handleKey : undefined}
         role="dialog"
         aria-modal="true"
         aria-labelledby="modal-title"

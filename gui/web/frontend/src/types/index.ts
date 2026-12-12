@@ -371,6 +371,13 @@ export interface AIConfig {
 }
 
 export interface AIRuntimeIdentity {
+  display_name?: string | null;
+  source_type?: string | null;
+  source_label?: string | null;
+  role?: string | null;
+  destination_scope?: string | null;
+  dataset_generation?: number | null;
+  selection_mode?: 'active' | 'session' | 'preview' | null;
   model: string;
   scale: string | null;
   family: string | null;

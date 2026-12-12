@@ -2498,7 +2498,7 @@ export const useStore = create<AppStore>()(
           };
         });
       } catch {
-        // Silently ignore – status panel will show disconnected state
+        set({ aiStatus: null })
       }
     },
 

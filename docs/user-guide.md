@@ -253,7 +253,7 @@ The first toolbar row provides page navigation: `Setup` returns to dataset setup
 4. **History and actions:** `Undo`, `Redo`, `Delete`, and `Save` manage edits and persistence. Save requires at least one selected export format.
 5. **Configuration:**
    - `Labels` manages assignment labels and source-to-assignment mappings.
-   - `Filter` filters images by class, review state, severity, and confidence.
+   - `Filter` filters images by filename or relative path, class, review state, severity, and confidence.
    - `Settings` configures mask generation and model-specific inference parameters.
    - `AI Model` selects and loads an AI model.
 
@@ -365,6 +365,21 @@ Use the image filter dialog to focus on:
 - unresolved or reviewed items;
 - a severity value; or
 - a confidence value.
+
+### Compare matching images
+
+In the Annotator, choose **Filter**. Type part of a filename or relative path (case-insensitive) and select any additional criteria. Filters update the navigation sequence immediately. **Apply** closes the dialog. If the current image falls outside the filters, it stays open until you choose another image. **Go to first match** starts the filtered sequence.
+
+Filters apply to images. For example, an image with a low-severity crack and a high-severity patch can match both **Crack** and **high**. Check the individual annotation in the editor before drawing a conclusion about its severity.
+
+Choose **Compare matching images** for a read-only gallery in the same order. Finish or cancel polygon drafts and Smart prompts first. For unsaved edits, choose an export format and use **Save & Compare**, or close the dialog to keep editing.
+
+- **All classes** shows the whole image. Choose a class in **Filter images** to filter by that class. Enable **Crop to class** explicitly to crop around its shapes, or show other labels dimmed. Returning to **All classes** clears the crop option. The crop affects only the display.
+- Counts refer to shapes. A box and multiple polygon parts can belong to one instance. A class can appear in the index without drawable geometry in the editor.
+- Browse 48 images per page. Pin up to four for a larger view. Thumbnails appear progressively while exact overlays load. Recent tiles are cached in memory for the current dataset session. Changing filters removes pins outside the matching set.
+- **Open** loads the chosen image for correction. Return through **Filter** to see saved changes. Filters and pins last for the current dataset session. **Refresh index** rebuilds review summaries and reloads previews; **Retry** retries a failed tile.
+
+The comparison workflow adapts [azaazaz’s Compare View contribution](https://github.com/rauffatali/crack-to-label/pull/46).
 
 ## 7. Labeling protocol
 

@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from .services.review_cache import ReviewReadCache
+
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +64,11 @@ class SessionState:
     labels: List[str] = field(default_factory=list)
     source_labels: List[str] = field(default_factory=list)
     label_aliases: Dict[str, str] = field(default_factory=dict)
+
+    # Distinguish explicit clears from empty geometry hydrated for a metadata-only image.
+    review_cleared: set[str] = field(default_factory=set)
+    review_generation: str = field(default_factory=lambda: uuid.uuid4().hex)
+    review_reads: Optional[ReviewReadCache] = field(default=None, repr=False, compare=False)
 
     # Monotonic identity for ordering concurrent dataset-load attempts.
     _dataset_load_attempt_id: int = field(default=0, repr=False, compare=False)
@@ -368,6 +375,13 @@ class SessionState:
             self.class_counts_cache_dirty = True
             self.review_index_cache_dirty = True
             self.annotation_mutation_ts += 1
+            if self.review_reads is not None:
+                if self.review_reads.generation == self.review_generation:
+                    self.review_reads = ReviewReadCache(
+                        self.review_generation, self.annotation_mutation_ts, self.review_reads.thumbnails
+                    )
+                else:
+                    self.review_reads = None
             # Analytics cache is purged eagerly: size is small (a handful of
             # param combinations) and purging here keeps memory flat.
             self.analytics_cache = {}
@@ -443,6 +457,7 @@ class SessionState:
         controller: Any,
         source_labels: List[str],
         label_aliases: Dict[str, str],
+        review_generation: Optional[str] = None,
     ) -> bool:
         """Install current state and drain the retired runner outside the lock."""
         dataset_path = app_state.dataset_path
@@ -454,6 +469,7 @@ class SessionState:
             if attempt_id != self._dataset_load_attempt_id:
                 return False
             retired_runner, retired_runner_lock = self._reset_dataset_resources_locked()
+            self.review_generation = review_generation or uuid.uuid4().hex
             self.dataset_path = dataset_path
             self.images = images
             self.labels = labels
@@ -505,6 +521,8 @@ class SessionState:
         self.collector_jobs = {}
         self.class_counts_cache = None
         self.class_counts_cache_dirty = True
+        self.review_cleared.clear()
+        self.review_reads = None
         self.review_index_cache = None
         self.review_index_cache_dirty = True
         self.analytics_cache = {}

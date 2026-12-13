@@ -728,13 +728,8 @@ export default function CollectorPage() {
     try {
       setLoadingCollectedImages(true)
 
-      const rescan = await api.rescanDataset()
-      if (!rescan.success) {
-        addToast(rescan.message || 'Failed to refresh dataset before opening collected images.', 'error')
-        return
-      }
-
-      const images = await api.listImages()
+      if (!await rescanDataset()) return
+      const images = useStore.getState().images
       if (!images.length) {
         addToast('No images found in dataset.', 'warning')
         return
@@ -1753,8 +1748,7 @@ export default function CollectorPage() {
                     className="btn-secondary text-sm py-1.5 px-3"
                     onClick={async () => {
                       try {
-                        await rescanDataset()
-                        setShowRefresh(false)
+                        if (await rescanDataset()) setShowRefresh(false)
                       } catch (e) {
                         addToast(String(e), 'error')
                       }

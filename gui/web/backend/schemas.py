@@ -69,6 +69,7 @@ class ImageInfo(BaseModel):
 
 
 class DatasetLoadResponse(BaseModel):
+    review_generation: Optional[str] = None
     success: bool
     message: str
     images: List[ImageInfo]

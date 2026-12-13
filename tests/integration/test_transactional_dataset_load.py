@@ -444,7 +444,8 @@ class TransactionalDatasetLoadTests(unittest.TestCase):
             response = client.post("/api/dataset/load", json={"path": str(self.b)})
             self.assertEqual(response.status_code, 200)
             self.assertTrue(response.json()["success"])
-            self.assertEqual(set(response.json()), {"success", "message", "images", "labels", "source_labels", "stats"})
+            self.assertEqual(response.json()["review_generation"], self.session.review_generation)
+            self.assertEqual(set(response.json()), {"review_generation", "success", "message", "images", "labels", "source_labels", "stats"})
 
     def test_mounted_route_returns_conflict_for_superseded_load(self):
         app = FastAPI()

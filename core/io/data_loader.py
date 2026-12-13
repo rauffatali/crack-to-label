@@ -1240,7 +1240,11 @@ _COCO_SCOPE = threading.local()
 
 
 @contextmanager
-def coco_annotation_cache(cache: Optional[dict] = None) -> Iterator[None]:
+def coco_annotation_cache(
+    cache: Optional[dict] = None,
+    *,
+    index_loader: Optional[Callable[[str, Callable[[], tuple]], tuple]] = None,
+) -> Iterator[None]:
     """Parse and index each COCO file once for the duration of the block.
 
     Operations that call ``load_coco_annotations`` per image (a full export,
@@ -1249,6 +1253,9 @@ def coco_annotation_cache(cache: Optional[dict] = None) -> Iterator[None]:
     when the outermost block exits.
     """
     outer = getattr(_COCO_SCOPE, "cache", None)
+    previous_loader = getattr(_COCO_SCOPE, "index_loader", None)
+    if index_loader is not None:
+        _COCO_SCOPE.index_loader = index_loader
     if cache is not None:
         _COCO_SCOPE.cache = cache
     elif outer is None:
@@ -1256,6 +1263,7 @@ def coco_annotation_cache(cache: Optional[dict] = None) -> Iterator[None]:
     try:
         yield
     finally:
+        _COCO_SCOPE.index_loader = previous_loader
         if cache is not None or outer is None:
             _COCO_SCOPE.cache = outer
 
@@ -1297,6 +1305,9 @@ def _coco_index(coco_json_path: str) -> Tuple[dict, dict, dict, dict, dict]:
             "coco-index",
             lambda: _build_coco_index(coco_json_path),
         )
+    index_loader = getattr(_COCO_SCOPE, "index_loader", None)
+    if index_loader is not None:
+        return index_loader(coco_json_path, lambda: _build_coco_index(coco_json_path))
     cache = getattr(_COCO_SCOPE, "cache", None)
     if cache is None:
         return _build_coco_index(coco_json_path)

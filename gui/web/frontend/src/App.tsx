@@ -1,6 +1,7 @@
-import { useEffect, useState, useCallback } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState, useCallback } from 'react'
 import { Routes, Route, Navigate, useLocation } from 'react-router-dom'
-import { useStore } from './store'
+import ComparePage from './pages/ComparePage'
+import { comparisonBlocker, selectHasUnsavedChanges, useStore } from './store'
 import { api } from './api/client'
 import SetupPage from './pages/SetupPage'
 import AnnotatorPage from './pages/AnnotatorPage'
@@ -190,6 +191,25 @@ function RootRedirect() {
 
 // ─── App ──────────────────────────────────────────────────────────────────────
 
+// Keep the same editor mounted when history would bypass Save & Compare.
+function ReviewRoute() {
+  const comparing = useLocation().pathname === '/compare'
+  const dirty = useStore(selectHasUnsavedChanges)
+  const blocker = useStore(comparisonBlocker)
+  const version = useStore(s => s.datasetVersion)
+  const rescanning = useStore(s => s.rescanInProgress)
+  // Loading the restored editor in the background is safe once already in Compare.
+  const inGallery = useRef(false)
+  const showGallery = !rescanning && comparing && !dirty && (!blocker || inGallery.current)
+  useLayoutEffect(() => { inGallery.current = showGallery }, [showGallery])
+  if (rescanning) return <main role="status" className="min-h-screen bg-gray-900 flex items-center justify-center text-gray-300 text-sm">Refreshing dataset...</main>
+  if (showGallery) return <ComparePage key={version} />
+  return <>
+    <AnnotatorPage />
+    {comparing && <Navigate to="/annotate" replace />}
+  </>
+}
+
 function LegacyModelLakeLink() {
   const { search } = useLocation()
   const query = new URLSearchParams(search)
@@ -253,6 +273,7 @@ export default function App() {
 
         if (firstReady || processChanged) {
           observedInstanceId = instanceId
+          if (processChanged) useStore.getState().invalidateReviewSession()
           await loadSettings()
           const restore = await tryRestoreWebSession({ force: processChanged })
           if (restore.status === 'failed') {
@@ -361,7 +382,8 @@ export default function App() {
             />
           }
         />
-        <Route path="/annotate" element={<AnnotatorPage />} />
+        <Route path="/annotate" element={<ReviewRoute />} />
+        <Route path="/compare" element={<ReviewRoute />} />
         <Route path="/collector" element={<CollectorPage />} />
         <Route path="/analytics" element={<AnalyticsPage />} />
         <Route path="/trainer" element={<TrainingRunsPage />} />

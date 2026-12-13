@@ -13,6 +13,7 @@ The project now includes two user interfaces that share the same Python core log
 - Load existing annotations from YOLO (bbox or seg), Pascal VOC, COCO, or image masks.
 - Generate boxes from masks with connected-components options and polygon simplification.
 - Manual editing of boxes and polygons with multi-select, undo/redo, and label assignment.
+- Shared image filters and a read-only comparison gallery for Web/Electron, with class overlays, optional crops, pinned images, and exact-image return to the Annotator for correction.
 - AI-assisted detection and segmentation with multiple backends (see below).
 - Export to YOLO, COCO, Pascal VOC, plus multiple mask formats (binary, multiclass, instance, instance RGB).
 

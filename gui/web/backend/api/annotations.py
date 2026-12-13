@@ -11,6 +11,8 @@ DELETE /api/images/{image_id}/annotations  - clear annotations for an image
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from copy import copy
 import json
 import logging
 import os
@@ -22,6 +24,8 @@ from fastapi import APIRouter, HTTPException
 
 from ..schemas import AnnotationData, SaveAnnotationRequest, SuccessResponse
 from ..session import get_session
+from ..services.annotation_review import image_token, require_current, review_image
+from .images import _image_metadata, _review_image_geometry
 from ..services.annotation_persistence.annotation_save_transaction import (
     AnnotationPersistenceError,
     AnnotationValidationError,
@@ -1662,7 +1666,19 @@ def _all_metadata_paths(dataset_path: str) -> List[str]:
     return out
 
 
-def _load_review_metadata_records(dataset_path: str, rel_path: str) -> Tuple[List[dict], List[dict]]:
+def _build_review_metadata_records_index(metadata_path: str) -> Dict[str, List[dict]]:
+    with open(metadata_path, "r", encoding="utf-8") as f:
+        payload = json.load(f)
+    index: Dict[str, List[dict]] = {}
+    for record in payload.get("annotations", []) or []:
+        key = str(record.get("image_id", "")).replace("\\", "/")
+        index.setdefault(key, []).append(record)
+    return index
+
+
+def _load_review_metadata_records(
+    dataset_path: str, rel_path: str, *, read_cache=None
+) -> Tuple[List[dict], List[dict]]:
     """Return (box_records, polygon_records) for one image from its METADATA sidecar."""
     annotations: List[dict] = []
     image_key = rel_path.replace("\\", "/")
@@ -1670,16 +1686,22 @@ def _load_review_metadata_records(dataset_path: str, rel_path: str) -> Tuple[Lis
         if not os.path.exists(metadata_path):
             continue
         try:
-            with open(metadata_path, "r", encoding="utf-8") as f:
-                payload = json.load(f)
+            if read_cache is not None:
+                index = read_cache.documents.read(
+                    metadata_path, "metadata-records",
+                    lambda: _build_review_metadata_records_index(metadata_path),
+                )
+                matching = index.get(image_key, [])
+            else:
+                with open(metadata_path, "r", encoding="utf-8") as f:
+                    payload = json.load(f)
+                matching = [
+                    record for record in list(payload.get("annotations", []) or [])
+                    if str(record.get("image_id", "")).replace("\\", "/") == image_key
+                ]
         except Exception as exc:
             logger.warning("Failed to read metadata overlay '%s': %s", metadata_path, exc)
             continue
-        matching = [
-            record
-            for record in list(payload.get("annotations", []) or [])
-            if str(record.get("image_id", "")).replace("\\", "/") == image_key
-        ]
         if matching:
             annotations.extend(matching)
             break
@@ -2549,7 +2571,7 @@ def get_class_counts() -> dict:
 
 
 @router.get("/api/annotations/review-index")
-def get_review_index() -> dict:
+def get_review_index(refresh: bool = False) -> dict:
     """
     Return per-image review summary used by frontend image filters.
 
@@ -2561,9 +2583,22 @@ def get_review_index() -> dict:
     if not _STATE_OK:
         raise HTTPException(status_code=500, detail="core.state.app is not importable.")
     session = _require_session()
-    cached_payload = session.get_review_index_cache()
-    if cached_payload is not None:
-        return cached_payload
+    with session._lock:
+        if refresh:
+            # An explicit refresh must never return cached annotation summaries or tokens.
+            session.invalidate_class_counts()
+        cached_payload = session.get_review_index_cache()
+        if cached_payload is not None:
+            return cached_payload
+        snapshot = copy(session)
+    payload = _build_review_index(snapshot)
+    with session._lock:
+        require_current(session, snapshot)
+        session.set_review_index_cache(payload)
+    return payload
+
+
+def _build_review_index(session) -> dict:
     dataset_path = str(session.dataset_path)
     source_map = _source_label_map(session)
     assignment_map = _assignment_label_map(session)
@@ -2601,7 +2636,8 @@ def get_review_index() -> dict:
             entry is not None
             and (list(getattr(entry, "boxes", []) or []) or list(getattr(entry, "polygons", []) or []))
         )
-        if entry is not None and entry_has_shapes:
+        cleared = entry is not None and abs_path in session.review_cleared
+        if entry_has_shapes or cleared:
             summary = _summarize_review_for_entry(entry)
 
         summary_has_content = bool(
@@ -2612,7 +2648,7 @@ def get_review_index() -> dict:
             or summary.get("has_unresolved_review", False)
             or summary.get("has_reviewed", False)
         )
-        if _LOADER_OK and not entry_has_shapes and not summary_has_content:
+        if _LOADER_OK and not cleared and not entry_has_shapes and not summary_has_content:
             # Fast path for filtering: extract labels only (no image-open, no
             # full geometry decode). Review attrs come from metadata sidecars.
             box_labels, polygon_labels = _extract_labels_from_disk_for_image(
@@ -2641,6 +2677,7 @@ def get_review_index() -> dict:
         out_images.append(
             {
                 "image_id": image_id,
+                "review_token": image_token(session, image_id),
                 "rel_path": rel_norm,
                 "labels": list(summary.get("labels", []) or []),
                 "severities": list(summary.get("severities", []) or []),
@@ -2651,13 +2688,24 @@ def get_review_index() -> dict:
             }
         )
 
-    payload = {
+    return {
+        "review_generation": session.review_generation,
         "images": out_images,
         "total_images": len(out_images),
         "unresolved_images": unresolved_images,
     }
-    session.set_review_index_cache(payload)
-    return payload
+
+
+@router.get("/api/images/{image_id}/review-preview")
+def review_preview(image_id: int, token: str) -> dict:
+    with review_image(_require_session(), image_id, token) as snapshot:
+        frame = _review_image_geometry(snapshot, image_id)
+        detail = _image_metadata(snapshot, image_id, geometry=frame)
+        if detail.width <= 0 or detail.height <= 0:
+            raise HTTPException(status_code=404, detail="Image could not be decoded.")
+        return {"detail": detail, "annotations": _read_annotations(
+            snapshot, image_id, hydrate=False, image_geometry=frame
+        )}
 
 
 # ---------------------------------------------------------------------------
@@ -2676,12 +2724,15 @@ def get_annotations(image_id: int) -> AnnotationData:
     returned directly without a disk round-trip, so unsaved edits survive
     navigation.
     """
+    return _read_annotations(_require_session(), image_id, hydrate=True)
+
+
+def _read_annotations(session, image_id: int, *, hydrate: bool, image_geometry=None) -> AnnotationData:
     if not _LOADER_OK or not _STATE_OK:
         raise HTTPException(
             status_code=500, detail="Required core modules are not importable."
         )
 
-    session = _require_session()
     rel_path = _get_rel_path(session, image_id)
     dataset_path = str(session.dataset_path)
     abs_path = _abs_path(session, rel_path)
@@ -2700,7 +2751,9 @@ def get_annotations(image_id: int) -> AnnotationData:
     # ---- Load image dimensions (needed for YOLO de-normalisation) --------
     iw, ih, orientation, raw_size = 0, 0, 1, None
     try:
-        iw, ih, orientation, raw_size = _image_payload_geometry(dataset_path, rel_path)
+        iw, ih, orientation, raw_size = (
+            image_geometry if image_geometry is not None else _image_payload_geometry(dataset_path, rel_path)
+        )
     except Exception as exc:
         logger.warning("Could not get image dimensions for '%s': %s", rel_path, exc)
 
@@ -2712,11 +2765,15 @@ def get_annotations(image_id: int) -> AnnotationData:
     # ---- Load from output-disk (resume priority) --------------------------
     # METADATA can be large; parse it once for id restoration and overlay.
     metadata_cache: Dict[str, Tuple[List[dict], List[dict]]] = {}
+    read_cache = session.review_reads if not hydrate else None
     ids_restored = [False]
 
     def _metadata_records() -> Tuple[List[dict], List[dict]]:
         if "records" not in metadata_cache:
-            metadata_cache["records"] = _load_review_metadata_records(dataset_path, rel_path)
+            metadata_cache["records"] = (
+                _load_review_metadata_records(dataset_path, rel_path, read_cache=read_cache)
+                if read_cache is not None else _load_review_metadata_records(dataset_path, rel_path)
+            )
         return metadata_cache["records"]
 
     def _restore_ids(b, bl, p, pl, ann_files):
@@ -2733,8 +2790,11 @@ def get_annotations(image_id: int) -> AnnotationData:
         ids_restored[0] = restored is not None
         return restored
 
-    # One open reads each COCO file once (boxes, polygons, refinement).
-    with coco_annotation_cache():
+    # Preview requests reuse a bounded, file-versioned index across images.
+    scope = (coco_annotation_cache(
+        index_loader=lambda path, build: read_cache.documents.read(path, "coco-index", build)
+    ) if read_cache is not None else coco_annotation_cache())
+    with scope:
         ann = _load_from_disk(
             dataset_path=dataset_path,
             rel_path=rel_path,
@@ -2766,7 +2826,8 @@ def get_annotations(image_id: int) -> AnnotationData:
         )
 
     # ---- Merge into AppState cache ---------------------------------------
-    app_state.annotations[abs_path] = ann
+    if hydrate:
+        ann = app_state.annotations.setdefault(abs_path, ann)
 
     return _annotation_to_response(ann)
 
@@ -2869,7 +2930,9 @@ def _put_annotations_legacy(image_id: int, body: SaveAnnotationRequest) -> Succe
 
 
 @router.put("/api/images/{image_id}/annotations", response_model=SuccessResponse)
-def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessResponse:
+def put_annotations(
+    image_id: int, body: SaveAnnotationRequest, review_token: Optional[str] = None,
+) -> SuccessResponse:
     """Stage and commit selected outputs before updating in-memory state."""
     if not _STATE_OK:
         raise HTTPException(status_code=500, detail="core.state.app is not importable.")
@@ -2969,7 +3032,11 @@ def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessRespon
 
     try:
         with dataset_export_lock(dataset_path):
-            with dataset_lifecycle_lock(dataset_path):
+            with dataset_lifecycle_lock(dataset_path), (session._lock if review_token is not None else nullcontext()):
+                if review_token is not None and (
+                    image_token(session, image_id) != review_token or str(session.dataset_path) != dataset_path
+                ):
+                    raise HTTPException(status_code=409, detail="Image changed. Refresh the image index.")
                 class_labels = list(session.labels or [])
                 run_annotation_save_transaction(
                     dataset_root=Path(dataset_path),
@@ -2985,7 +3052,11 @@ def put_annotations(image_id: int, body: SaveAnnotationRequest) -> SuccessRespon
                     skip_copy_per_image_annotations=True,
                 )
                 session.app_state.annotations[abs_path] = ann
+                if not ann.boxes and not ann.polygons:
+                    session.review_cleared.add(abs_path)
                 session.invalidate_class_counts()
+    except HTTPException:
+        raise
     except AnnotationPersistenceError as exc:
         logger.warning("Annotation save transaction failed for image id %d", image_id)
         raise HTTPException(
@@ -3302,6 +3373,7 @@ def delete_annotations(image_id: int) -> SuccessResponse:
         # Replace with an empty entry rather than deleting the key so that the
         # dict stays consistent for any iterators that hold a reference.
         session.app_state.annotations[abs_path] = ImageAnnotation()
+        session.review_cleared.add(abs_path)
         session.invalidate_class_counts()
 
     return SuccessResponse(

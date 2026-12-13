@@ -1,5 +1,5 @@
 import { api } from '../api/client'
-import { useStore } from '../store'
+import { comparisonBlocker, selectHasUnsavedChanges, useStore } from '../store'
 import { loadWebSession } from './sessionPersistence'
 
 /**
@@ -50,12 +50,26 @@ export async function tryRestoreWebSession(
       // Best effort during restore.
     }
 
-    useStore.getState().setDataset(
+    const state = useStore.getState()
+    if (options.force && (selectHasUnsavedChanges(state) || comparisonBlocker(state))) {
+      // A new process has no knowledge of pending browser edits. Keep the editor
+      // mounted and require an explicit index retry before comparing again.
+      const sameDataset = state.datasetPath === snap.datasetPath
+        && state.images.length === r.images.length
+        && state.images.every((image, i) => image.id === r.images[i].id && image.rel_path === r.images[i].rel_path)
+        && state.labels.length === r.labels.length && state.labels.every((label, i) => label === r.labels[i])
+      if (!sameDataset) return { status: 'failed' }
+      useStore.setState({ reviewGeneration: r.review_generation })
+      state.addToast('Backend restarted. Local edits were kept. Check the image and retry the review index before comparing.', 'warning', 0)
+      return { status: 'already-loaded' }
+    }
+    state.setDataset(
       snap.datasetPath,
       r.images,
       r.labels,
       initialSourceLabels,
       r.stats ?? null,
+      r.review_generation,
     )
 
     const id = snap.lastImageId

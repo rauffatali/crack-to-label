@@ -283,9 +283,12 @@ export default function ViewportCanvas({
   }, [])
 
   const setDP = useCallback((v: DrawingPolygon | null) => {
+    if (Boolean(v) !== Boolean(dpRef.current)) useStore.setState({ polygonDraft: Boolean(v) })
     dpRef.current = v
     setDrawingPolyState(v)
   }, [])
+
+  useEffect(() => () => { useStore.setState({ polygonDraft: false }) }, [])
 
   const clearDraftPolygonHistory = useCallback(() => {
     draftPolyUndoRef.current = []

@@ -47,6 +47,7 @@ export interface AppProgressStats {
 }
 
 export interface DatasetLoadResponse {
+  review_generation?: string;
   success: boolean;
   message: string;
   images: ImageInfo[];
@@ -82,6 +83,7 @@ export interface DatasetInfoResponse {
 }
 
 export interface DatasetRescanResponse {
+  review_generation?: string;
   success: boolean;
   message: string;
   images: ImageInfo[];
@@ -682,6 +684,7 @@ export interface PolygonAnnotation {
 }
 
 export interface ReviewImageSummary {
+  review_token?: string;
   image_id: number;
   rel_path: string;
   labels: string[];
@@ -693,12 +696,14 @@ export interface ReviewImageSummary {
 }
 
 export interface ReviewIndexResponse {
+  review_generation?: string;
   images: ReviewImageSummary[];
   total_images: number;
   unresolved_images: number;
 }
 
 export interface AnnotationFilterState {
+  search: string;
   classLabel: string;
   reviewStatus: 'all' | 'needs_review' | 'unresolved' | 'reviewed';
   severity: 'all' | 'unknown' | 'low' | 'medium' | 'high';

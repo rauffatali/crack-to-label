@@ -241,7 +241,11 @@ def update_settings(body: SettingsData) -> SettingsData:
     """
     session = get_session()
     try:
-        _merge_into_session(session, body)
+        with session._lock:
+            previous_mask = dict(session.get_mask_settings())
+            _merge_into_session(session, body)
+            if previous_mask != session.get_mask_settings():
+                session.invalidate_class_counts()
     except Exception as exc:
         logger.exception("Failed to update settings")
         raise HTTPException(
@@ -261,14 +265,18 @@ def update_mask_settings(body: MaskSettings) -> SuccessResponse:
     """Update only the mask-processing settings."""
     session = get_session()
     try:
-        session.settings["mask"] = {
-            "polygon_detail": body.polygon_detail,
-            "polygon_min_area": body.polygon_min_area,
-            "use_connected_components": body.use_connected_components,
-            "connectivity": body.connectivity,
-            "min_area_px": body.min_area_px,
-            "gap_closing": body.gap_closing,
-        }
+        with session._lock:
+            previous_mask = dict(session.get_mask_settings())
+            session.settings["mask"] = {
+                "polygon_detail": body.polygon_detail,
+                "polygon_min_area": body.polygon_min_area,
+                "use_connected_components": body.use_connected_components,
+                "connectivity": body.connectivity,
+                "min_area_px": body.min_area_px,
+                "gap_closing": body.gap_closing,
+            }
+            if previous_mask != session.get_mask_settings():
+                session.invalidate_class_counts()
     except Exception as exc:
         logger.exception("Failed to update mask settings")
         raise HTTPException(status_code=500, detail=str(exc)) from exc

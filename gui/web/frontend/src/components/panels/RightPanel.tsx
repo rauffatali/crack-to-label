@@ -1355,7 +1355,7 @@ export default function RightPanel() {
           onClick={() => void runExport()}
           disabled={exporting}
         >
-          {exporting ? 'Exporting…' : 'Sync export'}
+          {exporting ? 'Exporting…' : 'Convert dataset'}
         </button>
         {exporting && jobId && jobCancellable && (
           <button

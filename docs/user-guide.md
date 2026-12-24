@@ -281,7 +281,7 @@ The first toolbar row provides page navigation: `Setup` returns to dataset setup
 15. **Review workflow:** enable `Needs review`, record candidate classes, and use `Mark reviewed` after the uncertainty has been resolved.
 16. **Instance ID assignment:** assign geometry to a shared physical instance, select a whole instance, start a new instance, or generate missing boxes from instance-grouped polygons. Multiple geometry parts can share one instance ID.
 17. **AI model prompting:** leave the prompt empty to detect all supported objects, enter a text prompt when supported, or use selected boxes, polygons, positive points, and negative points to guide prediction. Select `Detect` to apply the model output.
-18. **Export formats:** select one or more output formats, use `Select all` or `Clear selection`, and run `Sync export` for a dataset-wide export.
+18. **Export formats:** select one or more output formats, use `Select all` or `Clear selection`, and run `Convert dataset` for a dataset-wide export.
 
 ## 5. Annotate an image
 
@@ -535,9 +535,9 @@ Use `Mask` to show or hide a source mask or polygon-derived mask overlay. Use `B
 
 Select one or more formats in the `Export dataset` section, then use `Save` or press `S`. This writes the current image using the selected formats. Saving also updates the in-memory review index and the output files for that image.
 
-### Synchronize the dataset
+### Convert the dataset
 
-Use `Select all` or choose specific formats, then select `Sync export`. This starts a background dataset-wide export job and reports progress in the right panel.
+Use `Select all` or choose specific formats, then select `Convert dataset`. This starts a background dataset-wide export job and reports progress in the right panel.
 
 The available formats are:
 
@@ -655,7 +655,7 @@ Confirm that a model is selected and loaded. The selected model may not support 
 
 ### Dataset-wide export reports review errors
 
-Open `Filter`, select `Needs review` or `Unreviewed only`, resolve each item, and mark it reviewed. Then run `Sync export` again.
+Open `Filter`, select `Needs review` or `Unreviewed only`, resolve each item, and mark it reviewed. Then run `Convert dataset` again.
 
 ### Analytics are slow on a large dataset
 
@@ -672,7 +672,7 @@ Before delivering an exported dataset:
 5. Mark uncertain cases for review and resolve them before final export.
 6. Check instance IDs when one physical object has multiple geometry parts.
 7. Select the required export formats.
-8. Save current edits, then run `Sync export`.
+8. Save current edits, then run `Convert dataset`.
 9. Review Analytics quality checks and export-readiness warnings.
 10. Preserve the source dataset and keep a copy of the generated `output/` directory and metadata.
 

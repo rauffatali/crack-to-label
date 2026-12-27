@@ -94,7 +94,73 @@ def replay(proof, source, version_id, scope, evidence_id):
         raise ModelLakeError("evaluation_evidence_invalid") from error
 
 
-def _replay(proof, source, version_id, scope, evidence_id):
+def replay_intake(proof, row, scope, evidence_id):
+    """Replay an intake evaluation against immutable custody, without a fictitious source run."""
+    from .model_intake import validate, TENSOR_ORIGINS
+    from .training_initialization import describe_tensor
+    from .class_map_identity import class_map_digest
+    from .model_lake_registry import _SOFTWARE
+
+    try:
+        validate(scope, row)
+        if row["origin"]["kind"] not in TENSOR_ORIGINS:
+            _fail("evaluation_evidence_invalid")
+        execution, lifecycle = proof["execution"], proof["run"]
+        plan = execution["plan"]
+        domain._uuid(lifecycle["store_id"])
+        data = proof["files"]["inputs/data.yaml"]
+        if type(data) is not str or len(data) > 2 * MAX_LABEL_BYTES:
+            _fail("evaluation_evidence_invalid")
+        labels = domain._decode(bytes.fromhex(data))["names"]
+        if (type(labels) is not list or not 1 <= len(labels) <= 1000
+                or class_map_digest(labels) != plan["split_plan"]["class_map_digest"]):
+            _fail("evaluation_evidence_invalid")
+        descriptor = describe_tensor(scope, row, plan["model_identity"]["model_digest"],
+                                     plan["split_plan"]["class_map_digest"], "evaluate")
+        if plan.get("initialization") != descriptor:
+            _fail("evaluation_evidence_invalid")
+        software = execution["software"]
+        _fields(software, _SOFTWARE)
+        if any(software[key] != descriptor[key] for key in ("ultralytics_version", "torch_version")):
+            _fail("evaluation_evidence_invalid")
+        # Evaluation context only; none of these facts imply a source training
+        # run or original training population. The actual run/store ownership
+        # is checked by capture_intake before the proof is persisted.
+        context = {"store_id": lifecycle["store_id"], "plan": plan, "software": software,
+                   "classes": labels, "bytes": row["bytes"], "sha256": row["sha256"]}
+        return _replay(proof, context, row["id"], scope, evidence_id, intake=True)
+    except (ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError) as error:
+        raise ModelLakeError("evaluation_evidence_invalid") from error
+
+
+def capture_intake(project, run_id, row):
+    """Only capture an actual, verified terminal run in the current project."""
+    from .training_run_store import TrainingRunStore
+    from .training_verified_output import open_verified_output
+    from .model_lake_science import _projection
+
+    store = TrainingRunStore.open(project=project)
+    run = store.get(run_id).to_dict()
+    if (run.get("evaluation") or {}).get("intake_id") != row["id"]:
+        _fail("evaluation_checkpoint_mismatch")
+    with open_verified_output(store, run) as output:
+        proof = capture(run, output)
+        result = replay_intake(proof, row, project.scope_id, run["result"]["output_sha256"])
+    return _projection(proof, result)
+
+
+def verify_intake_evidence(entry, row, scope, evidence_id):
+    from .model_lake_science import _projection
+    from .model_lake import canonical_json
+
+    if type(entry) is not dict or "proof" not in entry:
+        _fail("evaluation_evidence_invalid")
+    result = replay_intake(entry["proof"], row, scope, evidence_id)
+    if canonical_json(_projection(entry["proof"], result)) != canonical_json(entry):
+        _fail("evaluation_evidence_invalid")
+
+
+def _replay(proof, source, version_id, scope, evidence_id, *, intake=False):
     _fields(proof, ("schema_version", "run", "execution", "files", "inventory"))
     if type(proof["schema_version"]) is not int or proof["schema_version"] != 1:
         _fail("evaluation_evidence_invalid")
@@ -166,7 +232,14 @@ def _replay(proof, source, version_id, scope, evidence_id):
         _fail("evaluation_evidence_invalid")
     intent = execution["evaluation"]
     validate_intent(intent)
-    if (intent.get("model_version_id", version_id) != version_id or
+    if intent.get("ranking_version") == 1:
+        from .training_initialization import validate_tensor_execution
+        validate_tensor_execution(execution)
+    if intake:
+        if (intent["schema_version"] != 4 or intent.get("intake_id") != version_id
+                or intent["checkpoint_bytes"] != source["bytes"] or intent["checkpoint_sha256"] != source["sha256"]):
+            _fail("evaluation_evidence_invalid")
+    elif ("intake_id" in intent or intent.get("model_version_id", version_id) != version_id or
             (intent["source_run_id"], intent["checkpoint_role"], intent["checkpoint_bytes"],
              intent["checkpoint_sha256"], intent["source_output_sha256"]) !=
             (source["run_id"], source["role"], source["bytes"], source["sha256"], source["output_sha256"])):

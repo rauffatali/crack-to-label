@@ -15,6 +15,25 @@ PROFILE={"schema_version":1,"boundary_tolerance_pixels":1,"cldice_labels":["crac
 
 
 class CrackShapeEvaluationTests(unittest.TestCase):
+    def test_operating_point_is_bound_independently_of_ap(self):
+        from models.ultralytics.train.pixel_evaluation import operating_confidence
+        settings = {**evaluation.DEFAULT_SETTINGS, "pixel_confidence_ppm": 350000}
+        evaluation.validate_settings(settings)
+        self.assertEqual(TrainerEvaluationSettings.model_validate(settings).model_dump(), settings)
+        self.assertEqual(operating_confidence(settings), 0.35)
+        self.assertEqual(operating_confidence(evaluation.DEFAULT_SETTINGS), 0.001)
+        self.assertEqual(settings["confidence_ppm"], 1000)
+        for invalid in [True, 0, 1000001, None]:
+            with self.assertRaises(domain.TrainingRunError):
+                evaluation.validate_settings(dict(settings, pixel_confidence_ppm=invalid))
+        intent = dict(schema_version=2, source_run_id="0"*12+"4"+"0"*3+"8"+"0"*15,
+                      source_output_sha256="b"*64, checkpoint_role="best", checkpoint_sha256="c"*64,
+                      checkpoint_bytes=4, dataset="training_validation", selection=None,
+                      pixel_mode="off", max_image_pixels=0, settings=settings)
+        with self.assertRaises(domain.TrainingRunError):
+            evaluation.validate_intent(intent)
+        evaluation.validate_intent(dict(intent, pixel_mode="per_class", max_image_pixels=1024))
+
     def test_profile_is_explicit_and_old_settings_round_trip(self):
         from core.trainer.evaluation import validate_settings
         self.assertEqual(TrainerEvaluationSettings().model_dump(),evaluation.DEFAULT_SETTINGS)

@@ -1264,7 +1264,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         iou_thr = float(ai_settings.get("iou_threshold", 0.45))
 
         mp = getattr(runner, "model_params", None)
-        if isinstance(mp, dict):
+        if isinstance(mp, dict) and not cfg.get("operational_settings"):
             stored_mp = (ai_settings.get("model_params", {}) or {}) if isinstance(ai_settings, dict) else {}
             for key, value in dict(stored_mp).items():
                 if key and value is not None and key not in ("size",):

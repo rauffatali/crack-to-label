@@ -16,7 +16,8 @@ import { defaultEvaluationSettings, EvaluationNumericFields, EvaluationGeometryI
 import ModelDetailsDrawer from './ModelDetailsDrawer'
 import {evaluationDraftKey,readEvaluationDraft,readEvaluationReceipt,writeDraft,clearDraft} from '../components/trainer/evaluationDraft'
 import {pendingTrainerOperations,validEvaluationSettings} from '../api/trainerPending'
-import type {EvaluationGeometryIssue} from '../api/client'
+import type {EvaluationGeometryIssue, LakeImportedAssessment,LakeOperationalCampaign,LakeOperationalAssessment} from '../api/client'
+import {OperationalCampaignPanel} from './OperationalCampaignPanel'
 import {AnnotationSummary,AnnotationControls,versionName} from './TrainerAnnotationControls'
 
 const field = 'input w-full rounded border border-gray-600 bg-gray-900 p-2 text-sm'
@@ -290,7 +291,7 @@ function EvaluateVersion({ capability, detail, comparison, attach, disabled, seg
         <input className={field} value={snapshotId} disabled={reuse||locked} onChange={event => changeSnapshot(event.target.value.trim())} />
       </label>}
     {!reuse&&<div className="grid gap-2 sm:grid-cols-2">
-      <EvaluationNumericFields settings={settings} onChange={setSettings} disabled={locked||snapshotBusy}/>
+      <EvaluationNumericFields segmentation={segmentation} settings={settings} onChange={setSettings} disabled={locked||snapshotBusy}/>
     </div>}
     {!reuse && segmentation && capability.shape_evaluation_version === 1 && <ShapeProfileFields
       labels={detail.source.classes} value={settings.shape_metrics} onChange={shape_metrics=>setSettings(old=>({...old,shape_metrics}))} disabled={locked||snapshotBusy} />}
@@ -329,6 +330,121 @@ function DeferredEvaluation(props:Omit<React.ComponentProps<typeof EvaluateVersi
   return <EvaluateVersion {...props} capability={capability}/>
 }
 
+
+function ImportedAssessmentPanel({authority,revision,version,intake,name,evidence,disabled,campaign,perform}:{
+  authority:TrainerAuthority; revision:number; version:string; intake:string; name:string; evidence:string; disabled:boolean
+  campaign?:LakeOperationalCampaign; perform:Operation
+}) {
+  const [opened,setOpened]=useState(false)
+  const [entries,setEntries]=useState<LakeDetails['evaluations']>()
+  const [selected,setSelected]=useState('')
+  const [report,setReport]=useState<LakeImportedAssessment>()
+  const [operational,setOperational]=useState<LakeOperationalAssessment>()
+  const [ack,setAck]=useState(false)
+  const [decisionReason,setDecisionReason]=useState('')
+  const [error,setError]=useState('')
+  const [busy,setBusy]=useState(false)
+  const pending=useRef<AbortController|null>(null)
+  useEffect(()=>{
+    if(!opened||disabled)return
+    const request=new AbortController()
+    setEntries(undefined);setError('');setReport(undefined);setOperational(undefined);setAck(false)
+    api.getIntakeEvidence(authority,intake,request.signal).then(result=>{
+      if(!request.signal.aborted){setEntries(result);setSelected(Object.keys(result)[0]??'')}
+    }).catch(issue=>{if(!request.signal.aborted)setError(modelLakeError(issue))})
+    return ()=>request.abort()
+  },[opened,disabled,authority.project_scope,authority.control_token,intake,revision])
+  useEffect(()=>()=>pending.current?.abort(),[])
+  async function assess(){
+    if(disabled||busy||pending.current||!entries?.[selected])return
+    const request=new AbortController()
+    pending.current=request
+    setBusy(true);setError('');setReport(undefined)
+    try{
+      const result=await api.updateModelLake<LakeImportedAssessment>(authority,'/versions/'+version+'/imported-assessment',
+        {revision,intake_id:intake,intake_evaluation_id:selected,evaluation_id:evidence},request.signal)
+      if(!request.signal.aborted){
+        if(result.revision!==revision||result.baseline.version_id!==intake||result.baseline.evaluation_id!==selected||
+          result.candidate.version_id!==version||result.candidate.evaluation_id!==evidence)throw new Error('Assessment identity changed')
+        setReport(result)
+      }
+    }catch(issue){if(!request.signal.aborted)setError(modelLakeError(issue))}
+    finally{pending.current=null;if(!request.signal.aborted)setBusy(false)}
+  }
+  async function assessOperational(){
+    if(!campaign||disabled||busy||pending.current||!entries?.[selected])return
+    const request=new AbortController()
+    pending.current=request
+    setBusy(true);setError('');setOperational(undefined);setAck(false)
+    try{
+      const result=await api.updateModelLake<LakeOperationalAssessment>(authority,'/versions/'+version+'/operational-assessment',
+        {revision,campaign_id:campaign.id,intake_evaluation_id:selected,evaluation_id:evidence},request.signal)
+      if(!request.signal.aborted){
+        if(result.revision!==revision||result.campaign_id!==campaign.id||result.baseline.id!==intake||
+          result.baseline.evaluation_id!==selected||result.candidate.id!==version||result.candidate.evaluation_id!==evidence)
+          throw new Error('Assessment identity changed')
+        setOperational(result)
+      }
+    }catch(issue){if(!request.signal.aborted)setError(modelLakeError(issue))}
+    finally{pending.current=null;if(!request.signal.aborted)setBusy(false)}
+  }
+  return <section aria-label="Imported parent assessment" className="space-y-3 border-t border-gray-700 pt-3 text-sm">
+    <h4 className="font-semibold">Compare with imported parent</h4>
+    <p>Original weights: {name||short(intake)}</p>
+    <p className="text-gray-400">This assessment does not change the active checkpoint or the scientific baseline.</p>
+    <button className="btn-secondary" disabled={disabled||busy} onClick={()=>setOpened(!opened)} aria-expanded={opened}>
+      {opened?'Hide parent evaluation evidence':'Show parent evaluation evidence'}
+    </button>
+    {opened && <>
+      {error&&<p role="alert" className="text-red-300">{error}</p>}
+      {!entries&&!error&&<p role="status">Reading retained parent evidence...</p>}
+      {entries&&Object.keys(entries).length===0&&<p>No retained parent evaluations. <Link className="underline" to={`/model-lake?intake=${intake}`}>Attach one in External weights.</Link></p>}
+      {entries&&Object.keys(entries).length>0&&<>
+        <label>Original evaluation<select className={field} disabled={disabled||busy} value={selected}
+          onChange={event=>{setSelected(event.target.value);setReport(undefined);setOperational(undefined);setAck(false)}}>
+          {Object.entries(entries).map(([key,entry])=><option key={key} value={key}>{format(entry.result.evaluation.dataset)} - {short(entry.result.run_id)}</option>)}
+        </select></label>
+        <button className="btn-secondary" disabled={disabled||busy||!entries[selected]} onClick={()=>void assess()}>
+          {busy?'Verifying assessment...':'Assess imported parent and child'}
+        </button>
+        {campaign&&<button className="btn-secondary" disabled={disabled||busy||!entries[selected]} onClick={()=>void assessOperational()}>Assess reserved operational campaign</button>}
+        {operational&&<div className="space-y-2 border rounded border-gray-600 p-3">
+          <p className="font-semibold">{operational.eligible?'Eligible for explicit operational adoption':'Operational adoption blocked'}</p>
+          <p>Technical comparison: {format(operational.comparability.classification)}. Adequacy: {format(operational.adequacy)}.</p>
+          <p>Independence: {format(operational.independence)}. Upstream membership: {format(operational.upstream_membership??'unknown')}. Original-domain retention remains unknown. Statistical adequacy is not established. No scientific baseline change.</p>
+          {(operational.conflicts??[]).map(conflict=><p key={conflict} role="alert" className="text-red-300">{format(conflict)}</p>)}
+          <details><summary>Coverage and declared thresholds</summary><pre className="whitespace-pre-wrap break-words text-xs">{JSON.stringify(operational.coverage,null,2)}</pre></details>
+          {operational.evaluation_settings&&<p>Bound annotation settings: {operational.evaluation_settings.image_size} px, confidence {operational.evaluation_settings.confidence_ppm/1e6}, IoU {operational.evaluation_settings.iou_ppm/1e6}, max detections {operational.evaluation_settings.max_detections}, CPU FP32, fixed-square letterboxing, single-label NMS.</p>}
+          {operational.outcomes.map((row,index)=><p key={index}>{row.rule.metric}: {row.baseline??'Unavailable'} to {row.candidate??'Unavailable'} ({format(row.outcome)})</p>)}
+          {operational.eligible&&<><label>Adoption reason<input className={field} maxLength={500} value={decisionReason} onChange={event=>setDecisionReason(event.target.value)} disabled={disabled||busy}/></label>
+            <label className="flex items-start gap-2"><input type="checkbox" checked={ack} onChange={event=>setAck(event.target.checked)} disabled={disabled||busy}/>I accept unknown original-domain retention and the limits of target-only evidence.</label>
+            <button type="button" className="btn-primary" disabled={disabled||busy||!ack||!decisionReason.trim()} onClick={()=>{if(window.confirm('Adopt this verified candidate for annotation? No automatic loading or scientific promotion.'))void perform('/versions/'+version+'/operational-adopt',{campaign_id:operational.campaign_id,intake_evaluation_id:selected,evaluation_id:evidence,assessment_id:operational.id,reason:decisionReason,limitations_acknowledged:true})}}>Adopt for annotation</button>
+          </>}
+        </div>}
+      </>}
+      {report&&<div className="space-y-2 rounded border border-gray-600 p-3" role="status">
+        <p className="font-semibold">Operational adoption unavailable</p>
+        <dl className="grid gap-2 sm:grid-cols-2">
+          <div><dt>Technical comparability</dt><dd>{format(report.comparability.classification)}</dd></div>
+          <div><dt>Direct training and validation exclusion</dt><dd>{format(report.local_exclusions)}</dd></div>
+          <div><dt>Target independence</dt><dd>{format(report.independence)}</dd></div>
+          <div><dt>Original-domain retention</dt><dd>{format(report.retention)}</dd></div>
+        </dl>
+        {!!report.conflicts.length&&<p>Conflicts: {report.conflicts.map(format).join(', ')}</p>}
+        {!!report.missing.length&&<p>Missing evidence: {report.missing.map(format).join(', ')}</p>}
+        <p>Near duplicates and full campaign history remain unverified. Metric thresholds alone do not authorize adoption.</p>
+        {!!report.outcomes.length&&<div className="overflow-auto"><table className="w-full text-left">
+          <thead><tr>{['Rule','Original','Child','Outcome'].map(label=><th key={label} scope="col">{label}</th>)}</tr></thead>
+          <tbody>{report.outcomes.map((row,index)=><tr key={row.rule.metric+':'+index}>
+            <th scope="row" className="font-normal">{row.rule.metric}</th><td>{row.baseline?.toPrecision(6)??'Unavailable'}</td>
+            <td>{row.candidate?.toPrecision(6)??'Unavailable'}</td><td>{format(row.outcome)}</td>
+          </tr>)}</tbody>
+        </table></div>}
+      </div>}
+    </>}
+  </section>
+}
+
 function SelectedVersion({ version, detail, state, capability, busy, perform, initialEvaluation, initialTest, testSeed, lifecycleOpen, onFinished }: {
   version: LakeVersion; detail: LakeDetails; state: LakeInventory; capability: TrainerAuthority;
   busy: boolean; perform: Operation; initialEvaluation: string; initialTest?: boolean; testSeed?: RegisteredTestSeed; lifecycleOpen?:boolean; onFinished:(id:string)=>void;
@@ -339,6 +455,11 @@ function SelectedVersion({ version, detail, state, capability, busy, perform, in
   const [reason, setReason] = useState('')
   const evidenceId = selectedEvidence || Object.keys(detail.evaluations)[0] || ''
   const evidence = detail.evaluations[evidenceId]
+  const initialization=detail.source.plan.initialization
+  const original=initialization?.kind==='imported_safetensors' && state.intake?.find(row=>row.id===initialization.version_id)
+  const reservedCampaign=original?state.operational_campaigns?.find(row=>row.anchor.id===original.id&&row.status!=='closed'):undefined
+  const reservedSeed:RegisteredTestSeed|undefined=reservedCampaign?{scope:state.scope,runId:detail.source.run_id,
+    versionId:version.id,checkpointSha256:version.sha256,task:version.task,snapshot:reservedCampaign.test_snapshot_id,settings:reservedCampaign.settings}:undefined
   const baseline = state.baseline?.version_id === version.id
   const candidate = version.status === 'candidate'
   const assessment = state.assessment?.candidate === version.id && state.assessment.evaluation_id === evidenceId
@@ -416,9 +537,13 @@ function SelectedVersion({ version, detail, state, capability, busy, perform, in
       </form>
       {evaluationOpened && verified && version.status !== 'rejected' &&
         <DeferredEvaluation authority={capability} detail={detail} comparison={state.comparison} attach={attach} disabled={busy} segmentation={version.task === 'instance_segmentation'}
-           initialTest={initialTest} testSeed={testSeed} onFinished={onFinished}/>}
+           initialTest={initialTest||!!reservedSeed} testSeed={reservedSeed??testSeed} onFinished={onFinished}/>}
       </div>
     </details>
+    {original && evidence && <ImportedAssessmentPanel key={state.revision+':'+version.id+':'+evidenceId}
+      authority={capability} revision={state.revision} version={version.id} intake={original.id}
+      name={original.name} evidence={evidenceId} disabled={busy || !verified}
+      campaign={candidate?reservedCampaign:undefined} perform={perform}/>}
     <details open={lifecycleOpen||undefined} className="border-t border-gray-700 pt-3">
       <summary className="cursor-pointer font-semibold">Scientific lifecycle</summary>
       <div className="mt-3 space-y-3">
@@ -446,6 +571,18 @@ function SelectedVersion({ version, detail, state, capability, busy, perform, in
       {!state.policy && <p>Save a policy to assess promotion eligibility.</p>}
       {assessment && <section aria-label="Promotion assessment">
         <p>{assessment.eligible ? 'Eligible for explicit promotion' : 'Promotion unavailable'} · {format(assessment.comparability.classification)}</p>
+        {assessment.prospective && <div className="my-2 rounded border border-gray-600 p-3 text-sm">
+          <h4 className="font-semibold">Independent evidence</h4>
+          <p>Technical comparison · {format(assessment.prospective.technical.classification)}</p>
+          <p>Target independence · {format(assessment.prospective.independence)}. Original retention unknown.</p>
+          {!!assessment.prospective.conflicts.length && <p>Conflicts · {assessment.prospective.conflicts.map(format).join(', ')}</p>}
+          <p>Missing · {assessment.prospective.missing.map(format).join(', ')}</p>
+          <p>Near duplicates remain unchecked. The promotion policy above cannot establish independent evidence.</p>
+          <details><summary>Registered ancestry</summary>
+            {assessment.prospective.lineages.map((chain,i)=><p key={i} className="break-all">
+              {i?'Candidate':'Baseline'} · {chain.join(' ← ')}</p>)}
+          </details>
+        </div>}
         {!!assessment.comparability.differences.length && <p>{assessment.comparability.differences.map(format).join(', ')}</p>}
         <div className="overflow-auto"><table className="w-full text-left text-sm">
           <thead><tr>{['Metric', 'Baseline', 'Candidate', 'Improvement', 'Outcome'].map(label =>
@@ -540,7 +677,7 @@ export function ProjectLake({lifecycleOnly=false}:{lifecycleOnly?:boolean}={}) {
     return () => clearTimeout(timeout)
   }, [state, refresh])
   const selectedVersion = state?.versions.find(version => version.id === selected)
-    ?? ((query.has('evaluation')||lifecycleOnly)&&!selected
+    ?? (((query.has('evaluation')&&!query.has('intake'))||lifecycleOnly)&&!selected
       ? state?.versions.find(version=>version.id===(lifecycleOnly?state?.baseline?.version_id:state?.active))
         ?? state?.versions[0] : undefined)
   const selectedId=selectedVersion?.id
@@ -609,7 +746,7 @@ export function ProjectLake({lifecycleOnly=false}:{lifecycleOnly?:boolean}={}) {
       <h2 className="break-words text-xl font-semibold">{versionName(selectedVersion)}</h2>
       <p className="mt-1 text-sm text-gray-400">{format(selectedVersion.task)} · {selectedVersion.role} checkpoint · {selectedVersion.status}</p>
     </div>
-    {query.has('evaluation')&&<label className="block text-sm">Attach to registered model
+    {query.has('evaluation')&&!query.has('intake')&&<label className="block text-sm">Attach to registered model
       <select className={field} value={selectedVersion.id} disabled={busy} onChange={event=>openVersion(event.target.value)}>
         {state.versions.map(version=><option key={version.id} value={version.id}>{versionName(version)} · {version.role}</option>)}
       </select>
@@ -627,7 +764,7 @@ export function ProjectLake({lifecycleOnly=false}:{lifecycleOnly?:boolean}={}) {
           <Link className="btn-secondary min-h-10" to={`/trainer?view=new&parent=${verifiedDetail.id}`}>Train from this checkpoint</Link>}
       </div>
       <SelectedVersion key={verifiedDetail.id} version={selectedVersion} detail={verifiedDetail} state={state} capability={capability}
-        busy={detailBusy} perform={perform} initialEvaluation={query.get('evaluation')??''}
+        busy={detailBusy} perform={perform} initialEvaluation={query.has('intake')?'':query.get('evaluation')??''}
         initialTest={query.get('test')==='1'} testSeed={testSeed} lifecycleOpen={lifecycleOnly} onFinished={refreshAfterEvaluation}/>
       </>}
     </>}
@@ -647,6 +784,7 @@ export function ProjectLake({lifecycleOnly=false}:{lifecycleOnly?:boolean}={}) {
         </select></label>:<p className="text-sm text-gray-400">Register a verified checkpoint to configure scientific lifecycle decisions.</p>}
     </div>
     {(error||registryError)&&<p role="alert" className="text-amber-300">{error||registryError}</p>}
+    <OperationalCampaignPanel key={'campaign:'+state.scope+':'+state.revision} state={state} authority={capability} disabled={busy||!!registryError||!registryFresh} perform={perform}/>
     {detailsContent}
   </section>
   return <>
@@ -654,6 +792,7 @@ export function ProjectLake({lifecycleOnly=false}:{lifecycleOnly?:boolean}={}) {
     {error&&!selectedVersion&&<p role="alert" className="text-amber-300">{error}</p>}
     {!registryFresh&&<p role="status" className="text-xs text-gray-400">Previously loaded model state · checking current registry</p>}
     <AnnotationSummary state={state} busy={busy||!!registryError||!registryFresh} openVersion={openVersion} perform={perform} refresh={()=>void refresh()}/>
+    <OperationalCampaignPanel key={'campaign:'+state.scope+':'+state.revision} state={state} authority={capability} disabled={busy||!!registryError||!registryFresh} perform={perform}/>
     {library}
     {selectedVersion&&<ModelDetailsDrawer key={drawerPurpose} close={closeDetails} busy={busy} compact={drawerPurpose==='annotation'}>
       {(error||registryError)&&<p role="alert" className="text-amber-300">{error||registryError}</p>}

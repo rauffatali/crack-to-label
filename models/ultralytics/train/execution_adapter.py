@@ -85,15 +85,32 @@ def validate_execution_request(request, *, project):
         if (type(checkpoint) is not bytes or len(checkpoint) != size
                 or hashlib.sha256(checkpoint).hexdigest() != digest):
             run._fail("provider_preflight_failed")
+        from core.trainer.training_initialization import tensor_of
+        source = tensor_of(value["plan"])
+        if source and ("evaluation" not in value or value["evaluation"]["schema_version"] == 4):
+            from core.trainer.model_lake import ModelLake
+            descriptor, original = ModelLake(project).tensor_initialization(source["version_id"], digest,
+                model=plan.model_identity, classes=plan.split_plan.class_map_digest, operation=source["operation"])
+            if descriptor != source or original != checkpoint:
+                run._fail("provider_preflight_failed")
         if "evaluation" in value:
             evaluation = value["evaluation"]
+            if evaluation.get("ranking_version") == 1:
+                from core.trainer.evaluation import evaluation_members
+                from .rank_evidence import require_capacity
+                from .pixel_evaluation import json_labels
+                require_capacity(len(evaluation_members(value)), evaluation["settings"]["max_detections"],
+                                 classes=len(json_labels(inputs["data.yaml"])), segmentation=target.task=="segment")
             if evaluation["schema_version"] >= 2:
                 from .pixel_evaluation import preflight_pixels
                 if (evaluation["pixel_mode"] == "per_class") != (target.task == "segment"):
                     run._fail("provider_preflight_failed")
                 if preflight_pixels(value, inputs) != evaluation["max_image_pixels"]:
                     run._fail("provider_preflight_failed")
-            _validate_evaluation_source(project, value)
+            if evaluation["schema_version"] != 4:
+                _validate_evaluation_source(project, value)
+            elif evaluation["dataset"] == "independent_test":
+                _validate_tensor_evaluation_population(project, plan, value)
         elif continuation_of(value["plan"]) is not None:
             validate_source(project, value)
         elif parent := parent_of(value["plan"]):
@@ -169,7 +186,7 @@ def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_
                          and recipe_profile == capacity.LOCAL_RESEARCH_RECIPE)
         wire = plan.to_dict()
         identity = wire["checkpoint_identity"]
-        validate_pinned_origin(wire, target.resource_name)
+        validate_pinned_origin(wire, target.resource_name, allow_tensor=trusted_local)
         size = identity["byte_count"] if evaluation is None else evaluation["checkpoint_bytes"]
         digest = identity["sha256"] if evaluation is None else evaluation["checkpoint_sha256"]
         if type(checkpoint) is not bytes or len(checkpoint) != size or hashlib.sha256(checkpoint).hexdigest() != digest:
@@ -240,6 +257,66 @@ def _create_pinned_request(plan, *, project, publication_id, checkpoint, recipe_
         if isinstance(error, run.TrainingRunError):
             raise
         run._fail("provider_preflight_failed")
+
+def _tensor_evaluation_source(project, plan, publication_id, recipe):
+    """Resolve the original sealed training publication, not the held-out copy."""
+    from core.trainer import training_run as run
+
+    source = publication.read_publication(project.provider_dataset_destination(), publication_id, include_assets=False)
+    if source is None or not matches_preparation(json.loads(source.manifest)["provenance"],
+                                                  plan.to_dict(), local=False, selection=None):
+        run._fail("provider_preflight_failed")
+    return {"publication_id": publication_id, "manifest_sha256": publication.digest(source.manifest),
+            "recipe_profile": recipe}
+
+
+def _validate_tensor_evaluation_population(project, plan, value):
+    from core.trainer import training_run as run
+
+    intent = value["evaluation"]
+    source = _tensor_evaluation_source(project, plan, intent["source_publication_id"], value["recipe_profile"])
+    if (source["manifest_sha256"] != intent["source_manifest_sha256"]
+            or source["publication_id"] == value["publication_id"]):
+        run._fail("provider_preflight_failed")
+    _validate_evaluation_population(project, value, source)
+
+
+def create_tensor_evaluation_request(plan, *, project, publication_id, settings, snapshot_id=None):
+    from core.trainer import training_run as run
+    from core.trainer.training_initialization import tensor_of
+    from .tensor_weights import tensor_recipe
+    from core.trainer.model_lake import ModelLake
+
+    source = tensor_of(plan.to_dict())
+    if not source or source["operation"] != "evaluate":
+        run._fail("provider_preflight_failed")
+    descriptor, data = ModelLake(project).tensor_initialization(source["version_id"], source["checkpoint_sha256"],
+        model=plan.model_identity, classes=plan.split_plan.class_map_digest, operation="evaluate")
+    if descriptor != source:
+        run._fail("provider_preflight_failed")
+    from .rank_evidence import require_capacity
+    from core.trainer.evaluation import validate_settings
+
+    validate_settings(settings)
+    from .model_support import resolve_model_target
+    recipe = tensor_recipe(plan.to_dict())
+    target = resolve_model_target(plan.model_identity)
+    intent = {"schema_version": 4, "ranking_version": 1, "intake_id": source["version_id"], "dataset": "training_validation",
+              "selection": None, "settings": settings, "pixel_mode": "per_class" if target.task=="segment" else "off", "max_image_pixels": 0,
+              "checkpoint_bytes": len(data), "checkpoint_sha256": source["checkpoint_sha256"]}
+    if snapshot_id is not None:
+        run._sha(snapshot_id)
+        original = _tensor_evaluation_source(project, plan, publication_id, recipe)
+        held, selection = _independent_dataset(project, plan, original, snapshot_id)
+        intent.update(dataset="independent_test", selection=selection,
+                      source_publication_id=publication_id, source_manifest_sha256=original["manifest_sha256"])
+        publication_id = held.publication_id
+        require_capacity(len(selection["member_ids"]), settings["max_detections"], segmentation=target.task=="segment")
+    else:
+        require_capacity(len(plan.to_dict()["split_plan"]["validation_member_ids"]), settings["max_detections"], segmentation=target.task=="segment")
+    return _create_pinned_request(plan, project=project, publication_id=publication_id, checkpoint=data,
+        recipe_profile=recipe, trusted_local=True, device_uuid=None, scientific_results=True, evaluation=intent)
+
 
 def _validate_evaluation_source(project, value):
     from core.trainer import training_run as run
@@ -362,6 +439,13 @@ def create_evaluation_request(*, project, source_run_id, role, dataset, settings
               "checkpoint_sha256": digest, "checkpoint_bytes": size, "dataset": dataset, "settings": settings}
     if model_version_id is not None:
         intent["model_version_id"] = model_version_id
+    from core.trainer.training_initialization import tensor_of
+    # Match the imported evaluator's retained ranking witness for the qualified
+    # detection child. Leave historical and other provider evaluations unchanged.
+    if dataset == "independent_test" and trusted and device == "cpu" and tensor_of(plan.to_dict()):
+        from .rank_evidence import require_capacity
+        require_capacity(len(selection["member_ids"]), settings["max_detections"], segmentation=target.task=="segment")
+        intent["ranking_version"] = 1
     return plan, _create_pinned_request(plan, project=project, publication_id=publication_id,
                                         checkpoint=checkpoint, recipe_profile=execution["recipe_profile"],
                                         trusted_local=trusted, device_uuid=None if device == "cpu" else device,

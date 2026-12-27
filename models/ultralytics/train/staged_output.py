@@ -255,7 +255,7 @@ def _summary(directory, allowed, names, epochs, task, parent, research_settings,
     validate_checkpoint_epochs(observations, {name.removesuffix(".pt") for name in names if name != "resume.pt"}, epochs)
     if resume and observations["last"] != epochs:
         d._fail("provider_output_invalid")
-    validate_parent_output(parent, evidence)
+    validate_parent_output(parent, evidence, settings=research_settings)
     summary = {"schema_version": 2, "completed_epochs": epochs, "checkpoint_epochs": observations,
             "duration_ms": duration, "optimizer_steps": optimizer_steps, "effective_settings": settings,
             **({"resume_state": {"format": "ultralytics-native-v1", "epoch": target_epoch}} if resume else {}),

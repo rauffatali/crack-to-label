@@ -333,6 +333,14 @@ class MaterializationTests(SnapshotFixture, unittest.TestCase):
         with patch.object(engine.os, "rename", side_effect=PermissionError("injected")):
             self.assert_error("snapshot_write_failed")
 
+    def test_snapshot_rename_os_error_is_logged_but_public_message_is_safe(self):
+        with patch.object(engine.os, "rename", side_effect=PermissionError("synthetic-publication-diagnostic")), self.assertLogs(
+                "core.storage.ownership",level="WARNING") as logged:
+            error=self.assert_error("snapshot_write_failed")
+        self.assertIn("synthetic-publication-diagnostic"," ".join(logged.output))
+        self.assertNotIn("synthetic-publication-diagnostic",str(error))
+
+
     def test_corrupt_existing_is_not_overwritten(self):
         snapshot = self.materialize()
         path = snapshot.path / "spec.json"

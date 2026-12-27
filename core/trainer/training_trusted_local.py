@@ -73,7 +73,7 @@ def preflight(request):
         d._fail("provider_preflight_failed")
     budget = production_budget(request)
     name = value["model"]["resource_name"]
-    validate_pinned_origin(value["plan"], name)
+    validate_pinned_origin(value["plan"], name, allow_tensor=True)
     from .evaluation import checkpoint_binding
     size, digest = checkpoint_binding(value)
     if [name, size, digest] not in value["files"]:

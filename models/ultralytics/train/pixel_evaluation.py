@@ -179,6 +179,10 @@ def json_labels(encoded):
     return json.loads(encoded)["names"]
 
 
+def operating_confidence(settings):
+    return settings.get("pixel_confidence_ppm", settings["confidence_ppm"]) / 1e6
+
+
 def evaluate_pixels(model, *, execution, inputs, stage_root, device, cancelled, observed):
     settings = execution["evaluation"]["settings"]
     labels = json_labels((inputs / "data.yaml").read_bytes())
@@ -187,16 +191,18 @@ def evaluate_pixels(model, *, execution, inputs, stage_root, device, cancelled, 
         from .shape_metrics import compute_cell
     rows = []
     previews = []
+    operational_kwargs={"rect":False,"augment":False,"agnostic_nms":False} if settings.get("inference_profile") else {}
     for member in evaluation_members(execution):
         cancelled()
         image = inputs / f"{member}.png"
         with image.open("rb") as stream:
             shape = image_shape(stream.read(24))
         result, = model.predict(source=str(image), imgsz=settings["image_size"], device=device,
-                                conf=settings["confidence_ppm"] / 1e6, iou=settings["iou_ppm"] / 1e6,
+                                conf=operating_confidence(settings), iou=settings["iou_ppm"] / 1e6,
                                 max_det=settings["max_detections"], retina_masks=True, half=False,
                                 verbose=False, save=False, save_txt=False, save_crop=False,
-                                project=str(stage_root / "private"), name="pixel-inference", exist_ok=True)
+                                project=str(stage_root / "private"), name="pixel-inference", exist_ok=True,
+                                **operational_kwargs)
         predicted = _predictions(result, shape, labels, settings["max_detections"])
         polygons = _polygons((inputs / f"{member}.txt").read_bytes(), labels)
         empty = np.zeros(shape, dtype=bool)

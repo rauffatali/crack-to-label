@@ -53,13 +53,14 @@ def validate_recorded_intent(kind, intent):
     if kind == "training":
         registered = type(intent) is dict and "registered_parent" in intent
         resumed = type(intent) is dict and "resume_source" in intent
-        if registered and resumed:
+        tensor = type(intent) is dict and "tensor_parent" in intent
+        if sum((registered, resumed, tensor)) > 1:
             _fail()
         custom = type(intent) is dict and "research_settings" in intent
         metadata = tuple(key for key in ("experiment_name", "experiment_description", "prepare_only")
                          if type(intent) is dict and key in intent)
         domain._fields(intent, common + ("snapshot_id", "split", "model", "profile", "workload",
-                                          "device", "resume_source" if resumed else "registered_parent" if registered else "checkpoint_reference",
+                                          "device", "resume_source" if resumed else "registered_parent" if registered else "tensor_parent" if tensor else "checkpoint_reference",
                                           "epochs", "batch_size", "training_seed")
                                           + (("research_settings",) if custom else ()) + metadata)
         for key, limit in (("experiment_name", 80), ("experiment_description", 500)):
@@ -90,6 +91,17 @@ def validate_recorded_intent(kind, intent):
             domain._uuid(source["source_run_id"])
             domain._sha(source[hash_key])
             if intent["workload"] != "local_research" or intent["profile"] != TRUSTED:
+                _fail()
+        elif tensor:
+            from models.ultralytics.train.tensor_weights import admits_training
+            item = intent["tensor_parent"]
+            domain._fields(item, ("version_id", "sha256", "trust_acknowledged"))
+            domain._sha(item["version_id"])
+            domain._sha(item["sha256"])
+            if (item["trust_acknowledged"] is not True or intent.get("prepare_only") is not True
+                    or (intent["profile"], intent["device"]) != (TRUSTED, "cpu")
+                    or not admits_training(intent["model"], intent["workload"], intent.get("research_settings"),
+                                           intent["epochs"], intent["batch_size"])):
                 _fail()
         elif registered:
             parent = intent["registered_parent"]
@@ -135,6 +147,32 @@ def validate_recorded_intent(kind, intent):
                     _fail()
                 members.add(value)
         if local and len(members)>LOCAL_MAX_IMAGES or extended and len(members) > EXTENDED_RESEARCH_IMAGES:
+            _fail()
+    elif kind == "evaluation" and type(intent) is dict and "preparation" in intent:
+        from .evaluation import validate_settings
+
+        fields = common + ("preparation", "profile", "device", "dataset", "settings")
+        independent = intent.get("dataset") == "independent_test"
+        if independent:
+            fields += ("snapshot_id",)
+        domain._fields(intent, fields)
+        if independent:
+            domain._sha(intent["snapshot_id"])
+        prepared = intent["preparation"]
+        validate_recorded_intent("training", prepared)
+        if ("tensor_parent" not in prepared or prepared["project_scope"] != intent["project_scope"]
+                or prepared["submission_id"] == intent["submission_id"]
+                or intent["dataset"] not in ("training_validation", "independent_test")
+                or (intent["profile"], intent["device"]) != (TRUSTED, "cpu")):
+            _fail()
+        settings = intent["settings"]
+        validate_settings(settings)
+        from models.ultralytics.train.rank_evidence import require_capacity
+        # Held-out membership is verified and budgeted from its sealed snapshot
+        # at request creation; it is not the prepared validation population.
+        require_capacity(1 if independent else len(prepared["split"]["validation_member_ids"]),
+                         settings["max_detections"],segmentation=prepared["model"].endswith("-seg.pt"))
+        if "shape_metrics" in settings or "pixel_confidence_ppm" in settings:
             _fail()
     elif kind == "evaluation":
         from .evaluation import validate_settings
@@ -217,7 +255,18 @@ def validate_plan_binding(kind, intent, header):
     if admission and kind != "retry":
         if (intent["profile"], intent["device"]) != (admission["profile"], admission["device"]):
             _fail()
-    if kind == "training":
+    external = kind == "evaluation" and "preparation" in intent
+    if external:
+        evaluation = header["evaluation"]
+        prepared = intent["preparation"]
+        selection = prepared["tensor_parent"]
+        if (evaluation["schema_version"] != 4 or evaluation.get("ranking_version") != 1 or evaluation["intake_id"] != selection["version_id"]
+                or evaluation["checkpoint_sha256"] != selection["sha256"]
+                or any(intent[key] != evaluation[key] for key in ("dataset", "settings"))
+                or intent.get("snapshot_id") != (evaluation.get("selection") or {}).get("snapshot_id")):
+            _fail()
+        intent = prepared
+    if kind == "training" or external:
         plan = header["plan"]
         model = domain._plan.training_plan_from_dict(plan).model_identity
         resource = model_support.resolve_model_target(model).resource_name
@@ -231,6 +280,13 @@ def validate_plan_binding(kind, intent, header):
                     or continuation["device"] != intent["device"]
                     or intent["profile"] != TRUSTED or intent["workload"] != "local_research"
                     or resume != resume_selection(continuation)):
+                _fail()
+        elif "tensor_parent" in intent:
+            from .training_initialization import tensor_of
+            source = tensor_of(plan)
+            item = intent["tensor_parent"]
+            if (not source or source["operation"] != ("evaluate" if external else "adapt") or source["project_scope"] != header["scope_id"]
+                    or source["version_id"] != item["version_id"] or source["checkpoint_sha256"] != item["sha256"]):
                 _fail()
         elif selection is None:
             if parent is not None:

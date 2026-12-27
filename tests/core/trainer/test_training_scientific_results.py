@@ -180,6 +180,78 @@ class ScientificResultsTests(unittest.TestCase):
         self.assertEqual(evaluation.comparison(baseline, other),
                          {"classification": "incompatible", "differences": ["algorithm"]})
 
+    def test_imported_anchor_and_adapted_child_compare_without_claiming_independence(self):
+        from copy import deepcopy
+        from core.trainer.training_initialization import TENSOR
+
+        scope, intake, original, child = ("a"*64, "b"*64, "c"*64, "d"*64)
+        origin = {"kind": TENSOR, "project_scope": scope, "version_id": intake,
+                  "checkpoint_sha256": original, "checkpoint_bytes": 100,
+                  "model_digest": "1"*64, "class_map_digest": "2"*64,
+                  "layout": "3"*64, "blueprint": "4"*64}
+        baseline = {"kind": "evaluation", "verification": "verified", "project_scope": scope,
+                    "evaluation": {"intake_id": intake, "checkpoint_sha256": original,
+                        "checkpoint_bytes": 100, "dataset": "independent_test", "ranking_version": 1,
+                        "pixel_mode": "off", "settings": dict(evaluation.DEFAULT_SETTINGS)},
+                    "population": {"digest": "5"*64, "labels": ["crack"], "target_contract": "pinned"},
+                    "algorithm": {"name": "ultralytics_validation", "version": 2},
+                    "metrics": {"schema_version": 4},
+                    "provenance": {"initialization": {**origin, "operation": "evaluate"},
+                        "framework_version": "8.4.2", "device": "cpu",
+                        "task_identity": {"task_kind": "object_detection"},
+                        "geometry_policy": {"policy_kind": "detection_boxes_and_polygon_envelopes"}}}
+        candidate = deepcopy(baseline)
+        candidate["evaluation"].pop("intake_id")
+        candidate["evaluation"].update(source_run_id="e"*32, source_output_sha256="f"*64,
+            checkpoint_role="last", checkpoint_sha256=child, checkpoint_bytes=110)
+        candidate["provenance"]["initialization"]["operation"] = "adapt"
+        for left, right in ((baseline, candidate), (candidate, baseline)):
+            result = evaluation.comparison(left, right)
+            self.assertEqual(result["classification"], "strict")
+            self.assertEqual(result["comparison_kind"], "adaptation")
+            self.assertEqual(result["independence"], "unknown")
+            self.assertEqual(result["retention"], "unknown")
+            self.assertFalse(result["eligible"])
+
+        for field, update in (
+            ("evaluation", {"checkpoint_sha256": original}),
+            ("evaluation", {"dataset": "training_validation"}),
+            ("evaluation", {"ranking_version": None}),
+            ("population", {"digest": "6"*64}),
+            ("metrics", {"schema_version": 2}),
+            ("provenance", {"initialization": {**origin, "operation": "adapt", "version_id": "7"*64}}),
+        ):
+            changed = deepcopy(candidate)
+            changed[field].update(update)
+            self.assertEqual(evaluation.comparison(baseline, changed)["classification"], "incompatible")
+        for changed in ({**candidate, "verification": "recorded"}, {**candidate, "project_scope": "8"*64}):
+            self.assertEqual(evaluation.comparison(baseline, changed)["classification"], "incompatible")
+        changed = deepcopy(candidate)
+        changed["provenance"]["device"] = "different-device"
+        result = evaluation.comparison(baseline, changed)
+        self.assertEqual(result["classification"], "environment_differences")
+        self.assertFalse(result["eligible"])
+
+    def test_registered_child_ranking_intent_supports_both_geometry_modes(self):
+        intent = {"schema_version": 3, "source_run_id": "a"*32,
+                  "source_output_sha256": "b"*64, "checkpoint_role": "last",
+                  "checkpoint_sha256": "c"*64, "checkpoint_bytes": 100,
+                  "dataset": "independent_test", "settings": dict(evaluation.DEFAULT_SETTINGS),
+                  "selection": {"snapshot_id": "d"*64, "member_ids": ["e"*64]},
+                  "pixel_mode": "off", "max_image_pixels": 0, "model_version_id": "f"*64,
+                  "ranking_version": 1}
+        # The standard UUID wire format includes UUIDv4 version and variant bits.
+        intent["source_run_id"] = "00000000000040008000000000000001"
+        evaluation.validate_intent(intent)
+        evaluation.validate_intent({k: v for k, v in intent.items() if k != "ranking_version"})
+        # The wire intent is task-independent; validate_tensor_execution and
+        # provider admission reject a mask ranking paired with detection.
+        evaluation.validate_intent({**intent,"pixel_mode":"per_class","max_image_pixels":64})
+        for changes in ({"ranking_version": 2}, {"pixel_mode": "per_class", "max_image_pixels": 0},
+                        {"pixel_mode":"off","max_image_pixels":64}):
+            with self.assertRaises(training_run.TrainingRunError):
+                evaluation.validate_intent({**intent, **changes})
+
     def test_scientific_results_publish_separate_checkpoint_roles(self):
         for best in (None, b"best", b"last"):
             with self.subTest(best=best), tempfile.TemporaryDirectory() as temporary:

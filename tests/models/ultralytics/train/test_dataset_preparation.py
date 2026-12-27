@@ -330,6 +330,80 @@ class PreparationTests(PreparationFixture, unittest.TestCase):
               f"inputs={len(request.inputs)} request={len(request.encoded)} bootstrap={len(bootstrap.frame()) - 4} "
               f"allocated_inputs={budget.input_bytes} peak={budget.peak_bytes}")
 
+    def test_normalization_matches_all_approved_exif_frames(self):
+        from io import BytesIO
+        from PIL import ImageOps
+
+        image = Image.new("RGB", (20, 16), "white")
+        image.paste("black", (0, 0, 8, 6))
+        for fmt in ("JPEG", "PNG"):
+            for orientation in range(1, 9):
+                with self.subTest(format=fmt, orientation=orientation):
+                    source = BytesIO()
+                    exif = Image.Exif()
+                    exif[274] = orientation
+                    image.save(source, format=fmt, exif=exif)
+                    raw = source.getvalue()
+                    width, height = (20, 16) if orientation < 5 else (16, 20)
+                    metadata = dict(encoded_format=fmt, exif_orientation=orientation, width=width, height=height)
+                    derived = adapter._normalized_png(raw, metadata)
+                    self.assertEqual(adapter._normalized_png(raw, metadata), derived)
+                    with Image.open(BytesIO(derived)) as result, Image.open(BytesIO(raw)) as original:
+                        self.assertEqual(result.size, (width, height))
+                        self.assertEqual(result.tobytes(), ImageOps.exif_transpose(original).tobytes())
+                        self.assertNotIn(274, result.getexif())
+                    for change in (dict(width=width+1), dict(exif_orientation=9)):
+                        with self.assertRaises(ValueError):
+                            adapter._normalized_png(raw, {**metadata, **change})
+
+    def test_oriented_jpeg_preserves_frame_and_source(self):
+        from io import BytesIO
+        from PIL import ImageOps
+
+        relative = "images/turned.jpg"
+        path = self.dataset / relative
+        image = Image.new("RGB", (20, 16), "white")
+        image.paste("black", (0, 0, 10, 8))
+        exif = Image.Exif()
+        exif[274] = 6
+        image.save(path, exif=exif)
+        raw = path.read_bytes()
+        self.session.images.append(relative)
+        self.write_annotation(relative, "0 0.5 0.5 0.25 0.2\n")
+        self.approve(relative)
+        snapshot = self.materialize(self.make_spec([relative]))
+        result = adapter.prepare_detection_dataset(self.plan, destination=self.destination)
+        prepared, selection = adapter.prepare_independent_dataset(self.plan, project=self.project_storage,
+            snapshot_id=snapshot.manifest.snapshot_id, source_dataset=result)
+        member, = selection["member_ids"]
+        provenance = json.loads(prepared.manifest)["provenance"]
+        self.assertTrue(adapter.matches_preparation(provenance, self.plan.to_dict(), selection=selection))
+        report = adapter.inspect_evaluation_geometry(self.plan, project=self.project_storage,
+                                                     snapshot_id=snapshot.manifest.snapshot_id)
+        self.assertEqual(report["issues"], [])
+        transform = provenance["normalization"]["members"][member]
+        self.assertEqual(transform["raw"], hashlib.sha256(raw).hexdigest())
+        self.assertEqual(transform["orientation"], 6)
+        files = dict(p.read_publication(self.destination, prepared.publication_id).assets)
+        encoded = files[member + ".png"]
+        self.assertEqual(transform["derived"], hashlib.sha256(encoded).hexdigest())
+        with Image.open(BytesIO(encoded)) as derived, Image.open(path) as original:
+            self.assertEqual(derived.size, (16, 20))
+            self.assertEqual(derived.tobytes(), ImageOps.exif_transpose(original).tobytes())
+            self.assertFalse(derived.getexif())
+        self.assertEqual(path.read_bytes(), raw)
+        self.assertEqual(list(map(float, files[member + ".txt"].split())), [0, .5, .5, .25, .2])
+        local, _ = adapter.prepare_independent_dataset(self.plan, project=self.project_storage,
+            snapshot_id=snapshot.manifest.snapshot_id, source_dataset=result, research="local")
+        reopened, _ = adapter.prepare_independent_dataset(self.plan, project=self.project_storage,
+            snapshot_id=snapshot.manifest.snapshot_id, source_dataset=result, research="local",
+            expected_id=local.publication_id)
+        shared = json.loads(reopened.manifest)["provenance"]
+        self.assertEqual(shared["normalization"], provenance["normalization"])
+        self.assertTrue(adapter.matches_preparation(shared, self.plan.to_dict(), local=True, selection=selection))
+        shared["normalization"]["members"][member]["width"] = 0
+        self.assertFalse(adapter.matches_preparation(shared, self.plan.to_dict(), local=True, selection=selection))
+
     def test_deterministic_classes_splits_png_pairs_and_empty_labels(self):
         before = self.inventory()
         result = adapter.prepare_detection_dataset(self.plan, destination=self.destination)

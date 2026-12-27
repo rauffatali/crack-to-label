@@ -753,8 +753,10 @@ device. **Frozen training validation** reuses the training plan's frozen
 validation members. **Independent test dataset** materializes an explicitly
 selected set of approved images in the same project and binds the separate
 snapshot and exact class order. Any shared stable image identity or committed
-PNG digest with either source split is rejected. This detects identical sealed
-images. Near duplicates, recropped images and related scenes require study-level
+raw or prepared PNG digest with either source split is rejected. Approved
+JPEG and oriented PNG inputs use the EXIF-corrected annotation frame. Conversion
+requires a single RGB or grayscale image up to 4,194,304 pixels. The original
+stays intact and the preparation records both digests. Near duplicates, recropped images and related scenes require study-level
 controls.
 
 Evaluation uses the source run's execution profile, with an explicit eligible CPU
@@ -796,7 +798,10 @@ Segmentation includes a separate per-class pixel evaluation. Committed polygons
 are rasterized at native PNG dimensions by flooring scaled vertices and filling
 inclusive integer boundaries. Ultralytics native retina masks are used at their
 original image dimensions, with a binary cutoff of 0.5 and the recorded
-confidence and NMS settings. Masks are unioned within each class. IoU is
+pixel confidence and NMS settings. Pixel and shape metrics use the AP prefilter
+unless you set a separate operating threshold. Choose it on validation or
+operational data before testing. Incomplete foreground distance summaries are
+excluded from model ranking. Masks are unioned within each class. IoU is
 intersection divided by union and Dice is twice the intersection divided by the
 sum of predicted and truth pixels. Empty-empty images contribute 1 to both.
 Precision and recall are unavailable when their respective denominator is zero.
@@ -912,6 +917,132 @@ The new dataset must use the same ordered class labels, model family, scale,
 and task. Trainer reads the selected bytes from Model Lake, so the originating
 run workspace can be offline. Each attempt starts with a fresh optimizer.
 Registering a child records its parent ID and leaves the child as a candidate.
+
+### External weights in Trainer
+
+Open **Trainer → Models → External weights** with the destination project selected.
+The first successful store or copy upgrades that project's Model Lake registry to schema 2.
+Earlier readers cannot open the upgraded registry. Stored copies are retained, consume capacity
+and have no removal command. Use a disposable project for review.
+
+#### Store and check a file
+
+Choose a SafeTensors file and review the display name. **Store weights** computes SHA-256
+in the browser, then the backend checks length, digest and tensor layout before publication.
+The accepted subset uses contiguous data, keys starting with `model.`, F16, F32 or I64,
+at most 8 dimensions per tensor, 8,192 tensors and a header up to 1 MiB.
+These checks cannot establish the model architecture, ordered classes, training history or safety for execution.
+Standard uncompressed little-endian PyTorch ZIP checkpoints (.pt, protocol 2) can be stored as inert objects.
+Choose **Convert to numeric weights**, select the exact architecture and enter the ordered class labels.
+The converter never executes pickle globals, imports serialized Python classes or runs the checkpoint's model configuration.
+For a standard object checkpoint it selects EMA when present, otherwise the model; plain state dictionaries are also supported.
+It retains the original byte identity, selected role and numeric conversion. Unsupported encodings, tensor layouts or class mappings are rejected.
+Renaming a file does not convert it. Conversion alone does not establish behavioral equivalence to a custom graph.
+
+Expand the stored entry and select **Verify stored bytes** to check size and digest again.
+If a request stops, refresh before retrying. Publication can finish after the browser disconnects.
+An exact retry reuses an existing entry. A different display name creates a separate entry
+that can share the same bytes. Each file is limited to 160 MiB. Projects allow up to 2 GiB
+of Model Lake artifacts, 128 combined version and intake entries, 512 events and a 16 MiB registry.
+
+#### Copy a registered version or tensor file
+
+Use **Browse other projects** and check the source project, checkpoint role and digest.
+**Copy to this project** stores an independent copy with the source scope, revision, version and
+retained registered ancestry. Refresh if the source changed. A file uploaded directly cannot
+establish this provenance.
+
+#### Prepare an imported model
+
+In Trainer, choose the matching YOLOv8, YOLO11 or YOLO26 detection or segmentation architecture
+and **Imported or converted tensor weights** under **Initialization**. The Windows CPU path admits
+candidate graphs for the catalogued n, s, m, l and x scales, subject to native capacity and full state checks.
+An expanded numeric file must contain exactly three metadata entries: `resource` (the exact model),
+`blueprint` (the SHA-256 of its pinned installed YAML) and `class_map_digest` (ordered project classes).
+F16 numeric state is promoted to F32 for execution. The legacy single-class YOLOv8n layout remains valid.
+The resource name identifies the graph. The file itself must contain tensors only.
+Ask the trusted producer for a complete state export including buffers. The supported blueprint
+digest is `405a3c302eb6096103a99af4d82c1d2d8b2bbff469a228c55aac944b2c19672a`.
+Keep the source file and its training records. Never load an unknown object checkpoint to convert it.
+Confirm the displayed digest and class order against a trusted source. The worker checks the
+complete tensor state. Storage and preparation alone cannot guarantee successful loading.
+
+A copied SafeTensors entry follows the same checks as a direct import. Copies preserve their
+source chain and remain independent of later source changes. Copied registered object
+checkpoints can be converted to numeric weights using the source model and class-map identities.
+Prepare the split and review the saved settings. When ready,
+select the saved validation split or a frozen held-out test snapshot, then select
+**Evaluate original weights** to run evaluation separately from training. Inspect the result
+in run history. Outside a reservation the original-evaluation form defaults to
+96 px, FP32, batch 2, confidence 0.001, NMS IoU 0.45, up to 32 detections and seed 19.
+For a reserved campaign, the original and candidate must use the exact prospective
+evaluation settings and target snapshot instead.
+Large evaluation sets may exceed the evidence budget. Keep the approved split intact.
+For a technical comparison of the imported model and its immediate adapted checkpoint,
+evaluate both against the same frozen held-out snapshot with identical evaluation settings.
+The backend binds the original weights and preparation, rejects overlapping populations,
+and checks the recorded checkpoint lineage and ranking evidence. The comparison is not
+proof of independent acquisition or original-domain retention and does not authorize
+model adoption or scientific promotion.
+
+To retain the original evaluation, choose **Attach in Model Lake** in its result view.
+In **External weights**, open the matching entry and attach the completed evaluation.
+This upgrades the project registry to schema 3 while preserving all checkpoint identities.
+Earlier readers cannot open schema 3. Attached evidence is protected against deletion.
+
+Attach the adapted checkpoint's evaluation in its registered model details. In **Compare
+with imported parent**, select the original evaluation and request an assessment. The
+backend verifies both retained results and checkpoint bytes, then checks the immediate
+training and validation population. It reports direct exclusion separately from acquisition
+independence and original-domain retention. Policy outcomes are diagnostic: missing
+programme history, reservations, review completeness or statistical adequacy prevent
+operational adoption. This assessment does not change the active checkpoint or baseline.
+
+Start training separately. When available, the adaptation recipe uses fresh AdamW at 160 px,
+learning rate 0.0001, weight decay 0.0005, FP32 and no warmup, flips or mosaic. Check the
+displayed recipe before launch. The older 96 px SGD smoke recipe is for execution checks.
+Neither resumes optimizer state. Synthetic qualification does not establish crack-detection quality.
+A changed child does not demonstrate improvement. Registering it keeps it as a candidate.
+A prospectively reserved operational campaign can authorize explicit adoption after the verified comparison and declared coverage/performance checks.
+The first-cycle authority requires a fresh project history, exactly one ready preparation,
+and the ordered original evaluation, adaptation and candidate evaluation. Extra, failed
+or interrupted submissions can prevent adoption; consult the campaign preconditions.
+Before the first adoption, candidate evaluation requires the registered child of
+the reserved preparation, the reserved test snapshot and settings, and CPU.
+A mismatched or premature candidate evaluation is refused before a submission
+receipt is created. This restriction lasts while the campaign is active, including
+after a failed or cancelled run, an unsuccessful assessment or a rejected candidate.
+Adoption ends it. Otherwise, when the campaign can no longer succeed or you want to
+abandon it, enter a reason and choose **Close campaign** under **Operational adoption
+and rollback**. Finish or cancel pending work first. Closure is permanent: the campaign
+cannot be assessed, adopted or reopened, and the project cannot reserve another one.
+All evidence, receipts and reservations are kept. Ordinary exploratory evaluations are
+then accepted again, but they never become evidence for the closed campaign.
+The reservation binds the operator-selected 96-320 px image size (multiples of 32),
+confidence, NMS IoU, maximum detections, CPU and FP32 for subsequent annotation.
+The prospective `square_letterbox_v1` inference profile fixes the padded input
+to the declared square, matches the annotation predictor's resize rounding and
+uses single-label NMS in evaluation. Ordinary historical evaluations retain
+their original rectangular behavior and are not comparable to this profile.
+Segmentation AP uses the validator's mask metric representation; it does not
+qualify every downstream raster-to-polygon conversion or editing operation.
+Batch and seed are evaluation parameters. Loading a selected checkpoint uses this
+configuration and later annotation settings cannot override it. Preview is exploratory.
+Geometry editing and downstream annotation filtering are not qualified by the AP decision.
+Transferred training and validation membership is checked wherever retained; known
+overlap prevents adoption. New registered-model transfers follow recorded resumed
+runs back to their originating weight parents, including earlier registered models.
+If a resumed source run or its required historical publication cannot be verified,
+the transfer is refused rather than silently losing exposure evidence.
+Partial upstream records, unknown original-domain retention and unestablished
+statistical adequacy are not scientific proof.
+Rollback may restore the immutable original selection with the same reserved inference configuration;
+it does not change scientific baseline eligibility.
+Stored opaque objects cannot be used directly for annotation, promotion or activation.
+Imported ancestry blocks automatic eligibility.
+The original registered version stays in its source project. Existing evaluation comparisons
+retain their historical meaning. A strict comparison alone cannot establish independence.
+Acquisition history, upstream exposure, near duplicates and original-domain retention may be unknown.
 
 ### Research preparation and execution
 

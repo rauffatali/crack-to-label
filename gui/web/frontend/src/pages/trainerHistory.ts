@@ -26,6 +26,7 @@ export function evaluationSource(attempt:Attempt){
 }
 
 export function evaluationTitle(attempt:Attempt){
+  if(attempt.run?.evaluation_intake_id || attempt.receipt?.evaluation_intake_id) return 'Validation evaluation · Imported weights'
   const dataset=attempt.run?.evaluation_dataset??attempt.receipt?.evaluation_dataset
   const role=attempt.run?.evaluation_checkpoint_role??attempt.receipt?.evaluation_checkpoint_role
   const title=dataset==='independent_test'?'Held-out test evaluation':
@@ -86,7 +87,7 @@ export function buildExperiments(receipts:TrainerSubmission[],runs:TrainerRun[])
   }
   for(const run of byRun.values()){
     if(matched.has(run.run_id))continue
-    const kind=run.evaluation_source_run_id?'evaluation':run.execution_kind==='contract_probe'?'probe':'training'
+    const kind=run.evaluation_source_run_id||run.evaluation_intake_id?'evaluation':run.execution_kind==='contract_probe'?'probe':'training'
     const group=run.submission_id?'submission:'+run.submission_id:'run:'+run.run_id
     const name=kind==='evaluation'?'Checkpoint evaluation':kind==='probe'?'Contract probe':'Ultralytics training'
     attempts.push({key:'run:'+run.run_id,group,run,kind,name,created:run.created_at,

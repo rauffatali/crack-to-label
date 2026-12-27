@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
+import logging
 from importlib.metadata import PackageNotFoundError, version
 import tempfile
 import shutil
@@ -17,6 +18,9 @@ from core.trainer.model_lake import ModelLakeError
 from models.ultralytics.train.model_support import resolve_model_target
 from . import inference_devices as devices
 from .annotation_loading import LOAD_SLOT, available_memory, registered_budget
+
+
+_LOG = logging.getLogger(__name__)
 
 
 _NAMES = {"yolov8": "YOLOv8", "yolo11": "YOLO11", "yolo26": "YOLO26"}
@@ -94,9 +98,19 @@ def _runner(lake, entry, descriptor, target, device, model_params):
         if runner is None or str(runner.device) != device:
             raise ModelLakeError("annotation_device_unavailable")
         runner.strict_device = True
-        with tempfile.TemporaryFile(mode="w+b") as checkpoint:
-            _frozen_checkpoint(lake, entry, checkpoint)
-            runner.load_registered_weights(checkpoint, target, entry["source"]["classes"])
+        if entry.get("intake"):
+            if device != "cpu":
+                raise ModelLakeError("annotation_device_unavailable")
+            source = entry["source"]
+            initialization, data = lake.tensor_initialization(entry["id"],source["sha256"],
+                model=target.model_identity,classes=source["plan"]["split_plan"]["class_map_digest"],operation="evaluate")
+            if initialization != source["plan"]["initialization"]:
+                raise ModelLakeError("artifact_invalid")
+            runner.load_intake_weights(data, initialization, target, source["classes"])
+        else:
+            with tempfile.TemporaryFile(mode="w+b") as checkpoint:
+                _frozen_checkpoint(lake, entry, checkpoint)
+                runner.load_registered_weights(checkpoint, target, entry["source"]["classes"])
         devices.move(runner, device, lambda: runner._model.to(device))
         return runner
     except BaseException:
@@ -111,12 +125,15 @@ def runtime(session):
 
     status = _status(session)
     active, requested = status.loaded_model, status.requested_model
+    with session._lock:
+        operational=(session.ai_active_config or {}).get("operational_settings")
     return {"version_id": active.version_id if active else None,
             "sha256": active.checkpoint_sha256 if active else None,
             "preview": active.preview if active else False, "loading": status.loading,
             "requested_version": requested.version_id if requested else None, "error": status.error_code,
             "device": active.device if active and active.version_id else None,
-            "loaded_model": active, "requested_model": requested, "attempt_id": status.load_attempt_id}
+            "loaded_model": active, "requested_model": requested, "attempt_id": status.load_attempt_id,
+            "operational_settings":operational if active else None}
 
 
 def compatible_classes(classes, labels):
@@ -126,6 +143,12 @@ def compatible_classes(classes, labels):
 
 
 def _eligible(state, entry, mode):
+    if entry.get("intake"):
+        from core.trainer.operational_campaign import selection
+        selected = selection(state)
+        if mode != "active" or not selected or selected["kind"] != "intake" or selected["id"] != entry["id"]:
+            raise ModelLakeError("stale_revision")
+        return
     if entry["status"] == "rejected":
         raise ModelLakeError("version_rejected")
     if mode == "preview" and entry["status"] != "candidate":
@@ -158,8 +181,23 @@ def start_load(session, lake, *, version_id, preview, revision, trust_acknowledg
         with lake._change(revision) as (directory, state):
             if mode == "active":
                 version_id = state["active"]
-            entry = lake._version(state, version_id)
+            if mode == "active" and version_id is None:
+                from core.trainer.operational_campaign import selection, anchor_entry
+                selected = selection(state)
+                if not selected or selected["kind"] != "intake":
+                    raise ModelLakeError("version_not_found")
+                if device != "cpu":
+                    raise ModelLakeError("annotation_device_unavailable")
+                entry = anchor_entry(lake,directory,state)
+                version_id = entry["id"]
+            else:
+                entry = lake._version(state, version_id)
             _eligible(state, entry, mode)
+            from core.trainer.operational_campaign import selection
+            selected=selection(state)
+            operational=selected if selected and selected["id"]==entry["id"] and mode!="preview" else None
+            if operational is not None and device!=operational["device"]:
+                raise ModelLakeError("operational_device_mismatch")
             source = entry["source"]
             if binding and source["sha256"] != binding.sha256:
                 raise ModelLakeError("artifact_invalid")
@@ -168,7 +206,7 @@ def start_load(session, lake, *, version_id, preview, revision, trust_acknowledg
             identity = target.model_identity
             config = {
                 "category": _category(target.task), "model": descriptor.name, "size": identity.model_scale,
-                "weights": "registered", "source_type": "registered_trainer", "backend": descriptor.backend,
+                "weights": "registered", "source_type": "imported_tensor" if entry.get("intake") else "registered_trainer", "backend": descriptor.backend,
                 "model_lake_scope": lake.project.scope_id, "model_version_id": version_id,
                 "model_lake_preview": preview, "checkpoint_sha256": source["sha256"],
                 "model_family": identity.model_family, "model_task": target.task, "requested_device": device,
@@ -177,6 +215,9 @@ def start_load(session, lake, *, version_id, preview, revision, trust_acknowledg
                 "destination_scope": destination, "dataset_generation": epoch, "selection_mode": mode,
                 "registered_classes": source["classes"],
             }
+            if operational is not None:
+                config["operational_settings"]=operational["evaluation_settings"]
+                config["operational_campaign_id"]=operational["campaign_id"]
             if binding:
                 lake._verify_version(directory, entry)
             lease.enter_context(hold(lake.project, version_id))
@@ -186,7 +227,8 @@ def start_load(session, lake, *, version_id, preview, revision, trust_acknowledg
             if not compatible_classes(source["classes"], session.labels):
                 raise ModelLakeError("annotation_class_mapping_changed")
             ai = session.get_ai_settings()
-            params = {"conf": ai.get("confidence", 0.25), "iou": ai.get("iou_threshold", 0.45)}
+            params = (operational["inference_parameters"].copy() if operational is not None else
+                      {"conf": ai.get("confidence", 0.25), "iou": ai.get("iou_threshold", 0.45)})
             attempt = session.begin_ai_attempt(config)
         thread = threading.Thread(target=_load, args=(session, lake, entry, descriptor, target, device,
                                                        params, config, attempt, revision, dataset, lease),
@@ -211,14 +253,21 @@ def _load(session, lake, entry, descriptor, target, device, params, config, atte
             return
         resolved = devices.resolve(descriptor, device, registered=True)
         runner = _runner(lake, entry, descriptor, target, resolved, params)
+        if "operational_settings" in config:
+            runner.bind_operational_settings(config["operational_settings"])
         devices.verify(runner, resolved, weights=True)
         config = {**config, "resolved_device": resolved}
         with lake._change(revision) as (directory, state):
-            current = lake._version(state, entry["id"])
+            if entry.get("intake"):
+                from core.trainer.operational_campaign import anchor_entry
+                current = anchor_entry(lake,directory,state)
+            else:
+                current = lake._version(state, entry["id"])
             if current != entry:
                 raise ModelLakeError("stale_revision")
             _eligible(state, current, config["selection_mode"])
-            lake._verify_version(directory, current)
+            if not current.get("intake"):
+                lake._verify_version(directory, current)
             if _dataset_scope(dataset) != config["destination_scope"]:
                 raise ModelLakeError("project_changed")
             with session._lock:
@@ -238,6 +287,9 @@ def _load(session, lake, entry, descriptor, target, device, params, config, atte
                 _dispose_runner(previous)
                 session.discard_prediction_lock(previous, lock)
     except Exception as error:
+        # Keep the actual local exception available for diagnosis without
+        # exposing paths, checkpoint details or tracebacks to HTTP clients.
+        _LOG.exception("Registered annotation model load failed")
         _load_failed(session, attempt, getattr(devices.load_error(error), "code", "annotation_load_failed"))
     finally:
         try:

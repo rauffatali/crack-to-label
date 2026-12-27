@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import ExternalWeights from './ExternalWeights'
 import { Link } from 'react-router-dom'
 import axios from 'axios'
 import { api, modelLakeError, type LakeInventory, type LakeVersion, type TrainerLibraryRun,
@@ -313,6 +314,8 @@ export default function TrainerModelLibrary({scope,authority,inventory,refreshRe
         </div>
         <TrainerRefreshButton disabled={busy||registryBusy} onRefresh={()=>{refreshRegistry();void load(null)}}/>
       </div>
+      {inventory && <ExternalWeights key={scope} authority={authority} inventory={inventory}
+        disabled={registryBusy || !registryFresh} refresh={refreshRegistry}/>}
       <dl className="mt-4 grid gap-2 sm:grid-cols-2">
         <div className="rounded-md border border-gray-700 bg-gray-900/50 p-3">
           <dt className="text-sm text-gray-400">Completed training runs{page?.next_after_run_id?' (loaded)':''}</dt>
@@ -335,7 +338,7 @@ export default function TrainerModelLibrary({scope,authority,inventory,refreshRe
       </div>
       {error&&<p role="alert" className="mt-3 text-sm text-amber-300">Model results could not be verified: {error}{page?' · Showing previously loaded results.':''}</p>}
       {busy&&!page&&<p role="status" className="mt-3 text-xs text-gray-400">Reading completed training and test summaries…</p>}
-      {page?.evaluation_pending&&<p role="status" className="mt-2 text-xs text-sky-300">Evaluation in progress{activity?` · ${knownRuns.get(activity.source_run_id)?.experiment_name??short(activity.source_run_id)} · ${activity.checkpoint_role==='best'?'Best':'Last'} checkpoint · ${activity.dataset==='independent_test'?'Held-out test set':'Training validation set'}`:''} · Results update after completion.</p>}
+      {page?.evaluation_pending&&<p role="status" className="mt-2 text-xs text-sky-300">Evaluation in progress{activity && "intake_id" in activity && activity.intake_id ? ` · Original weights ${short(activity.intake_id)} · ${activity.dataset==='independent_test'?'Held-out test set':'Training validation set'}` : activity?.source_run_id?` · ${knownRuns.get(activity.source_run_id)?.experiment_name??short(activity.source_run_id)} · ${activity.checkpoint_role==='best'?'Best':'Last'} checkpoint · ${activity.dataset==='independent_test'?'Held-out test set':'Training validation set'}`:''} · Results update after completion.</p>}
       {statusError&&<p role="alert" className="mt-2 text-xs text-amber-300">Evaluation status temporarily unavailable. Retrying status only.</p>}
       {busy&&page&&!page.evaluation_pending&&<p role="status" className="mt-3 text-xs text-gray-400">Updating recorded results…</p>}
       {!fresh&&page&&!busy&&<p className="mt-2 text-xs text-gray-400">Previously loaded results · not freshly verified.</p>}

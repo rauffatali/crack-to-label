@@ -129,7 +129,9 @@ def _references(runs, receipts, lake):
         if evaluation:
             selection = evaluation.get("selection") or {}
             add("snapshot", selection.get("snapshot_id"), "run", run_id, "retained_evaluation_snapshot", True)
-            add("workspace", evaluation["source_run_id"], "run", run_id, "evaluation_source", active)
+            add("provider_publication", evaluation.get("source_publication_id"), "run", run_id,
+                "retained_evaluation_source_dataset", live or run["state"] == "SUCCEEDED")
+            add("workspace", evaluation.get("source_run_id"), "run", run_id, "evaluation_source", active)
         parent = (run["plan"].get("initialization") or {}).get("version_id")
         add("model_version", parent, "run", run_id, "registered_parent", live)
         from .training_continuation import continuation_of
@@ -140,7 +142,7 @@ def _references(runs, receipts, lake):
         live = receipt["phase"] in {"accepted", "preparing"}
         reason = "pending_preparation" if live else "historical_submission"
         prep = receipt.get("preparation") or {}
-        add("snapshot", intent.get("snapshot_id"), "submission", receipt["submission_id"],
+        add("snapshot", intent.get("preparation", intent).get("snapshot_id"), "submission", receipt["submission_id"],
             reason if live else "retained_submission_snapshot", True)
         publication = prep.get("publication_id") or receipt["publication_id"]
         if live and not publication:
@@ -153,7 +155,7 @@ def _references(runs, receipts, lake):
             add("workspace", receipt["retry_of"], "submission", receipt["submission_id"], "linked_retry", live)
         if receipt["kind"] == "evaluation":
             add("workspace", intent.get("source_run_id"), "submission", receipt["submission_id"], "pending_evaluation", live)
-            add("snapshot", (intent.get("selection") or {}).get("snapshot_id"),
+            add("snapshot", intent.get("snapshot_id") or (intent.get("selection") or {}).get("snapshot_id"),
                 "submission", receipt["submission_id"], reason if live else "retained_submission_snapshot", True)
     for version_id, version in lake["versions"].items():
         source = version["source"]
@@ -176,6 +178,28 @@ def _references(runs, receipts, lake):
         add("model_version", baseline["version_id"], "model_lake", baseline["evaluation_id"],
             "scientific_baseline", True)
     for event in lake["events"]:
+        if event.get("action") == "declare_operational_campaign":
+            campaign = event["campaign"]
+            for field in ("population_snapshot_id","training_snapshot_id","test_snapshot_id"):
+                add("snapshot", campaign["partition"][field], "operational_campaign", campaign["id"],
+                    "reserved_operational_population", True)
+            add("provider_publication", campaign["preparation"]["publication_id"],
+                "operational_campaign", campaign["id"], "reserved_operational_preparation", True)
+            add("model_artifact", campaign["anchor"]["sha256"], "operational_campaign", campaign["id"],
+                "original_rollback_anchor", True)
+        if event.get("action") == "attach_intake_evaluation":
+            result = event["entry"]["result"]
+            evidence_id = event["evaluation_id"]
+            intent = result["evaluation"]
+            add("workspace", result["run_id"], "evaluation_evidence", evidence_id, "portable_evidence", False)
+            add("snapshot", result["provenance"]["snapshot_id"], "evaluation_evidence", evidence_id,
+                "retained_intake_source_snapshot", True)
+            add("snapshot", (intent.get("selection") or {}).get("snapshot_id"), "evaluation_evidence",
+                evidence_id, "retained_intake_evaluation_snapshot", True)
+            add("provider_publication", intent.get("source_publication_id"), "evaluation_evidence",
+                evidence_id, "retained_intake_source_dataset", True)
+            add("provider_publication", result["provenance"]["publication_id"], "evaluation_evidence",
+                evidence_id, "retained_intake_evaluation_dataset", True)
         previous = event.get("previous_active")
         add("model_version", previous, "model_lake_revision", str(event["revision"]), "rollback_history", True)
     return values, active_provider
@@ -358,8 +382,9 @@ def inventory(project, *, store=None, lake_state=None):
             add("evaluation_evidence", evidence_id, logical=len(domain._canonical(evidence)),
                 blockers=("registered_evaluation_history",))
     for name in _entries(owned_models.root):
-        if name.endswith(".pt") and _DIGEST.fullmatch(name[:-3]):
-            add("model_artifact", name[:-3], path=owned_models.root / name,
+        digest, _, suffix = name.rpartition(".")
+        if suffix in {"pt", "safetensors"} and _DIGEST.fullmatch(digest):
+            add("model_artifact", digest, path=owned_models.root / name,
                 blockers=("registered_or_unverified_custody",))
 
     return _inventory_response(scope, items, root, lake.get("capacity", {}).get("limit_bytes"))

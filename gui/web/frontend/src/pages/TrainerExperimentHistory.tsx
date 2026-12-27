@@ -89,6 +89,7 @@ type Review={operation:'archive'|'restore';choices:CleanupChoice[];revision:numb
 type DeletionReview={preview:TrainerDeletionPreview;names:string[]}
 type ArtifactReview={preview:TrainerArtifactCleanupPreview;names:string[]}
 const deletionBlockers:Record<string,string>={
+  registered_intake_evidence:'Imported checkpoint evaluation evidence - protected by Model Lake',
   registered_checkpoint:'Registered checkpoint — protected by Model Lake',
   registered_evaluation_evidence:'Registered evaluation evidence — protected by Model Lake',
   dependent_evaluation:'Dependent evaluation — select it in the same deletion batch',

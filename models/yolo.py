@@ -162,7 +162,35 @@ class YOLOModelRunner(BaseModelRunner):
         self._model = RegisteredYOLO(target.resource_name, task=target.task)
         self._names = self._model.names
 
+    def load_intake_weights(self, data, initialization, target, classes):
+        """Install the selected immutable original from numeric tensors only."""
+        if _ULTRALYTICS_STORAGE_ERROR is not None or YOLO is None:
+            raise RuntimeError("Ultralytics configuration storage is unavailable.")
+        import ultralytics
+        from models.ultralytics.train.tensor_weights import annotation_model
+
+        class TensorYOLO(YOLO):
+            def _load(self, weights, task=None):
+                self.model = annotation_model(data, classes, initialization, ultralytics, torch)
+                self.task = task
+                self.ckpt = None
+                self.ckpt_path = None
+                self.model_name = weights
+                self.overrides = {"task": self.task, "model": weights}
+                self.model.args = self.overrides.copy()
+
+        self._model = TensorYOLO(target.resource_name, task=target.task)
+        self._names = self._model.names
+
+    def bind_operational_settings(self, settings):
+        from core.trainer.operational_campaign import inference_parameters
+        # The selected model's exact prospective parameters cannot be replaced
+        # by later annotation settings or extra prediction arguments.
+        self._operational_params=inference_parameters(settings)
+
     def _predict_kwargs(self) -> dict:
+        if getattr(self,"_operational_params",None) is not None:
+            return dict(self._operational_params)
         model_kwargs = dict(self.model_params or {})
         if "threshold" in model_kwargs and "conf" not in model_kwargs:
             try:
@@ -183,7 +211,7 @@ class YOLOModelRunner(BaseModelRunner):
             raise RuntimeError("YOLO runner was not loaded.")
 
         model_kwargs = self._predict_kwargs()
-        if extra_kwargs:
+        if extra_kwargs and getattr(self,"_operational_params",None) is None:
             model_kwargs.update(extra_kwargs)
 
         tmp_project = tempfile.mkdtemp(prefix="ultralytics-")

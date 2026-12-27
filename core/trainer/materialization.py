@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 import hashlib
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -248,6 +249,8 @@ def _realize(session, spec, *, root, project, publication_guard, expected_bindin
     except MaterializationError:
         raise
     except StorageError as exc:
+        if exc.code == "storage_unavailable":
+            logging.getLogger(__name__).exception("Snapshot storage operation failed")
         code = (exc.code if exc.code in {"storage_busy", "legacy_training_root_conflict"} else
                 "snapshot_write_failed" if exc.code == "storage_unavailable" else "unsafe_path")
         raise MaterializationError(code, "Trainer project storage is unavailable, conflicting or unsafe.") from None
@@ -266,6 +269,7 @@ def _realize(session, spec, *, root, project, publication_guard, expected_bindin
         )
         raise MaterializationError(code, "The active source context changed or is unsafe.") from exc
     except OSError as exc:
+        logging.getLogger(__name__).exception("Snapshot storage operation failed")
         raise MaterializationError("snapshot_write_failed", "Snapshot storage operation failed.") from exc
 
 

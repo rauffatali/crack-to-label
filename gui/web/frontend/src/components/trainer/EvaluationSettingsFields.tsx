@@ -12,15 +12,32 @@ export const evaluationSettingFields=[
   ['seed','Seed',0,4294967295,1],
 ] as const
 
-export function EvaluationNumericFields({settings,onChange,disabled=false}:{
-  settings:TrainerEvaluationConfig;onChange:(settings:TrainerEvaluationConfig)=>void;disabled?:boolean
+export function EvaluationNumericFields({settings,onChange,disabled=false,segmentation=false}:{
+  settings:TrainerEvaluationConfig;onChange:(settings:TrainerEvaluationConfig)=>void;disabled?:boolean;segmentation?:boolean
 }){
   return <>{evaluationSettingFields.map(([key,label,min,max,step])=>{
     const scale=key.endsWith('_ppm')?1e6:1
     return <label key={key}>{label}<input className="input block w-full" type="number" required min={min} max={max} step={step}
       disabled={disabled} value={Number.isFinite(settings[key])?settings[key]/scale:''}
       onChange={event=>onChange({...settings,[key]:Math.round(event.target.valueAsNumber*scale)})}/></label>
-  })}</>
+  })}
+  {segmentation && <fieldset className="col-span-full space-y-2 text-sm">
+    <legend className="font-medium">Pixel and shape metrics</legend>
+    <p className="text-gray-300">Confidence above filters detections for AP ranking. Choose the operating threshold on validation data before testing.</p>
+    <label className="flex items-center gap-2"><input type="checkbox" disabled={disabled}
+      checked={settings.pixel_confidence_ppm!==undefined}
+      onChange={event=>{
+        const next={...settings}
+        if(event.target.checked)next.pixel_confidence_ppm=settings.confidence_ppm
+        else delete next.pixel_confidence_ppm
+        onChange(next)
+      }}/>Use a separate operating threshold</label>
+    {settings.pixel_confidence_ppm!==undefined && <label>Pixel confidence (0–1)
+      <input className="input block w-full" type="number" disabled={disabled} min={.000001} max={1} step={.000001} required
+        value={Number.isFinite(settings.pixel_confidence_ppm)?settings.pixel_confidence_ppm/1e6:''}
+        onChange={event=>onChange({...settings,pixel_confidence_ppm:Math.round(event.target.valueAsNumber*1e6)})}/>
+    </label>}
+  </fieldset>}</>
 }
 
 export function EvaluationGeometryIssues({issues}:{issues:import('../../api/client').EvaluationGeometryIssue[]}){

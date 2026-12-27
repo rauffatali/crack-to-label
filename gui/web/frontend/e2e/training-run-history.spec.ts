@@ -818,6 +818,24 @@ test('training resends the same project-bound intent after losing both responses
   await expect(page.getByLabel('Image size', { exact: true })).toHaveValue('160')
   await expect(page.getByText('Official checkpoint verified.', { exact: true }).first()).toBeVisible()
   expect(acquisitions).toBe(1)
+  await page.route(url=>url.pathname==='/api/model-lake',route=>route.fulfill({json:{
+    scope, revision:1, versions:[], intake:[{id:train, sha256:sha, kind:'imported', name:'Road tensors',
+      bytes:1234, tensor_training:true},{id:validation, kind:'transfer', name:'Copied checkpoint', tensor_training:false}],
+  }}), {times:1})
+  await expect(page.getByLabel('Initialization', { exact: true }).locator('option[value="tensor"]')).toHaveCount(1)
+  await page.getByLabel('Initialization', { exact: true }).selectOption('tensor')
+  const tensor = page.getByLabel('Imported tensor weights', {exact:true})
+  await tensor.selectOption(train)
+  await expect(tensor.locator('option')).toHaveCount(2)
+  await expect(page.getByText(sha,{exact:true})).toBeVisible()
+  await expect(page.getByLabel('Customize advanced settings')).toBeHidden()
+  const trustTensor=page.getByRole('checkbox',{name:/I trust these exact weights/})
+  await expect(trustTensor).not.toBeChecked()
+  await trustTensor.check()
+  await page.screenshot({path:testInfo.outputPath('tensor-initialization.png'),fullPage:true})
+  await tensor.selectOption('')
+  await tensor.selectOption(train)
+  await expect(trustTensor).not.toBeChecked()
   await page.getByLabel('Initialization', { exact: true }).selectOption('upload')
   await expect(next).toBeDisabled()
   await page.getByLabel('Checkpoint file', { exact: true }).setInputFiles({ name: 'test.pt', mimeType: 'application/octet-stream', buffer: fixture })
@@ -1555,6 +1573,53 @@ test('a late comparison never replaces the latest selection', async ({ page },te
 })
 
 
+test('imported anchor exposes held-out child comparison with an explicit unverified warning', async ({page})=>{
+  await installMockBackend(page)
+  const scope='a'.repeat(64), anchor='1'.repeat(32), child='2'.repeat(32), source='3'.repeat(32)
+  const intake='b'.repeat(64), digest='c'.repeat(64), childDigest='d'.repeat(64), snapshot='e'.repeat(64)
+  const common={execution_kind:'ultralytics_train_v1',state:'SUCCEEDED',revision:8,
+    created_at:'2026-12-03T08:00:00Z',progress:{completed:3,total:3},evaluation_dataset:'independent_test'}
+  const peers=[
+    {...common,run_id:anchor,evaluation_intake_id:intake,result:{kind:'ultralytics_train_v1',output_sha256:digest}},
+    {...common,run_id:child,evaluation_source_run_id:source,result:{kind:'ultralytics_train_v1',output_sha256:childDigest}},
+  ]
+  const scores={precision:.5,recall:.5,map50:.5,map50_95:.5}
+  const result={
+    kind:'evaluation',project_scope:scope,run_id:anchor,elapsed_seconds:1,output_sha256:digest,verification:'verified',
+    artifacts:[],evaluation:{intake_id:intake,checkpoint_sha256:digest,dataset:'independent_test',
+      selection:{snapshot_id:snapshot,member_ids:['f'.repeat(64)]},
+      settings:{image_size:96,batch_size:2,confidence_ppm:1000,iou_ppm:450000,max_detections:32,seed:19,precision:'fp32'}},
+    metrics:{images:1,instances:1,duration_ms:1000,box:scores,mask:null,
+      classes:[{class_id:0,label:'crack',instances:1,box:scores,mask:null}]},
+    population:{labels:['crack'],source_counts:[1],evaluated_counts:[1],digest},
+    provenance:{plan_id:digest,snapshot_id:snapshot,split_plan:{train_member_ids:[],validation_member_ids:[]},
+      model_identity:{model_family:'yolov8',model_scale:'n',architecture_head:'detect'},
+      training_config:{epochs:1,batch_size:2,training_seed:19},execution_profile:'trusted-local-v1',device:'cpu',
+      initialization:{kind:'imported_safetensors',version_id:intake,checkpoint_sha256:digest}},
+  }
+  const {intake_id:unused,...commonIntent}=result.evaluation
+  const adapted={...result,run_id:child,output_sha256:childDigest,
+    evaluation:{...commonIntent,source_run_id:source,checkpoint_role:'last',checkpoint_sha256:childDigest}}
+  await page.route('**/api/trainer/current-project',r=>r.fulfill({json:{project_scope:scope}}))
+  await page.route('**/api/trainer/runs?**',r=>r.fulfill({json:{items:peers,next_after_run_id:null}}))
+  await page.route(url=>url.pathname==='/api/trainer/runs/'+anchor,r=>r.fulfill({json:{project_scope:scope,run:peers[0]}}))
+  await page.route(`**/api/trainer/runs/${anchor}/results?**`,r=>r.fulfill({json:result}))
+  await page.route(`**/api/trainer/runs/${anchor}/comparison?**`,r=>{
+    expect(new URL(r.request().url()).searchParams.get('other_run_id')).toBe(child)
+    return r.fulfill({json:{classification:'strict',differences:[],comparison_kind:'adaptation',
+      independence:'unknown',retention:'unknown',eligible:false,other:adapted}})
+  })
+  await openTrainingHistory(page)
+  await page.getByRole('row').filter({hasText:anchor}).getByRole('button',{name:'View verified results'}).click()
+  await page.getByRole('tab',{name:'Evaluation',exact:true}).click()
+  await page.getByLabel('Compare with').selectOption(child)
+  await expect(page.getByText('Technical comparison only. Acquisition independence and original-domain retention remain unverified. Not eligible for adoption or promotion.')).toBeVisible()
+  const panel=page.getByRole('region',{name:'Compare evaluations'})
+  await expect(panel.getByRole('columnheader',{name:'Imported box'})).toBeVisible()
+  await expect(panel.getByRole('columnheader',{name:'last box'})).toBeVisible()
+})
+
+
 test('frozen test selection, crack metric settings and comparable result sorting', async ({ page }) => {
   await installMockBackend(page)
   const scope = 'a'.repeat(64), snapshot = 'b'.repeat(64), binding = 'c'.repeat(64)
@@ -1576,7 +1641,7 @@ test('frozen test selection, crack metric settings and comparable result sorting
     device:'cpu',platform:'windows',settings,images:1,labels:['crack'],validation:{box:.5,mask:.4},
     box:{map50_95:ap,map50:.8,precision:ap,recall:.4},mask:{map50_95:ap,map50:.7,precision:1-ap,recall:.3},classes:[{class_id:0,label:'crack',foreground_positive:{mean_dice:.6,mean_iou:.5},
       shape:{cldice:stats(cldice),boundary_fscore:stats(.5),boundary_fscore_sensitivity:stats(.6),
-        assd_pixels:stats(distance),hd95_pixels:stats(distance)}}]})
+        assd_pixels:id===other?{...stats(distance),image_count:2}:stats(distance),hd95_pixels:stats(distance)}}]})
   await page.route('**/api/trainer/current-project', r=>r.fulfill({json:{project_scope:scope}}))
   await page.route('**/api/trainer/runs?**', r=>r.fulfill({json:{items:[run],next_after_run_id:null}}))
   await page.route('**/api/trainer/model-library?**', r=>r.fulfill({json:{project_scope:scope,
@@ -1636,7 +1701,8 @@ test('frozen test selection, crack metric settings and comparable result sorting
       issues:geometryChecks===1?[{image:candidate.normalized_rel_path,code:'ambiguous_training_geometry_representations'}]:[]}})
   })
   await page.route('**/api/trainer/evaluations',r=>{
-    expect(r.request().postDataJSON()).toMatchObject({source_run_id:source,dataset:'independent_test',snapshot_id:snapshot,settings})
+    expect(r.request().postDataJSON()).toMatchObject({source_run_id:source,dataset:'independent_test',snapshot_id:snapshot,
+      settings:{...settings,pixel_confidence_ppm:340000}})
     submitted=true
     return r.fulfill({status:202,json:{kind:'evaluation',scope_id:scope,submission_id:r.request().postDataJSON().submission_id,status:'finished',run_id:null,error:null,evaluation_source_run_id:source,evaluation_dataset:'independent_test',evaluation_checkpoint_role:'best'}})
   })
@@ -1657,6 +1723,9 @@ test('frozen test selection, crack metric settings and comparable result sorting
   await expect(comparison.locator('tbody tr').first()).toContainText(source.slice(0,12))
   await comparison.getByRole('button',{name:'Mask quality'}).click()
   await expect(comparison.locator('tbody tr').first()).toContainText(other.slice(0,12))
+  await comparison.getByRole('button',{name:/ASSD/}).click()
+  await expect(comparison.locator('tbody tr').first()).toContainText(source.slice(0,12))
+  await expect(comparison.locator('tbody tr').last()).toContainText('1 of 2 defined')
   await comparison.getByRole('button',{name:/HD95/}).click()
   await expect(comparison.locator('tbody tr').first()).toContainText(other.slice(0,12))
   await page.getByRole('link',{name:'Evaluate on test set',exact:true}).click()
@@ -1666,6 +1735,8 @@ test('frozen test selection, crack metric settings and comparable result sorting
   await expect(page.getByLabel('Reuse frozen snapshot ID')).toHaveValue(snapshot)
   await expect(page.getByLabel('Image size (px)')).toHaveValue('192')
   await expect(page.getByLabel('Boundary tolerance (pixels)')).toHaveValue('2')
+  await page.getByLabel('Use a separate operating threshold').check()
+  await page.getByLabel('Pixel confidence (0–1)').fill('0.34')
   await expect(page.getByLabel('Frozen dataset partition')).toHaveValue(snapshot)
   await page.getByLabel('Frozen dataset partition').selectOption('')
   await page.getByLabel('Frozen dataset partition').selectOption(snapshot)
@@ -1975,6 +2046,94 @@ test('live monitor preserves observed batches, task metrics and durable completi
   await expect(panel.getByText('Cancelled',{exact:true})).toBeVisible()
   await expect(panel.getByRole('button',{name:'Cancel run',exact:true})).toHaveCount(0)
   expect(cancelRequests).toBe(1)
+})
+
+for (const scenario of ['validation','held-out evaluation','reserved operational evaluation','unavailable reservation lookup'] as const) test(`prepared tensor ${scenario} uses the exact saved source without launching training`, async ({page},testInfo)=>{
+  const heldOut=scenario==='held-out evaluation'
+  const reserved=scenario==='reserved operational evaluation'
+  const unavailable=scenario==='unavailable reservation lookup'
+  await installMockBackend(page)
+  const scope='a'.repeat(64), submission='22222222222242228222222222222222'
+  const name='Original weights validation'
+  const intent={project_scope:scope,submission_id:submission,prepare_only:true,experiment_name:name,
+    model:'yolov8n.pt',epochs:1,batch_size:2,training_seed:19,profile:'trusted-local-v1',device:'cpu',
+    workload:'smoke',snapshot_id:'b'.repeat(64),tensor_parent:{version_id:'c'.repeat(64),sha256:'d'.repeat(64),trust_acknowledged:true},
+    split:{kind:'explicit',policy_version:1,train_member_ids:['1'.repeat(64)],validation_member_ids:['2'.repeat(64)]}}
+  const receipt={scope_id:scope,submission_id:submission,kind:'training',prepare_only:true,experiment_name:name,
+    status:'preparation_ready',run_id:null,revision:3,run_revision:null,retry_of:null,error:null,
+    created_at:'2026-12-02T09:00:00Z',updated_at:'2026-12-02T09:00:00Z',
+    preparation:{phase:'ready',publication_id:'3'.repeat(64),completed:7,total:7}}
+  await page.route('**/api/trainer/current-project', r=>r.fulfill({json:{project_scope:scope}}))
+  await page.route(url=>url.pathname==='/api/trainer/capabilities',r=>r.fulfill({json:{
+    project_scope:scope,control_token:'f'.repeat(64),framework_available:true,preparation_recovery_version:1,held_out_evaluation_version:1,
+    models:[{resource:'yolov8n.pt',checkpoint_supported:true}],profiles:{'trusted-local-v1':['cpu']},
+    devices:[{id:'cpu',label:'CPU'}],checkpoint_assets:[],limits:{}}}))
+  await page.route('**/api/trainer/runs?**', r=>r.fulfill({json:{items:[],next_after_run_id:null}}))
+  await page.route(url=>url.pathname==='/api/trainer/submissions',r=>r.fulfill({json:{
+    project_scope:scope,items:[receipt],next_after_submission_id:null}}))
+  const path='/api/trainer/submissions/'+submission
+  await page.route(url=>url.pathname===path,r=>r.fulfill({json:receipt}))
+  await page.route(url=>url.pathname===path+'/configuration',r=>r.fulfill({json:{project_scope:scope,submission_id:submission,intent}}))
+  let starts=0, lakeReads=0
+  const requests: Record<string,unknown>[]=[]
+  const reservedSettings={image_size:160,batch_size:1,confidence_ppm:2500,iou_ppm:350000,max_detections:24,seed:27,precision:'fp32',inference_profile:'square_letterbox_v1'}
+  const campaign={id:'8'.repeat(64),anchor:{id:intent.tensor_parent.version_id,sha256:intent.tensor_parent.sha256},
+    revision:2,role:'target_operational',criteria:{min_images:2,min_groups:1,min_instances_per_class:1,min_ap_ppm:100000},
+    settings:reservedSettings,policy:{id:'9'.repeat(64),rules:[]},partition_id:'7'.repeat(64),
+    test_snapshot_id:'6'.repeat(64),preparation_id:submission}
+  await page.route(url=>url.pathname==='/api/model-lake',r=>{
+    lakeReads++
+    expect(new URL(r.request().url()).searchParams.get('project_scope')).toBe(scope)
+    expect(r.request().headers()['x-trainer-control']).toBe('f'.repeat(64))
+    if(unavailable)return r.fulfill({status:503,json:{detail:{code:'unavailable'}}})
+    return r.fulfill({json:{scope,revision:2,active:null,baseline:null,policy:null,assessment:null,versions:[],intake:[],
+      operational_campaigns:reserved?[campaign]:[],runtime:{version_id:null,preview:false,loading:false,error:null},
+      capacity:{artifact_bytes:0,limit_bytes:100000,max_versions:128,registry_bytes:0,registry_bytes_remaining:4096,
+        max_revisions:512,revisions_remaining:512,max_evaluations_per_version:8}}})
+  })
+  await page.route(url=>url.pathname===path+'/launch-prepared',r=>{starts++;return r.abort()})
+  await page.route(url=>url.pathname==='/api/trainer/evaluations',r=>{
+    const body=r.request().postDataJSON()
+    requests.push(body)
+    return r.fulfill({status:202,json:{scope_id:scope,submission_id:body.submission_id,kind:'evaluation',
+      evaluation_intake_id:intent.tensor_parent.version_id,evaluation_dataset:(heldOut||reserved)?'independent_test':'training_validation',status:'preparing'}})
+  })
+  await openTrainingHistory(page)
+  await page.getByRole('link',{name,exact:true}).click()
+  const evaluate=page.getByRole('button',{name:'Evaluate original weights'})
+  if(reserved)await expect(page.getByText('Reserved operational target: '+campaign.test_snapshot_id.slice(0,12))).toBeVisible()
+  if(heldOut){
+    await page.getByLabel('Original weights evaluation dataset').selectOption('independent_test')
+    await expect(evaluate).toBeDisabled()
+    await page.getByLabel('Reuse frozen snapshot ID').fill('bad')
+    await expect(evaluate).toBeDisabled()
+    await page.getByLabel('Reuse frozen snapshot ID').fill('e'.repeat(64))
+  }
+  await expect(evaluate).toBeEnabled()
+  await evaluate.scrollIntoViewIfNeeded()
+  await page.screenshot({path:testInfo.outputPath('tensor-validation.png')})
+  await evaluate.click()
+  if(unavailable){
+    await expect(page.getByText('Evaluation could not be confirmed. Check Training runs for the saved request before retrying.')).toBeVisible()
+    expect(requests).toHaveLength(0)
+    expect(starts).toBe(0)
+    expect(lakeReads).toBeGreaterThan(0)
+    return
+  }
+  await expect.poll(()=>requests.length).toBe(1)
+  expect(lakeReads).toBeGreaterThan(0)
+  expect(requests[0].preparation).toEqual(intent)
+  expect(requests[0].dataset).toBe((heldOut||reserved)?'independent_test':'training_validation')
+  if(reserved){
+    expect(requests[0].snapshot_id).toBe(campaign.test_snapshot_id)
+    expect(requests[0].settings).toEqual(reservedSettings)
+  }else if(heldOut)expect(requests[0].snapshot_id).toBe('e'.repeat(64))
+  else expect(requests[0]).not.toHaveProperty('snapshot_id')
+  if(!reserved)expect(requests[0].settings).toEqual({image_size:96,batch_size:2,confidence_ppm:1000,iou_ppm:450000,max_detections:32,seed:19,precision:'fp32'})
+  expect(requests[0]).not.toHaveProperty('source_run_id')
+  expect(requests[0]).not.toHaveProperty('checkpoint_role')
+  await expect(page).toHaveURL(/view=runs/)
+  expect(starts).toBe(0)
 })
 
 test('reopened Step 5 monitor waits for the durable successful run before offering results', async ({ page }) => {

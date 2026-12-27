@@ -405,14 +405,17 @@ def _validate_header(value):
     except _plan.TrainingPlanError as exc:
         _fail("plan_binding_mismatch" if exc.code == "training_plan_digest_mismatch" else "invalid_training_run")
     provider = value["execution_kind"] == PROVIDER_KIND
-    from .training_initialization import parent_of
+    from .training_initialization import TENSOR, weight_parent
 
     from .training_continuation import continuation_of
     continuation = continuation_of(value["plan"])
     if continuation is not None and (not provider or continuation["project_scope"] != value["scope_id"]
             or continuation["source_store_id"] != value["store_id"] or continuation["source_run_id"] == value["run_id"]):
         _fail("plan_binding_mismatch")
-    parent = parent_of(value["plan"])
+    parent = weight_parent(value["plan"])
+    if parent and parent["kind"] == TENSOR and (
+            (parent["operation"] == "evaluate") != (value.get("evaluation", {}).get("schema_version") == 4)):
+        _fail("plan_binding_mismatch")
     if parent is not None and (not provider or parent["project_scope"] != value["scope_id"]):
         _fail("plan_binding_mismatch")
     if "submission_admission" in value:
@@ -435,7 +438,22 @@ def _validate_header(value):
     if "evaluation" in value:
         from .evaluation import validate_intent
         validate_intent(value["evaluation"])
-        if not provider or value["evaluation"]["source_run_id"] == value["run_id"]:
+        intent = value["evaluation"]
+        if (intent["schema_version"] == 4 and (parent is None or parent["kind"] != TENSOR
+                or parent["operation"] != "evaluate" or parent["version_id"] != intent["intake_id"]
+                or any(intent[key] != parent[key] for key in ("checkpoint_sha256", "checkpoint_bytes")))):
+            _fail("plan_binding_mismatch")
+        if (intent["schema_version"] != 4 and intent.get("ranking_version") == 1
+                and (parent is None or parent["kind"] != TENSOR or parent["operation"] != "adapt"
+                     or intent["dataset"] != "independent_test"
+                     or intent["checkpoint_sha256"] == parent["checkpoint_sha256"])):
+            _fail("plan_binding_mismatch")
+        if intent.get("ranking_version")==1:
+            from models.ultralytics.train.tensor_weights import graph_spec
+            if (parent is None or parent["kind"]!=TENSOR
+                    or (intent["pixel_mode"]=="per_class")!=(graph_spec(parent["model_digest"]).task=="segment")):
+                _fail("plan_binding_mismatch")
+        if not provider or intent.get("source_run_id") == value["run_id"]:
             _fail()
     expected_executor = (provider_executor(value["executor_identity"].get("request_sha256"))
                          if provider and type(value["executor_identity"]) is dict else _EXECUTOR)

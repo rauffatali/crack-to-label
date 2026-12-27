@@ -78,9 +78,12 @@ def project_run_wire(value):
         projected["retry_of"] = value["submission"]["retry_of"]
     if "evaluation" in value:
         intent = value["evaluation"]
-        projected["evaluation_source_run_id"] = intent["source_run_id"]
+        if "intake_id" in intent:
+            projected["evaluation_intake_id"] = intent["intake_id"]
+        else:
+            projected["evaluation_source_run_id"] = intent["source_run_id"]
+            projected["evaluation_checkpoint_role"] = intent["checkpoint_role"]
         projected["evaluation_dataset"] = intent["dataset"]
-        projected["evaluation_checkpoint_role"] = intent["checkpoint_role"]
     projected["process_exit"] = value["launch"]["process_exit"] if value["launch"] else None
     from core.trainer.training_interruption import eligible, latest, recovery_id
     from core.trainer.training_continuation import continuation_of

@@ -43,7 +43,10 @@ export function testMetric(row: TrainerTestComparisonRow, metric: SortKey, class
   if (metric === 'val') return (row.task === 'instance_segmentation' ? row.validation?.mask : row.validation?.box) ?? null
   const cls = row.classes.find(item => item.class_id === classId)
   if (metric === 'dice' || metric === 'iou') return cls?.foreground_positive[metric === 'dice' ? 'mean_dice' : 'mean_iou'] ?? null
-  return cls?.shape?.[metric]?.mean ?? null
+  const reduction=cls?.shape?.[metric]
+  if ((metric==='assd_pixels'||metric==='hd95_pixels') &&
+      (!reduction?.image_count || reduction.defined_count!==reduction.image_count)) return null
+  return reduction?.mean ?? null
 }
 
 function sameCheckpoint(row:TrainerTestComparisonRow,version:LakeVersion){
@@ -156,7 +159,7 @@ export default function TrainerTestComparison({scope,authority,inventory,registr
         </select></label>}
         <button className="btn-ghost text-xs" onClick={()=>void navigator.clipboard.writeText(sample.snapshot_id)}>Copy test snapshot ID</button>
       </div>
-      <p className="text-xs text-gray-400">Population {sample.population_digest.slice(0,12)} · confidence {sample.settings.confidence_ppm/1e6} · NMS IoU {sample.settings.iou_ppm/1e6} · max detections {sample.settings.max_detections}.
+      <p className="text-xs text-gray-400">Population {sample.population_digest.slice(0,12)} · AP confidence {sample.settings.confidence_ppm/1e6}{sample.settings.pixel_confidence_ppm!==undefined && ' · pixel confidence '+sample.settings.pixel_confidence_ppm/1e6} · NMS IoU {sample.settings.iou_ppm/1e6} · max detections {sample.settings.max_detections}.
         {sample.settings.shape_metrics&&` Boundary tolerances ${sample.settings.shape_metrics.boundary_tolerance_pixels} / ${2*sample.settings.shape_metrics.boundary_tolerance_pixels} px.`}</p>
       <div className="overflow-x-auto"><table className="w-full text-sm text-left">
         <thead className="bg-gray-800"><tr><th className="p-2">Training run / checkpoint</th>{header('val','Validation AP',sample.task==='instance_segmentation'?'seg':'box')}
@@ -173,7 +176,7 @@ export default function TrainerTestComparison({scope,authority,inventory,registr
             <td key={column.key} className="p-2 tabular-nums">{formatScore(testMetric(row,column.key,classId))}</td>):
             keys.map(key=><td key={key} className="p-2 tabular-nums">{formatScore(testMetric(row,key,classId))}
               {key!=='dice'&&key!=='iou'&&row.classes.find(cls=>cls.class_id===classId)?.shape?.[key as TrainerShapeMetric]&&
-                <div className="text-[10px] text-gray-500">{row.classes.find(cls=>cls.class_id===classId)!.shape![key as TrainerShapeMetric].defined_count} defined</div>}</td>)}
+                <div className="text-xs text-gray-400">{row.classes.find(cls=>cls.class_id===classId)!.shape![key as TrainerShapeMetric].defined_count} of {row.classes.find(cls=>cls.class_id===classId)!.shape![key as TrainerShapeMetric].image_count} defined</div>}</td>)}
           <td className="p-2">
             <div className="flex min-h-8 items-center whitespace-nowrap"><Link aria-label="View evaluation" className="text-xs text-blue-300 underline underline-offset-2" to={`/trainer?view=results&run=${row.evaluation_run_id}`}>View</Link></div>
           </td>
@@ -183,7 +186,7 @@ export default function TrainerTestComparison({scope,authority,inventory,registr
           </td>
         </tr>)}</tbody>
       </table></div>
-      <p className="text-xs text-gray-400">AP denotes AP50–95 (IoU 0.50–0.95). AP50 and AP are retained metrics from the existing Ultralytics evaluator. Validation AP is for the primary task (box for detection, seg for instance segmentation). Mask metrics are foreground-positive class means; surface distances are lower-is-better. Different runtimes may affect numerical results. Choosing a model using these results makes this a selection benchmark, not an untouched publication test.</p>
+      <p className="text-xs text-gray-400">AP denotes AP50–95 (IoU 0.50–0.95). AP50 and AP are retained metrics from the existing Ultralytics evaluator. Validation AP is for the primary task (box for detection, seg for instance segmentation). Mask metrics are foreground-positive class means; lower surface distances are better. Distances with missing foreground cases are excluded from ranking. Different runtimes may affect numerical results. Choosing a model using these results makes this a selection benchmark, not an untouched publication test.</p>
     </>}
     {more&&<p className="text-xs text-gray-400">Load more history in the model library to discover additional evaluations.</p>}
   </section>

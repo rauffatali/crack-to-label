@@ -1,7 +1,7 @@
 import {labelProfile,labelDevice} from '../components/trainer/computeLabels'
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import axios from 'axios'
-import { api, canRetryTrainerPreparation, type TrainerSavedIntent, type LakeVersion, type TrainerCapabilities, type TrainerCandidate, type TrainerCandidateInventory, type TrainerCandidateScan, type TrainerSnapshotDetails, type TrainerStorageItem, type TrainerPreviousSplit, type TrainerSubmission, type PartitionCatalog, type PartitionSummary, type PartitionRole } from '../api/client'
+import { api, canRetryTrainerPreparation, type TrainerSavedIntent, type LakeVersion, type LakeOperationalCampaign, type StoredWeights, type TrainerCapabilities, type TrainerCandidate, type TrainerCandidateInventory, type TrainerCandidateScan, type TrainerSnapshotDetails, type TrainerStorageItem, type TrainerPreviousSplit, type TrainerSubmission, type PartitionCatalog, type PartitionSummary, type PartitionRole } from '../api/client'
 import LocalTrainingPanel from '../components/trainer/LocalTrainingPanel'
 import {PreparationPhases,PendingPreparationProgress,type PendingPreparation} from '../components/trainer/TrainerPreparationProgress'
 import { Link, useSearchParams } from 'react-router-dom'
@@ -17,6 +17,7 @@ import SplitMembershipReview from '../components/trainer/SplitMembershipReview'
 import TrainerDatasetPicker from '../components/trainer/TrainerDatasetPicker'
 import {newestDatasetFirst} from '../api/trainerDatasetLabels'
 import TrainingReviewDetails from '../components/trainer/TrainingReviewDetails'
+import HeldOutSnapshotPicker from '../components/trainer/HeldOutSnapshotPicker'
 import { describe } from './TrainerSubmissionHistory'
 import TrainerRecommendation, { recommendTraining } from '../components/trainer/TrainerRecommendation'
 
@@ -31,7 +32,8 @@ const stageHelp = [
 type Review = {
   scope: string; id: string; name: string; model: string; epochs: number; batch: number;
   seed: number; train: number; validation: number; profile: string; device: string;
-  initialization: string; checkpoint: string; snapshot: string; workload: string;
+  tensorId?:string; initialization: string; checkpoint: string; snapshot: string; workload: string;
+  sourceMembers: string[];
   settings?: ResearchRecipe;
   resumeSource?: TrainerSavedIntent['resume_source'];
 }
@@ -41,10 +43,11 @@ function savedReview(intent: TrainerSavedIntent): Review {
     name: intent.experiment_name ?? 'Saved experiment', model: intent.model,
     epochs: intent.epochs, batch: intent.batch_size, seed: intent.training_seed,
     train: intent.split.train_member_ids.length, validation: intent.split.validation_member_ids.length,
+    sourceMembers: [...intent.split.train_member_ids,...intent.split.validation_member_ids],
     profile: intent.profile, device: intent.device, workload: intent.workload, snapshot: intent.snapshot_id,
-    settings: intent.research_settings, resumeSource:intent.resume_source,
-    initialization: intent.resume_source ? 'Stateful continuation ('+(intent.resume_source.source_recovery_sha256?'interrupted recovery':intent.resume_source.target_partition_id?'expanded dataset':'original dataset')+')' : intent.registered_parent ? 'Previously trained model (' + intent.registered_parent.role + ')' : 'Pretrained weights (COCO)',
-    checkpoint: intent.resume_source?.source_run_id ?? intent.registered_parent?.version_id ?? intent.checkpoint_reference ?? '',
+    tensorId: intent.tensor_parent?.version_id, settings: intent.research_settings, resumeSource:intent.resume_source,
+    initialization: intent.tensor_parent ? 'Imported numeric weights · '+intent.tensor_parent.version_id : intent.resume_source ? 'Stateful continuation ('+(intent.resume_source.source_recovery_sha256?'interrupted recovery':intent.resume_source.target_partition_id?'expanded dataset':'original dataset')+')' : intent.registered_parent ? 'Previously trained model (' + intent.registered_parent.role + ')' : 'Pretrained weights (COCO)',
+    checkpoint: intent.tensor_parent?.sha256 ?? intent.resume_source?.source_run_id ?? intent.registered_parent?.version_id ?? intent.checkpoint_reference ?? '',
   }
 }
 
@@ -118,6 +121,8 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
   const [model, setModel] = useState('')
   const [modelChoicePending, setModelChoicePending] = useState(false)
   const [initialization, setInitialization] = useState('catalog')
+  const [tensors, setTensors] = useState<StoredWeights[]>([])
+  const [trustedDigest, setTrustedDigest] = useState('')
   const [parents, setParents] = useState<LakeVersion[]>([])
   const [parentId, setParentId] = useState('')
   const initializationRequest = useRef(0)
@@ -379,7 +384,7 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
       }
       const selectedParent = query.get('parent') ?? draft.parentId
       if (typeof selectedParent === 'string' && /^[0-9a-f]{64}$/.test(selectedParent)) {
-        void selectInitialization('registered', selectedParent)
+        void selectInitialization(!query.has('parent') && draft.initialization==='tensor' ? 'tensor' : 'registered', selectedParent)
       }
     } catch { /* An unreadable draft can be replaced by a new one. */ }
     const id = requested ?? (query.has('parent') ? '' : saved)
@@ -586,13 +591,29 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
     setVerifiedReference('')
     setParentId('')
     setMessage('')
-    if (value !== 'registered') return
+    setTrustedDigest('')
+    setTensors([])
+    if (value === 'tensor') {
+      setProfile('trusted-local-v1')
+      setDevice('cpu')
+    } else if (value !== 'registered') return
     setParents([])
     try {
       const current = await api.getTrainerCapabilities()
       if (request !== initializationRequest.current || current.project_scope !== cap?.project_scope) return
       const lake = await api.getModelLake(current)
       if (request !== initializationRequest.current || lake.scope !== current.project_scope) return
+      if (value==='tensor') {
+        const rows=(lake.intake??[]).filter(row=>row.tensor_training)
+        setTensors(rows)
+        const selected=rows.find(row=>row.id===selectedId)
+        if (selected) {
+          setParentId(selected.id)
+          setModel(selected.resource??'yolov8n.pt')
+        }
+        if (!rows.length) setMessage('Store compatible numeric weights or convert a checkpoint in Models on Windows.')
+        return
+      }
       const eligible = lake.versions.filter(item => item.status !== 'rejected' && !item.compatibility_error &&
         current.models.some(target => target.resource === modelOf(item) && target.checkpoint_supported))
       setParents(eligible)
@@ -642,41 +663,44 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
   const options = cap?.profiles[profile] ?? []
   const limits = cap?.limits
   // The execution recipe is an internal admission fact, not a user-facing mode.
-  const localResearch = profile === 'trusted-local-v1' && cap?.local_research_version === 1
+  const importing = initialization==='tensor'
+  const adaptation = importing ? cap?.tensor_adaptation?.[model] : undefined
+  const tensor = importing ? tensors.find(row=>row.id===parentId) : undefined
+  const localResearch = !importing && profile === 'trusted-local-v1' && cap?.local_research_version === 1
   const localCpu = profile === 'trusted-local-v1' && device === 'cpu'
-  const extendedAvailable = localCpu && Boolean(limits?.extended_research_epochs)
+  const extendedAvailable = !importing && localCpu && Boolean(limits?.extended_research_epochs)
   const researchEpochs = (profile === 'strict-linux-cpu-v1'
     ? limits?.strict_research_epochs : limits?.trusted_research_epochs) ?? 3
   const researchImages = limits?.research_max_images ?? 96
   const extended = !localResearch && extendedAvailable && (epochs > researchEpochs || selectedCount > researchImages)
-  const workload = localResearch ? 'local_research' : extended ? 'extended_research' : 'research'
-  const maxEpochs = localResearch ? limits?.local_research_epochs ?? 500 : extendedAvailable ? limits!.extended_research_epochs! : researchEpochs
-  const maxBatch = localResearch ? limits?.local_research_batch ?? 64 : (profile === 'strict-linux-cpu-v1'
+  const workload = importing ? (adaptation ? 'research' : 'smoke') : localResearch ? 'local_research' : extended ? 'extended_research' : 'research'
+  const maxEpochs = importing ? (adaptation ? researchEpochs : 3) : localResearch ? limits?.local_research_epochs ?? 500 : extendedAvailable ? limits!.extended_research_epochs! : researchEpochs
+  const maxBatch = importing ? 2 : localResearch ? limits?.local_research_batch ?? 64 : (profile === 'strict-linux-cpu-v1'
     ? limits?.strict_research_batch : device === 'cpu' ? limits?.cpu_research_batch : limits?.cuda_research_batch) ?? 2
-  const maxImages = localResearch ? limits?.local_research_images ?? 10000 : extendedAvailable ? limits?.extended_research_images ?? researchImages : researchImages
+  const maxImages = importing ? 62 : localResearch ? limits?.local_research_images ?? 10000 : extendedAvailable ? limits?.extended_research_images ?? researchImages : researchImages
   const imageEpochLimit = limits?.extended_research_image_epochs
-  const expandedSettings = (cap?.research_settings_version ?? 0) >= 2 && profile === 'trusted-local-v1'
+  const expandedSettings = !importing && (cap?.research_settings_version ?? 0) >= 2 && profile === 'trusted-local-v1'
   const localCuda = localResearch && device !== 'cpu' && Boolean(device) && cap?.local_cuda_policy_version === 1
   const supportedSizes = expandedSettings ? cap?.research_image_sizes ?? [96, 128, 160] : [96, 128, 160]
   const baseRecipe = customRecipe ? recipe : { schema_version: 1, image_size: recipe.image_size,
     optimizer: 'AdamW', learning_rate_ppm: 1000, horizontal_flip_ppm: 500000 }
-  const effectiveRecipe: ResearchRecipe = localCuda
+  const effectiveRecipe: ResearchRecipe = adaptation ?? (localCuda
     ? { ...baseRecipe, ...(customRecipe ? advancedRecipe : defaultAdvancedRecipe), schema_version: 3, amp }
     : expandedSettings && (recipe.image_size > 160 || customRecipe)
-      ? { ...baseRecipe, ...(customRecipe ? advancedRecipe : defaultAdvancedRecipe), schema_version: 2 } : baseRecipe
-  const effectiveSize = effectiveImageSize(recipe.image_size)
+      ? { ...baseRecipe, ...(customRecipe ? advancedRecipe : defaultAdvancedRecipe), schema_version: 2 } : baseRecipe)
+  const effectiveSize = effectiveImageSize(effectiveRecipe.image_size)
   const pixelLimit = localResearch ? undefined : extended ? cap?.extended_pixel_epoch_limit : cap?.research_pixel_epoch_limit
   const modelCapability = cap?.models.find(item => item.resource === model)
-  const requirements = localResearch || effectiveRecipe.schema_version === 2
-    ? modelCapability?.research_gpu_requirements_by_size?.[String(recipe.image_size)]?.[batch - 1]
+  const requirements = importing ? undefined : localResearch || effectiveRecipe.schema_version === 2
+    ? modelCapability?.research_gpu_requirements_by_size?.[String(effectiveRecipe.image_size)]?.[batch - 1]
     : modelCapability?.gpu_requirements?.[workload]?.[batch - 1]
-  const cpuWorkingMiB = modelCapability?.research_cpu_memory_mib_by_size?.[String(recipe.image_size)]?.[batch - 1]
+  const cpuWorkingMiB = modelCapability?.research_cpu_memory_mib_by_size?.[String(effectiveRecipe.image_size)]?.[batch - 1]
   const availableRam = cap?.hardware?.available_memory_bytes
   const insufficientCpu = device === 'cpu' && (localResearch
-    ? (cpuWorkingMiB != null && availableRam != null && (cpuWorkingMiB + 2048) * 1048576 > availableRam) || modelCapability?.research_cpu_requirements_by_size?.[String(recipe.image_size)]?.[batch - 1] === false
-    : effectiveRecipe.schema_version === 2 && modelCapability?.research_cpu_requirements_by_size?.[String(recipe.image_size)]?.[batch - 1] === false)
+    ? (cpuWorkingMiB != null && availableRam != null && (cpuWorkingMiB + 2048) * 1048576 > availableRam) || modelCapability?.research_cpu_requirements_by_size?.[String(effectiveRecipe.image_size)]?.[batch - 1] === false
+    : effectiveRecipe.schema_version === 2 && modelCapability?.research_cpu_requirements_by_size?.[String(effectiveRecipe.image_size)]?.[batch - 1] === false)
   const selectedDevice = cap?.devices.find(item => item.id === device)
-  const cudaEstimate = localCuda ? modelCapability?.local_cuda_estimated_mib_by_size?.[String(recipe.image_size)]?.[batch - 1] : undefined
+  const cudaEstimate = localCuda ? modelCapability?.local_cuda_estimated_mib_by_size?.[String(effectiveRecipe.image_size)]?.[batch - 1] : undefined
   const cudaFree = localCuda ? selectedDevice?.free_mib : undefined
   const insufficientGpu = !localCuda && device !== 'cpu' && requirements && selectedDevice &&
     ((selectedDevice.total_mib ?? 0) < requirements[0] || (selectedDevice.free_mib ?? 0) < requirements[1])
@@ -686,7 +710,10 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
     : !cap.models.some(item => item.resource === model && item.checkpoint_supported) ? 'Select an available model family and size.' : '')
   const matchingParents = parents.filter(item => modelOf(item) === model)
   const selectedAsset = cap?.checkpoint_assets.find(item => item.model === model)
-  const initializationIssue = initialization === 'registered'
+  const initializationIssue = importing
+    ? (!tensor || model!==(tensor.resource??'yolov8n.pt') || !localCpu ? 'Select compatible tensors for the selected model and local CPU training.'
+      : trustedDigest!==tensor.sha256 ? 'Confirm the weight source and ordered class mapping.' : '')
+    : initialization === 'registered'
     ? (!parent || modelOf(parent) !== model ? 'Select a registered checkpoint matching the chosen model.' : '')
     : (!model || !reference || cap?.checkpoint_model !== model || reference !== verifiedReference
       ? acquiringCheckpoint ? 'Acquiring and verifying pretrained weights...'
@@ -702,7 +729,7 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
     : localCuda && cudaFree === 0 ? 'The selected GPU currently reports no free VRAM. Free GPU memory and refresh hardware information.'
     : insufficientGpu ? `This configuration needs ${requirements[0]} MiB CUDA capacity and ${requirements[1]} MiB free.`
     : insufficientCpu ? 'The configured model, image size and batch need more than the available CPU worker memory budget.'
-    : !supportedSizes.includes(recipe.image_size) ? 'Choose an image size supported by this execution profile.'
+    : !importing && !supportedSizes.includes(recipe.image_size) ? 'Choose an image size supported by this execution profile.'
     : effectiveRecipe.schema_version === 2 && pixelLimit && (train.length + validation.length) * epochs * effectiveSize ** 2 > pixelLimit
       ? 'Reduce image count, epochs or image size to fit the combined execution limit.'
     : modelIssue ? modelIssue
@@ -884,18 +911,20 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
       setSavedId(id)
       const values = { submission_id: id, prepare_only: true, experiment_name: name.trim(),
         ...(description.trim() ? { experiment_description: description.trim() } : {}), snapshot_id: selectedSnapshot, model, profile, workload, device,
-        ...(initialization === 'registered' && parent
+        ...(tensor ? { tensor_parent:{version_id:tensor.id, sha256:tensor.sha256, trust_acknowledged:true} }
+          : initialization === 'registered' && parent
           ? { registered_parent: { version_id: parent.id, role: parent.role } }
           : { checkpoint_reference: reference }), epochs, batch_size: batch, training_seed: seed,
-        research_settings: effectiveRecipe,
+        ...(importing && !adaptation ? {} : {research_settings: effectiveRecipe}),
         split: { kind: 'explicit', policy_version: 1, train_member_ids: train, validation_member_ids: validation } }
       setSubmittedReview({
-        scope: cap.project_scope, id, name: values.experiment_name, model: values.model,
+        tensorId: tensor?.id, scope: cap.project_scope, id, name: values.experiment_name, model: values.model,
         epochs: values.epochs, batch: values.batch_size, seed: values.training_seed,
         train: values.split.train_member_ids.length, validation: values.split.validation_member_ids.length,
-        profile: values.profile, device: values.device, workload: values.workload, snapshot: selectedSnapshot, settings: effectiveRecipe,
-        initialization: parent && initialization === 'registered' ? `${parent.name || modelOf(parent)} · ${parent.role}` : 'Pretrained weights (COCO)',
-        checkpoint: parent && initialization === 'registered' ? parent.id : reference,
+        sourceMembers: [...values.split.train_member_ids,...values.split.validation_member_ids],
+        profile: values.profile, device: values.device, workload: values.workload, snapshot: selectedSnapshot, settings: importing ? adaptation : effectiveRecipe,
+        initialization: tensor ? "Imported numeric weights · "+tensor.id : parent && initialization === 'registered' ? `${parent.name || modelOf(parent)} · ${parent.role}` : 'Pretrained weights (COCO)',
+        checkpoint: tensor ? tensor.sha256 : parent && initialization === 'registered' ? parent.id : reference,
       })
       const receipt = await api.submitTrainerRun(cap, values)
       setSavedId(receipt.submission_id)
@@ -990,8 +1019,8 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
         customRecipe: Boolean(settings), advancedRecipe: restoredAdvanced, amp: settings?.amp === true,
         // Official initialization may have come from acquisition or upload;
         // keep the exact saved managed checkpoint rather than reacquiring it.
-        initialization: intent.registered_parent ? 'registered' : 'upload',
-        reference: intent.checkpoint_reference ?? '', parentId: intent.registered_parent?.version_id ?? '',
+        initialization: intent.tensor_parent ? 'tensor' : intent.registered_parent ? 'registered' : 'upload',
+        reference: intent.checkpoint_reference ?? '', parentId: intent.tensor_parent?.version_id ?? intent.registered_parent?.version_id ?? '',
         savedId: '', editingFrom: job.submission_id, validationPercent: restoredPercent }
       let persisted = true
       try { localStorage.setItem('ctl:trainer:guided:' + cap.project_scope, JSON.stringify(draft)) }
@@ -1010,11 +1039,68 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
         // Reopen the editable draft so its checkpoint and snapshot are verified again.
         setQuery({ view: 'new' }, { replace: true })
       } else {
-        if (intent.registered_parent) void selectInitialization('registered', draft.parentId)
+        if (intent.tensor_parent) void selectInitialization('tensor', draft.parentId)
+        else if (intent.registered_parent) void selectInitialization('registered', draft.parentId)
         if (!persisted) setMessage('Configuration restored. Browser storage is unavailable; changes may not survive reopening.')
       }
     } catch (issue) { setMessage(readError('saved configuration', issue)) }
     finally { setWorking(false) }
+  }
+
+  const evaluationRequest = useRef<AbortController|null>(null)
+  const [originalDataset,setOriginalDataset] = useState<'training_validation'|'independent_test'>('training_validation')
+  const [originalSnapshot,setOriginalSnapshot] = useState('')
+  const [originalSnapshotBusy,setOriginalSnapshotBusy] = useState(false)
+  const [reservedCampaign,setReservedCampaign] = useState<LakeOperationalCampaign>()
+  useEffect(()=>{
+    setReservedCampaign(undefined)
+    if(!cap||!savedId||boundJob?.status!=='preparation_ready'||!submittedReview?.tensorId)return
+    const controller=new AbortController()
+    api.getModelLake(cap,controller.signal).then(lake=>{
+      if(controller.signal.aborted)return
+      const record=lake.operational_campaigns?.find(row=>row.preparation_id===savedId&&row.status!=='closed')
+      setReservedCampaign(record)
+    }).catch(()=>{if(!controller.signal.aborted)setMessage('Could not inspect the current operational reservation. It will be rechecked before evaluation.')})
+    return()=>controller.abort()
+  },[cap?.project_scope,cap?.control_token,savedId,boundJob?.status,submittedReview?.tensorId])
+  useEffect(()=>{
+    setOriginalDataset('training_validation')
+    setOriginalSnapshot('')
+    setOriginalSnapshotBusy(false)
+    return ()=>evaluationRequest.current?.abort()
+  },[savedId,cap?.project_scope,wizardKey])
+  const originalHeldOutReady = !!reservedCampaign || originalDataset==='training_validation' ||
+    (cap?.held_out_evaluation_version===1 && /^[0-9a-f]{64}$/.test(originalSnapshot))
+
+  async function evaluateWeights() {
+    if (!cap || working || originalSnapshotBusy || !originalHeldOutReady || !frozen?.tensorId || boundJob?.status!=='preparation_ready') return
+    const controller = new AbortController()
+    evaluationRequest.current = controller
+    setWorking(true)
+    try {
+      const prepared = await api.getTrainerSavedConfiguration(cap,savedId,controller.signal)
+      if (controller.signal.aborted) return
+      if (prepared.tensor_parent?.version_id!==frozen.tensorId || prepared.tensor_parent.sha256!==frozen.checkpoint ||
+          prepared.snapshot_id!==frozen.snapshot) throw new Error('Preparation changed')
+      const lake=await api.getModelLake(cap,controller.signal)
+      if(controller.signal.aborted)return
+      if(lake.scope!==cap.project_scope)throw new Error('Project changed')
+      const reservation=lake.operational_campaigns?.find(row=>row.preparation_id===savedId&&row.status!=='closed')
+      if(reservation&&(reservation.anchor.id!==frozen.tensorId||reservation.anchor.sha256!==frozen.checkpoint))
+        throw new Error('Reserved anchor changed')
+      const dataset=reservation?'independent_test':originalDataset
+      const snapshot=reservation?.test_snapshot_id??originalSnapshot
+      await api.submitTrainerEvaluation(cap, {
+        submission_id:crypto.randomUUID().replace(/-/g,''), preparation:prepared,
+        profile:'trusted-local-v1', device:'cpu', dataset,
+        ...(dataset==='independent_test'?{snapshot_id:snapshot}:{}),
+        settings:reservation?.settings??{image_size:96, batch_size:2, confidence_ppm:1000, iou_ppm:450000,
+          seed:19, precision:'fp32', max_detections:32},
+      })
+      if (!controller.signal.aborted) setQuery({view:'runs'})
+    } catch {
+      if (!controller.signal.aborted) setMessage('Evaluation could not be confirmed. Check Training runs for the saved request before retrying.')
+    } finally { if (!controller.signal.aborted) setWorking(false) }
   }
 
   async function advance(launch: boolean) {
@@ -1040,7 +1126,8 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
     setReference('')
     setVerifiedReference('')
     setMessage('')
-    if (initialization === 'registered') void selectInitialization('registered')
+    if (initialization === 'tensor') void selectInitialization('catalog')
+    else if (initialization === 'registered') void selectInitialization('registered')
     else { ++initializationRequest.current; setParentId('') }
   }
 
@@ -1051,9 +1138,9 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
   const frozen = submittedReview?.scope === cap?.project_scope && submittedReview?.id === savedId &&
     (!job || job.submission_id === savedId) ? submittedReview : null
   const review = savedId ? frozen : {
-    name, model, epochs, batch, seed, train: train.length, validation: validation.length, profile, device, workload, settings: effectiveRecipe,
-    initialization: initialization === 'registered' && parent ? `${parent.name || modelOf(parent)} · ${parent.role}` : 'Pretrained weights (COCO)',
-    checkpoint: initialization === 'registered' && parent ? parent.id : reference,
+    name, model, epochs, batch, seed, train: train.length, validation: validation.length, profile, device, workload, settings: importing ? adaptation : effectiveRecipe,
+    initialization: tensor ? "Imported numeric weights · "+tensor.id : initialization === 'registered' && parent ? `${parent.name || modelOf(parent)} · ${parent.role}` : 'Pretrained weights (COCO)',
+    checkpoint: tensor ? tensor.sha256 : initialization === 'registered' && parent ? parent.id : reference,
     snapshot: snapshotId || 'New snapshot from approved images',
   }
   function advancedFields(fields: readonly typeof advancedSettings[number][]) {
@@ -1090,6 +1177,32 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
         <p className="mt-1 break-words">{review.initialization}</p>
         {'resumeSource' in review&&review.resumeSource&&<p className="mt-1 text-xs text-gray-400">Source run: <Link className="text-blue-300 underline" to={`/trainer?view=${review.resumeSource.source_recovery_sha256?'runs':'results'}&run=${review.resumeSource.source_run_id}`}>{review.resumeSource.source_run_id.slice(0,12)}</Link>. Only additional epochs are planned.</p>}
       </div>
+      {frozen?.tensorId && boundJob?.status==='preparation_ready' && <section aria-label="Imported model validation" className="space-y-2 text-sm">
+        <p>Evaluate the original weights before training. Original-domain retention remains unknown.</p>
+        {reservedCampaign?<div className="space-y-1">
+          <p>Reserved operational target: {reservedCampaign.test_snapshot_id.slice(0,12)}</p>
+          <p>{reservedCampaign.settings.image_size} px, confidence {reservedCampaign.settings.confidence_ppm/1e6}, IoU {reservedCampaign.settings.iou_ppm/1e6}, max detections {reservedCampaign.settings.max_detections}, batch {reservedCampaign.settings.batch_size}, seed {reservedCampaign.settings.seed}, CPU FP32, fixed-square letterboxing and single-label NMS.</p>
+          <p>Evaluate the original on this exact target before starting training. Extra submissions may invalidate eligibility.</p>
+        </div>:<>
+        <label className="block text-sm">Original weights evaluation dataset
+          <select className="input block w-full" value={originalDataset} disabled={working||originalSnapshotBusy}
+            onChange={event=>setOriginalDataset(event.target.value==='independent_test'?'independent_test':'training_validation')}>
+            <option value="training_validation">Saved validation split</option>
+            {cap?.held_out_evaluation_version===1&&<option value="independent_test">Frozen held-out test set</option>}
+          </select>
+        </label>
+        {originalDataset==='independent_test'&&cap&&<HeldOutSnapshotPicker key={savedId+cap.project_scope}
+          scope={cap.project_scope} capability={cap} excluded={frozen.sourceMembers} value={originalSnapshot}
+          onChange={setOriginalSnapshot} onBusyChange={setOriginalSnapshotBusy} disabled={working}
+          limit={frozen.workload==='smoke'?62:95}/>}
+        <p className="text-xs text-gray-400">{originalDataset==='independent_test'?
+          'Reuse the same snapshot and evaluation settings for the adapted checkpoint. This is a technical comparison, not proof of acquisition independence or retention.':
+          'Validation results alone cannot establish independent performance.'}</p>
+        <p>Windows CPU · FP32 · 96 px · batch 2 · confidence 0.001 · NMS IoU 0.45 · maximum 32 detections · seed 19</p>
+        </>}
+        <button type="button" className="btn-secondary min-h-11" disabled={working||originalSnapshotBusy||!originalHeldOutReady} onClick={()=>void evaluateWeights()}>Evaluate original weights</button>
+      </section>}
+      {review.workload==='smoke' && <p className="text-sm">96 px · SGD · no warmup · FP32 · fresh optimizer</p>}
       <TrainingReviewDetails checkpoint={review.checkpoint} checkpointLabel={'resumeSource' in review&&review.resumeSource?'Source run ID':'Checkpoint'} snapshot={review.snapshot}
         seed={review.seed} settings={review.settings}/>
       {savedId && <p className="text-xs text-gray-400">Saved configuration. The backend owns the accepted immutable request.</p>}
@@ -1151,9 +1264,25 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
                 <option value="catalog">Pretrained weights (COCO)</option>
                 <option value="upload">Upload checkpoint</option>
                 <option value="registered">Previously trained model</option>
+                <option value="tensor">Imported or converted tensor weights</option>
               </select>
             </label>
-            {initialization === 'registered' ? <>
+            {importing ? <>
+              <label>Imported tensor weights
+                <select className="input mt-1 block w-full" aria-label="Imported tensor weights" value={parentId}
+                  disabled={working} onChange={event=>{setParentId(event.target.value);setTrustedDigest('')}}>
+                  <option value="">Select stored weights</option>
+                  {tensors.filter(row=>(row.resource??'yolov8n.pt')===model).map(row=><option key={row.id} value={row.id}>{row.name} · {row.sha256.slice(0,12)}</option>)}
+                </select>
+              </label>
+              <div className="space-y-2 text-sm md:col-span-2">
+                <p>Windows CPU tensor initialization. Upstream training data is unknown. Candidate weights must pass full pinned graph, class order, tensor-state and capacity checks before training.</p>
+                {tensor && <><p className="break-all font-mono">{tensor.sha256}</p>
+                  <label className="flex items-start gap-2"><input type="checkbox" checked={trustedDigest===tensor.sha256}
+                    onChange={event=>setTrustedDigest(event.target.checked?tensor.sha256:'')}/>
+                    I trust these exact weights and confirm the class mapping for this project.</label></>}
+              </div>
+            </> : initialization === 'registered' ? <>
               <p className="md:col-span-2 text-sm text-gray-400">Fine-tune a compatible best or last checkpoint registered in Model Lake from a completed training run.</p>
               <label>Previously trained checkpoint
                 <select className="input mt-1 block w-full" aria-label="Previously trained checkpoint" value={parentId} disabled={working}
@@ -1191,7 +1320,7 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
           <div hidden={step !== 2} className={step === 2 ? 'grid gap-3 rounded-md border border-gray-700 bg-gray-900/50 p-4 md:grid-cols-2' : ''}>
             <div className="md:col-span-2"><h3 className="font-semibold">Compute</h3><p className="mt-1 text-sm text-gray-400">Choose an available execution profile and device.</p></div>
             <label>Execution profile
-              <select className="input mt-1 block w-full" aria-label="Execution profile" value={profile} onChange={event => {
+              <select className="input mt-1 block w-full" aria-label="Execution profile" disabled={importing} value={profile} onChange={event => {
                 setProfile(event.target.value); setDevice('')
               }}>
                 <option value="">Select a profile</option>
@@ -1202,7 +1331,7 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
               </select>
             </label>
             <label>Device
-              <select className="input mt-1 block w-full" aria-label="Device" value={device}
+              <select className="input mt-1 block w-full" aria-label="Device" disabled={importing} value={device}
                 onChange={event => setDevice(event.target.value)}>
                 <option value="">Select a device</option>
                 {cap?.devices.map(item => <option key={item.id} value={item.id} disabled={!options.includes(item.id)}>
@@ -1214,20 +1343,20 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
           <div hidden={step !== 2} className={step === 2 ? 'space-y-4' : ''}>
             <section className="space-y-4 rounded-md border border-gray-700 bg-gray-900/50 p-4">
             <div><h3 className="font-semibold">Training settings</h3></div>
-            <TrainerRecommendation cap={cap} choice={recommendation} count={selectedCount}
+            {adaptation ? <p className="text-sm text-gray-300">Fresh AdamW · 160 px · learning rate 0.0001 · weight decay 0.0005 · no warmup, flips or mosaic · FP32. Validate retention independently.</p> : importing ? <p className="text-sm text-gray-300">Fixed CPU recipe · 96 px · SGD · initial learning rate 0.01 · no warmup · horizontal flip 0.5 · mosaic 1.0 · FP32</p> : <TrainerRecommendation cap={cap} choice={recommendation} count={selectedCount}
               disabled={working || refreshing || datasetBusy || Boolean(savedId)}
               onApply={choice => { setProfile(choice.profile); setDevice(choice.device); setBatch(choice.batch);
-                setRecipe(current => ({ ...current, image_size: choice.size })) }} />
+                setRecipe(current => ({ ...current, image_size: choice.size })) }} />}
             <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
               <label>Epochs<input className="input mt-1 block w-full" type="number" min="1" max={maxEpochs} value={Number.isFinite(epochs) ? epochs : ''}
                 onChange={event => setEpochs(event.target.valueAsNumber)} /></label>
               <label>Batch size<input className="input mt-1 block w-full" type="number" min="1" max={maxBatch} value={Number.isFinite(batch) ? batch : ''}
                 onChange={event => setBatch(event.target.valueAsNumber)} /></label>
-              <label>Image size<select aria-label="Image size" className="input mt-1 block w-full" value={recipe.image_size}
+              {!importing && <label>Image size<select aria-label="Image size" className="input mt-1 block w-full" value={recipe.image_size}
                 onChange={event => setRecipe({ ...recipe, image_size: Number(event.target.value) })}>
                 {!supportedSizes.includes(recipe.image_size) && <option value={recipe.image_size} disabled>{recipe.image_size} (unavailable)</option>}
                 {supportedSizes.map(size => <option key={size} value={size}>{size}</option>)}
-              </select></label>
+              </select></label>}
               <label>Seed<input className="input mt-1 block w-full" type="number" min="0" max="2147483647" value={Number.isFinite(seed) ? seed : ''}
                 onChange={event => { setSeed(event.target.valueAsNumber); if (splitPolicy === 'generated') invalidateSplit() }} /></label>
             </div>
@@ -1242,8 +1371,8 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
                 ? <p role="status" className="text-xs text-amber-300">Estimated memory exceeds currently free VRAM. You can try this configuration; a CUDA out-of-memory error will stop the run without changing your parameters.</p>
                 : <p className="text-xs text-gray-400">Advisory estimate, calibrated on a small YOLOv8n training run. Actual memory depends on the model, annotation density and validation. AMP savings are not assumed.</p>}
             </section>}
-            {effectiveSize !== recipe.image_size && <p className="text-xs text-gray-400">The model uses a stride-aligned size of {effectiveSize}px.</p>}
-            <fieldset className="space-y-3 rounded border border-gray-700 p-3">
+            {!importing && effectiveSize !== recipe.image_size && <p className="text-xs text-gray-400">The model uses a stride-aligned size of {effectiveSize}px.</p>}
+            {!importing && <fieldset className="space-y-3 rounded border border-gray-700 p-3">
               <label className="flex items-center gap-2"><input type="checkbox" checked={customRecipe} onChange={event => setCustomRecipe(event.target.checked)} />
                 Customize advanced settings</label>
               {!customRecipe ? <p className="text-xs text-gray-400">AdamW · learning rate 0.001 · horizontal flip 0.5</p>
@@ -1282,7 +1411,7 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
                   </>}
                 </fieldset>
               </div>}
-            </fieldset>
+            </fieldset>}
           </section>
           <section aria-label="Training data" className="panel p-4">
             <div>

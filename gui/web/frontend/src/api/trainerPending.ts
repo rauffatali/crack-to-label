@@ -14,9 +14,9 @@ const deviceId = /^(cpu|GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$/
 const prefix = 'ctl:trainer:pending:v1:'
 const allowed: Record<TrainerOperationKind, readonly string[]> = {
   training: ['snapshot_id', 'split', 'model', 'profile', 'workload', 'device', 'checkpoint_reference',
-    'registered_parent', 'resume_source', 'research_settings', 'epochs', 'batch_size', 'training_seed',
+    'registered_parent', 'tensor_parent', 'resume_source', 'research_settings', 'epochs', 'batch_size', 'training_seed',
     'experiment_name', 'experiment_description', 'prepare_only'],
-  evaluation: ['source_run_id', 'checkpoint_role', 'model_version_id', 'dataset', 'snapshot_id', 'profile', 'device', 'settings'],
+  evaluation: ['preparation', 'source_run_id', 'checkpoint_role', 'model_version_id', 'dataset', 'snapshot_id', 'profile', 'device', 'settings'],
   retry: ['source_run_id', 'expected_revision'],
 }
 
@@ -47,11 +47,12 @@ export function validEvaluationSettings(value: unknown) {
   if (value === undefined) return true
   if (!isRecord(value)) return false
   const ranges: Record<string, [number, number]> = {
-    image_size: [96, 320], batch_size: [1, 2], confidence_ppm: [1, 1000000],
+    image_size: [96, 320], batch_size: [1, 2], confidence_ppm: [1, 1000000], pixel_confidence_ppm: [1, 1000000],
     iou_ppm: [1, 1000000], max_detections: [1, 300], seed: [0, 4294967295],
   }
   return Object.entries(value).every(([key, setting]) => {
     if (key === 'precision') return setting === 'fp32'
+    if (key === 'inference_profile') return setting === 'square_letterbox_v1'
     if (key === 'shape_metrics') {
       if (!isRecord(setting) || Object.keys(setting).length !== 3 || setting.schema_version !== 1 ||
           !bounded(setting.boundary_tolerance_pixels, 1, 10) || !Array.isArray(setting.cldice_labels)) return false
@@ -91,6 +92,14 @@ function valid(value: unknown, scope: string): value is PendingTrainerOperation 
   if (kind !== 'training' && kind !== 'evaluation' && kind !== 'retry') return false
   if (intent.project_scope !== scope || typeof intent.submission_id !== 'string' || !uuid.test(intent.submission_id) ||
       Object.keys(intent).some(key => key !== 'submission_id' && key !== 'project_scope' && !allowed[kind].includes(key))) return false
+  if (kind === 'evaluation' && intent.preparation !== undefined) {
+    const prepared=intent.preparation
+    const datasetValid=(intent.dataset==='training_validation'&&Object.keys(intent).length===7&&!('snapshot_id' in intent)) ||
+      (intent.dataset==='independent_test'&&Object.keys(intent).length===8&&isSha(intent.snapshot_id))
+    return datasetValid && isRecord(prepared) && isRecord(prepared.tensor_parent) &&
+      prepared.submission_id!==intent.submission_id && valid({schema:1,scope,kind:'training',intent:prepared},scope) &&
+      intent.device==='cpu' && intent.profile==='trusted-local-v1' && validEvaluationSettings(intent.settings)
+  }
   if (kind !== 'training' && (typeof intent.source_run_id !== 'string' || !uuid.test(intent.source_run_id))) return false
   if (kind === 'retry') return bounded(intent.expected_revision, 1, 65535)
   if (intent.profile !== 'strict-linux-cpu-v1' && intent.profile !== 'trusted-local-v1') return false
@@ -101,7 +110,14 @@ function valid(value: unknown, scope: string): value is PendingTrainerOperation 
     const extended = intent.workload === 'extended_research'
     const local = intent.workload === 'local_research'
     const resume=intent.resume_source
-    const initializationValid = resume!==undefined
+    const tensor = intent.tensor_parent
+    const initializationValid = tensor!==undefined
+      ? isRecord(tensor) && Object.keys(tensor).length===3 && isSha(tensor.version_id) && isSha(tensor.sha256) &&
+        tensor.trust_acknowledged===true && parent===undefined && resume===undefined && intent.checkpoint_reference===undefined &&
+        intent.prepare_only===true && intent.profile==='trusted-local-v1' && intent.device==='cpu' &&
+        (intent.workload==='smoke' && bounded(intent.epochs,1,3) ||
+          intent.workload==='research' && validResearchSettings(intent.research_settings)) && bounded(intent.batch_size,1,2)
+      : resume!==undefined
       ? local&&intent.profile==='trusted-local-v1'&&parent===undefined&&intent.checkpoint_reference===undefined&&validResume(resume)
       : parent === undefined
       ? typeof intent.checkpoint_reference === 'string' && /^managed:[0-9a-f]{32}\.(pt|pth)$/.test(intent.checkpoint_reference)
@@ -153,7 +169,7 @@ export function reserveTrainerOperation(scope: string, kind: TrainerOperationKin
   const operation = { schema: 1, scope, kind, intent: { ...wire, project_scope: scope } }
   if (!valid(operation, scope)) throw new Error('Invalid Trainer request.')
   const queued = pendingTrainerOperations(scope)
-  const origin=(intent:Record<string,unknown>)=>isRecord(intent.resume_source)?intent.resume_source.source_run_id:intent.source_run_id
+  const origin=(intent:Record<string,unknown>)=>isRecord(intent.preparation)?intent.preparation.submission_id:isRecord(intent.resume_source)?intent.resume_source.source_run_id:intent.source_run_id
   const match = queued.find(entry => entry.kind === kind &&
     origin(entry.intent) === origin(operation.intent) &&
     entry.intent.model_version_id === operation.intent.model_version_id)

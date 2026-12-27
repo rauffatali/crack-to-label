@@ -688,6 +688,14 @@ class ModelLakeTests(TestCase):
                 self.lake._write_registry(directory, original)
         self.assertEqual(reopened.snapshot()["revision"], 7)
 
+    def test_unknown_import_ancestry_blocks_legacy_promotion(self):
+        candidate, evaluation = self.comparison_fixture(scores=(.3, .5))
+        state = self.lake.snapshot()
+        self.assertTrue(self.lake._comparison(None, state, candidate, evaluation)["eligible"])
+        state["versions"][candidate]["source"]["plan"]["initialization"] = {
+            "kind": "imported_safetensors", "version_id": "a" * 64}
+        self.assertFalse(self.lake._comparison(None, state, candidate, evaluation)["eligible"])
+
     def test_checksummed_nested_state_is_validated_against_events(self):
         import copy
         from core.trainer.model_lake import ModelLakeError

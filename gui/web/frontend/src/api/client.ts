@@ -84,6 +84,7 @@ export interface TrainerRun {
   started_at?: string | null;
   finished_at?: string | null;
   evaluation_source_run_id?: string | null;
+  evaluation_intake_id?: string | null;
   evaluation_dataset?: 'training_validation' | 'independent_test' | null;
   evaluation_checkpoint_role?: 'best' | 'last' | null;
   submission_id?: string | null;
@@ -200,6 +201,7 @@ export interface TrainerCapabilities {
   shape_evaluation_version?: number;
   partition_planner_version?: number;
   research_settings_version?: number;
+  tensor_adaptation?: Record<string,ResearchRecipe>;
   local_research_version?: number;
   local_cuda_policy_version?: number;
   preparation_recovery_version?: number;
@@ -257,6 +259,7 @@ export interface TrainerSubmission {
   model?: string;
   epochs?: number;
   evaluation_source_run_id?: string;
+  evaluation_intake_id?: string;
   evaluation_dataset?: 'training_validation' | 'independent_test';
   evaluation_checkpoint_role?: 'best' | 'last';
   prepare_only?: true;
@@ -279,6 +282,7 @@ export interface TrainerSavedIntent {
   device: string;
   workload: string;
   checkpoint_reference?: string;
+  tensor_parent?: { version_id:string; sha256:string; trust_acknowledged:true };
   registered_parent?: { version_id: string; role: 'best' | 'last' };
   resume_source?: TrainerResumeSelection;
   epochs: number;
@@ -677,7 +681,9 @@ async function continueTrainerPreparation(cap: TrainerAuthority, receipt: Traine
 }
 
 function confirmTrainerOperation(operation: PendingTrainerOperation, receipt: TrainerSubmission) {
+  const prepared=operation.intent.preparation as TrainerSavedIntent|undefined
   if (receipt.scope_id !== operation.scope || receipt.kind !== operation.kind ||
+      operation.kind==='evaluation' && (receipt.evaluation_intake_id??null)!==(prepared?.tensor_parent?.version_id??null) ||
       receipt.submission_id !== operation.intent.submission_id ||
       operation.kind === 'retry' && receipt.retry_of !== operation.intent.source_run_id ||
       operation.kind === 'evaluation' && ((receipt.model_version_id ?? null) !== (operation.intent.model_version_id ?? null) ||
@@ -932,16 +938,19 @@ export interface TrainerEvaluationConfig {
   image_size: number;
   batch_size: number;
   confidence_ppm: number;
+  pixel_confidence_ppm?: number;
   iou_ppm: number;
   max_detections: number;
   seed: number;
   precision: 'fp32';
+  inference_profile?: 'square_letterbox_v1';
   shape_metrics?: TrainerShapeProfile;
 }
 
-interface TrainerEvaluationIntent {
-  source_run_id: string;
-  checkpoint_role: 'best' | 'last';
+type TrainerEvaluationIntent = (
+  | { intake_id: string; source_run_id?: never; checkpoint_role?: never }
+  | { intake_id?: never; source_run_id: string; checkpoint_role: 'best' | 'last' }
+) & {
   checkpoint_sha256: string;
   dataset: 'training_validation' | 'independent_test';
   selection?: { snapshot_id: string; member_ids: string[] } | null;
@@ -975,8 +984,8 @@ interface TrainerResultBase {
     framework_version?: string | null;
     torch_version?: string | null;
     software?: Record<string, string | null> | null;
-    initialization?: { kind: 'registered_parent'; version_id: string; role: 'best' | 'last' } | TrainerContinuationIdentity;
-    parent_checkpoint?: { parameters_verified: number; parameters_changed: number };
+    initialization?: { kind:'imported_safetensors'; version_id:string; checkpoint_sha256:string } | { kind: 'registered_parent'; version_id: string; role: 'best' | 'last' } | TrainerContinuationIdentity;
+    parent_checkpoint?: { first_step?: {optimizer:string; frozen:number; groups:{parameters:number;lr:string;weight_decay:string}[]}; parameters_verified: number; parameters_changed: number };
     cpu_policy?: { max_logical_cpus: number; framework_threads: number };
     research_settings?: { image_size: number; optimizer: string; learning_rate_ppm: number; horizontal_flip_ppm: number };
   };
@@ -1038,6 +1047,10 @@ export interface TrainerPixelClass extends TrainerPixelMacro {
 export interface TrainerComparison {
   classification: 'strict' | 'environment_differences' | 'incompatible';
   differences: string[];
+  comparison_kind?: 'adaptation';
+  independence?: 'unknown';
+  retention?: 'unknown';
+  eligible?: false;
   other: TrainerResults;
 }
 
@@ -1144,12 +1157,10 @@ async function getTrainerLinkedTests(cap:TrainerContext,sourceRunId:string,curso
   return data
 }
 
-export interface TrainerEvaluationActivity {
-  submission_id:string
-  source_run_id:string
-  checkpoint_role:'best'|'last'
-  dataset:'training_validation'|'independent_test'
-}
+export type TrainerEvaluationActivity = {submission_id:string} & (
+  | {intake_id:string; source_run_id?:never; checkpoint_role?:never; dataset:'training_validation'|'independent_test'}
+  | {intake_id?:never; source_run_id:string; checkpoint_role:'best'|'last'; dataset:'training_validation'|'independent_test'}
+)
 async function getTrainerEvaluationStatus(cap:TrainerContext,sourceRunId:string|undefined,signal:AbortSignal){
   const {data}=await http.get<{project_scope:string;evaluation_pending:boolean;evaluation:TrainerEvaluationActivity|null}>('/trainer/evaluation-status',{
     ...lakeConfig(cap,signal),params:{project_scope:cap.project_scope,source_run_id:sourceRunId},timeout:10000})
@@ -1184,6 +1195,14 @@ export interface TrainerResultView {
   verification:'pending'|'recorded'|'verified'
   metadata:{experiment_name?:string;experiment_description?:string}|null
 }
+export function matchesEvaluationSource(run:TrainerRun, result:TrainerResults) {
+  if(result.kind!=='evaluation') return !run.evaluation_source_run_id && !run.evaluation_intake_id
+  const source=result.evaluation
+  return source.intake_id
+    ? source.intake_id===run.evaluation_intake_id && !run.evaluation_source_run_id && !source.source_run_id && !source.checkpoint_role
+    : Boolean(source.source_run_id && source.source_run_id===run.evaluation_source_run_id && !run.evaluation_intake_id)
+}
+
 async function getTrainerResultView(cap:TrainerAuthority,runId:string,full:boolean,signal:AbortSignal){
   const {data}=await http.get<TrainerResultView>(`/trainer/runs/${runId}/result-view`,{
     ...lakeConfig(cap,signal),params:{project_scope:cap.project_scope,full},timeout:180_000})
@@ -1191,7 +1210,7 @@ async function getTrainerResultView(cap:TrainerAuthority,runId:string,full:boole
     (full&&(data.verification!=='verified'||!data.result))||
     (data.result&&(data.result.project_scope!==cap.project_scope||data.result.run_id!==runId||
       data.run.result?.kind!=='ultralytics_train_v1'||data.result.output_sha256!==data.run.result.output_sha256||data.result.verification!==data.verification||
-      (data.result.kind==='evaluation'?data.result.evaluation.source_run_id!==data.run.evaluation_source_run_id:Boolean(data.run.evaluation_source_run_id)))))
+      !matchesEvaluationSource(data.run,data.result))))
     throw new Error('Result identity mismatch.')
   return data
 }
@@ -1245,7 +1264,9 @@ export interface AnnotationModel extends LakeVersion {
   evaluations: { id: string; dataset: string; images: number; scores: Record<string, number | null> }[];
 }
 
+export type TensorCatalogEntry = Pick<AnnotationModel,'id'|'name'|'sha256'|'source_scope'|'source_label'|'revision'>
 export interface AnnotationCatalog {
+  weights?: TensorCatalogEntry[];
   destination_scope: string;
   dataset_generation: number;
   devices: ('cpu' | 'cuda')[];
@@ -1262,6 +1283,7 @@ export interface LakeRule {
 }
 
 export interface LakeAssessment {
+  prospective?: {technical:{classification:string};independence:string;conflicts:string[];missing:string[];lineages:string[][]};
   id: string;
   candidate: string;
   evaluation_id: string;
@@ -1269,6 +1291,24 @@ export interface LakeAssessment {
   comparability: { classification: string; differences: string[] };
   outcomes: { rule: LakeRule; baseline: number | null; candidate: number | null;
     improvement: number | null; outcome: string }[];
+}
+
+export interface LakeImportedAssessment {
+  id: string;
+  revision: number;
+  baseline: { kind: 'intake'; version_id: string; evaluation_id: string };
+  candidate: { kind: 'registered'; version_id: string; evaluation_id: string };
+  policy_id: string | null;
+  comparability: LakeAssessment['comparability'];
+  outcomes: LakeAssessment['outcomes'];
+  conflicts: string[];
+  missing: string[];
+  local_exclusions: 'conflict' | 'verified_direct_parent' | 'unknown';
+  independence: string;
+  retention: string;
+  eligible: boolean;
+  adopted: boolean;
+  activated: boolean;
 }
 
 export interface LakeMetric {
@@ -1281,7 +1321,38 @@ export interface LakeMetric {
   availability: 'available' | 'unavailable';
 }
 
+export type StoredWeights = {
+  tensor_training?: boolean
+  resource?:string|null; graph_candidate?:boolean
+  id:string; name:string; bytes:number; sha256:string; kind:'imported'|'transfer'|'tensor_transfer'|'object_import'|'graph_imported'|'converted_tensor'
+  source_scope:string|null; source_version:string|null; ancestry:string[]
+}
+
+export interface LakeOperationalCampaign {
+  id:string; anchor:{id:string;sha256:string}; revision:number; role:'target_operational';
+  criteria:{min_images:number;min_groups:number;min_instances_per_class:number;min_ap_ppm:number};
+  settings:TrainerEvaluationConfig; policy:{id:string;rules:LakeRule[]};
+  partition_id:string; test_snapshot_id:string; preparation_id:string;
+  status?:'active'|'adopted'|'closed'; closure?:{revision:number;at:string;reason:string}|null;
+}
+
+export interface OperationalPreconditions {
+  revision:number; phase:string; can_declare:boolean; ready_preparation_id:string|null;
+  run_count:number; receipt_count:number; reasons:string[];
+}
+
+export interface LakeOperationalAssessment {
+  id:string; revision:number; campaign_id:string;
+  baseline:{id:string;evaluation_id:string}; candidate:{id:string;evaluation_id:string};
+  comparability:LakeAssessment['comparability']; outcomes:LakeAssessment['outcomes'];
+  coverage:Record<string,unknown>; adequacy:string; eligible:boolean; independence:string; retention:string;
+  conflicts?:string[]; upstream_membership?:string; statistical_adequacy?:string; evaluation_settings?:TrainerEvaluationConfig;
+}
+
 export interface LakeInventory {
+  operational_campaigns?: LakeOperationalCampaign[];
+  operational_selection?: {kind:'registered'|'intake';id:string;campaign_id:string;retention:'unknown';device:'cpu';evaluation_settings:TrainerEvaluationConfig}|null;
+  intake?: StoredWeights[];
   scope: string;
   revision: number;
   active: string | null;
@@ -1305,7 +1376,7 @@ export interface LakeDetails {
   parent: string | null;
   verification: string;
   metric_catalog: { schema_version: number; metrics: LakeMetric[] };
-  source: { classes: string[]; plan: { split_plan: { train_member_ids?: string[]; validation_member_ids: string[] } }; run_id: string; role: 'best' | 'last';
+  source: { classes: string[]; plan: { split_plan: { train_member_ids?: string[]; validation_member_ids: string[] }; initialization?: { kind: string; version_id?: string } }; run_id: string; role: 'best' | 'last';
     epoch: number | null; execution_profile: string; output_sha256?:string; software: unknown; metrics: TrainerMetricRow | null };
   evaluations: Record<string, { result: Extract<TrainerResults, { kind: 'evaluation' }>;
     observations: Record<string, number | null>; contributors?: Record<string, number> }>;
@@ -1317,24 +1388,50 @@ function lakeConfig(capabilities: TrainerAuthority, signal?: AbortSignal) {
     params: { project_scope: capabilities.project_scope }, timeout: 120_000 };
 }
 
-async function getAnnotationCatalog(signal: AbortSignal) {
+async function getAnnotationCatalog(signal: AbortSignal, includeWeights=false) {
   const authority = await getTrainerContext(signal, false);
-  const { data } = await http.get<AnnotationCatalog>('/model-lake/catalog', lakeConfig(authority, signal));
+  const { data } = await http.get<AnnotationCatalog>(includeWeights?'/model-lake/catalog?include_weights=true':'/model-lake/catalog', lakeConfig(authority, signal));
   if (data.destination_scope !== authority.project_scope) throw new Error('Project changed');
   return { authority, ...data };
+}
+
+async function stageWeights(authority: TrainerAuthority, revision: number, name: string, file: File,
+  signal: AbortSignal, progress: (message:string)=>void, graphMetadata=true) {
+  const config = lakeConfig(authority, signal)
+  const data = await file.arrayBuffer()
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data))
+  const sha256 = Array.from(digest, byte=>byte.toString(16).padStart(2,'0')).join('')
+  signal.throwIfAborted()
+  return (await http.post<StoredWeights>('/model-lake/weights', data, {
+    ...config, headers: {...config.headers, 'Content-Type':'application/octet-stream'},
+    params: {...config.params, revision, name, sha256, format:file.name.toLowerCase().endsWith('.pt')?'pt':graphMetadata?'graph':'safetensors'},
+    onUploadProgress: ({loaded})=>progress(loaded===data.byteLength?'Verifying file…':
+      'Uploading '+Math.floor(loaded*100/data.byteLength)+'%'),
+  })).data
 }
 
 async function getModelLake(capabilities: TrainerAuthority, signal?: AbortSignal) {
   return (await http.get<LakeInventory>('/model-lake', lakeConfig(capabilities, signal))).data;
 }
 
+async function getOperationalPreconditions(capabilities: TrainerAuthority, signal?: AbortSignal) {
+  return (await http.get<OperationalPreconditions>('/model-lake/operational/preconditions',lakeConfig(capabilities,signal))).data;
+}
+
 async function getModelLakeDetails(capabilities: TrainerAuthority, id: string, signal?: AbortSignal) {
   return (await http.get<LakeDetails>(`/model-lake/versions/${id}`, lakeConfig(capabilities, signal))).data;
 }
 
-async function updateModelLake<T = unknown>(capabilities: TrainerAuthority, path: string, values: object) {
-  return (await http.post<T>(`/model-lake${path}`, values, lakeConfig(capabilities))).data;
+async function getIntakeEvidence(authority: TrainerAuthority, id: string, signal?: AbortSignal) {
+  return (await http.get<{ evaluations: LakeDetails['evaluations'] }>(
+    `/model-lake/weights/${id}/evidence`, lakeConfig(authority, signal))).data.evaluations;
 }
+
+async function updateModelLake<T = unknown>(capabilities: TrainerAuthority, path: string, values: object, signal?: AbortSignal) {
+  return (await http.post<T>(`/model-lake${path}`, values, lakeConfig(capabilities, signal))).data;
+}
+
+export const SUBMISSION_BUSY_MESSAGE = 'A Trainer operation holds the project lock. Try again after it completes.';
 
 export function modelLakeError(error: unknown) {
   const err = error as { response?: { data?: { detail?: { code?: string } } } };
@@ -1352,6 +1449,8 @@ export function modelLakeError(error: unknown) {
     stale_assessment: 'Run a new assessment before promoting this version.',
     registry_invalid: 'The Model Lake registry failed validation.',
     evaluation_evidence_invalid: 'The retained evaluation failed scientific verification.',
+    unsupported_weights_format: 'Unsupported tensor layout. Use a YOLO state dictionary in SafeTensors format.',
+    upload_timeout: 'Upload timed out. Check the library before retrying.',
     registry_capacity: 'The registry has reached its metadata or revision limit.',
     promotion_capacity: 'The registry has insufficient capacity for both assessment and promotion.',
     evidence_capacity: 'This version has reached its attached evaluation limit.',
@@ -1364,6 +1463,15 @@ export function modelLakeError(error: unknown) {
     annotation_device_unsupported: 'This model cannot use the selected device. Choose Auto or a supported device.',
     annotation_device_mismatch: 'The runner changed devices. The requested device could not be confirmed.',
     annotation_device_unavailable: 'The selected inference device is unavailable.',
+    operational_device_mismatch: 'The operational selection must use its reserved CPU FP32 settings.',
+    campaign_inference_profile_required: 'Operational adoption requires a prospectively reserved fixed-square inference profile. Earlier experimental campaigns without it cannot authorize adoption.',
+    campaign_population_mismatch: 'This evaluation does not match what the active operational campaign reserved. If the campaign can no longer succeed, close it under Operational adoption and rollback to resume ordinary evaluations.',
+    campaign_chronology_unverified: 'An operational campaign is active and its original evaluation must finish before this training starts.',
+    campaign_closed: 'This operational campaign is closed. It cannot be assessed, adopted or reopened.',
+    campaign_closure_ineligible: 'Only an active campaign that has not been adopted can be closed.',
+    submission_busy: SUBMISSION_BUSY_MESSAGE,
+    campaign_operation_pending: 'Finish or cancel the pending evaluation or training before closing the campaign.',
+    campaign_history_unverified: 'The first-cycle run history does not match the reservation. Extra or out-of-order submissions cannot be used for adoption.',
     annotation_class_mapping_changed: 'The annotator labels no longer match the registered model.',
   };
   return code ? messages[code] ?? code.replace(/_/g, ' ') : 'The Model Lake request failed.';
@@ -1912,8 +2020,11 @@ export const api = {
   checkTrainerRunRecovery,
   getTrainerResumeOptions,getTrainerLineage,
   getAnnotationCatalog,
+  stageWeights,
   getModelLake,
   getModelLakeDetails,
+  getOperationalPreconditions,
+  getIntakeEvidence,
   updateModelLake,
   getTrainerCapabilities,
   acquireTrainerCheckpoint,

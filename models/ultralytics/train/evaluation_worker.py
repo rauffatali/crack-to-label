@@ -60,12 +60,19 @@ def execute_evaluation(model, *, execution, inputs, stage_root, torch, accelerat
     model.add_callback("on_val_batch_end", observe_batch)
     model.add_callback("on_val_end", observe_validator)
     began = time.monotonic()
-    with _sealed_dataset_scan(cancelled), structured_validation(model) as validator:
+    ranking = [] if intent.get("ranking_version") == 1 else None
+    profile=settings.get("inference_profile")
+    # Leave historical framework defaults intact for unprofiled evaluations.
+    operational_kwargs={"rect":False,"augment":False,"agnostic_nms":False,
+                        "single_cls":False,"classes":None} if profile is not None else {}
+    with _sealed_dataset_scan(cancelled), structured_validation(
+            model, ranking=ranking, max_det=settings["max_detections"],inference_profile=profile) as validator:
         metrics = model.val(validator=validator, data=str(inputs / "data.yaml"), split="val", imgsz=settings["image_size"],
                             batch=settings["batch_size"], conf=settings["confidence_ppm"] / 1e6,
                             iou=settings["iou_ppm"] / 1e6, max_det=settings["max_detections"],
                             device=device, workers=0, half=False, plots=modern, verbose=False, save_json=False,
-                            save_txt=False, project=str(stage_root), name="framework", exist_ok=False)
+                            save_txt=False, project=str(stage_root), name="framework", exist_ok=False,
+                            **operational_kwargs)
     cancelled()
     if images != len(evaluation_members(execution)):
         domain._fail("provider_output_invalid")
@@ -80,6 +87,14 @@ def execute_evaluation(model, *, execution, inputs, stage_root, torch, accelerat
             from .pixel_evaluation import evaluate_pixels
             report["pixel_rows"] = evaluate_pixels(model, execution=execution, inputs=inputs, stage_root=stage_root,
                 device=device, cancelled=cancelled, observed=lambda: report_progress(finished + 1))
+    if ranking is not None:
+        from .evaluation_population import read_population
+        from .rank_evidence import commitment
+        population = read_population(execution, lambda name: (inputs / name).read_bytes(),
+                                     segmentation=model.task == "segment")
+        report["schema_version"] = 4
+        report["ranking"] = {"schema_version": 1, "population": population.digest,
+                             "contract": commitment(intent), "rows": ranking}
     report["duration_ms"] = round((time.monotonic() - began) * 1000)
     with (stage_root / "framework" / "evaluation.json").open("xb") as stream:
         stream.write(domain._canonical(report) + b"\n")

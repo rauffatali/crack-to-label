@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import errno
 import json
+import logging
 import os
 import re
 import stat
@@ -10,6 +11,9 @@ import time
 
 from .paths import (canonical_json, canonical_path_text, directory_identity, fail,
                     inspect_path, platform_name, project_scope_id)
+
+
+_LOG = logging.getLogger(__name__)
 
 
 APPLICATION_MARKER_LIMIT = 16_384
@@ -206,6 +210,7 @@ def initialization_lock(root, *, create=False, passive=False):
     try:
         fd = os.open(path, flags, 0o600)
     except OSError:
+        _LOG.exception("Storage lock open failed")
         fail("storage_unavailable")
     acquired = False
     try:
@@ -233,6 +238,7 @@ def initialization_lock(root, *, create=False, passive=False):
                 break
             except OSError as exc:
                 if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                    _LOG.exception("Storage lock acquisition failed")
                     fail("storage_unavailable")
                 if time.monotonic() >= deadline:
                     fail("storage_busy")
@@ -260,6 +266,9 @@ def initialization_lock(root, *, create=False, passive=False):
                     or _file_state(os.fstat(fd)) != _file_state(before)):
                 fail("unsafe_path")
     except OSError:
+        # The protected publication body can raise an OSError as well as the
+        # lock itself. Preserve that diagnostic locally, not in public errors.
+        _LOG.exception("Storage lock or protected operation failed")
         fail("storage_unavailable")
     finally:
         try:
@@ -272,11 +281,13 @@ def initialization_lock(root, *, create=False, passive=False):
                     import fcntl
                     fcntl.flock(fd, fcntl.LOCK_UN)
         except OSError:
+            _LOG.exception("Storage lock release failed")
             fail("storage_unavailable")
         finally:
             try:
                 os.close(fd)
             except OSError:
+                _LOG.exception("Storage lock close failed")
                 fail("storage_unavailable")
 
 

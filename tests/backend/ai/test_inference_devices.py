@@ -151,6 +151,51 @@ class InferenceDevices(unittest.TestCase):
             self.assertTrue(runner.closed)
             self.assertIsNone(self.session.ai_runner)
 
+    def test_detect_delivers_valid_geometry_when_feedback_is_unavailable(self):
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            Image.new("RGB", (32, 32)).save(root / "sample.png")
+            self.session.dataset_path = root
+            self.session.images = ["sample.png"]
+            self.session.app_state = object()
+            self.session.labels = ["crack"]
+            runner = Runner("cpu")
+            runner.predict = Mock(return_value=SimpleNamespace(
+                boxes=[[1, 1, 8, 8]], labels=["crack"], scores=[0.8], mask=None,
+            ))
+            runner.predict.__name__ = "predict"
+            config = {"model": "YOLO11", "size": "n", "requested_device": "cpu"}
+            self.session.begin_ai_attempt(config)
+            self.session.set_ai_runner(runner, config)
+            body = {"image_id": 0, "detect_context": {"before": {}, "complete_search": True}}
+            for operation, failure in (
+                ("load", ai.feedback_service.conflict("Corrupt journal")),
+                ("add_detection", PermissionError("Unwritable journal")),
+            ):
+                with self.subTest(operation=operation), patch.object(ai.feedback_service, operation, side_effect=failure):
+                    response = self.client.post("/api/ai/predict", json=body)
+                    self.assertEqual(response.status_code, 200, response.text)
+                    self.assertEqual(response.json()["boxes"], [[1, 1, 8, 8]])
+                    self.assertIsNone(response.json()["feedback_batch_id"])
+                    self.assertTrue(response.json()["feedback_warning"])
+            runner.predict.return_value.boxes.append([9, 9, 9, 10])
+            response = self.client.post("/api/ai/predict", json=body)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["boxes"], [[1, 1, 8, 8]])
+            self.assertEqual(response.json()["labels"], ["crack"])
+            self.assertIsNone(response.json()["feedback_batch_id"])
+            runner.predict.return_value.mask = object()
+            runner.predict.return_value.boxes.pop()
+            valid = [[1, 1], [1, 8], [8, 8]]
+            degenerate = [[1, 1], [2, 2], [3, 3]]
+            with patch.object(ai, "_process_prediction_mask", return_value=(
+                [valid, degenerate], ["", ""], None,
+            )):
+                response = self.client.post("/api/ai/predict", json=body)
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual(response.json()["polygons"], [valid])
+            self.assertIsNone(response.json()["feedback_batch_id"])
+
     def test_cpu_does_not_require_accelerator_probes(self):
         self.factory.return_value = Runner("cpu")
         self.cuda.side_effect = AssertionError("unexpected CUDA probe")

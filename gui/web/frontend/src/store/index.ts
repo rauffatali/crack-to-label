@@ -20,6 +20,10 @@ import type {
   ToastSeverity,
   PolygonMergeCandidate,
   AnnotationProvenance,
+  AIRuntimeIdentity,
+  FeedbackSave,
+  DetectCapture,
+  FeedbackShape,
 } from '../types';
 import { persistCurrentImage, persistDatasetLoaded } from '../lib/sessionPersistence';
 import { orderSamPreviewPolygons } from '../lib/samPreviewGeometry';
@@ -535,8 +539,7 @@ export function fromBackend(data: AnnotationData, allowedLabels: string[] | null
 }
 
 /** Convert client annotations → backend AnnotationData */
-function toBackend(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): AnnotationData {
-  const effectiveBoxes = synthesizeInstanceBoxes(boxes, polygons);
+function toBackend(effectiveBoxes: BoxAnnotation[], polygons: PolygonAnnotation[]): AnnotationData {
   let nextId = maxInstanceId(effectiveBoxes, polygons) + 1;
   const boxInstanceIds = effectiveBoxes.map((b) => {
     const id = normalizeInstanceId(b.instance_id);
@@ -576,8 +579,20 @@ function toBackend(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): Annot
   };
 }
 
-function snapshot(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): HistorySnapshot {
+export function captureCanvas(boxes: BoxAnnotation[], polygons: PolygonAnnotation[]): Record<string, FeedbackShape> {
+  return Object.fromEntries([
+    ...boxes.map((box): [string, FeedbackShape] => [box.id, {
+      kind: 'box', label: box.label, geometry: [box.x1, box.y1, box.x2, box.y2],
+    }]),
+    ...polygons.map((polygon): [string, FeedbackShape] => [polygon.id, {
+      kind: 'polygon', label: polygon.label, geometry: polygon.points,
+    }]),
+  ]);
+}
+
+function snapshot(boxes: BoxAnnotation[], polygons: PolygonAnnotation[], detectCapture?: DetectCapture): HistorySnapshot {
   return {
+    detectCapture,
     boxes: boxes.map((b) => ({ ...b })),
     polygons: polygons.map((p) => ({ ...p, points: [...p.points] as [number, number][] })),
   };
@@ -619,10 +634,18 @@ function annotationFingerprint(
   return JSON.stringify({ boxes: normBoxes, polygons: normPolys });
 }
 
-function hasUnsavedChangesFromState(s: Pick<AppStore, 'boxes' | 'polygons' | 'history'>): boolean {
+function hasUnsavedChangesFromState(s: Pick<AppStore, 'boxes' | 'polygons' | 'history' | 'detectCapture' | 'emptyConfirmation'>): boolean {
+  if (s.emptyConfirmation || s.detectCapture?.displayedIds.length) return true;
   if (!s.history.length) return false;
   const base = s.history[0];
   return annotationFingerprint(s.boxes, s.polygons) !== annotationFingerprint(base.boxes, base.polygons);
+}
+
+function markUnresolved(capture: DetectCapture | undefined, ...ids: string[]): DetectCapture | undefined {
+  if (!capture) return undefined;
+  const affected = ids.filter(id => capture.displayedIds.includes(id));
+  if (!affected.length) return capture;
+  return { ...capture, unresolvedIds: [...new Set([...(capture.unresolvedIds ?? []), ...affected])] };
 }
 
 function splitClosedPolygon(
@@ -870,6 +893,7 @@ export interface SamPreviewState {
   promptCount: number;
   // Optional confidence score, 0..1.
   score?: number;
+  runtime?: AIRuntimeIdentity | null;
   // Explicit polygon edit target captured when this preview request started.
   // Ambient canvas selection never authorizes replacement.
   editTargetPolygonId?: string;
@@ -1005,19 +1029,21 @@ export interface AppStore {
   // ── Actions: annotations ──
   setAnnotations: (data: AnnotationData) => void;
   markDirty: () => void;
+  detectCapture?: DetectCapture;
+  emptyConfirmation?: { imageId: number; datasetVersion: number; requestId: string; revision?: string };
   saveCurrentAnnotations: (reviewToken?: string) => Promise<boolean>;
   loadBoxesFromFiles: () => Promise<void>;
   loadPolygonsFromFiles: () => Promise<void>;
   generateBoxesFromMask: () => Promise<void>;
   generateBoxesFromInstances: () => number;
 
-  addBox: (box: Omit<BoxAnnotation, 'id' | 'selected'>) => void;
+  addBox: (box: Omit<BoxAnnotation, 'id' | 'selected'>, proposalId?: string) => void;
   updateBox: (id: string, patch: Partial<Omit<BoxAnnotation, 'id'>>) => void;
   deleteBox: (id: string) => void;
   removeBoxesByIds: (ids: string[]) => void;
   clearBoxes: () => void;
 
-  addPolygon: (polygon: Omit<PolygonAnnotation, 'id' | 'selected'>) => void;
+  addPolygon: (polygon: Omit<PolygonAnnotation, 'id' | 'selected'>, proposalId?: string) => void;
   updatePolygon: (id: string, patch: Partial<Omit<PolygonAnnotation, 'id'>>) => void;
   deletePolygon: (id: string) => void;
   deletePolygonVertex: (id: string, vi: number) => void;
@@ -1555,6 +1581,8 @@ export const useStore = create<AppStore>()(
           polygons,
           polygonVertexFocus: null,
           pendingPolygonMerge: null,
+          detectCapture: undefined,
+          emptyConfirmation: undefined,
           instanceDrawMode: 'auto',
           forcedInstanceId: null,
           dirtyAnnotations: false,
@@ -1626,6 +1654,8 @@ export const useStore = create<AppStore>()(
         polygons,
         polygonVertexFocus: null,
         pendingPolygonMerge: null,
+        detectCapture: undefined,
+        emptyConfirmation: undefined,
         instanceDrawMode: 'auto',
         forcedInstanceId: null,
         dirtyAnnotations: false,
@@ -1674,7 +1704,7 @@ export const useStore = create<AppStore>()(
     saveCurrentAnnotations: async (reviewToken) => {
       const {
         currentImageId, boxes, polygons, selectedExportFormats, saveSeverityAnnotations,
-        images, datasetVersion, savingAnnotations, rescanInProgress,
+        images, labels, datasetVersion, savingAnnotations, rescanInProgress, detectCapture, emptyConfirmation,
       } = get();
       if (savingAnnotations || rescanInProgress) return false;
       if (currentImageId === null) return false;
@@ -1682,18 +1712,70 @@ export const useStore = create<AppStore>()(
         get().addToast('Select at least one export format before saving annotations.', 'warning');
         return false;
       }
+      const needsClass = (shape: BoxAnnotation | PolygonAnnotation) =>
+        !shape.label?.trim() || (labels.length > 0 && !labels.includes(shape.label));
+      const boxIndex = boxes.findIndex(needsClass);
+      const polygonIndex = polygons.findIndex(needsClass);
+      if (boxIndex !== -1 || polygonIndex !== -1) {
+        const [name, index, shape] = boxIndex !== -1
+          ? ['Box', boxIndex, boxes[boxIndex]] as const
+          : ['Polygon', polygonIndex, polygons[polygonIndex]] as const;
+        const reason = shape.label?.trim() ? ` uses the unavailable class “${shape.label}”` : ' has no class';
+        get().addToast(`${name} ${index + 1}${reason}. Assign a project label to every box and polygon before saving.`, 'warning');
+        return false;
+      }
+      const capture = detectCapture?.imageId === currentImageId && detectCapture.datasetVersion === datasetVersion
+        ? detectCapture : undefined;
+      const reviewedEmpty = !boxes.length && !polygons.length && emptyConfirmation?.imageId === currentImageId
+        && emptyConfirmation.datasetVersion === datasetVersion;
+      if (reviewedEmpty && !emptyConfirmation.revision) {
+        get().addToast('Wait for the empty-image confirmation to be verified, then save.', 'warning');
+        return false;
+      }
+      if (emptyConfirmation && !reviewedEmpty) {
+        get().addToast('The empty-image confirmation no longer applies to these annotations.', 'warning');
+      }
       set({ savingAnnotations: true });
       try {
+        let feedback: FeedbackSave | undefined;
+        if (reviewedEmpty && !capture) {
+          feedback = { request_id: emptyConfirmation.requestId, expected_revision: emptyConfirmation.revision!, reviewed_empty: true };
+        }
+        const effectiveBoxes = synthesizeInstanceBoxes(boxes, polygons);
+        const classAssignments = Object.fromEntries([...boxes, ...polygons]
+          .filter(shape => shape.feedbackClass && shape.feedbackClass !== 'unassigned'
+            && capture?.displayedIds.includes(shape.id))
+          .map(shape => [shape.id, shape.feedbackClass as 'default' | 'human']));
         const result = await api.saveAnnotations(
           currentImageId,
-          toBackend(boxes, polygons),
+          toBackend(effectiveBoxes, polygons),
           selectedExportFormats,
           saveSeverityAnnotations,
           reviewToken,
+          feedback,
+          capture ? {
+            batch_id: capture.batchId, displayed_ids: capture.displayedIds,
+            canvas_ids: [...effectiveBoxes.map((shape, index) => index < boxes.length ? shape.id : null),
+                         ...polygons.map(shape => shape.id)],
+            drawn_ids: [...boxes, ...polygons].filter(shape => shape.feedbackDrawn).map(shape => shape.id),
+            reviewed_empty: reviewedEmpty,
+            ...(reviewedEmpty ? { empty_revision: emptyConfirmation.revision } : {}),
+            ...(Object.keys(classAssignments).length ? { class_assignments: classAssignments } : {}),
+            ...(capture.unresolvedIds?.length ? { unresolved_ids: capture.unresolvedIds } : {}),
+            ...(capture.saveWithoutFeedback ? { skip_capture: true } : {}),
+            ...(capture.retryAfterNetworkFailure ? { retry_after_network_failure: true } : {}),
+          } : undefined,
         );
         const current = get();
         if (current.datasetVersion !== datasetVersion) return false;
         if (!result.success) throw new Error('Save was declined');
+        if (result.feedback_warning) get().addToast(result.feedback_warning, 'warning');
+        if (current.detectCapture === capture || current.emptyConfirmation === emptyConfirmation) {
+          set(state => ({
+            detectCapture: state.detectCapture === capture ? undefined : state.detectCapture,
+            emptyConfirmation: state.emptyConfirmation === emptyConfirmation ? undefined : state.emptyConfirmation,
+          }));
+        }
         if (current.currentImageId !== currentImageId || current.boxes !== boxes || current.polygons !== polygons
             || current.selectedExportFormats !== selectedExportFormats || current.saveSeverityAnnotations !== saveSeverityAnnotations) {
           set({ ...invalidateIndex(), savingAnnotations: false });
@@ -1701,11 +1783,19 @@ export const useStore = create<AppStore>()(
         }
         const relPath = images.find((img) => img.id === currentImageId)?.rel_path ?? '';
         const summary = summarizeImageFromShapes(currentImageId, relPath, boxes, polygons);
-        const saved = snapshot(boxes, polygons);
+        const confirmed = new Set(result.confirmed_ids ?? []);
+        const confirm = <T extends BoxAnnotation | PolygonAnnotation>(shape: T): T =>
+          confirmed.has(shape.id) && shape.provenance
+            ? { ...shape, provenance: { ...shape.provenance, human_confirmed: true } } : shape;
+        const savedBoxes = confirmed.size ? boxes.map(confirm) : boxes;
+        const savedPolygons = confirmed.size ? polygons.map(confirm) : polygons;
+        const saved = snapshot(savedBoxes, savedPolygons);
         const invalidated = invalidateIndex();
         set((s) => ({
           dirtyAnnotations: false,
           savingAnnotations: false,
+          boxes: savedBoxes,
+          polygons: savedPolygons,
           ...invalidated,
           history: [saved],
           historyIndex: 0,
@@ -1717,12 +1807,35 @@ export const useStore = create<AppStore>()(
         return true;
       } catch (err: unknown) {
         if (get().datasetVersion !== datasetVersion) return false;
-        if (reviewToken && (err as { response?: { status?: number } }).response?.status === 409) {
+        const failure = err as { friendlyMessage?: string; response?: { status?: number; data?: { detail?: { code?: string; message?: string } } } };
+        const msg = failure.response?.data?.detail?.message ?? failure.friendlyMessage ?? 'Failed to save annotations';
+        if (reviewedEmpty && ['EMPTY_CONFIRMATION_STALE', 'FEEDBACK_SAVE_RETRY'].includes(failure.response?.data?.detail?.code ?? '')) {
+          set((state) => ({
+            detectCapture: state.detectCapture === capture ? undefined : state.detectCapture,
+            emptyConfirmation: state.emptyConfirmation === emptyConfirmation ? undefined : state.emptyConfirmation,
+            savingAnnotations: false,
+          }));
+          get().addToast('The empty-image confirmation expired. Check the image and confirm again before recording an empty review.', 'warning');
+          return false;
+        }
+        if (reviewToken && failure.response?.status === 409) {
           set({ ...invalidateIndex(), savingAnnotations: false });
           get().addToast('Review data changed. Check the image before saving again.', 'warning');
           return false;
         }
-        const msg = (err as { friendlyMessage?: string })?.friendlyMessage ?? 'Failed to save annotations';
+        if (capture && failure.response?.data?.detail?.code === 'FEEDBACK_SAVE_RETRY') {
+          set((state) => ({
+            detectCapture: state.detectCapture === capture ? { ...capture, saveWithoutFeedback: true } : state.detectCapture,
+            savingAnnotations: false,
+          }));
+          get().addToast(msg, 'warning');
+          return false;
+        }
+        if (capture && !failure.response) {
+          set((state) => ({
+            detectCapture: state.detectCapture === capture ? { ...capture, retryAfterNetworkFailure: true } : state.detectCapture,
+          }));
+        }
         get().addToast(msg, 'error');
         set({ savingAnnotations: false });
         return false;
@@ -1749,6 +1862,7 @@ export const useStore = create<AppStore>()(
           dirtyAnnotations:
             annotationFingerprint(loaded.boxes, loaded.polygons) !==
             annotationFingerprint(base.boxes, base.polygons),
+          detectCapture: undefined,
           history: [base, loaded],
           historyIndex: 1,
           loadingAnnotations: false,
@@ -1783,11 +1897,13 @@ export const useStore = create<AppStore>()(
           polygons,
           polygonVertexFocus: null,
           pendingPolygonMerge: null,
+          emptyConfirmation: undefined,
           instanceDrawMode: 'auto',
           forcedInstanceId: null,
           dirtyAnnotations:
             annotationFingerprint(loaded.boxes, loaded.polygons) !==
             annotationFingerprint(base.boxes, base.polygons),
+          detectCapture: undefined,
           history: [base, loaded],
           historyIndex: 1,
           loadingAnnotations: false,
@@ -1830,6 +1946,7 @@ export const useStore = create<AppStore>()(
           dirtyAnnotations:
             annotationFingerprint(generated.boxes, generated.polygons) !==
             annotationFingerprint(base.boxes, base.polygons),
+          detectCapture: undefined,
           history: [base, generated],
           historyIndex: 1,
           loadingAnnotations: false,
@@ -1845,7 +1962,7 @@ export const useStore = create<AppStore>()(
       }
     },
 
-    addBox: (boxData) => {
+    addBox: (boxData, proposalId) => {
       set((s) => {
         const inheritedId = selectedInstanceId(s.boxes, s.polygons);
         const forcedId = normalizeInstanceId(s.forcedInstanceId);
@@ -1870,7 +1987,7 @@ export const useStore = create<AppStore>()(
           candidate_classes: normalizeCandidateClasses((boxData as { candidate_classes?: string[] }).candidate_classes ?? s.defaultDrawCandidateClasses),
           review_status: normalizeReviewStatus((boxData as { review_status?: string }).review_status ?? s.defaultDrawReviewStatus),
           provenance: (boxData as BoxAnnotation).provenance ?? { origin: 'manual', ai_assisted: false, human_modified: false, human_confirmed: true },
-          id: uuid(),
+          id: proposalId ?? uuid(),
           selected: false,
         };
         return {
@@ -1920,7 +2037,7 @@ export const useStore = create<AppStore>()(
       });
     },
 
-    addPolygon: (polyData) => {
+    addPolygon: (polyData, proposalId) => {
       set((s) => {
         const inheritedId = selectedInstanceId(s.boxes, s.polygons);
         const forcedId = normalizeInstanceId(s.forcedInstanceId);
@@ -1945,7 +2062,7 @@ export const useStore = create<AppStore>()(
           candidate_classes: normalizeCandidateClasses((polyData as { candidate_classes?: string[] }).candidate_classes ?? s.defaultDrawCandidateClasses),
           review_status: normalizeReviewStatus((polyData as { review_status?: string }).review_status ?? s.defaultDrawReviewStatus),
           provenance: (polyData as PolygonAnnotation).provenance ?? { origin: 'manual', ai_assisted: false, human_modified: false, human_confirmed: true },
-          id: uuid(),
+          id: proposalId ?? uuid(),
           selected: false,
         };
         return {
@@ -2052,8 +2169,8 @@ export const useStore = create<AppStore>()(
       if (!touched) return;
       get().pushHistory();
       set((s) => ({
-        boxes: s.boxes.map((b) => (b.selected ? { ...b, label } : b)),
-        polygons: s.polygons.map((p) => (p.selected ? { ...p, label } : p)),
+        boxes: s.boxes.map((b) => (b.selected ? { ...b, label, feedbackClass: b.feedbackClass ? 'human' : undefined } : b)),
+        polygons: s.polygons.map((p) => (p.selected ? { ...p, label, feedbackClass: p.feedbackClass ? 'human' : undefined } : p)),
         dirtyAnnotations: true,
       }));
     },
@@ -2363,6 +2480,7 @@ export const useStore = create<AppStore>()(
 
         return {
           polygons: next.map((p, i) => ({ ...p, selected: i === idx })),
+          detectCapture: markUnresolved(s.detectCapture, poly.id),
           dirtyAnnotations: true,
           polygonVertexFocus: null,
           pendingPolygonMerge: null,
@@ -2448,6 +2566,7 @@ export const useStore = create<AppStore>()(
 
         return {
           polygons: next.map((p, i) => ({ ...p, selected: i === keep })),
+          detectCapture: markUnresolved(s.detectCapture, pending.sourceId, pending.targetId),
           dirtyAnnotations: true,
           polygonVertexFocus: null,
           pendingPolygonMerge: null,
@@ -2467,10 +2586,10 @@ export const useStore = create<AppStore>()(
     // ── History ───────────────────────────────────────────────────────────
 
     pushHistory: () => {
-      const { history, historyIndex, boxes, polygons } = get();
+      const { history, historyIndex, boxes, polygons, detectCapture } = get();
       // Discard any redo states beyond current index
       const truncated = history.slice(0, historyIndex + 1);
-      const snap = snapshot(boxes, polygons);
+      const snap = snapshot(boxes, polygons, detectCapture);
       const newHistory = [...truncated, snap].slice(-MAX_HISTORY);
       set({ history: newHistory, historyIndex: newHistory.length - 1 });
     },
@@ -2481,10 +2600,16 @@ export const useStore = create<AppStore>()(
       const newIndex = historyIndex - 1;
       const snap = history[newIndex];
       const base = history[0];
+      const emptyConfirmation = get().emptyConfirmation;
+      if (emptyConfirmation && (snap.boxes.length || snap.polygons.length)) {
+        get().addToast('The empty-image confirmation no longer applies to these annotations.', 'warning');
+      }
       set({
         boxes: snap.boxes.map((b) => ({ ...b })),
         polygons: snap.polygons.map((p) => ({ ...p, points: [...p.points] as [number, number][] })),
         historyIndex: newIndex,
+        detectCapture: snap.detectCapture,
+        emptyConfirmation: !snap.boxes.length && !snap.polygons.length ? emptyConfirmation : undefined,
         dirtyAnnotations:
           annotationFingerprint(snap.boxes, snap.polygons) !==
           annotationFingerprint(base.boxes, base.polygons),
@@ -2498,10 +2623,16 @@ export const useStore = create<AppStore>()(
       const newIndex = historyIndex + 1;
       const snap = history[newIndex];
       const base = history[0];
+      const emptyConfirmation = get().emptyConfirmation;
+      if (emptyConfirmation && (snap.boxes.length || snap.polygons.length)) {
+        get().addToast('The empty-image confirmation no longer applies to these annotations.', 'warning');
+      }
       set({
         boxes: snap.boxes.map((b) => ({ ...b })),
         polygons: snap.polygons.map((p) => ({ ...p, points: [...p.points] as [number, number][] })),
         historyIndex: newIndex,
+        detectCapture: snap.detectCapture,
+        emptyConfirmation: !snap.boxes.length && !snap.polygons.length ? emptyConfirmation : undefined,
         dirtyAnnotations:
           annotationFingerprint(snap.boxes, snap.polygons) !==
           annotationFingerprint(base.boxes, base.polygons),
@@ -2676,6 +2807,7 @@ export const useStore = create<AppStore>()(
     },
 
     runSamPreview: async () => {
+      const datasetVersion = get().datasetVersion;
       const {
         currentImageId,
         currentImageDetail,
@@ -2787,6 +2919,7 @@ export const useStore = create<AppStore>()(
         // Drop stale responses (newer request, image change, or tool switch).
         if (
           seq !== latest.samPreviewSeq
+          || datasetVersion !== latest.datasetVersion
           || latest.currentImageId !== currentImageId
           || latest.activeTool !== 'smart'
         ) {
@@ -2828,6 +2961,7 @@ export const useStore = create<AppStore>()(
             seq,
             promptCount: samPromptStack.length,
             score: primaryScore,
+            runtime: result.provenance,
             editTargetPolygonId,
           },
           samPreviewPending: false,
@@ -2850,7 +2984,6 @@ export const useStore = create<AppStore>()(
       const {
         samPreview,
         defaultDrawLabel,
-        aiStatus,
         polygons,
         currentImageId,
         samEditTargetPolygonId,
@@ -2867,7 +3000,14 @@ export const useStore = create<AppStore>()(
       get().pushHistory();
       const finalLabel = (label ?? defaultDrawLabel ?? '').toString();
       const origin = editTarget?.provenance?.origin ?? 'ai';
-      const provenance: AnnotationProvenance = { origin, ai_assisted: true, model_id: safeModelId(aiStatus?.model), initial_score: samPreview.score ?? null, human_modified: false, human_confirmed: true };
+      const provenance: AnnotationProvenance = {
+        origin, ai_assisted: true,
+        model_id: safeModelId(samPreview.runtime?.model),
+        model_version: samPreview.runtime?.version_id ?? null,
+        initial_score: samPreview.score ?? null,
+        human_modified: Boolean(editTarget),
+        human_confirmed: true,
+      };
       if (editTarget) {
         set((s) => ({ polygons: s.polygons.map((p) => p.id === editTarget.id ? { ...p, points: samPreview.points, label: finalLabel || p.label, provenance } : p), dirtyAnnotations: true }));
       } else {

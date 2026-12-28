@@ -490,7 +490,7 @@ export default function ViewportCanvas({
       if (!poly || poly.points.length < 3) return
 
       const label = useStore.getState().defaultDrawLabel ?? ''
-      addPolygon({ points: poly.points, label })
+      addPolygon({ points: poly.points, label, feedbackDrawn: true })
       pushHistory()
       setDP(null)
       clearDraftPolygonHistory()
@@ -685,6 +685,7 @@ export default function ViewportCanvas({
         const h = Math.abs(ey - sy)
         if (w >= MIN_BOX_PX && h >= MIN_BOX_PX) {
           addBox({
+            feedbackDrawn: true,
             x1: Math.min(sx, ex),
             y1: Math.min(sy, ey),
             x2: Math.max(sx, ex),
@@ -727,6 +728,7 @@ export default function ViewportCanvas({
         const [fx, fy] = poly.points[0]
         if (Math.hypot(ip.x - fx, ip.y - fy) <= CLOSE_PX / zoom) {
           addPolygon({
+            feedbackDrawn: true,
             points: poly.points,
             label: useStore.getState().defaultDrawLabel ?? '',
           })
@@ -782,6 +784,7 @@ export default function ViewportCanvas({
       if (Math.hypot(cx - fx, cy - fy) > CLOSE_DBLCLICK_PX / zoom) return
 
       addPolygon({
+        feedbackDrawn: true,
         points: poly.points,
         label: useStore.getState().defaultDrawLabel ?? '',
       })

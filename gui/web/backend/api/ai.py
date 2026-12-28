@@ -16,6 +16,8 @@ WebSocket routes (no prefix):
 from __future__ import annotations
 
 import asyncio
+from hashlib import sha256
+from io import BytesIO
 from dataclasses import replace
 import logging
 from pathlib import Path
@@ -51,6 +53,10 @@ from ..schemas import (
 )
 from ..session import get_session
 from ..services import inference_devices as devices
+from ..services import annotation_feedback as feedback_service
+from ..services.annotation_persistence.save_coordination import dataset_export_lock
+from core.trainer.annotation_feedback import FeedbackShape, image_bytes, revision
+from core.trainer.readiness import dataset_lifecycle_lock
 from core.services.huggingface_auth import (
     HFErrorCode,
     HFAuthError,
@@ -249,6 +255,7 @@ def _process_prediction_mask(
     prediction_labels: List[str],
     min_area: int,
     simplify_factor: float,
+    strict_classes: bool = False,
 ) -> tuple[List[List[List[int]]], List[str], Optional[List[int]]]:
     """Convert a model mask (binary/instance) into API polygons + labels."""
     if mask_array is None or not _MASK_OK:
@@ -285,13 +292,14 @@ def _process_prediction_mask(
     polygon_labels: List[str] = []
     polygon_instance_ids: List[int] = []
 
-    if len(non_zero_vals) > 1:
+    has_sparse_instance_id = 1 < non_zero_vals[0] <= len(prediction_labels)
+    if len(non_zero_vals) > 1 or strict_classes or has_sparse_instance_id:
         # Instance mask: multiple non-zero IDs
         try:
             polys, labels_out, instance_ids = polygons_from_instance_mask(
                 mask_array=mask_array,
                 labels=prediction_labels,
-                fallback_label=prediction_labels[0] if prediction_labels else "",
+                fallback_label="" if strict_classes else (prediction_labels[0] if prediction_labels else ""),
                 min_area=min_area,
                 simplify_factor=simplify_factor,
             )
@@ -1175,12 +1183,20 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         )
 
     session = _require_session()
+    automatic_capture = body.detect_context is not None
+    capture = body.capture_proposals or automatic_capture
+    feedback_warning = None
+
+    def capture_unavailable():
+        return "Detection completed. AI feedback could not be recorded for this image."
 
     # Check runner is ready
     with session._lock:
         runner = session.ai_runner
         loading = session.ai_loading
         attempt_id = session.ai_attempt_id
+        active_config = session.ai_active_config
+        proposal_labels = list(session.labels or []) if capture else []
         cfg = dict(session.ai_active_config or (session.ai_config if not loading else None) or {})
         if cfg.get("registered_classes") and not session._runner_classes_current():
             raise HTTPException(409, detail={"code": "annotation_class_mapping_changed"})
@@ -1210,9 +1226,39 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
 
     rel_path = images[image_id]
 
-    # Load image
+    # Decode the same bytes whose digest identifies a captured proposal.
+    encoded = None
     try:
-        payload = load_image_payload(str(dataset), rel_path)
+        if capture:
+            from PIL import Image, ImageOps
+
+            try:
+                if not active_config or not generation or body.interactive:
+                    raise feedback_service.conflict("Reload a model to generate reviewable proposals.")
+                root = Path(dataset)
+                with dataset_export_lock(str(root)), dataset_lifecycle_lock(root), session._lock:
+                    if session.dataset_path != dataset or session.images is not images:
+                        raise _stale_prediction_error("The project changed. Reload the image.")
+                    feedback_service.require_distinct_output(root, rel_path, images)
+                    journal, image_sha, raw_identity = feedback_service.load(root, rel_path, proposal_labels)
+                    captured_revision = revision(journal, image_sha, raw_identity, proposal_labels)
+                    if not automatic_capture and body.proposal_revision != captured_revision:
+                        raise feedback_service.conflict("The image or annotations changed. Refresh proposal review.")
+                    encoded = image_bytes(root, rel_path)
+                with Image.open(BytesIO(encoded)) as original:
+                    payload = {"image": ImageOps.exif_transpose(original)}
+            except (HTTPException, OSError, ValueError):
+                if not automatic_capture:
+                    raise
+                if session.dataset_path != dataset or session.images is not images:
+                    raise _stale_prediction_error("The project changed. Reload the image.")
+                capture = False
+                encoded = None
+                feedback_warning = capture_unavailable()
+        if not capture:
+            payload = load_image_payload(str(dataset), rel_path)
+    except HTTPException:
+        raise
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except Exception as exc:
@@ -1258,34 +1304,35 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         except Exception:
             label_filter = ""
 
-    # Apply runtime thresholds so Settings take effect immediately
-    try:
-        confidence = float(ai_settings.get("confidence", 0.25))
-        iou_thr = float(ai_settings.get("iou_threshold", 0.45))
+    def apply_runtime_thresholds():
+        # Apply settings under the lock that guards the runner's prediction.
+        try:
+            confidence = float(ai_settings.get("confidence", 0.25))
+            iou_thr = float(ai_settings.get("iou_threshold", 0.45))
 
-        mp = getattr(runner, "model_params", None)
-        if isinstance(mp, dict) and not cfg.get("operational_settings"):
-            stored_mp = (ai_settings.get("model_params", {}) or {}) if isinstance(ai_settings, dict) else {}
-            for key, value in dict(stored_mp).items():
-                if key and value is not None and key not in ("size",):
-                    mp[key] = value
+            mp = getattr(runner, "model_params", None)
+            if isinstance(mp, dict) and not cfg.get("operational_settings"):
+                stored_mp = (ai_settings.get("model_params", {}) or {}) if isinstance(ai_settings, dict) else {}
+                for key, value in dict(stored_mp).items():
+                    if key and value is not None and key not in ("size",):
+                        mp[key] = value
 
-            if any(key in model_lc for key in ("yolos", "d-fine", "dfine", "deim")):
-                mp["conf"] = confidence
-                mp["threshold"] = confidence
-            elif "mask2former instance" in model_lc or "oneformer instance" in model_lc:
-                mp["threshold"] = confidence
-            # YOLO-family (Ultralytics)
-            elif "yolo" in model_lc:
-                mp["conf"] = confidence
-                mp["iou"] = iou_thr
-            # DETR-family (Roboflow RF-DETR / DETR-style)
-            if "detr" in model_lc:
-                mp["threshold"] = confidence
-                # Some versions use `confidence` instead
-                mp["confidence"] = confidence
-    except Exception:
-        pass
+                if any(key in model_lc for key in ("yolos", "d-fine", "dfine", "deim")):
+                    mp["conf"] = confidence
+                    mp["threshold"] = confidence
+                elif "mask2former instance" in model_lc or "oneformer instance" in model_lc:
+                    mp["threshold"] = confidence
+                # YOLO-family (Ultralytics)
+                elif "yolo" in model_lc:
+                    mp["conf"] = confidence
+                    mp["iou"] = iou_thr
+                # DETR-family (Roboflow RF-DETR / DETR-style)
+                if "detr" in model_lc:
+                    mp["threshold"] = confidence
+                    # Some versions use `confidence` instead
+                    mp["confidence"] = confidence
+        except Exception:
+            pass
 
     # Build prompt(s) for prompt-capable models (SAM / YOLO26-E).
     prompt_payload = None
@@ -1463,16 +1510,28 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
     # Run inference
     predictions: List[Any] = []
     provenance = None
+    inference_parameters = []
 
     def predict_on_device(operation, *args):
         nonlocal provenance
         expected = cfg.get("resolved_device") or cfg.get("requested_device")
+        apply_runtime_thresholds()
+        operation_settings = None
+        if capture:
+            parameters = cfg.get("operational_settings") or getattr(runner, "model_params", None) or {}
+            operation_settings = {
+                "operation": operation.__name__,
+                "numeric_parameters": {key: value for key, value in parameters.items()
+                                       if isinstance(value, (int, float, bool)) and np.isfinite(value)},
+            }
         try:
             devices.verify(runner, expected)
             prediction = operation(pil_image, *args)
             devices.verify(runner, expected, weights=True)
         except devices.DeviceError as error:
             raise HTTPException(409, detail={"code": error.code, "message": error.safe_message}) from error
+        if operation_settings is not None:
+            inference_parameters.append(operation_settings)
         provenance = _runtime_identity(cfg, generation, getattr(runner, "device", None))
         return prediction
 
@@ -1484,7 +1543,8 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         _img_mtime = int((session.dataset_path / rel_path).stat().st_mtime)
     except Exception:
         _img_mtime = 0
-    prompt_image_key = f"{session.dataset_path}|{rel_path}|{pil_image.size}|{_img_mtime}"
+    image_revision = sha256(encoded).hexdigest() if encoded is not None else _img_mtime
+    prompt_image_key = f"{dataset}|{rel_path}|{pil_image.size}|{image_revision}"
     interactive = bool(getattr(body, "interactive", False))
     logger.info(
         "Running inference with model=%s device=%s prompts=%d",
@@ -1582,20 +1642,21 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
     scores: List[float] = []
     polygons: List[List[List[int]]] = []
     polygon_labels: List[str] = []
+    proposal_scores: List[float | None] = []
 
     for prediction in predictions:
         pred_boxes: List[List[float]] = [[float(v) for v in b] for b in (prediction.boxes or [])]
         pred_labels: List[str] = list(prediction.labels or [])
         raw_scores = list(prediction.scores or [])
         pred_scores: List[float] = []
+        measured_scores: List[float | None] = []
         for raw_score in raw_scores:
             try:
                 score_value = float(raw_score)
             except (TypeError, ValueError):
-                score_value = 1.0
-            if not np.isfinite(score_value):
-                score_value = 1.0
-            pred_scores.append(score_value)
+                score_value = float("nan")
+            measured_scores.append(score_value if np.isfinite(score_value) else None)
+            pred_scores.append(score_value if np.isfinite(score_value) else 1.0)
 
         while len(pred_labels) < len(pred_boxes):
             pred_labels.append("")
@@ -1604,6 +1665,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         while len(pred_scores) < len(pred_boxes):
             pred_scores.append(1.0)
         pred_scores = pred_scores[: len(pred_boxes)]
+        measured_scores = (measured_scores + [None] * len(pred_boxes))[:len(pred_boxes)]
 
         if prediction.mask is not None:
             (
@@ -1615,6 +1677,7 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
                 prediction_labels=pred_labels,
                 min_area=min_area,
                 simplify_factor=simplify_factor,
+                strict_classes=capture or automatic_capture,
             )
             if keep_box_indices is not None and pred_boxes:
                 keep_set = {int(i) for i in keep_box_indices if int(i) >= 0}
@@ -1622,31 +1685,110 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
                     kept_boxes: List[List[float]] = []
                     kept_labels: List[str] = []
                     kept_scores: List[float] = []
+                    kept_measured: List[float | None] = []
                     for i, box in enumerate(pred_boxes):
                         if i not in keep_set:
                             continue
                         kept_boxes.append(box)
                         kept_labels.append(pred_labels[i] if i < len(pred_labels) else "")
-                        kept_scores.append(pred_scores[i] if i < len(pred_scores) else 1.0)
+                        kept_scores.append(pred_scores[i])
+                        kept_measured.append(measured_scores[i])
                     pred_boxes = kept_boxes
                     pred_labels = kept_labels
                     pred_scores = kept_scores
+                    measured_scores = kept_measured
                 else:
                     pred_boxes = []
                     pred_labels = []
                     pred_scores = []
+                    measured_scores = []
             polygons.extend(pred_polygons)
             polygon_labels.extend(pred_polygon_labels)
 
         boxes.extend(pred_boxes)
         box_labels.extend(pred_labels)
         scores.extend(pred_scores)
+        proposal_scores.extend(measured_scores)
 
+    if automatic_capture:
+        valid = [index for index, box in enumerate(boxes)
+                 if len(box) == 4 and all(np.isfinite(box)) and box[0] != box[2] and box[1] != box[3]]
+        valid_polygons = []
+        for index, polygon in enumerate(polygons):
+            try:
+                FeedbackShape(kind="polygon", label=polygon_labels[index], geometry=polygon)
+            except ValueError:
+                continue
+            valid_polygons.append(index)
+        if len(valid) != len(boxes) or len(valid_polygons) != len(polygons):
+            encoded = None
+            feedback_warning = "Detection omitted invalid shapes. Valid geometry is available without AI feedback."
+        boxes = [boxes[index] for index in valid]
+        box_labels = [box_labels[index] for index in valid]
+        scores = [scores[index] for index in valid]
+        polygons = [polygons[index] for index in valid_polygons]
+        polygon_labels = [polygon_labels[index] for index in valid_polygons]
     labels = box_labels + polygon_labels
 
     if not session.is_current_runner(runner, attempt_id):
         raise _stale_prediction_error("Prediction result is stale.")
+    proposal_ids = []
+    batch_id = None
+    if encoded is not None and provenance is not None:
+        try:
+            shapes = [
+                (FeedbackShape(kind="box", label=label, geometry=box), score)
+                for box, label, score in zip(boxes, box_labels, proposal_scores, strict=True)
+            ] + [
+                (FeedbackShape(kind="polygon", label=label, geometry=polygon), None)
+                for polygon, label in zip(polygons, polygon_labels, strict=True)
+            ]
+        except (ValueError, TypeError) as exc:
+            if not automatic_capture:
+                raise feedback_service.invalid("The runner returned invalid proposal geometry.") from exc
+            shapes = None
+            feedback_warning = capture_unavailable()
+        runtime = {
+            "runner": provenance.model_dump(mode="json"),
+            "implementation": type(runner).__module__ + "." + type(runner).__qualname__,
+            "provider": cfg.get("provider"),
+            "backend": cfg.get("backend"),
+            "weights_selection": cfg.get("weights"),
+            "prompt": body.prompt.model_dump(mode="json") if body.prompt else None,
+            "operations": inference_parameters,
+            "min_area": min_area,
+            "polygon_detail": polygon_detail,
+            "image_size": list(pil_image.size),
+            "candidate_labels": labels,
+        }
+        try:
+            with dataset_export_lock(str(root)), dataset_lifecycle_lock(root), session._lock:
+                if (session.dataset_path != dataset or session.images is not images
+                        or list(session.labels or []) != proposal_labels
+                        or not session.is_current_runner(runner, attempt_id)):
+                    raise _stale_prediction_error("The project, class map or loaded runner changed. Retry.")
+                if shapes is not None:
+                    with feedback_service.journal_lock(root, rel_path):
+                        if automatic_capture:
+                            proposal_ids, batch_id = feedback_service.add_detection(
+                                root, rel_path, proposal_labels, encoded, shapes, runtime, captured_revision, body.detect_context,
+                            )
+                        else:
+                            proposal_ids = feedback_service.add_proposals(
+                                root, rel_path, proposal_labels, encoded, shapes, runtime, captured_revision,
+                            )
+        except (HTTPException, OSError, ValueError) as exc:
+            if not automatic_capture:
+                if isinstance(exc, HTTPException):
+                    raise
+                raise feedback_service.conflict("Proposals could not be saved for this image. Refresh and retry.") from exc
+            if session.dataset_path != dataset or session.images is not images or not session.is_current_runner(runner, attempt_id):
+                raise _stale_prediction_error("The project or loaded runner changed. Retry.") from exc
+            feedback_warning = capture_unavailable()
     return PredictResponse(
+        proposal_ids=proposal_ids,
+        feedback_batch_id=batch_id,
+        feedback_warning=feedback_warning,
         provenance=provenance,
         boxes=boxes,
         labels=labels,

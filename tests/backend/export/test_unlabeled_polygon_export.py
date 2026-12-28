@@ -49,7 +49,7 @@ class UnlabeledPolygonExportTests(unittest.TestCase):
             export_formats=FORMATS,
         )
         with patch.object(annotations, "get_session", return_value=self.session):
-            annotations.put_annotations(0, body)
+            return annotations.put_annotations(0, body)
 
     def _polygon_labels_per_format(self):
         yolo = self.output / "mask/yolo/a.txt"
@@ -69,7 +69,8 @@ class UnlabeledPolygonExportTests(unittest.TestCase):
         }
 
     def test_unrelated_box_label_is_not_borrowed(self):
-        self._save([OTHER_BOX], ["spall"], [2], [1])
+        receipt = self._save([OTHER_BOX], ["spall"], [2], [1])
+        self.assertIn("preserved in metadata", receipt.message)
         got = self._polygon_labels_per_format()
         self.assertEqual(got["yolo_seg"], [])
         self.assertEqual(got["coco_instance"], [])
@@ -90,7 +91,8 @@ class UnlabeledPolygonExportTests(unittest.TestCase):
     def test_conflicting_instance_box_labels_are_not_guessed(self):
         # Distinct geometry: identical duplicate boxes are merged on save.
         padded = [POLYGON_BOX[0] - 30, POLYGON_BOX[1] - 30, POLYGON_BOX[2] + 30, POLYGON_BOX[3] + 30]
-        self._save([POLYGON_BOX, padded], ["spall", "crack"], [1, 1], [1])
+        receipt = self._save([POLYGON_BOX, padded], ["spall", "crack"], [1, 1], [1])
+        self.assertIn("preserved in metadata", receipt.message)
         got = self._polygon_labels_per_format()
         self.assertEqual(got["yolo_seg"], [])
         self.assertEqual(got["coco_instance"], [])

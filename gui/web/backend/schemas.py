@@ -157,12 +157,17 @@ class AnnotationData(BaseModel):
     polygon_provenance: List[Optional[AnnotationProvenanceData]] = Field(default_factory=list)
 
 
+from core.trainer.annotation_feedback import AutomaticFeedbackSave, DetectContext, FeedbackSave
+
+
 class SaveAnnotationRequest(AnnotationData):
     """Annotation save payload (frontend may send fractional polygon coords)."""
     polygons: List[List[List[float]]] = Field(default_factory=list)
 
     export_formats: List[str] = Field(default_factory=list)
     save_severity_annotations: bool = False
+    feedback: FeedbackSave | None = None
+    automatic_feedback: AutomaticFeedbackSave | None = None
 
 
 class TrainerAdoptionRequest(BaseModel):
@@ -578,6 +583,9 @@ class PredictRequest(BaseModel):
     prompt: Optional[SAMPromptData] = None
     # Interactive refinement (magic-wand): feed previous mask back when supported
     interactive: bool = False
+    capture_proposals: bool = False
+    proposal_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    detect_context: DetectContext | None = None
 
 
 class AIRuntimeIdentity(BaseModel):
@@ -602,6 +610,9 @@ class AIRuntimeIdentity(BaseModel):
 
 
 class PredictResponse(BaseModel):
+    proposal_ids: List[str] = Field(default_factory=list)
+    feedback_batch_id: str | None = None
+    feedback_warning: str | None = None
     provenance: AIRuntimeIdentity | None = None
     boxes: List[List[float]]
     labels: List[str]
@@ -870,6 +881,11 @@ class SuccessResponse(BaseModel):
     success: bool = True
     message: Optional[str] = None
     load_attempt_id: Optional[str] = None
+
+
+class AnnotationSaveResponse(SuccessResponse):
+    feedback_warning: str | None = None
+    confirmed_ids: list[str] = Field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------

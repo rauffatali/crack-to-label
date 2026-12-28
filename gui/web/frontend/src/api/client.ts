@@ -24,6 +24,9 @@ import type {
   AIRuntimeIdentity,
   SAMPromptData,
   PredictResponse,
+  AutomaticFeedbackSave,
+  DetectContext,
+  FeedbackSave,
   Settings,
   SettingsSchemaResponse,
   ExportSyncResponse,
@@ -1736,19 +1739,28 @@ async function getAnnotations(id: number, cacheKey?: string | number): Promise<A
   return data;
 }
 
+async function getAnnotationFeedback(id: number): Promise<{ revision: string | null }> {
+  const { data } = await http.get<{ revision: string | null }>(`/images/${id}/annotation-feedback`);
+  return data;
+}
+
 async function saveAnnotations(
   id: number,
   annotationData: AnnotationData,
   exportFormats?: string[],
   saveSeverityAnnotations?: boolean,
   reviewToken?: string,
-): Promise<{ success: boolean }> {
+  feedback?: FeedbackSave,
+  automaticFeedback?: AutomaticFeedbackSave,
+): Promise<{ success: boolean; feedback_warning?: string; confirmed_ids?: string[] }> {
   const payload = {
     ...annotationData,
     export_formats: exportFormats && exportFormats.length > 0 ? exportFormats : [],
     save_severity_annotations: Boolean(saveSeverityAnnotations),
+    feedback,
+    automatic_feedback: automaticFeedback,
   };
-  const { data } = await http.put<{ success: boolean }>(`/images/${id}/annotations`, payload, {
+  const { data } = await http.put<{ success: boolean; feedback_warning?: string; confirmed_ids?: string[] }>(`/images/${id}/annotations`, payload, {
     params: reviewToken ? { review_token: reviewToken } : undefined,
   });
   return data;
@@ -1863,13 +1875,14 @@ async function getAIStatus(): Promise<AIStatus> {
 async function predict(
   imageId: number,
   prompt?: SAMPromptData,
-  options?: { interactive?: boolean },
+  options?: { interactive?: boolean; detectContext?: DetectContext },
 ): Promise<PredictResponse> {
-  const body: { image_id: number; prompt?: SAMPromptData; interactive?: boolean } = {
+  const body = {
     image_id: imageId,
+    prompt,
+    interactive: options?.interactive,
+    detect_context: options?.detectContext,
   };
-  if (prompt) body.prompt = prompt;
-  if (options?.interactive) body.interactive = true;
   const { data } = await http.post<PredictResponse>('/ai/predict', body);
   return data;
 }
@@ -2090,6 +2103,7 @@ export const api = {
   // Annotations
   getAnnotations,
   saveAnnotations,
+  getAnnotationFeedback,
   clearAnnotations,
   loadBoxesFromFiles,
   loadPolygonsFromFiles,

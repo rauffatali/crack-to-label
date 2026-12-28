@@ -27,12 +27,12 @@ def build_mask_canvas(output, mask_threshold: float | None = None) -> Optional[n
 
     height, width = masks.shape[1], masks.shape[2]
     canvas = np.zeros((height, width), dtype=np.uint16)
-    mask_id = 1
-    for mask in masks:
+    populated = False
+    for mask_id, mask in enumerate(masks, start=1):
         mask_bool = mask > threshold
         if not mask_bool.any():
             continue
         canvas[mask_bool] = mask_id
-        mask_id += 1
+        populated = True
 
-    return canvas if mask_id > 1 else None
+    return canvas if populated else None

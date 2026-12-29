@@ -42,16 +42,21 @@ export function EvaluationNumericFields({settings,onChange,disabled=false,segmen
 
 export function EvaluationGeometryIssues({issues}:{issues:import('../../api/client').EvaluationGeometryIssue[]}){
   if(!issues.length)return null
+  const independenceIssue = issues.some(issue => ['evaluation_dataset_overlap', 'evaluation_image_match_suspected', 'evaluation_independence_unverified'].includes(issue.code))
   const reason=(code:string)=>code==='ambiguous_training_geometry_representations'?
     'Boxes and polygons cannot be matched unambiguously to the same annotated instances.':
     code==='unsupported_preparation_geometry'?'Annotation geometry does not match the retained training policy.':
     code==='invalid_training_source_geometry'?'Annotation has invalid bounds, degenerate geometry or overlapping contour edges for the selected task.':
-    code==='evaluation_dataset_overlap'?'Image belongs to the source training or validation set.':code.replace(/_/g,' ')
+    code==='evaluation_dataset_overlap'?'Confirmed overlap with training or validation evidence.':
+    code==='evaluation_image_match_suspected'?'Possible re-encoding of a training or validation image.':
+    code==='evaluation_independence_unverified'?'Test independence could not be verified. Check the image and model lineage.':code.replace(/_/g,' ')
   return <section role="alert" className="space-y-2 rounded-md border border-amber-700 bg-amber-950/20 p-3 text-sm text-amber-200" aria-label="Held-out geometry issues">
-    <h4 className="font-semibold">Held-out test geometry needs attention · {issues.length} image{issues.length===1?'':'s'}</h4>
-    <p>Evaluation has not been submitted. Correct or review the saved annotations and freeze a new test set. No instances were dropped or automatically repaired.</p>
+    <h4 className="font-semibold">{independenceIssue ? 'Held-out test verification needs attention' : 'Held-out test geometry needs attention'}</h4>
+    <p>{independenceIssue
+      ? 'Check the retained training lineage or choose another independently sourced test snapshot.'
+      : 'Correct or review the saved annotations and freeze a new test set.'}</p>
     <ul className="max-h-64 space-y-2 overflow-auto text-xs">{issues.map((issue,index)=><li key={issue.image+':'+index} className="break-all">
-      <span className="font-medium">{issue.image}</span><p>{issue.detail??reason(issue.code)}</p><span className="text-gray-400">{issue.code}</span>
+      <span className="font-medium">{issue.image ?? reason(issue.code)}</span>{(issue.detail || issue.image) && <p>{issue.detail??reason(issue.code)}</p>}<span className="text-gray-400">{issue.code}</span>
     </li>)}</ul>
   </section>
 }

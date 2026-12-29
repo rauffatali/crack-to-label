@@ -185,6 +185,24 @@ class TrainerApprovalRevocationRequest(BaseModel):
     expected_raw_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
+class TrainerCompositionSource(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    scope: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    partition_id: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    member_ids: list[Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]] | None = Field(default=None, min_length=1, max_length=3000)
+    require_feedback: bool = False
+
+
+class TrainerCompositionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version_id: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    role: Literal["best", "last"]
+    sources: list[TrainerCompositionSource] = Field(min_length=1, max_length=12)
+    replay_count: int = Field(ge=0, le=2998)
+    replay_seed: int = Field(ge=0, le=2**32 - 1)
+    use_corrected_replay: bool = False
+
+
 class TrainerPartitionAnalysisRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     snapshot_id: str = Field(pattern=r"^[a-f0-9]{64}$")

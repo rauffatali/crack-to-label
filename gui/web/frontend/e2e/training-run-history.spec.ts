@@ -1777,7 +1777,7 @@ test('frozen test selection, crack metric settings and comparable result sorting
   expect(approvals).toBe(1)
 })
 
-for(const failureCase of ['legacy','ram'] as const)test('failed preparation restores the saved configuration and retries without restarting the experiment ('+failureCase+')', async ({page},testInfo)=>{
+for(const failureCase of ['legacy','ram','composition'] as const)test('failed preparation restores the saved configuration and retries without restarting the experiment ('+failureCase+')', async ({page},testInfo)=>{
   await installMockBackend(page)
   const scope='a'.repeat(64), snapshot='b'.repeat(64)
   const oldId='11111111111141118111111111111111', retryId='22222222222242228222222222222222'
@@ -1795,11 +1795,14 @@ for(const failureCase of ['legacy','ram'] as const)test('failed preparation rest
       validation_member_ids:[members[4].stable_image_id]}}
   const original={scope_id:scope,submission_id:oldId,kind:'training',status:'failed',run_id:null,revision:3,
     run_revision:null,retry_of:null,prepare_only:true,experiment_name:intent.experiment_name,
-    experiment_description:intent.experiment_description,error:failureCase==='ram'?'local_insufficient_memory':'unsupported_preparation_geometry',
+    experiment_description:intent.experiment_description,error:failureCase==='ram'?'local_insufficient_memory':
+      failureCase==='composition'?'composition_eligibility_changed':'unsupported_preparation_geometry',
     created_at:'2026-12-04T01:00:00Z',updated_at:'2026-12-04T01:01:00Z',
     preparation_activity:{mode:'prepare',stage:failureCase==='ram'?'resources':'convert',completed:failureCase==='ram'?null:1,total:failureCase==='ram'?null:5,reused:false,started_at:'2026-12-04T01:00:00Z'},
     preparation_failure:failureCase==='ram'?{schema_version:1,code:'local_insufficient_memory',kind:'ram',
-      dataset_bytes:2**29,worker_bytes:6*2**30,reserve_bytes:2*2**30,available_bytes:4*2**30}:undefined}
+      dataset_bytes:2**29,worker_bytes:6*2**30,reserve_bytes:2*2**30,available_bytes:4*2**30}:
+      failureCase==='composition'?{schema_version:1,code:'composition_eligibility_changed',kind:'composition_input',
+        source_scope:'4'.repeat(64),image_name:'train/images/revoked.jpg',contribution:'new'}:undefined}
   const child={...original,submission_id:retryId,preparation_retry_of:oldId,status:'preparation_ready',
     revision:2,error:null,preparation_failure:undefined,preparation_activity:undefined,preparation:{phase:'ready',publication_id:'d'.repeat(64),completed:14,total:14}}
   let retryReady=false
@@ -1892,6 +1895,13 @@ for(const failureCase of ['legacy','ram'] as const)test('failed preparation rest
     await expect(diagnostics.getByText('Diagnostic details copied.')).toBeVisible()
     expect(await page.evaluate(()=>navigator.clipboard.readText())).toContain('Shortfall: 5.00 GiB')
     await page.screenshot({path:testInfo.outputPath('preparation-failure.png')})
+  }else if(failureCase==='composition'){
+    await expect(diagnostics.getByText('train/images/revoked.jpg',{exact:true})).toBeVisible()
+    await expect(diagnostics.getByText('New source',{exact:true})).toBeVisible()
+    await expect(diagnostics.getByText(/Freeze a new eligible composition/)).toBeVisible()
+    await page.screenshot({path:testInfo.outputPath('composition-eligibility-failure.png')})
+    expect(launches).toBe(0)
+    return
   }else await expect(diagnostics.getByText(/Detailed measurements were not recorded/)).toBeVisible()
   await failureRow.click()
   await expect(failureRow).toHaveAttribute('aria-expanded','false')
@@ -2065,12 +2075,17 @@ for (const scenario of ['validation','held-out evaluation','reserved operational
     preparation:{phase:'ready',publication_id:'3'.repeat(64),completed:7,total:7}}
   await page.route('**/api/trainer/current-project', r=>r.fulfill({json:{project_scope:scope}}))
   await page.route(url=>url.pathname==='/api/trainer/capabilities',r=>r.fulfill({json:{
-    project_scope:scope,control_token:'f'.repeat(64),framework_available:true,preparation_recovery_version:1,held_out_evaluation_version:1,
+    project_scope:scope,control_token:'f'.repeat(64),framework_available:true,preparation_recovery_version:1,held_out_evaluation_version:1,partition_planner_version:1,
     models:[{resource:'yolov8n.pt',checkpoint_supported:true}],profiles:{'trusted-local-v1':['cpu']},
     devices:[{id:'cpu',label:'CPU'}],checkpoint_assets:[],limits:{}}}))
   await page.route('**/api/trainer/runs?**', r=>r.fulfill({json:{items:[],next_after_run_id:null}}))
   await page.route(url=>url.pathname==='/api/trainer/submissions',r=>r.fulfill({json:{
     project_scope:scope,items:[receipt],next_after_submission_id:null}}))
+  await page.route(url=>url.pathname==='/api/trainer/partitions',r=>r.fulfill({json:{project_scope:scope,items:[],roles:{}}}))
+  await page.route(url=>url.pathname==='/api/trainer/storage',r=>r.fulfill({json:{project_scope:scope,items:[
+    {kind:'snapshot',id:'e'.repeat(64),state:'retained',details:{composition_kind:'independent_test',member_count:3}},
+    {kind:'snapshot',id:'d'.repeat(64),state:'retained',details:{composition_kind:'adaptation',member_count:4}},
+  ]}}))
   const path='/api/trainer/submissions/'+submission
   await page.route(url=>url.pathname===path,r=>r.fulfill({json:receipt}))
   await page.route(url=>url.pathname===path+'/configuration',r=>r.fulfill({json:{project_scope:scope,submission_id:submission,intent}}))
@@ -2107,7 +2122,11 @@ for (const scenario of ['validation','held-out evaluation','reserved operational
     await expect(evaluate).toBeDisabled()
     await page.getByLabel('Reuse frozen snapshot ID').fill('bad')
     await expect(evaluate).toBeDisabled()
-    await page.getByLabel('Reuse frozen snapshot ID').fill('e'.repeat(64))
+    const picker = page.getByLabel(/composition test snapshot/i)
+    await expect(picker.locator('option', { hasText: /eeeeeeeeeeee.*3 images/ })).toHaveCount(1)
+    await expect(picker.locator('option', { hasText: /dddddddddddd/ })).toHaveCount(0)
+    await picker.selectOption('e'.repeat(64))
+    await expect(page.getByLabel('Reuse frozen snapshot ID')).toHaveValue('e'.repeat(64))
   }
   await expect(evaluate).toBeEnabled()
   await evaluate.scrollIntoViewIfNeeded()

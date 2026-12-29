@@ -392,6 +392,10 @@ def verify_snapshot_directory(path: Path, expected_id: str) -> MaterializedSnaps
             expected_paths.update((member.image_path, member.annotation_path))
             expected_dirs.add(prefix)
         descriptors = {item.relative_path: item for item in manifest.files}
+        if "composition.json" in descriptors:
+            from .composition_snapshot import read_receipt
+            expected_paths.add("composition.json")
+            read_receipt(MaterializedSnapshot(path, manifest, spec))
         if set(descriptors) != expected_paths:
             _corrupt("Payload inventory mismatch.")
         actual_files, actual_dirs = _inventory(path)

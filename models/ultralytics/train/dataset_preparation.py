@@ -600,6 +600,17 @@ def _prepare_dataset(plan, *, destination, head, reuse, research, include_assets
     project = publication.validate_destination(destination)
     fresh, snapshot = builder._revalidate_with_snapshot(plan, root=destination._root)
     wire = fresh.to_dict()
+    from core.trainer.composition_snapshot import read_receipt
+
+    if receipt := read_receipt(snapshot):
+        from core.trainer.adaptation import CompositionEligibilityError, assert_composition_current
+
+        try:
+            assert_composition_current(project, receipt)
+        except CompositionEligibilityError as exc:
+            error = publication.PublicationError("composition_eligibility_changed")
+            error.preparation_geometry_detail = str(exc)
+            raise preparation_diagnostics.composition_input_failure(error, exc) from exc
     _target(wire, head)
     classes = sorted(snapshot.spec.class_map, key=lambda item: item.class_id)
     if (not classes or [item.class_id for item in classes] != list(range(len(classes)))
@@ -626,6 +637,27 @@ def _prepare_dataset(plan, *, destination, head, reuse, research, include_assets
                                 submission_id=submission_id, recorded_id=recorded_id, stage_progress=stage_progress)
 
 
+def _verify_independent_selection(project, plan, snapshot):
+    from core.trainer.adaptation import assert_independent_test
+    from core.trainer.image_identity import IndependenceUnverified, SuspectedCopy, TestOverlap
+    from core.storage import StorageError
+
+    try:
+        assert_independent_test(project, plan, snapshot)
+    except (ValueError, OSError, KeyError, StorageError) as exc:
+        if isinstance(exc, TestOverlap):
+            code = "evaluation_dataset_overlap"
+        elif isinstance(exc, SuspectedCopy):
+            code = "evaluation_image_match_suspected"
+        else:
+            code = "evaluation_independence_unverified"
+        detail = (str(exc) if isinstance(exc, (TestOverlap, IndependenceUnverified))
+                  else "Known training lineage could not be verified.")
+        error = publication.PublicationError(code)
+        error.preparation_geometry_detail = detail
+        raise preparation_diagnostics.with_failure(error, "independent_test", detail=detail) from exc
+
+
 @publication._errors
 def inspect_evaluation_geometry(plan, *, project, snapshot_id):
     """Read-only advisory check of the exact sealed inputs and task converter.
@@ -643,6 +675,10 @@ def inspect_evaluation_geometry(plan, *, project, snapshot_id):
     source_ids = set(plan.split_plan.to_dict()["train_member_ids"]) | set(plan.split_plan.to_dict()["validation_member_ids"])
     mapping = {item.label: item.class_id for item in snapshot.spec.class_map}
     issues = []
+    try:
+        _verify_independent_selection(project, plan, snapshot)
+    except publication.PublicationError as error:
+        issues.append({"image": None, "code": error.code, "detail": error.preparation_geometry_detail})
     with _capture(destination, snapshot, research="local") as (capture, _):
         for member in members:
             image = capture(member.image_path)
@@ -670,6 +706,7 @@ def prepare_independent_dataset(plan, *, project, snapshot_id, source_dataset, r
     """Seal an approved evaluation-only snapshot under the same project authority."""
     destination = project.provider_dataset_destination()
     snapshot = snapshots.load_materialized_snapshot(destination._root, snapshot_id)
+    _verify_independent_selection(project, plan, snapshot)
     classes = sorted(snapshot.spec.class_map, key=lambda item: item.class_id)
     source = json.loads(source_dataset.manifest)
     if [item.to_dict() for item in classes] != source["provenance"]["class_order"]:
@@ -681,8 +718,10 @@ def prepare_independent_dataset(plan, *, project, snapshot_id, source_dataset, r
     source_ids = set(plan.split_plan.to_dict()["train_member_ids"]) | set(plan.split_plan.to_dict()["validation_member_ids"])
     source_images = {row["sha256"] for row in source["files"] if row["name"] in {
         member + ".png" for member in source_ids}}
-    if held_out & source_ids or len(source_images) == 0:
+    if held_out & source_ids:
         publication._fail("evaluation_dataset_overlap")
+    if not source_images:
+        publication._fail("evaluation_independence_unverified")
     source_images.update(row["raw"] for row in source["provenance"].get("normalization", {}).get("members", {}).values())
     mapping = {item.label: item.class_id for item in classes}
     assets = [("train.txt", b""),

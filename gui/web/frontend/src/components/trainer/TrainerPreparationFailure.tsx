@@ -46,6 +46,10 @@ const guidance:Record<string,Guidance>={
   provider_quota_exceeded:{reason:'A configured resource or workload limit was exceeded',action:'Review the model, dataset, epochs and batch size against the supported limits.'},
   executor_unavailable:{reason:'The selected execution environment is unavailable',action:'Check the configured device and execution environment before retrying.'},
   provider_preflight_failed:{reason:'A required input or execution check did not pass',action:'Review the saved configuration, checkpoint and dataset. Retry only after resolving the issue.'},
+  composition_eligibility_changed:{reason:'A composed input is no longer eligible',action:'Review the affected source and its current approval or feedback. Freeze a new eligible composition and prepare it again.'},
+  evaluation_dataset_overlap:{reason:'Confirmed overlap with training or validation',action:'Select a new test snapshot from independent sources.'},
+  evaluation_image_match_suspected:{reason:'Possible copy of a training or validation image',action:'Check the origin of both images and select a test snapshot from independently sourced data.'},
+  evaluation_independence_unverified:{reason:'Test independence could not be verified',action:'Check the reported image or retained model lineage before choosing a test snapshot.'},
   trainer_submission_failed:{reason:'Preparation failed without a specific recorded cause',action:'Copy the diagnostic details when reporting the failure.'},
 }
 const defaultGuidance:Guidance={reason:'Preparation failed',action:'Review the failed phase and error code before retrying. Copy the diagnostic details when reporting the issue.'}
@@ -92,6 +96,10 @@ function evidence(failure:TrainerPreparationFailure):Evidence{
       ...(failure.annotation_index!==undefined?[['Geometry entry',failure.annotation_index.toLocaleString()] as Fact]:[]),
       ...(failure.geometry_detail?[['Geometry issue',failure.geometry_detail] as Fact]:[]),
       ['Sealed image ID',failure.image_id]]}
+    case 'composition_input':return {headline:[],facts:[
+      ['Affected image',failure.image_name],['Source project',failure.source_scope],
+      ['Membership',failure.contribution==='new'?'New source':'Replay']]}
+    case 'independent_test':return {headline:[],facts:[['Verification detail',failure.detail]]}
     case 'asset':return {headline:[],facts:[['Affected prepared file',failure.asset_name]]}
     default:return {headline:[],facts:[]}
   }
@@ -126,7 +134,10 @@ export function PreparationFailureDetails({job,phase,id}:{job:TrainerSubmission;
       </div>)}
     </dl>}
     {!details&&<p className="text-sm text-gray-400">Detailed measurements were not recorded for this attempt.</p>}
-    {details&&<p className="text-xs text-gray-400">Recorded at failure; current resource availability may differ.</p>}
+    {details&&<p className="text-xs text-gray-400">
+      {['composition_input','independent_test'].includes(job.preparation_failure?.kind??'')?
+        'Recorded at the time of failure.':'Recorded at failure; current resource availability may differ.'}
+    </p>}
     <div className="space-y-1"><h5 className="text-sm font-medium text-gray-100">How to resolve</h5><p className="text-sm text-gray-300">{action}</p></div>
     <div className="flex flex-wrap items-center justify-between gap-2 border-t border-gray-700 pt-2 text-xs">
       <span className="min-w-0 break-all text-gray-400">Error code: <code className="text-gray-200">{code}</code></span>

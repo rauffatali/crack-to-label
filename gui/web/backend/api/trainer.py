@@ -39,7 +39,7 @@ from ..schemas import (
     TrainerApprovalRequest,
     TrainerApprovalRevocationRequest,
     TrainerReviewedApprovalRequest,
-    TrainerPartitionAnalysisRequest, TrainerPartitionFreezeRequest,
+    TrainerPartitionAnalysisRequest, TrainerPartitionFreezeRequest, TrainerCompositionRequest,
     TrainerLifecycleResponse,
     TrainerInventoryResponse,
     TrainerSelectionRequest,
@@ -868,6 +868,60 @@ def get_partition(partition_id: str, request: Request, response: Response,
                   project_scope: str=Query(pattern=r"^[a-f0-9]{64}$"), x_trainer_control: str=Header(default="")):
     return _partition_call(request,response,project_scope,x_trainer_control,
         lambda planner,project: planner.get_plan(project,partition_id))
+
+
+@router.get("/adaptation-sources")
+def list_adaptation_sources(request: Request, response: Response,
+                            project_scope: str = Query(pattern=r"^[a-f0-9]{64}$"),
+                            x_trainer_control: str = Header(default="")):
+    from core.trainer import partition_store
+    from core.storage.paths import directory_identity
+
+    def listing(project):
+        app = ApplicationStorage.open()
+        catalog, unavailable = [], []
+        for path in sorted((app.root / "projects" / "v1").iterdir()):
+            if len(path.name) != 64 or any(c not in "0123456789abcdef" for c in path.name):
+                continue
+            try:
+                source = app.open_project(path.name)
+                directory_identity(source.project_root)
+                plans = partition_store.list_plans(source)
+            except (StorageError, ValueError, OSError):
+                unavailable.append(path.name)
+                continue
+            for partition in plans:
+                catalog.append({"scope": source.scope_id, "dataset": source.project_root.name,
+                                "partition_id": partition["partition_id"], "counts": partition["proposal"]["counts"]})
+        return {"project_scope": project.scope_id, "sources": catalog, "unavailable_scopes": unavailable}
+
+    return _partition_call(request, response, project_scope, x_trainer_control, lambda _, project: listing(project))
+
+
+@router.post("/adaptation-compositions")
+def create_adaptation_composition(body: TrainerCompositionRequest, request: Request, response: Response,
+                                  project_scope: str = Query(pattern=r"^[a-f0-9]{64}$"),
+                                  x_trainer_control: str = Header(default="")):
+    from core.trainer.adaptation import compose
+    from core.trainer.dataset_composition import CompositionError
+    from core.trainer.model_lake import ModelLakeError
+    from ..services.annotation_feedback import read_state
+
+    def prepare(_, project):
+        try:
+            return compose(ApplicationStorage.open(), project, **body.model_dump(),
+                           state_reader=read_state, dataset_guard=dataset_export_lock)
+        except CompositionError as exc:
+            raise HTTPException(409, detail={"code": "composition_conflict", "message": str(exc)}) from exc
+        except ModelLakeError as exc:
+            raise HTTPException(409, detail={"code": exc.code, "message": "The registered parent could not be verified."}) from exc
+        except (OSError, ValueError) as exc:
+            if isinstance(exc, (StorageError, MaterializationError, TrainerPathError)):
+                raise
+            raise HTTPException(409, detail={"code": "composition_unavailable",
+                                            "message": "Source evidence or snapshot publication could not be verified."}) from exc
+
+    return _partition_call(request, response, project_scope, x_trainer_control, prepare, freeze=True)
 
 
 @router.get("/storage")

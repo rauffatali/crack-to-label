@@ -240,6 +240,8 @@ export type TrainerPreparationFailure = {schema_version:1;code:string} & (
   | {kind:'file_count';required_count:number;limit_count:number}
   | {kind:'member';image_id:string;image_index:number;image_count:number;image_name?:string;annotation_index?:number;geometry_detail?:string}
   | {kind:'asset';asset_name:string}
+  | {kind:'composition_input';source_scope:string;image_name:string;contribution:'new'|'replay'}
+  | {kind:'independent_test';detail:string}
 )
 
 export interface TrainerSubmission {
@@ -336,6 +338,7 @@ export interface TrainerDatasetDetails {
   member_count?:number|null; class_count?:number|null; train_count?:number|null; validation_count?:number|null;
   annotation_count_total?:number; confirmed_empty_count?:number; prepared_publications?:number;
   snapshot_id?:string|null; dataset_role?:string; metadata_unavailable?:boolean;
+  composition_kind?: 'adaptation' | 'independent_test';
 }
 export interface TrainerPreviousSplit {
   id:string;name:string;created_at:string;train_member_ids:string[];validation_member_ids:string[];
@@ -356,9 +359,27 @@ export interface TrainerStorageInventory {
     local_workspace_count_limit?:number;local_publication_bytes?:number };
 }
 
+export interface AdaptationSource {
+  scope: string; dataset: string; partition_id: string
+  counts: Record<'train' | 'validation' | 'test', number>
+}
+
+export interface CompositionReceipt {
+  kind: 'adaptation'
+  parent: {version_id: string; role: 'best' | 'last'}
+  replay: {count: number; seed: number; excluded?: {member_id: string; reason: string}[]}
+  contributions: {scope: string; kind: 'new' | 'replay'; role: string; source_members: number}[]
+  independent_tests: {scope: string; partition_id: string; snapshot_id: string}[]
+  members: Record<string, {role: 'train' | 'validation'; origins: {
+    scope: string; snapshot_id: string; member_id: string; source_path: string; contribution: 'new' | 'replay'
+    feedback: {observation_id: string}[]
+    ancestral_origins?: {scope: string; snapshot_id: string; member_id: string}[]
+  }[]}>
+}
+
 export interface TrainerSnapshotDetails {
   project_scope: string; snapshot_id: string;
-  details?:TrainerDatasetDetails; previous_splits?:TrainerPreviousSplit[];
+  details?:TrainerDatasetDetails; previous_splits?:TrainerPreviousSplit[]; composition?: CompositionReceipt | {kind: 'independent_test'};
   class_map: { class_id: number; label: string }[];
   members: { stable_image_id: string; normalized_rel_path: string; annotation_count: number; approval_state: string }[];
 }
@@ -503,6 +524,19 @@ async function getTrainerStorage(cap: TrainerAuthority, signal?: AbortSignal) {
 
 async function getTrainerSnapshot(cap: TrainerAuthority, id: string, signal?: AbortSignal) {
   return (await http.get<TrainerSnapshotDetails>(`/trainer/snapshot-library/${id}`, lakeConfig(cap, signal))).data
+}
+
+async function listAdaptationSources(cap: TrainerAuthority, signal?: AbortSignal) {
+  return (await http.get<{project_scope: string; sources: AdaptationSource[]; unavailable_scopes?: string[]}>('/trainer/adaptation-sources',
+    lakeConfig(cap, signal))).data
+}
+
+async function composeAdaptation(cap: TrainerAuthority, body: {
+  version_id: string; role: 'best' | 'last'; replay_count: number; replay_seed: number; use_corrected_replay?: boolean
+  sources: {scope: string; partition_id: string; require_feedback: boolean}[]
+}, signal?: AbortSignal) {
+  return (await http.post<{snapshot_id: string; composition: CompositionReceipt}>('/trainer/adaptation-compositions',
+    body, {...lakeConfig(cap, signal), timeout: 600_000})).data
 }
 
 const reclaimPath = (kind: TrainerReclamationKind, id: string) =>
@@ -1173,7 +1207,7 @@ async function getTrainerEvaluationStatus(cap:TrainerContext,sourceRunId:string|
   return data
 }
 
-export interface EvaluationGeometryIssue { image:string;code:string;detail?:string }
+export interface EvaluationGeometryIssue { image:string|null;code:string;detail?:string }
 async function getEvaluationGeometry(cap:TrainerAuthority,sourceRunId:string,snapshotId:string,signal?:AbortSignal){
   const {data}=await http.get<{project_scope:string;source_run_id:string;snapshot_id:string;images:number;issues:EvaluationGeometryIssue[]}>('/trainer/evaluation-geometry',{
     ...lakeConfig(cap,signal),params:{project_scope:cap.project_scope,source_run_id:sourceRunId,snapshot_id:snapshotId},timeout:180000})
@@ -2066,6 +2100,8 @@ export const api = {
   getTrainerStorage,
   getTrainerPartitions, analyzeTrainerPartition, freezeTrainerPartition, getTrainerPartitionManifest, getTrainerPartitionPreview,
   getTrainerSnapshot,
+  listAdaptationSources,
+  composeAdaptation,
   previewTrainerReclamation,
   confirmTrainerReclamation,
   recoverTrainerOperation,

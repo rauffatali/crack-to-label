@@ -936,12 +936,13 @@ class TrainingSubmissions:
                     evaluation=execution.get("evaluation")
                     imported = evaluation and "intake_id" in evaluation
                     guard=nullcontext() if evaluation and not imported else snapshot_publication_lock(resolve_training_root(project=project))
-                    with guard:
+                    with guard, ExitStack() as admission:
                         if imported:
                             _ready_tensor_source(store, job.body)
                         if not evaluation or imported:
                             from core.trainer.partition_store import assert_plan_allowed
-                            assert_plan_allowed(project,plan)
+                            from .annotation_persistence.save_coordination import dataset_export_lock
+                            assert_plan_allowed(project, plan, admission=admission, dataset_guard=dataset_export_lock)
                         run = create_provider_training_run(plan, store=store, request_sha256=request.sha256,
                             evaluation=evaluation, submission_id=submission_id,
                             publication_id=execution["publication_id"], execution_request=request)
@@ -962,7 +963,9 @@ class TrainingSubmissions:
             try:
                 current, linked = receipts.get(store, submission_id)
                 if current is not None and linked is None and current["phase"] in {"accepted", "preparing"}:
-                    diagnostic = preparation_diagnostics.capture(error) if current["kind"] == "training" else None
+                    diagnostic = preparation_diagnostics.capture(error)
+                    if current["kind"] != "training" and diagnostic and diagnostic["kind"] != "independent_test":
+                        diagnostic = None
                     receipts.transition(store, submission_id, current["revision"], "failed",
                                         error=code, diagnostic=diagnostic)
             except domain.TrainingRunError:

@@ -15,6 +15,7 @@ import TrainerModelCatalog from '../components/trainer/TrainerModelCatalog'
 import PartitionPlanner from '../components/trainer/PartitionPlanner'
 import SplitMembershipReview from '../components/trainer/SplitMembershipReview'
 import TrainerDatasetPicker from '../components/trainer/TrainerDatasetPicker'
+import AdaptationComposition, { CompositionMembership } from '../components/trainer/AdaptationComposition'
 import {newestDatasetFirst} from '../api/trainerDatasetLabels'
 import TrainingReviewDetails from '../components/trainer/TrainingReviewDetails'
 import HeldOutSnapshotPicker from '../components/trainer/HeldOutSnapshotPicker'
@@ -553,7 +554,7 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
     setSnapshotError('');setSnapshotItems([])
     void api.getTrainerStorage(authority, request.signal).then(result => {
       if (!request.signal.aborted && result.project_scope === projectScope) {
-        const items=result.items.filter(item=>item.kind==='snapshot').sort(newestDatasetFirst)
+        const items=result.items.filter(item=>item.kind==='snapshot' && item.details?.composition_kind!=='independent_test').sort(newestDatasetFirst)
         setSnapshotItems(items);setSnapshots(items.filter(item=>item.state==='retained').map(item=>item.id))
       }
     }).catch(() => {
@@ -576,6 +577,8 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
       .then(result => {
         if (!request.signal.aborted && result.project_scope === projectScope && result.snapshot_id === snapshotId) {
           setSnapshot(result)
+          if (result.composition?.kind === 'adaptation') setSplit(Object.fromEntries(
+            Object.entries(result.composition.members).map(([id, row]) => [id, row.role])))
         }
       }).catch(() => {
         if (!request.signal.aborted) setSnapshotError('The sealed snapshot could not be verified.')
@@ -714,7 +717,9 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
     ? (!tensor || model!==(tensor.resource??'yolov8n.pt') || !localCpu ? 'Select compatible tensors for the selected model and local CPU training.'
       : trustedDigest!==tensor.sha256 ? 'Confirm the weight source and ordered class mapping.' : '')
     : initialization === 'registered'
-    ? (!parent || modelOf(parent) !== model ? 'Select a registered checkpoint matching the chosen model.' : '')
+    ? (!parent || modelOf(parent) !== model ? 'Select a registered checkpoint matching the chosen model.'
+      : snapshot?.composition?.kind === 'adaptation' && snapshot.composition.parent.version_id !== parent.id
+        ? 'Select the registered checkpoint pinned by this composition.' : '')
     : (!model || !reference || cap?.checkpoint_model !== model || reference !== verifiedReference
       ? acquiringCheckpoint ? 'Acquiring and verifying pretrained weights...'
         : checkpointError || 'Verify the checkpoint for the selected model.' : '')
@@ -1444,11 +1449,22 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
             </div>
             {step === 2 && source === 'source' && cap && <TrainingSourceImport key={cap.project_scope} scope={cap.project_scope}
               onBusyChange={setDatasetBusy} onImported={() => { setSource('approved'); setSplitError(''); void refreshInventory(cap.project_scope) }} />}
+            {step === 2 && cap && initialization === 'registered' && parent && <AdaptationComposition
+              key={cap.project_scope + parent.id} authority={cap} parent={parent}
+              disabled={working || datasetBusy || partitionLoading || active(job)} onBusy={setPartitionBusy}
+              onUse={(id, receipt) => {
+                if (inventoryRequest.current) void stopInventory()
+                setSource('snapshot'); setSnapshot(null); setSnapshotId(id)
+                setSnapshots(old => old.includes(id) ? old : [id, ...old])
+                setSplit(Object.fromEntries(Object.entries(receipt.members).map(([key, row]) => [key, row.role])))
+                setSplitError(''); setSnapshotError('')
+              }}/>}
             {source === 'snapshot' && <TrainerDatasetPicker ids={snapshots} items={snapshotItems}
               selected={snapshotId} snapshot={snapshot} disabled={working||datasetBusy||partitionBusy||partitionLoading||active(job)||step!==2}
               onSelect={id=>{setSnapshotId(id);setSnapshot(null);setSplit({});setSplitError('')}}
               onReuse={reuseSavedSplit}/>}
-            {source !== 'source' && cap && <TrainingDataPanel key={source + ':' + cap.project_scope}
+            {source === 'snapshot' && snapshot?.composition?.kind === 'adaptation' && <CompositionMembership receipt={snapshot.composition}/>}
+            {source !== 'source' && snapshot?.composition?.kind !== 'adaptation' && cap && <TrainingDataPanel key={source + ':' + cap.project_scope}
               rows={rows} prepared={source === 'snapshot'} scope={cap.project_scope} selected={split}
               loading={source === 'approved' && inventoryLoading} error={source === 'snapshot' ? snapshotError : inventoryError}
               scan={source === 'approved' ? scanProgress : null}
@@ -1464,7 +1480,7 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
                 (partitionRoles[id] === 'train' || partitionRoles[id] === 'validation' ? partitionRoles[id] : 'selected') : '' })) }}
               onApproval={async () => { await refreshInventory(cap.project_scope) }} onBusyChange={setDatasetBusy} />}
           </section>
-          {source !== 'source' && <section aria-label="Split plan" className="panel p-4">
+          {source !== 'source' && snapshot?.composition?.kind !== 'adaptation' && <section aria-label="Split plan" className="panel p-4">
             <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h3 className="text-lg font-semibold text-gray-100">Split and snapshot plan</h3>

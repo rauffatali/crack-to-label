@@ -399,48 +399,4 @@ def add_detection(root, rel_path, labels, encoded, shapes, runtime, expected_rev
 
 
 def read_state(root, rel_path, labels):
-    try:
-        journal, image_sha, raw_identity = load(root, rel_path, labels)
-    except HTTPException:
-        return {"revision": None, "status": "unavailable", "proposals": [], "observations": []}
-    state = feedback.feedback_state(journal, image_sha, raw_identity, labels)
-    lifecycle = AppOutputLifecycle(root, labels).status(rel_path) if state["observations"] else None
-    for observation in state["observations"]:
-        proposal = journal.proposals.get(observation["proposal_id"])
-        batch = journal.batches.get(observation["batch_id"])
-        inference = proposal.inference if proposal else batch.inference if batch and observation["decision"] else None
-        runtime = inference.get("runner", {}) if inference else {}
-        approved = bool(observation["current"] and lifecycle and lifecycle.eligible
-                        and (observation["reviewed_empty"] or lifecycle.annotation_count))
-        observation["training_approval_current"] = approved
-        outcome = (observation["decision"] or {}).get("outcome")
-        class_unverified = (
-            proposal is not None and not proposal.shape.label and outcome == "corrected"
-            and observation["class_assignment"] != "human"
-        )
-        # Older journals can contain a rejected duplicate next to its retained instance.
-        retained = observation["final_annotation"] if outcome == "rejected" and proposal else None
-        retained_duplicate = bool(retained and any(
-            row["label"] == proposal.shape.label and feedback._overlap(
-                proposal.shape, feedback.FeedbackShape(kind=kind, label=row["label"], geometry=row["geometry"]),
-            )
-            for kind, field in (("box", "boxes"), ("polygon", "polygons"))
-            for row in retained.get(field, [])
-        ))
-        if outcome == "unresolved" or retained_duplicate or class_unverified:
-            state_code = "unresolved"
-        elif not observation["saved_identity"]:
-            state_code = "unlabelled"
-        elif not observation["current"]:
-            state_code = "stale"
-        elif inference and runtime.get("preview"):
-            state_code = "preview"
-        elif inference and not runtime.get("checkpoint_sha256"):
-            state_code = "checkpoint_unverified"
-        elif not approved:
-            state_code = "approval_required"
-        else:
-            state_code = "verified"
-        observation["evidence_status"] = state_code
-        observation["eligible"] = state_code == "verified"
-    return state
+    return feedback.read_state(root, rel_path, labels, project_scope(root))

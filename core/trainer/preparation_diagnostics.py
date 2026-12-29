@@ -76,6 +76,14 @@ def valid(value, code):
                 and ("annotation_index" not in value or _number(value["annotation_index"])
                      and value["annotation_index"] > 0)
                 and ("geometry_detail" not in value or _text(value["geometry_detail"], 512)))
+    if kind == "composition_input":
+        return (code == "composition_eligibility_changed"
+                and set(value) == _BASE | {"source_scope", "image_name", "contribution"}
+                and type(value["source_scope"]) is str and re.fullmatch("[0-9a-f]{64}", value["source_scope"]) is not None
+                and _relative_name(value["image_name"]) and value["contribution"] in ("new", "replay"))
+    if kind == "independent_test":
+        return (code in {"evaluation_dataset_overlap", "evaluation_image_match_suspected", "evaluation_independence_unverified"}
+                and set(value) == _BASE | {"detail"} and _text(value["detail"], 512))
     if kind == "asset":
         return (code in {"publication_corrupt", "publication_changed"}
                 and set(value) == _BASE | {"asset_name"}
@@ -103,6 +111,11 @@ def member_failure(error, member, index, count):
     if _text(detail, 512):
         facts["geometry_detail"] = detail
     return with_failure(error, "member", **facts)
+
+
+def composition_input_failure(error, cause):
+    return with_failure(error, "composition_input", source_scope=cause.scope,
+                        image_name=cause.path, contribution=cause.contribution)
 
 
 def capture(error):

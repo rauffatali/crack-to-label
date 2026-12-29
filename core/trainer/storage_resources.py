@@ -240,6 +240,7 @@ def inventory(project, *, store=None, lake_state=None):
                       "details": details or labels.describe("run" if kind in ("workspace","execution_workspace") else kind, id)})
 
     base = root / "snapshots" / "v1"
+    composition_dependencies = {}
     for name in _entries(base):
         if name == ".staging":
             for stage in _entries(base / name):
@@ -248,8 +249,12 @@ def inventory(project, *, store=None, lake_state=None):
         elif _DIGEST.fullmatch(name):
             from .snapshot_reclamation import describe
             try:
-                status, spec = describe(base / name, name, scope)
+                status, spec, receipt = describe(base / name, name, scope)
                 details = labels.snapshot(name, spec)
+                if receipt:
+                    details["composition_kind"] = receipt["kind"]
+                    if status != "reclaimed" and receipt["kind"] == "adaptation":
+                        composition_dependencies[name] = [test["snapshot_id"] for test in receipt["independent_tests"]]
                 blockers = ()
             except (ValueError, OSError, TypeError, KeyError, AttributeError, OverflowError):
                 details = {"name": "Frozen dataset", "metadata_unavailable": True}
@@ -300,6 +305,12 @@ def inventory(project, *, store=None, lake_state=None):
             references[("snapshot",bound)].append({
                 "kind":"provider_publication", "id":item["id"], "reason":"retained_prepared_dataset",
                 "live":True, "name":detail.get("name") or "Prepared dataset"})
+    for composition, tests in composition_dependencies.items():
+        for identifier in tests:
+            references[("snapshot", identifier)].append({
+                "kind": "snapshot", "id": composition, "reason": "composition_independent_test",
+                "live": True, "name": "Adaptation composition",
+            })
     unknown_partitions = False
     if any(item["kind"] == "snapshot" for item in items):
         from . import partition_store
@@ -428,11 +439,15 @@ def _workspace_status(path, run):
 
 
 def snapshot_details(project, snapshot_id):
+    from .composition_snapshot import read_receipt
+
     domain._sha(snapshot_id)
     snapshot = load_materialized_snapshot(project.trainer_root, snapshot_id)
     runs, receipts = _run_state(project, None)
     labels = catalog.DatasetCatalog(runs, receipts, {"versions": {}})
+    receipt = read_receipt(snapshot)
     return {"project_scope": project.scope_id, "snapshot_id": snapshot_id,
+            **({"composition": receipt} if receipt else {}),
             "summary": snapshot.spec.summary.to_dict(),
             "details": labels.snapshot(snapshot_id, snapshot.spec),
             "previous_splits": labels.previous_splits(snapshot_id, snapshot.spec),

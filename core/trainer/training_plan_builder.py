@@ -27,6 +27,10 @@ def _admit(root, owned, wire):
         _split.validate_dataset_split_plan(owned["split_plan"], snapshot)
     except _split.DatasetSplitPlanError:
         _plan._fail("training_plan_split_mismatch")
+    if any(item.relative_path == "composition.json" for item in snapshot.manifest.files):
+        from .composition_snapshot import matches_training_binding, read_receipt
+        if not matches_training_binding(read_receipt(snapshot), wire):
+            _plan._fail("training_plan_snapshot_mismatch")
     return _plan._make(owned, wire), snapshot
 
 

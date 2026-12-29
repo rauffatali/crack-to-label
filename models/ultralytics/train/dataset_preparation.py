@@ -558,7 +558,8 @@ def _publication_progress(progress, identifier, stage_progress):
 
 
 def _publish_dataset(destination, scope, provenance, assets, *, research, reuse, include_assets,
-                     progress=None, resume=False, submission_id=None, recorded_id=None, stage_progress=None):
+                     progress=None, resume=False, submission_id=None, recorded_id=None, stage_progress=None,
+                     local_accounting=False):
     assets = tuple(sorted(assets))
     if research == "local":
         return _local_publication(destination, scope, provenance, assets, reuse=reuse,
@@ -579,7 +580,8 @@ def _publish_dataset(destination, scope, provenance, assets, *, research, reuse,
     try:
         committed = publication.publish(destination, publication_id, provenance=provenance, assets=assets,
                                         research=research, include_assets=include_assets, progress=notify,
-                                        resumable=progress is not None, resume=resume)
+                                        resumable=progress is not None, resume=resume,
+                                        local_accounting=local_accounting)
     except publication.PublicationError as error:
         if not reuse or error.code != "publication_conflict":
             raise
@@ -702,7 +704,8 @@ def inspect_evaluation_geometry(plan, *, project, snapshot_id):
 
 
 @publication._errors
-def prepare_independent_dataset(plan, *, project, snapshot_id, source_dataset, research=False, expected_id=None):
+def prepare_independent_dataset(plan, *, project, snapshot_id, source_dataset, research=False, expected_id=None,
+                                local_accounting=False):
     """Seal an approved evaluation-only snapshot under the same project authority."""
     destination = project.provider_dataset_destination()
     snapshot = snapshots.load_materialized_snapshot(destination._root, snapshot_id)
@@ -737,7 +740,8 @@ def prepare_independent_dataset(plan, *, project, snapshot_id, source_dataset, r
         assets.extend(_member_assets(plan, snapshot, members, mapping, capture, descriptors, provenance=provenance, excluded=source_images))
         dataset = _publish_dataset(destination, project.scope_id, provenance, assets, research=research,
                                    reuse=True, include_assets=False,
-                                   recorded_id=expected_id if research == "local" else None)
+                                   recorded_id=expected_id if research == "local" else None,
+                                   local_accounting=local_accounting)
         if expected_id is not None and dataset.publication_id != expected_id:
             publication._fail("publication_changed")
     return dataset, selection

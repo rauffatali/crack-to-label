@@ -467,6 +467,40 @@ class PreparationTests(PreparationFixture, unittest.TestCase):
         self.assertFalse(adapter.matches_preparation(json.loads(old.manifest)["provenance"],
             other.to_dict(), local=False))
 
+    def test_registered_legacy_evaluation_coexists_with_local_training(self):
+        from models.ultralytics.train.execution_adapter import _independent_dataset
+        from core.trainer.training_capacity import SMOKE_RECIPE
+
+        baseline_dataset = adapter.prepare_detection_dataset(self.plan, destination=self.destination)
+        adapter.prepare_detection_dataset(self.plan, destination=self.destination, research="local")
+        baseline = {
+            "publication_id": baseline_dataset.publication_id,
+            "manifest_sha256": p.digest(baseline_dataset.manifest),
+            "recipe_profile": SMOKE_RECIPE,
+            "execution_profile": "trusted-local-v1",
+        }
+        relative = "images/held-out-legacy.png"
+        Image.new("RGB", (16, 16), (90, 11, 77)).save(self.dataset / relative)
+        self.session.images.append(relative)
+        self.write_annotation(relative, "0 0.5 0.5 0.25 0.25\n")
+        self.approve(relative)
+        snapshot = self.materialize(self.make_spec([relative]))
+        with self.assertRaises(p.PublicationError) as legacy:
+            _independent_dataset(self.project_storage, self.plan, baseline, snapshot.manifest.snapshot_id)
+        self.assertEqual(legacy.exception.code, "publication_capacity")
+        prepared, selection = _independent_dataset(
+            self.project_storage, self.plan, baseline, snapshot.manifest.snapshot_id, registered=True,
+        )
+        self.assertTrue(adapter.matches_preparation(
+            json.loads(prepared.manifest)["provenance"], self.plan.to_dict(), selection=selection,
+        ))
+        reopened = _independent_dataset(
+            self.project_storage, self.plan, baseline, snapshot.manifest.snapshot_id,
+            expected_id=prepared.publication_id, registered=True,
+        )
+        self.assertEqual(reopened, (prepared, selection))
+        self.assertEqual(p.diagnose(self.destination)["reservations"], 3)
+
     def test_local_held_out_publication_shared_across_source_plans(self):
         source = adapter.prepare_detection_dataset(self.plan, destination=self.destination, research="local")
         other = builder.create_training_plan(root=self.storage,

@@ -45,7 +45,7 @@ def merge_members(members):
 
 def select_replay(members, *, count, seed, new_images, new_pixels=()):
     """Rank distinct parent training examples with a stable, versioned hash."""
-    if (type(count) is not int or count < 0 or type(seed) is not int
+    if ((count is not None and (type(count) is not int or count < 0)) or type(seed) is not int
             or not 0 <= seed <= 2**32 - 1):
         raise CompositionError("Invalid replay count or seed.")
     available = merge_members(member for member in members if member.role == "train")
@@ -54,7 +54,7 @@ def select_replay(members, *, count, seed, new_images, new_pixels=()):
         for digest, equivalents in available.items()
         if all(sample.image_sha256 not in new_images and sample.pixel_sha256 not in new_pixels for sample in equivalents)
     )
-    if count > len(ranked):
+    if count is not None and count > len(ranked):
         raise CompositionError("The requested replay count exceeds eligible parent training examples.")
     return tuple(available[digest][0] for _, digest in ranked[:count])
 

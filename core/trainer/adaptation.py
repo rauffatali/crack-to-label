@@ -448,7 +448,7 @@ def compose(application, project, *, version_id, role, sources, replay_count, re
 
     inputs = {}
     reservations, replay_pool, inherited_sources, independent_tests = _ancestor_populations(
-        project, lake, parent, entry, include_replay=bool(replay_count), inputs=inputs,
+        project, lake, parent, entry, include_replay=replay_count != 0, inputs=inputs,
     )
     scopes = {scope: application.open_project(scope) for scope, _ in set(keys) | inherited_sources}
     scopes[project.scope_id] = project
@@ -478,7 +478,7 @@ def compose(application, project, *, version_id, role, sources, replay_count, re
         new.extend(_load_selected(scopes[key[0]], partitions[key], source["member_ids"], inputs,
                                   task=task, labels=labels, required=source["require_feedback"],
                                   state_reader=state_reader))
-        if len(new) + replay_count > MAX_MEMBERS:
+        if len(new) + (replay_count or 0) > MAX_MEMBERS:
             raise CompositionError("Composition exceeds the supported membership size.")
     replay_pool, excluded = _admit_replay(application, replay_pool, inputs,
                                            allow_corrected=use_corrected_replay, state_reader=state_reader)
@@ -491,6 +491,8 @@ def compose(application, project, *, version_id, role, sources, replay_count, re
             raise CompositionError(f"{exc} Replay exclusions: {excluded[0]['reason']}") from exc
         raise
     chosen = [*new, *replay]
+    if len(chosen) > MAX_MEMBERS:
+        raise CompositionError("Full replay exceeds the composition capacity. Choose a sampled replay count.")
     population = merge_members(chosen)
     _assert_roles(chosen, reservations)
     if reserved_tests:
@@ -531,7 +533,7 @@ def compose(application, project, *, version_id, role, sources, replay_count, re
     metadata = {
         "schema_version": 1, "kind": "adaptation", "task": task, "parent": parent,
         "created_at": max(inputs[fact][0].spec.created_at for fact in chosen),
-        "sources": partition_refs, "replay": {"count": replay_count, "seed": replay_seed, "strategy": "parent_train_v2",
+        "sources": partition_refs, "replay": {"count": len(replay), "seed": replay_seed, "strategy": "parent_train_v2",
                                                "use_corrected": use_corrected_replay, "excluded": excluded},
         "contributions": [{"scope": scope, "kind": kind, "role": role_name, "source_members": count}
                           for (scope, kind, role_name), count in sorted(Counter(

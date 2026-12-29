@@ -550,6 +550,31 @@ class SupervisorTests(Fixture, unittest.TestCase):
                 owner.stack.close(); s._RETAINED_OWNERS.pop(id(owner), None)
                 self.supervisor._owner = None
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows Job Object startup")
+    def test_windows_job_limit_rejection_releases_execution_lease(self):
+        from core.trainer import training_launch_windows as native
+
+        try:
+            with mock.patch.object(s.TrainingRunSupervisor, "availability",
+                                   return_value=s.ProbeAvailability(True, None)), \
+                 mock.patch.object(native, "_job_limits",
+                                   side_effect=d.TrainingRunError("provider_quota_exceeded")), \
+                 mock.patch.object(native, "_api", side_effect=AssertionError("native allocation is forbidden")) as api:
+                with self.assertRaises(d.TrainingRunError) as caught:
+                    self.start()
+            api.assert_not_called()
+            self.assertEqual(caught.exception.code, "provider_quota_exceeded")
+            self.assertIsNone(self.supervisor._owner)
+            with runtime._prepare_lease(self.store) as prepared, prepared.acquire(timeout=0):
+                pass
+        finally:
+            # The injected quota check cannot create a worker.
+            owner = self.supervisor._owner
+            if owner is not None:
+                owner.stack.close()
+                s._RETAINED_OWNERS.pop(id(owner), None)
+                self.supervisor._owner = None
+
     def test_generic_timeout_after_allocation_entry_retains_owner_and_rejects_foreign_close(self):
         native = __import__('core.trainer.training_launch_' +
             ('windows' if sys.platform == 'win32' else 'linux'), fromlist=['_create'])

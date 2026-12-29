@@ -360,23 +360,28 @@ def _validate_evaluation_population(project, value, execution):
     else:
         plan = plans.training_plan_from_dict(value["plan"])
         dataset, selection = _independent_dataset(project, plan, execution, intent["selection"]["snapshot_id"],
-                                                  expected_id=value["publication_id"])
+                                                  expected_id=value["publication_id"],
+                                                  registered="model_version_id" in intent)
         if (selection != intent["selection"] or dataset.publication_id != value["publication_id"]
                 or publication.digest(dataset.manifest) != value["manifest_sha256"]):
             run._fail("provider_preflight_failed")
 
 
-def _independent_dataset(project, plan, source, snapshot_id, *, expected_id=None):
+def _independent_dataset(project, plan, source, snapshot_id, *, expected_id=None, registered=False):
     from .dataset_preparation import prepare_independent_dataset
     from core.trainer.training_capacity import RESEARCH_RECIPES, LOCAL_RESEARCH_RECIPE
     from core.trainer import training_run as run
+    from core.trainer.training_trusted_local import PROFILE as TRUSTED
 
     source_dataset = publication.read_publication(project.provider_dataset_destination(), source["publication_id"], include_assets=False)
     if source_dataset is None or publication.digest(source_dataset.manifest) != source["manifest_sha256"]:
         run._fail("provider_preflight_failed")
     return prepare_independent_dataset(plan, project=project, snapshot_id=snapshot_id, source_dataset=source_dataset,
         research="local" if source["recipe_profile"]==LOCAL_RESEARCH_RECIPE else source["recipe_profile"] in RESEARCH_RECIPES,
-        expected_id=expected_id)
+        expected_id=expected_id,
+        # Keep the source recipe's input limits while accounting for the new
+        # evaluation publication in the local project's storage budget.
+        local_accounting=registered and source["execution_profile"] == TRUSTED)
 
 
 def create_evaluation_request(*, project, source_run_id, role, dataset, settings, profile, device,
@@ -431,7 +436,9 @@ def create_evaluation_request(*, project, source_run_id, role, dataset, settings
         if execution["recipe_profile"] == capacity.EXTENDED_RESEARCH_RECIPE:
             capacity.validate_extended_plan(plan, profile=profile, accelerated=device != "cpu")
         run._sha(snapshot_id)
-        prepared, selection = _independent_dataset(project, plan, execution, snapshot_id)
+        prepared, selection = _independent_dataset(
+            project, plan, execution, snapshot_id, registered=model_version_id is not None,
+        )
         publication_id = prepared.publication_id
     intent = {"schema_version": 3 if model_version_id is not None else 2, "source_run_id": source_run_id, "selection": selection,
               "pixel_mode": "per_class" if target.task == "segment" else "off",

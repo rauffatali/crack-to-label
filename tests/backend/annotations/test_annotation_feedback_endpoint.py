@@ -80,6 +80,62 @@ class AnnotationFeedbackEndpointTests(unittest.TestCase):
             automatic_feedback={"batch_id": batch, "displayed_ids": ids, "canvas_ids": canvas, "drawn_ids": drawn},
         )
 
+    def test_fractional_segmentation_feedback_round_trips_to_strict_training_geometry(self):
+        self.assert_fractional_segmentation_geometry(["yolo_bbox", "yolo_seg", "metadata_json"])
+
+    def test_polygon_only_feedback_round_trips_to_strict_training_geometry(self):
+        self.assert_fractional_segmentation_geometry(["yolo_seg"])
+
+    def assert_fractional_segmentation_geometry(self, formats):
+        from types import SimpleNamespace
+
+        from core.trainer.output_identity import capture_app_output
+        from models.ultralytics.train import dataset_preparation as adapter
+
+        prediction = FeedbackShape(kind="polygon", label="crack",
+                                   geometry=[[2, 3], [8, 3], [8, 10], [2, 10]])
+        ids, batch = self.detection([prediction])
+        corrected = [[2.375, 3.625], [8.75, 3.625], [8.75, 10.125], [2.375, 10.125]]
+        plan = SimpleNamespace(
+            model_identity=SimpleNamespace(architecture_head="instance_segment"),
+            geometry_policy=adapter.geometry_policy.create_training_geometry_policy(
+                policy_kind="instance_polygons_only"),
+        )
+        annotations.put_annotations(0, SaveAnnotationRequest(
+            polygons=[corrected], polygon_labels=["crack"], polygon_instance_ids=[7],
+            export_formats=formats,
+            automatic_feedback={"batch_id": batch, "displayed_ids": ids,
+                                "canvas_ids": ids, "drawn_ids": []},
+        ))
+        saved = capture_app_output(self.root, self.image, self.labels)
+        image = {"encoded_format": "PNG", "exif_orientation": 1, "width": 16, "height": 16}
+        wire = {"image": image, "coordinate_frame": "exif_transposed_pixels",
+                "semantics": saved.semantics}
+        box, = saved.semantics["boxes"]
+        polygon, = saved.semantics["polygons"]
+        self.assertEqual(box["instance_id"], polygon["instance_id"])
+        xs, ys = zip(*polygon["geometry"], strict=True)
+        self.assertEqual(box["geometry"], [min(xs), min(ys), max(xs), max(ys)])
+        self.assertTrue(adapter.serialize_labels(plan, wire, {"crack": 0, "patch": 1}))
+        self.assertEqual(self.state()["observations"][0]["decision"]["outcome"], "corrected")
+        for invalid in ({**box, "instance_id": 0},
+                        {**box, "geometry": [min(xs), min(ys), max(xs) + .25, max(ys)]}):
+            wire["semantics"]["boxes"] = [invalid]
+            with self.assertRaises(adapter.publication.PublicationError) as failure:
+                adapter.serialize_labels(plan, wire, {"crack": 0, "patch": 1})
+            self.assertIn("redundant segmentation box", failure.exception.preparation_geometry_detail)
+
+        if "yolo_bbox" in formats:
+            annotations.put_annotations(0, SaveAnnotationRequest(
+                boxes=[[2.375, 3.625, 9.0, 10.125]], box_labels=["crack"], box_instance_ids=[7],
+                polygons=[corrected], polygon_labels=["crack"], polygon_instance_ids=[7],
+                export_formats=formats,
+            ))
+            wire["semantics"] = capture_app_output(self.root, self.image, self.labels).semantics
+            with self.assertRaises(adapter.publication.PublicationError) as failure:
+                adapter.serialize_labels(plan, wire, {"crack": 0, "patch": 1})
+            self.assertIn("does not match its polygon envelope", failure.exception.preparation_geometry_detail)
+
     def test_class_change_and_lost_response_preserve_ordinary_save(self):
         prediction = FeedbackShape(kind="box", label="crack", geometry=[1, 1, 8, 8])
         ids, batch = self.detection([prediction])

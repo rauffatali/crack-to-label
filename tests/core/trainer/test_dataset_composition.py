@@ -67,6 +67,8 @@ class DatasetCompositionTests(unittest.TestCase):
         self.assertEqual(selected, (parent[1],))
         self.assertEqual(composition.select_replay(parent[::-1], count=1, seed=19,
                                                    new_images={"1" * 64}), selected)
+        self.assertEqual(composition.select_replay(parent, count=None, seed=19,
+                                                   new_images={"1" * 64}), selected)
         with self.assertRaisesRegex(composition.CompositionError, "replay"):
             composition.select_replay(parent, count=2, seed=19, new_images={"1" * 64})
 

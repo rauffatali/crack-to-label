@@ -178,6 +178,9 @@ def _references(runs, receipts, lake):
         add("model_version", baseline["version_id"], "model_lake", baseline["evaluation_id"],
             "scientific_baseline", True)
     for event in lake["events"]:
+        if event.get("action") == "human_loop_prepare":
+            for identifier in (event["snapshot_id"], *(item["snapshot_id"] for item in event["tests"])):
+                add("snapshot", identifier, "human_loop", event["cycle_id"], "retained_cycle_snapshot", True)
         if event.get("action") == "declare_operational_campaign":
             campaign = event["campaign"]
             for field in ("population_snapshot_id","training_snapshot_id","test_snapshot_id"):

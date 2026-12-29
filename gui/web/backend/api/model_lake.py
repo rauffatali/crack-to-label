@@ -19,6 +19,7 @@ from ..session import get_session
 
 router = APIRouter(prefix="/api/model-lake", tags=["model-lake"])
 _transfer_slots = threading.BoundedSemaphore(2)
+_loop_scan_slot = threading.BoundedSemaphore(1)
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 RunId = Annotated[str, Field(pattern=r"^[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}$")]
 
@@ -40,6 +41,38 @@ class Revision(StrictBody):
 
 class Decision(Revision):
     reason: str = Field(min_length=1, max_length=500)
+
+
+class LoopStart(Revision):
+    baseline_id: Digest
+    scopes: list[Digest] = Field(min_length=1, max_length=12)
+    target: int = Field(ge=1, le=2998)
+
+
+class LoopSource(StrictBody):
+    scope: Digest
+    partition_id: Digest
+
+
+class LoopPreparation(Revision):
+    cycle_id: RunId
+    sources: list[LoopSource] = Field(min_length=1, max_length=12)
+    replay_count: int | None = Field(default=None, ge=0, le=2998)
+    replay_seed: int = Field(default=0, ge=0, le=2**32 - 1)
+
+
+class LoopEvidence(StrictBody):
+    snapshot_id: Digest
+    baseline_evaluation_id: Digest
+    candidate_evaluation_id: Digest
+
+
+class LoopDecision(Decision):
+    cycle_id: RunId
+    decision: Literal["adopt", "retain", "reject", "end", "rollback"]
+    candidate_id: Digest | None = None
+    evidence: list[LoopEvidence] | None = Field(default=None, min_length=1, max_length=8)
+    acknowledged: bool = False
 
 
 class Attach(Revision):
@@ -147,6 +180,86 @@ def _call(operation, *args, **kwargs):
             status = 422
             detail["message"] = CHECKPOINT_TRUST_WARNING
         raise HTTPException(status, detail=detail) from error
+
+
+def _loop_call(operation, *args, **kwargs):
+    from core.trainer.dataset_composition import CompositionError
+    from core.trainer.partition_planning import PartitionError
+
+    try:
+        return _call(operation, *args, **kwargs)
+    except (CompositionError, PartitionError) as error:
+        raise HTTPException(409, detail={"code": "human_loop_data_conflict", "message": str(error)}) from error
+    except (ValueError, KeyError) as error:
+        raise HTTPException(409, detail={"code": "human_loop_unverified"}) from error
+
+
+@router.get("/human-loop")
+def human_loop_overview(request: Request, response: Response, project_scope: Digest,
+                        x_trainer_control: str = Header(default=""), scan: bool = False,
+                        cycle_id: RunId | None = None):
+    from ..services.human_loop import overview
+
+    lake = _lake(request, project_scope, x_trainer_control)
+    response.headers["Cache-Control"] = "no-store"
+    session = get_session()
+    with session._lock:
+        dataset = session.dataset_path
+        generation = session._dataset_load_attempt_id
+        images, labels = session.images, tuple(session.labels)
+    if scan and not _loop_scan_slot.acquire(blocking=False):
+        raise HTTPException(409, detail={"code": "human_loop_scan_busy"})
+    try:
+        result = _loop_call(overview, lake, live=(images, list(labels)), scan=scan, chosen=cycle_id)
+    finally:
+        if scan:
+            _loop_scan_slot.release()
+    if (not session.is_current_dataset_load_attempt(generation) or session.dataset_path != dataset
+            or session.images is not images or tuple(session.labels) != labels):
+        raise HTTPException(409, detail={"code": "project_changed"})
+    return result | {"runtime": inference.runtime(session)}
+
+
+@router.post("/human-loop/start")
+def human_loop_start(body: LoopStart, request: Request, project_scope: Digest,
+                     x_trainer_control: str = Header(default="")):
+    from core.trainer.human_loop import start
+    from ..services.human_loop import catalog
+
+    lake = _lake(request, project_scope, x_trainer_control)
+    projects = _call(catalog, ApplicationStorage.open())
+    projects[project_scope] = lake.project
+    if len(set(body.scopes)) != len(body.scopes) or not set(body.scopes) <= projects.keys():
+        raise HTTPException(409, detail={"code": "human_loop_dataset_unavailable"})
+    return {"cycle_id": _loop_call(start, lake, revision=body.revision, baseline_id=body.baseline_id,
+                                  scopes=sorted(body.scopes), target=body.target)}
+
+
+@router.post("/human-loop/prepare")
+def human_loop_prepare(body: LoopPreparation, request: Request, response: Response, project_scope: Digest,
+                       x_trainer_control: str = Header(default="")):
+    from .trainer import _partition_call, dataset_export_lock
+    from ..services.human_loop import prepare
+
+    return _partition_call(
+        request, response, project_scope, x_trainer_control,
+        lambda _, project: {"snapshot_id": _loop_call(
+            prepare, ModelLake(project), **body.model_dump(), dataset_guard=dataset_export_lock,
+        )}, freeze=True,
+    )
+
+
+@router.post("/human-loop/decision")
+def human_loop_decision(body: LoopDecision, request: Request, response: Response, project_scope: Digest,
+                        x_trainer_control: str = Header(default="")):
+    from .trainer import _partition_call
+    from ..services.human_loop import decide
+
+    return _partition_call(
+        request, response, project_scope, x_trainer_control,
+        lambda _, project: _loop_call(decide, ModelLake(project), **body.model_dump()) or {"saved": True},
+        freeze=True,
+    )
 
 
 def _summary(item):

@@ -891,6 +891,8 @@ class ModelLake:
                 and not any(other["parent"] == version_id for other in state["versions"].values())
                 and not any((event.get("baseline") or {}).get("version_id") == version_id
                             or (event.get("previous_baseline") or {}).get("version_id") == version_id
+                            or (event["action"] == "human_loop_start" and event["baseline_id"] == version_id)
+                            or (event["action"] == "human_loop_decide" and event["candidate_id"] == version_id)
                             or event.get("previous_active") == version_id
                             for event in state["events"]))
 
@@ -999,6 +1001,7 @@ class ModelLake:
                 event.get("version_id"), event.get("previous_active"), (event.get("baseline") or {}).get("version_id"),
                 (event.get("previous_baseline") or {}).get("version_id"),
                 (event.get("assessment") or {}).get("candidate"),
+                event.get("baseline_id"), event.get("candidate_id"),
             )]
             evidence = {key: {field: value for field, value in entry.items() if field != "proof"}
                         for key, entry in item["evaluations"].items()}

@@ -4,6 +4,7 @@ import math
 import re
 
 from . import training_run as domain
+from . import human_loop
 from .model_lake import MAX_VERSIONS, _digest, _fail, canonical_json
 from .model_lake_science import validate_rules, verify_evidence
 from .training_capacity import RESEARCH_RECIPES, SMOKE_RECIPE, production_envelope
@@ -295,7 +296,8 @@ def validate_state(lake, state):
             replay["events"].append(event)
             prior = event
             continue
-        _fields(event, ("revision", "action", "at", *_FIELDS[action]))
+        fields = human_loop.FIELDS.get(action)
+        _fields(event, ("revision", "action", "at", *(fields if fields is not None else _FIELDS[action])))
         _require(type(event["revision"]) is int and event["revision"] == revision)
         _time(event["at"])
         if "reason" in event:
@@ -306,7 +308,10 @@ def validate_state(lake, state):
             if imported := tensor_of(versions[event["version_id"]]["source"]["plan"]):
                 _require(imported["version_id"] not in pending)
                 validate_anchor(state, imported)
-        _apply(lake, replay, versions, event, prior)
+        if fields is not None:
+            human_loop.apply(replay, event)
+        else:
+            _apply(lake, replay, versions, event, prior)
         replay["events"].append(event)
         prior = event
     _require(not pending and ((state["schema_version"] == 4) == bool(campaign_count))

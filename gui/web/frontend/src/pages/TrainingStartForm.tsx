@@ -91,6 +91,9 @@ const modelOf = (item: LakeVersion) =>
 
 export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onRun: (runId: string) => void; onResults: (runId: string) => void; wizardKey: string }) {
   const [query, setQuery] = useSearchParams()
+  const cycle = query.get('cycle')
+  const draftKey = (scope: string) => 'ctl:trainer:guided:' + scope +
+    (cycle && /^[a-f0-9]{32}$/.test(cycle) ? ':cycle:' + cycle : '')
   const [wizardStep, setStep] = useState(0)
   const stageHeading = useRef<HTMLHeadingElement>(null)
   const [name, setName] = useState('')
@@ -310,7 +313,7 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
     void api.getTrainerProject(request.signal).then(scope => {
       if (request.signal.aborted) return
       try {
-        const draft = JSON.parse(localStorage.getItem('ctl:trainer:guided:' + scope) ?? '{}')
+        const draft = JSON.parse(localStorage.getItem(draftKey(scope)) ?? '{}')
         if (!receiptId.test(typeof draft.savedId === 'string' ? draft.savedId : '') &&
             !receiptId.test(typeof draft.editingFrom === 'string' ? draft.editingFrom : '') && query.get('return')!=='datasets') setCheckingDraftStage(false)
       } catch { setCheckingDraftStage(false) }
@@ -350,7 +353,7 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
     const requested = query.get('submission')
     let saved = '', editing = ''
     try {
-      const draft = JSON.parse(localStorage.getItem('ctl:trainer:guided:' + scope) ?? '{}')
+      const draft = JSON.parse(localStorage.getItem(draftKey(scope)) ?? '{}')
       if (!earlyIdentityEdits.current.name && typeof draft.name === 'string') setName(draft.name.slice(0, 80))
       if (!earlyIdentityEdits.current.description && typeof draft.description === 'string') setDescription(draft.description.slice(0, 500))
       if (typeof draft.model === 'string') setModel(draft.model)
@@ -383,7 +386,15 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
         setEditingFrom(editing)
         if (typeof draft.validationPercent === 'number') setValidationPercent(draft.validationPercent)
       }
-      const selectedParent = query.get('parent') ?? draft.parentId
+      const handoff = query.get('scope') === scope && /^[a-f0-9]{64}$/.test(query.get('snapshot') ?? '')
+        && /^[a-f0-9]{64}$/.test(query.get('parent') ?? '')
+      if (handoff && !requested) {
+        setSource('snapshot')
+        setSnapshotId(query.get('snapshot')!)
+        setSnapshots(old => old.includes(query.get('snapshot')!) ? old : [query.get('snapshot')!, ...old])
+        setSplit({})
+      }
+      const selectedParent = (query.has('snapshot') && !handoff ? null : query.get('parent')) ?? draft.parentId
       if (typeof selectedParent === 'string' && /^[0-9a-f]{64}$/.test(selectedParent)) {
         void selectInitialization(!query.has('parent') && draft.initialization==='tensor' ? 'tensor' : 'registered', selectedParent)
       }
@@ -404,7 +415,7 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
   useEffect(() => {
     if (!restoredScope) return
     try {
-      localStorage.setItem('ctl:trainer:guided:' + restoredScope, JSON.stringify({
+      localStorage.setItem(draftKey(restoredScope), JSON.stringify({
         name, description, model, profile, device, reference, initialization, epochs, batch, seed, source,
         snapshotId, split, recipe, customRecipe, advancedRecipe, amp, parentId, savedId, editingFrom, validationPercent,
       }))
@@ -987,7 +998,7 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
       setEditingFrom('')
       // An explicit URL makes the successor reopenable even if browser storage
       // is lost. Repeated retry of the old URL is idempotent on the server.
-      setQuery({ view: 'new', submission: receipt.submission_id }, { replace: true, state: { trainerWizardKey: wizardKey } })
+      setQuery({ view: 'new', submission: receipt.submission_id, ...(cycle ? {cycle} : {}) }, { replace: true, state: { trainerWizardKey: wizardKey } })
     } catch (issue) {
       setMessage('Retry could not be confirmed. Retry preparation again to find or create the same linked attempt. ' +
         (axios.isAxiosError(issue) ? String(issue.response?.data?.detail?.code ?? '') : ''))
@@ -1028,7 +1039,7 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
         reference: intent.checkpoint_reference ?? '', parentId: intent.tensor_parent?.version_id ?? intent.registered_parent?.version_id ?? '',
         savedId: '', editingFrom: job.submission_id, validationPercent: restoredPercent }
       let persisted = true
-      try { localStorage.setItem('ctl:trainer:guided:' + cap.project_scope, JSON.stringify(draft)) }
+      try { localStorage.setItem(draftKey(cap.project_scope), JSON.stringify(draft)) }
       catch { persisted = false }
       ++initializationRequest.current
       setName(draft.name); setDescription(draft.description); setModel(draft.model); setModelChoicePending(false)
@@ -1042,7 +1053,7 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
       setEditingFrom(draft.editingFrom); setStep(2)
       if (persisted && query.has('submission')) {
         // Reopen the editable draft so its checkpoint and snapshot are verified again.
-        setQuery({ view: 'new' }, { replace: true })
+        setQuery({ view: 'new', ...(cycle ? {cycle} : {}) }, { replace: true })
       } else {
         if (intent.tensor_parent) void selectInitialization('tensor', draft.parentId)
         else if (intent.registered_parent) void selectInitialization('registered', draft.parentId)
@@ -1584,10 +1595,10 @@ export default function TrainingStartForm({ onRun, onResults, wizardKey }: { onR
               setJob(null); setSavedId(''); setReopenId(''); setSubmittedReview(null); setName(''); setDescription(''); setEditingFrom(''); setStep(0); setMessage('')
               if (query.has('submission') && restoredScope) {
                 try {
-                  const draft = JSON.parse(localStorage.getItem('ctl:trainer:guided:' + restoredScope) ?? '{}')
-                  localStorage.setItem('ctl:trainer:guided:' + restoredScope, JSON.stringify({ ...draft,
+                  const draft = JSON.parse(localStorage.getItem(draftKey(restoredScope)) ?? '{}')
+                  localStorage.setItem(draftKey(restoredScope), JSON.stringify({ ...draft,
                     name: '', description: '', savedId: '', editingFrom: '' }))
-                  setQuery({ view: 'new' }, { replace: true })
+                  setQuery({ view: 'new', ...(cycle ? {cycle} : {}) }, { replace: true })
                 } catch { /* Leave the editable page open if draft storage failed. */ }
               }
             }}>New experiment</button>}

@@ -1149,3 +1149,30 @@ are available only in the upgraded project. Downgrading the application does
 not rewrite the project's database. A pre-upgrade copy verified for the prior
 app is the rollback boundary, including when a later build adds fields to v2
 run commitments.
+
+## Human Loop
+
+Open **Human Loop** from Annotator or Trainer after registering an eligible
+checkpoint and saving a comparison policy in Model Lake.
+
+1. Choose the registered baseline, the datasets to annotate and an eligible
+   image target. Start the cycle, then load its baseline in Annotator.
+2. Use **Detect**, edit the results and **Save**. Approve the saved annotations
+   for training and freeze reviewed partitions in Trainer. Human Loop shows
+   eligible, unresolved and excluded feedback separately.
+3. Choose the reviewed partitions and an optional replay count. **Prepare
+   adaptation** freezes the composition. Open it in Trainer to configure,
+   prepare and explicitly start the training run.
+4. Register a completed checkpoint from Trainer results. Evaluate the
+   baseline and candidate on each held-out set shown in Human Loop. The
+   candidate handoff carries the baseline's retained evaluation settings.
+5. Record a reason and choose **Adopt candidate**, **Retain candidate** or
+   **Reject candidate**. Adoption requires passing matched comparisons and
+   explicit authorization. Open Annotator with the operational selection to
+   load it.
+
+Use **Cycle history** to revisit decisions and their evidence. Failed,
+cancelled and interrupted attempts remain in Trainer history. After an
+adoption you can restore the previous cycle baseline while the adopted
+checkpoint remains selected and the cycle is the latest one. Start another
+cycle to adapt the selected checkpoint or choose an earlier baseline.

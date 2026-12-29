@@ -1451,6 +1451,59 @@ async function getModelLake(capabilities: TrainerAuthority, signal?: AbortSignal
   return (await http.get<LakeInventory>('/model-lake', lakeConfig(capabilities, signal))).data;
 }
 
+export interface LoopEvidence {
+  snapshot_id: string
+  baseline_evaluation_id: string
+  candidate_evaluation_id: string
+}
+
+export interface LoopCycle {
+  id: string
+  started_at: string
+  baseline_id: string
+  scopes: string[]
+  target: number
+  intent?: {sources: {scope: string; partition_id: string}[]; replay_count: number | null; replay_seed: number}
+  preparation?: {snapshot_id: string; eligible_images: number}
+  decision?: {decision: 'adopt' | 'retain' | 'reject' | 'end'; candidate_id: string | null; reason: string}
+  rollback?: {at: string; reason: string}
+}
+
+export interface LoopOverview {
+  scope: string
+  revision: number
+  active: string | null
+  current: string | null
+  policy: LakeInventory['policy']
+  runtime: LakeInventory['runtime']
+  cycles: LoopCycle[]
+  datasets: {scope: string; name: string; path: string; unavailable?: boolean;
+    partitions: {id: string; counts: Record<string, number>}[];
+    feedback?: {eligible: number; excluded: number; unresolved: number; unavailable: number;
+      outcomes: Record<string, number>} | null}[]
+  attempts: {submission_id?: string; run_id?: string; kind: string; state: string; name?: string;
+    error?: string; progress?: {completed: number; total: number} | null}[]
+  composition: Pick<CompositionReceipt, 'contributions' | 'replay'> | null
+  metric_labels?: Record<string, string>
+  collections: {cycle_id: string; scope: string; name: string; path: string;
+    baseline_id: string; baseline_name: string; feedback: {eligible: number; unresolved: number; excluded: number} | null}[]
+  candidates: {id: string; status: string; comparisons: {
+    scope: string; snapshot_id: string; baseline_count: number; candidate_count: number;
+    images: number | null;
+    settings: TrainerEvaluationConfig | null;
+    pair: (Omit<LoopEvidence, 'snapshot_id'> & {eligible: boolean;
+      comparison: {classification: string; differences: string[]};
+      rules: {rule: {metric: string}; baseline: number | null; candidate: number | null;
+        outcome: string}[]}) | null}[]}[]
+}
+
+async function getHumanLoop(authority: TrainerAuthority, signal: AbortSignal, cycleId?: string, scan = false) {
+  const config = lakeConfig(authority, signal)
+  return (await http.get<LoopOverview>('/model-lake/human-loop', {
+    ...config, params: { ...config.params, cycle_id: cycleId, scan },
+  })).data
+}
+
 async function getOperationalPreconditions(capabilities: TrainerAuthority, signal?: AbortSignal) {
   return (await http.get<OperationalPreconditions>('/model-lake/operational/preconditions',lakeConfig(capabilities,signal))).data;
 }
@@ -1471,9 +1524,18 @@ async function updateModelLake<T = unknown>(capabilities: TrainerAuthority, path
 export const SUBMISSION_BUSY_MESSAGE = 'A Trainer operation holds the project lock. Try again after it completes.';
 
 export function modelLakeError(error: unknown) {
-  const err = error as { response?: { data?: { detail?: { code?: string } } } };
+  const err = error as { response?: { data?: { detail?: { code?: string; message?: string } } } };
   const code = err.response?.data?.detail?.code;
   const messages: Record<string, string> = {
+    human_loop_conflict: 'This cycle or operational selection changed. Refresh before continuing.',
+    human_loop_policy_required: 'Save a comparison policy in Model Lake before starting a cycle.',
+    human_loop_unverified: 'The cycle data could not be verified.',
+    human_loop_evidence_required: 'The candidate needs matching, passing held-out evidence.',
+    human_loop_candidate_requires_adoption: 'This adaptation candidate needs an explicit adoption decision before it can become a baseline.',
+    human_loop_dataset_unavailable: 'A selected dataset is unavailable.',
+    human_loop_feedback_unavailable: 'Feedback could not be verified. Review the dataset before preparing.',
+    human_loop_scan_busy: 'A feedback scan is already running. Refresh when it finishes.',
+    human_loop_data_conflict: err.response?.data?.detail?.message ?? 'Review the selected partition evidence.',
     version_rejected: 'Rejected models cannot be loaded.',
     project_changed: 'The dataset changed. Refresh My Models before loading.',
     annotation_framework_unsupported: 'This installation does not match the checkpoint framework.',
@@ -2069,6 +2131,7 @@ export const api = {
   getAnnotationCatalog,
   stageWeights,
   getModelLake,
+  getHumanLoop,
   getModelLakeDetails,
   getOperationalPreconditions,
   getIntakeEvidence,

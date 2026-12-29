@@ -201,8 +201,9 @@ def _launch(runtime, bootstrap, deadline, *, verified):
         try:
             created = native._create(command, deadline, runtime=runtime,
                                      _creation_token=boundary.token)
-        except TimeoutError as error:
-            verify = getattr(native, "_is_preallocation_deadline", None)
+        except (TimeoutError, d.TrainingRunError) as error:
+            proof = "_is_preallocation_deadline" if isinstance(error, TimeoutError) else "_is_preallocation_quota"
+            verify = getattr(native, proof, None)
             if verify is not None and verify(error, runtime, deadline, boundary.token):
                 boundary.rejected, boundary.attempted = True, False
             raise

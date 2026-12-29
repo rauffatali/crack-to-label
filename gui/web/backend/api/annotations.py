@@ -354,7 +354,9 @@ def _polygons_tuples_to_lists(
     return result
 
 
-def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation":
+def _synthesize_boxes_from_polygons(
+    ann: "ImageAnnotation", *, linked_box_rounding: Optional[float] = None,
+) -> "ImageAnnotation":
     """Derive missing box annotations from loaded polygons."""
     if ann is None or not ann.polygons:
         return ann
@@ -476,10 +478,10 @@ def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation"
             },
         )
         x1, y1, x2, y2 = polygon_to_bbox(points)
-        group["min_x"] = x1 if group["min_x"] is None else min(int(group["min_x"]), int(x1))
-        group["min_y"] = y1 if group["min_y"] is None else min(int(group["min_y"]), int(y1))
-        group["max_x"] = x2 if group["max_x"] is None else max(int(group["max_x"]), int(x2))
-        group["max_y"] = y2 if group["max_y"] is None else max(int(group["max_y"]), int(y2))
+        group["min_x"] = x1 if group["min_x"] is None else min(group["min_x"], x1)
+        group["min_y"] = y1 if group["min_y"] is None else min(group["min_y"], y1)
+        group["max_x"] = x2 if group["max_x"] is None else max(group["max_x"], x2)
+        group["max_y"] = y2 if group["max_y"] is None else max(group["max_y"], y2)
         group["labels"].append(str((ann.polygon_labels[idx] if idx < len(ann.polygon_labels) else "") or "").strip())
         group["severity"].append(str((ann.polygon_severity[idx] if idx < len(ann.polygon_severity) else "unknown") or "unknown").strip() or "unknown")
         group["visibility"].append(str((ann.polygon_visibility[idx] if idx < len(ann.polygon_visibility) else "unknown") or "unknown").strip() or "unknown")
@@ -516,25 +518,28 @@ def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation"
         max_y = group["max_y"]
         if None in (min_x, min_y, max_x, max_y):
             continue
-        if int(max_x) <= int(min_x) or int(max_y) <= int(min_y):
+        if max_x <= min_x or max_y <= min_y:
             continue
+        envelope = (min_x, min_y, max_x, max_y)
         candidate_bbox = (int(min_x), int(min_y), int(max_x), int(max_y))
         candidate_label = _most_frequent_non_empty(list(group["labels"]))
 
-        # Disk formats such as YOLO quantize box coordinates and do not retain
-        # the polygon/box instance relationship. Reconcile all geometric
-        # matches to the exact polygon bounds before exact de-duplication.
-        geometry_matches = [
-            box_index
-            for box_index, _, existing_bbox, existing_label in existing_boxes
-            if _labels_are_compatible(candidate_label, existing_label)
-            and (
-                _edges_are_close(candidate_bbox, existing_bbox)
-                or _matches_existing_box(candidate_bbox, existing_bbox)
-            )
-        ]
+        if linked_box_rounding is not None:
+            geometry_matches = [
+                index for index, box_id, _, label in existing_boxes
+                if box_id == instance_id and _labels_are_compatible(candidate_label, label)
+                and all(abs(actual - expected) <= linked_box_rounding
+                        for actual, expected in zip(ann.boxes[index], envelope))
+            ]
+            exact_box = list(envelope)
+        else:
+            geometry_matches = [
+                index for index, _, box, label in existing_boxes
+                if _labels_are_compatible(candidate_label, label)
+                and (_edges_are_close(candidate_bbox, box) or _matches_existing_box(candidate_bbox, box))
+            ]
+            exact_box = [float(value) for value in candidate_bbox]
         if geometry_matches:
-            exact_box = [float(v) for v in candidate_bbox]
             for box_index in geometry_matches:
                 if box_index >= len(ann.boxes):
                     continue
@@ -616,6 +621,7 @@ def _build_annotation_entry(
     polygon_needs_review: Optional[List[bool]] = None,
     polygon_candidate_classes: Optional[List[List[str]]] = None,
     polygon_review_status: Optional[List[str]] = None,
+    linked_box_rounding: Optional[float] = None,
     box_provenance: Optional[List[object]] = None,
     polygon_provenance: Optional[List[object]] = None,
 ) -> "ImageAnnotation":
@@ -767,8 +773,9 @@ def _build_annotation_entry(
         polygon_review_status=poly_status,
         polygon_provenance=poly_prov,
     )
-    ann = _synthesize_boxes_from_polygons(ann)
-    return _dedupe_annotation_entry(ann)
+    return _dedupe_annotation_entry(
+        ann, linked_box_rounding=linked_box_rounding if box_instance_ids is not None else None,
+    )
 
 
 def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
@@ -922,15 +929,17 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
         polygon_candidate_classes=polygon_candidate_classes,
         polygon_review_status=polygon_review_status,
         polygon_provenance=[p.to_dict() if hasattr(p, "to_dict") else p for p in polygon_provenance],
-    ))
+    ), linked_box_rounding=0.0)
 
 
-def _dedupe_annotation_entry(ann: "ImageAnnotation") -> "ImageAnnotation":
+def _dedupe_annotation_entry(
+    ann: "ImageAnnotation", *, linked_box_rounding: Optional[float] = None,
+) -> "ImageAnnotation":
     """Collapse duplicate shapes while keeping the first non-empty metadata."""
     if ann is None:
         return ann
 
-    ann = _synthesize_boxes_from_polygons(ann)
+    ann = _synthesize_boxes_from_polygons(ann, linked_box_rounding=linked_box_rounding)
     ann.ensure_label_lengths()
 
     def _box_key(box) -> str:
@@ -1118,6 +1127,7 @@ def _load_boxes_from_annotation_files(
             image_height,
             yolo_labels,
             labels_from_dataset=bool(yolo_labels),
+            preserve_box_precision="YOLO_SEG" in ann_files,
         )
         return b, bl
 
@@ -1564,6 +1574,10 @@ def _load_from_disk(
         polygon_labels,
         box_instance_ids=restored_ids[0] if restored_ids else None,
         polygon_instance_ids=restored_ids[1] if restored_ids else None,
+        # YOLO rounds center, size and contour separately to six decimal places.
+        linked_box_rounding=(max(image_width, image_height) * 1.25e-6 + 1e-9
+                             if {"YOLO_BBOX", "YOLO_SEG"} <= ann_files.keys()
+                             and "COCO_SEG" not in ann_files else None),
     )
     if before_refine is not None:
         # Runs on the saved vector geometry: mask refinement replaces it with

@@ -427,11 +427,13 @@ def _publish_staged_asset(stage, name, asset, fact, owned, pending):
 
 @_errors
 def publish(destination, publication_id, *, provenance, assets, research=False, include_assets=True,
-            resumable=False, resume=False, progress=None):
+            resumable=False, resume=False, progress=None, local_accounting=False):
     """Seal bounded immutable bytes, with explicit verified reuse of incomplete reservations."""
     project = validate_destination(destination)
     _id(publication_id)
-    charge, file_limit = publication_limits(research)
+    size_limit, file_limit = publication_limits(research)
+    local = research == "local" or local_accounting
+    charge = LOCAL_DATA_BYTES if local else size_limit
     if type(assets) is not tuple or not assets:
         _fail("invalid_assets")
     if len(assets) > file_limit:
@@ -449,9 +451,9 @@ def publish(destination, publication_id, *, provenance, assets, research=False, 
             _fail("invalid_assets")
         facts[name] = asset_fact(asset)
         total += facts[name][0]
-    if total > charge:
+    if total > size_limit:
         raise with_failure(PublicationError("invalid_assets"), "dataset_size",
-                           required_bytes=total, limit_bytes=charge) from None
+                           required_bytes=total, limit_bytes=size_limit) from None
     metadata = _manifest(project.scope_id, publication_id, provenance, facts)
     if resume and not resumable:
         _fail("invalid_assets")
@@ -460,7 +462,6 @@ def publish(destination, publication_id, *, provenance, assets, research=False, 
     manifest_sha256 = digest(metadata)
     marker = canonical({"schema_version": 1, "scope_id": project.scope_id,
         "publication_id": publication_id, "manifest_sha256": manifest_sha256})
-    local = research == "local"
     reservation_value = {"schema_version": (3 if resumable else 4) if local else (2 if resumable else 1),
                          "scope_id": project.scope_id,
         "publication_id": publication_id, "charge": charge,
@@ -482,9 +483,9 @@ def publish(destination, publication_id, *, provenance, assets, research=False, 
         raise with_failure(PublicationError("publication_too_large"), "dataset_size",
                            required_bytes=metadata_bytes, limit_bytes=metadata_limit) from None
     required_bytes = total + len(metadata) + len(marker) + len(reservation) + resumable
-    if required_bytes > charge:
+    if required_bytes > size_limit:
         raise with_failure(PublicationError("publication_too_large"), "dataset_size",
-                           required_bytes=required_bytes, limit_bytes=charge) from None
+                           required_bytes=required_bytes, limit_bytes=size_limit) from None
     with _namespace(destination, create=True) as parent:
         # The shared native lock serializes admission and durable charging across
         # processes. A crash before its record is complete blocks later admission.

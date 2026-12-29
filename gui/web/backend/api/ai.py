@@ -1535,6 +1535,14 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
         provenance = _runtime_identity(cfg, generation, getattr(runner, "device", None))
         return prediction
 
+    cycle_id = None
+    if automatic_capture and capture and cfg.get("model_lake_scope"):
+        from ..services.human_loop import capture_cycle
+        try:
+            cycle_id = capture_cycle(cfg)
+        except (OSError, ValueError, RuntimeError):
+            logger.warning("Human Loop context could not be verified for Detect.", exc_info=True)
+
     prediction_lock = session.prediction_lock_for(runner)
     if not session.is_current_runner(runner, attempt_id):
         raise _stale_prediction_error("Prediction request is stale; reload the active model.")
@@ -1761,6 +1769,8 @@ def ai_predict(body: PredictRequest) -> PredictResponse:
             "image_size": list(pil_image.size),
             "candidate_labels": labels,
         }
+        if cycle_id:
+            runtime["human_loop_cycle"] = cycle_id
         try:
             with dataset_export_lock(str(root)), dataset_lifecycle_lock(root), session._lock:
                 if (session.dataset_path != dataset or session.images is not images

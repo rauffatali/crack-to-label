@@ -424,6 +424,20 @@ def _is_preallocation_deadline(error, runtime, deadline, creation_token):
             and error._proof[2] is creation_token)
 
 
+class _PreallocationQuota(d.TrainingRunError):
+    def __init__(self, token, runtime, deadline, creation_token):
+        if token is not _PREALLOCATION_TOKEN:
+            raise TypeError("private quota outcome required")
+        super().__init__("provider_quota_exceeded")
+        self._proof = (runtime, deadline, creation_token)
+
+
+def _is_preallocation_quota(error, runtime, deadline, creation_token):
+    return (type(error) is _PreallocationQuota and creation_token is not None
+            and error._proof[0] is runtime and error._proof[1] == deadline
+            and error._proof[2] is creation_token)
+
+
 def _job_limits(trusted):
     limits = _JobLimit()
     limits.basic.flags = 0x2000
@@ -448,6 +462,14 @@ def _create(command, deadline, *, runtime, _creation_token=None):
         _milliseconds(deadline)
     except TimeoutError:
         raise _PreallocationDeadline(_PREALLOCATION_TOKEN, runtime, deadline, _creation_token) from None
+    trusted = getattr(runtime, "_trusted_stage", None)
+    try:
+        limits = _job_limits(trusted)
+    except d.TrainingRunError as error:
+        if error.code != "provider_quota_exceeded":
+            raise
+        # A refusal here precedes allocation of any Windows job or process.
+        raise _PreallocationQuota(_PREALLOCATION_TOKEN, runtime, deadline, _creation_token) from error
     k = _api()
     job = pipe = errors = attrs = None
     handles = []
@@ -459,8 +481,6 @@ def _create(command, deadline, *, runtime, _creation_token=None):
         _checked(k.GetHandleInformation(job, c.byref(flags)))
         if flags.value & 1:
             d._fail("ownership_unverified")
-        trusted = getattr(runtime, "_trusted_stage", None)
-        limits = _job_limits(trusted)
         if trusted is not None:
             execution = trusted.request.to_dict()
         _checked(k.SetInformationJobObject(job, 9, c.byref(limits), c.sizeof(limits)))

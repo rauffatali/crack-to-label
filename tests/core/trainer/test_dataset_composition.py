@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 import unittest
@@ -137,8 +138,29 @@ class SealedCompositionTests(SnapshotFixture, unittest.TestCase):
             with self.assertRaisesRegex(composition.CompositionError, "supported size"):
                 self.publish()
         base = self.destination / "snapshots" / "v1"
-        self.assertEqual(list(base.iterdir()), [base / ".staging"])
-        self.assertEqual(list((base / ".staging").iterdir()), [])
+        self.assertFalse(base.exists())
+
+    def test_reuse_rechecks_live_evidence_without_building_a_stage(self):
+        result = self.publish()
+
+        @contextmanager
+        def revoked():
+            raise composition.CompositionError("Approval was revoked")
+            yield
+
+        with patch.object(composition_snapshot.tempfile, "mkdtemp", side_effect=AssertionError):
+            with self.assertRaisesRegex(composition.CompositionError, "revoked"):
+                self.publish(revoked)
+            replay = self.publish()
+        self.assertTrue(replay.reused)
+        self.assertEqual(replay.manifest, result.manifest)
+
+    def test_concurrent_publications_share_one_verified_identity(self):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = tuple(pool.map(lambda _: self.publish(), range(2)))
+        self.assertEqual(first.manifest, second.manifest)
+        self.assertEqual(sorted((first.reused, second.reused)), [False, True])
+        self.assertEqual(list((first.path.parent / ".staging").iterdir()), [])
 
     def test_tampered_receipt_is_rejected_on_reopen(self):
         result = self.publish()

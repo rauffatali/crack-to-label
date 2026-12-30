@@ -15,7 +15,6 @@ from core.trainer.readiness import dataset_lifecycle_lock
 from core.trainer.storage_resources import _run_state
 from core.trainer.training_initialization import parent_of
 
-from .annotation_feedback import read_state
 
 
 def capture_cycle(config):
@@ -222,7 +221,7 @@ def prepare(lake, *, revision, cycle_id, sources, replay_count, replay_seed, dat
     prepared = adaptation.compose(
         app, lake.project, version_id=baseline["id"], role=baseline["source"]["role"],
         sources=selected, replay_count=replay_count, replay_seed=replay_seed,
-        state_reader=read_state, dataset_guard=dataset_guard,
+        state_reader=None, dataset_guard=dataset_guard,
     )
     composition = prepared["composition"]
     count = 0

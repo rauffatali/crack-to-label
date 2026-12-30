@@ -13,6 +13,7 @@ import shutil
 import stat
 import tempfile
 import threading
+import time
 
 from .materialized_snapshot import (
     MaterializationError, MaterializedFileDescriptor, MaterializedSnapshotMember,
@@ -185,6 +186,34 @@ def _cleanup_stage(stage, owner) -> bool:
         return False
 
 
+def _publish_stage(stage, final, owner):
+    # On Windows, an open descendant can make a directory rename return
+    # ERROR_ACCESS_DENIED as well as a sharing violation.
+    backoff = iter((0.02, 0.04, 0.08, 0.16))
+    first_refusal = None
+    while True:
+        current = inspect_path(stage)
+        if current is None or not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != owner:
+            raise MaterializationError("snapshot_write_failed", "Staging ownership changed before publication.")
+        if inspect_path(final) is not None:
+            raise MaterializationError("snapshot_conflict", "The snapshot path became occupied during publication.")
+        try:
+            os.rename(stage, final)
+        except OSError as exc:
+            if os.name != "nt" or getattr(exc, "winerror", None) not in {5, 32, 33}:
+                raise
+            delay = next(backoff, None)
+            if first_refusal is None:
+                first_refusal = exc.winerror
+            if delay is None:
+                raise
+            time.sleep(delay)
+        else:
+            if first_refusal is not None:
+                logging.getLogger(__name__).info("Snapshot rename recovered after Windows error %d", first_refusal)
+            return
+
+
 def _verify_produced(path, snapshot_id):
     try:
         return verify_snapshot_directory(path, snapshot_id)
@@ -335,8 +364,7 @@ def _materialize(session, request, root, publication_guard, captured):
                         except MaterializationError as exc:
                             raise MaterializationError("snapshot_conflict", "An existing snapshot conflicts or is corrupt.") from exc
                         return replace(existing, reused=True)
-                    inspect_path(stage)
-                    os.rename(stage, final)
+                    _publish_stage(stage, final, owner)
                     stage = None
         return _verify_produced(final, manifest.snapshot_id)
     finally:

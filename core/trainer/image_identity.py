@@ -1,9 +1,11 @@
 """Verify encoded, decoded and likely recoded identities for sealed JPEG and PNG inputs."""
 
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass
 from hashlib import sha256
 from io import BytesIO
+from itertools import islice
 from threading import Lock
 
 import numpy as np
@@ -19,6 +21,8 @@ _CACHE_LIMIT = 24_000
 _INDEX = OrderedDict()
 _PAIR_RESULTS = OrderedDict()
 _INDEX_LOCK = Lock()
+_DECODE_WORKERS = 4
+_DECODE_POOL = ThreadPoolExecutor(max_workers=_DECODE_WORKERS, thread_name_prefix="trainer-image-identity")
 
 
 class IndependenceUnverified(CompositionError):
@@ -45,10 +49,10 @@ class Identity:
     digest: str
     size: tuple[int, int]
     color_screen: bytes | None
-    texture_screen: bytes | None
+    texture_screen: tuple[bytes, bytes] | None
 
 
-def _native_png16(raw, orientation):
+def _native_png16(raw, orientation, transparency):
     import cv2
 
     try:
@@ -60,8 +64,19 @@ def _native_png16(raw, orientation):
     if decoded.ndim == 3:
         order = (2, 1, 0, 3) if decoded.shape[2] == 4 else (2, 1, 0)
         decoded = decoded[:, :, order]
-        if decoded.shape[2] == 4 and np.all(decoded[:, :, 3] == 65535):
-            decoded = decoded[:, :, :3]
+    if transparency is not None and (decoded.ndim == 2 or decoded.shape[2] == 3):
+        if decoded.ndim == 2:
+            clear = decoded == transparency
+        else:
+            clear = np.all(decoded == transparency, axis=2)
+        if np.any(clear):
+            alpha = np.where(clear, np.uint16(0), np.uint16(65535))
+            if decoded.ndim == 2:
+                decoded = np.stack((decoded, decoded, decoded, alpha), axis=2)
+            else:
+                decoded = np.dstack((decoded, alpha))
+    if decoded.ndim == 3 and decoded.shape[2] == 4 and np.all(decoded[:, :, 3] == 65535):
+        decoded = decoded[:, :, :3]
     if orientation != 1:
         def upright(channel):
             return np.asarray(apply_exif_orientation(Image.fromarray(channel), orientation))
@@ -83,13 +98,13 @@ def _decode(reference):
             if type(orientation) is not int or not 1 <= orientation <= 8:
                 raise ValueError("Unsupported EXIF orientation.")
             if image.format == "PNG" and raw[24] == 16:
-                return _native_png16(raw, orientation), image.format
-            upright = ImageOps.exif_transpose(image)
+                return _native_png16(raw, orientation, image.info.get("transparency")), image.format
+            upright = image if orientation == 1 else ImageOps.exif_transpose(image)
             if "A" in upright.getbands() or "transparency" in upright.info:
                 rgba = upright.convert("RGBA")
                 if rgba.getchannel("A").getextrema() != (255, 255):
                     return np.asarray(rgba), image.format
-            return np.asarray(upright.convert("RGB")), image.format
+            return np.asarray(upright if upright.mode == "RGB" else upright.convert("RGB")), image.format
     except (OSError, ValueError, Image.DecompressionBombError, IndexError) as exc:
         raise IndependenceUnverified(f"Cannot verify image samples for {reference.name}.") from exc
 
@@ -113,11 +128,14 @@ def _measure(reference):
     texture = None
     if min(width, height) >= 16:
         x = np.linspace(0, width - 3, 24, dtype=int)[None, :]
-        y = np.linspace(0, height - 1, 24, dtype=int)[:, None]
+        y = np.linspace(0, height - 3, 24, dtype=int)[:, None]
         plane = native[:, :, :3]
         weights = np.array([0.299, 0.587, 0.114], dtype=np.float32)
-        differences = (plane[y, x + 2].astype(np.float32) - plane[y, x]) @ weights
-        texture = differences.astype("<f4", copy=False).tobytes()
+        sampled = plane[y, x]
+        texture = tuple(
+            (((neighbor.astype(np.float32) - sampled) @ weights).astype("<f4", copy=False)).tobytes()
+            for neighbor in (plane[y, x + 2], plane[y + 2, x])
+        )
     return Identity(digest.hexdigest(), (width, height), color, texture)
 
 
@@ -136,6 +154,29 @@ def identity(reference):
         if len(_INDEX) > _CACHE_LIMIT:
             _INDEX.popitem(last=False)
     return result
+
+
+def identities(references):
+    """Measure sealed references in order with bounded decoding across requests."""
+    references = iter(references)
+    while batch := tuple(islice(references, _DECODE_WORKERS)):
+        measured = {}
+        with _INDEX_LOCK:
+            for ref in batch:
+                key = ref.descriptor.sha256
+                if key in _INDEX:
+                    measured[key] = _INDEX[key]
+                    _INDEX.move_to_end(key)
+        missing = {ref.descriptor.sha256: ref for ref in batch if ref.descriptor.sha256 not in measured}
+        futures = {key: _DECODE_POOL.submit(identity, ref) for key, ref in missing.items()}
+        try:
+            for key, pending in futures.items():
+                measured[key] = pending.result()
+        finally:
+            for pending in futures.values():
+                pending.cancel()
+            wait(futures.values())
+        yield from (measured[ref.descriptor.sha256] for ref in batch)
 
 
 def _correlation(left, right):
@@ -169,17 +210,25 @@ def _full_resolution_copy(left, right, size):
         color_errors.append(float(np.abs(left_tile.astype(np.int16) - right_tile).mean()))
         if min(p.std(), q.std()) > 1:
             covariances.append(_correlation(p, q))
-        if p.shape[1] > 1:
-            gx, gy = np.diff(p, axis=1), np.diff(q, axis=1)
-            if min(gx.std(), gy.std()) > 1:
-                gradients.append(_correlation(gx, gy))
+        tile_gradients = []
+        for axis in (0, 1):
+            if p.shape[axis] > 1:
+                gx, gy = np.diff(p, axis=axis), np.diff(q, axis=axis)
+                if min(gx.std(), gy.std()) > 1:
+                    tile_gradients.append(_correlation(gx, gy))
+        if tile_gradients:
+            gradients.append(float(np.mean(tile_gradients)))
     if "JPEG" in (left_format, right_format) and max(errors) <= 1.0 and max(color_errors) <= 2.0:
         # Very low error can also occur for distinct untextured scenes.
         # It is only evidence of a suspected match.
         return True
-    return (len(gradients) >= min(8, len(errors)) and bool(covariances)
-            and np.median(covariances) >= 0.72 and np.median(gradients) >= 0.32
-            and np.mean(color_errors) <= 8)
+    if len(gradients) < min(8, len(errors)) or not covariances:
+        return False
+    luminance, gradient = np.median(covariances), np.median(gradients)
+    # Severe compression can increase pixel error while preserving texture
+    # throughout the image. Require stronger evidence before relaxing the residual.
+    color_limit = 12 if luminance >= 0.90 and gradient >= 0.72 else 8
+    return luminance >= 0.72 and gradient >= 0.32 and np.mean(color_errors) <= color_limit
 
 
 def _screen(test, candidate):
@@ -190,8 +239,12 @@ def _screen(test, candidate):
     if float(np.abs(left - right).mean()) > 8:
         return False
     if test.texture_screen is not None and candidate.texture_screen is not None:
-        a, b = (np.frombuffer(item.texture_screen, dtype="<f4") for item in (test, candidate))
-        if min(a.std(), b.std()) > 1 and _correlation(a, b) < 0.15:
+        correlations = []
+        for left_axis, right_axis in zip(test.texture_screen, candidate.texture_screen):
+            a, b = (np.frombuffer(axis, dtype="<f4") for axis in (left_axis, right_axis))
+            if min(a.std(), b.std()) > 1:
+                correlations.append(_correlation(a, b))
+        if correlations and max(correlations) < 0.15:
             return False
     return True
 
@@ -209,7 +262,8 @@ class ImageIndex:
             if key in self.encoded:
                 continue
             self.encoded[key] = ref
-            measured = identity(ref)
+        unique = self.encoded.values()
+        for ref, measured in zip(unique, identities(unique), strict=True):
             self.decoded.setdefault(measured.digest, ref)
             self.by_size.setdefault(measured.size, []).append((measured, ref))
 

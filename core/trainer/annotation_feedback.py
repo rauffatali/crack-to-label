@@ -449,6 +449,18 @@ def read_state(root, rel_path, labels, scope):
         return {"revision": None, "status": "unavailable", "proposals": [], "observations": []}
     state = feedback_state(journal, image_sha, raw_identity, labels)
     lifecycle = AppOutputLifecycle(root, labels).status(rel_path) if state["observations"] else None
+    _apply_eligibility(state, journal, lifecycle)
+    return state
+
+
+def state_for_verified_output(journal, image_sha, lifecycle, labels):
+    """Use current approved identity captured by the caller under the dataset lock."""
+    state = feedback_state(journal, image_sha, lifecycle.current_raw_identity, labels)
+    _apply_eligibility(state, journal, lifecycle)
+    return state
+
+
+def _apply_eligibility(state, journal, lifecycle):
     for observation in state["observations"]:
         proposal = journal.proposals.get(observation["proposal_id"])
         batch = journal.batches.get(observation["batch_id"])
@@ -487,4 +499,3 @@ def read_state(root, rel_path, labels, scope):
             state_code = "verified"
         observation["evidence_status"] = state_code
         observation["eligible"] = state_code == "verified"
-    return state

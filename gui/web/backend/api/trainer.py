@@ -905,12 +905,11 @@ def create_adaptation_composition(body: TrainerCompositionRequest, request: Requ
     from core.trainer.adaptation import compose
     from core.trainer.dataset_composition import CompositionError
     from core.trainer.model_lake import ModelLakeError
-    from ..services.annotation_feedback import read_state
 
     def prepare(_, project):
         try:
             return compose(ApplicationStorage.open(), project, **body.model_dump(),
-                           state_reader=read_state, dataset_guard=dataset_export_lock)
+                           state_reader=None, dataset_guard=dataset_export_lock)
         except CompositionError as exc:
             raise HTTPException(409, detail={"code": "composition_conflict", "message": str(exc)}) from exc
         except ModelLakeError as exc:

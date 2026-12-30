@@ -6,22 +6,26 @@ Unkeyed digests provide identity and integrity, not authentication.
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 import hashlib
 from io import BytesIO
+from itertools import islice
 import json
 import math
 import os
 from pathlib import Path
 import re
 import stat
+from threading import Lock
 
 from PIL import Image, ImageOps
 
 from .output_identity import (
     CapturedAppOutput, _canonical_ring, annotation_semantic_digest, raw_identity_digest,
 )
-from .paths import TrainerPathError, contained_path, inspect_path, snapshot_base, validate_training_root
+from .paths import TrainerPathError, inspect_path, snapshot_base, validate_training_root
 from .snapshot_spec import (
     SnapshotSpec, SnapshotSpecError, SnapshotSummary, snapshot_spec_from_json, validate_snapshot_spec,
 )
@@ -30,6 +34,12 @@ from .snapshot_spec import (
 MATERIALIZATION_SCHEMA_VERSION = 1
 ANNOTATION_SCHEMA_VERSION = 1
 MATERIALIZATION_DOMAIN = "trainer_materialized_snapshot_v1"
+_METADATA_CACHE_LIMIT = 8192
+_METADATA_CACHE = OrderedDict()
+_METADATA_LOCK = Lock()
+_HASH_WORKERS = 4
+_HASH_POOL = ThreadPoolExecutor(max_workers=_HASH_WORKERS, thread_name_prefix="trainer-snapshot-hash")
+_MAX_PARALLEL_PAYLOAD_BYTES = 256 << 10
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 SNAPSHOT_RECLAMATION_MARKERS = ("snapshot-reclamation.json", "snapshot-reclaimed.json",
                                 ".snapshot-reclamation.pending")
@@ -230,10 +240,21 @@ def canonical_annotation(spec, member, evidence: CapturedAppOutput) -> dict:
 def _image_metadata(encoded):
     from core.io.image import get_exif_orientation
 
+    digest = sha256(encoded)
+    with _METADATA_LOCK:
+        if digest in _METADATA_CACHE:
+            _METADATA_CACHE.move_to_end(digest)
+            return _METADATA_CACHE[digest].copy()
     with Image.open(BytesIO(encoded)) as image:
         width, height = ImageOps.exif_transpose(image).size
-        return {"encoded_format": image.format, "raw_width": image.width, "raw_height": image.height,
-                "width": width, "height": height, "exif_orientation": int(get_exif_orientation(image) or 1)}
+        metadata = {"encoded_format": image.format, "raw_width": image.width, "raw_height": image.height,
+                    "width": width, "height": height, "exif_orientation": int(get_exif_orientation(image) or 1)}
+    with _METADATA_LOCK:
+        _METADATA_CACHE[digest] = metadata
+        _METADATA_CACHE.move_to_end(digest)
+        if len(_METADATA_CACHE) > _METADATA_CACHE_LIMIT:
+            _METADATA_CACHE.popitem(last=False)
+    return metadata.copy()
 
 
 def validate_annotation(value, spec, member, image_bytes):
@@ -316,15 +337,17 @@ def validate_annotation(value, spec, member, image_bytes):
         _corrupt("Raw identity recomposition mismatch.")
 
 
-def _read_file(path: Path) -> bytes:
+def _read_file(path: Path, *, expected_size=None) -> bytes:
     before = inspect_path(path)
     if before is None or not stat.S_ISREG(before.st_mode):
         _corrupt("A snapshot payload file is missing or unsafe.")
+    if expected_size is not None and before.st_size != expected_size:
+        _corrupt("Payload byte integrity mismatch.")
     with path.open("rb") as handle:
         info = os.fstat(handle.fileno())
         if (info.st_dev, info.st_ino, info.st_size) != (before.st_dev, before.st_ino, before.st_size):
             _corrupt("A snapshot file changed during opening.")
-        value = handle.read()
+        value = handle.read() if expected_size is None else handle.read(expected_size + 1)
     after = inspect_path(path)
     if after is None or (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns) != (
             before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns):
@@ -335,6 +358,32 @@ def _read_file(path: Path) -> bytes:
 def _verify_file_bytes(encoded, descriptor):
     if len(encoded) != descriptor.byte_size or sha256(encoded) != descriptor.sha256:
         _corrupt("Payload byte integrity mismatch.")
+
+
+def _verify_payloads(path, descriptors):
+    def verify(descriptor):
+        data = _read_file(path / descriptor.relative_path, expected_size=descriptor.byte_size)
+        _verify_file_bytes(data, descriptor)
+
+    pending = iter(descriptors)
+    while batch := tuple(islice(pending, 4 * _HASH_WORKERS)):
+        if len(batch) < _HASH_WORKERS:
+            for descriptor in batch:
+                verify(descriptor)
+            continue
+        futures = []
+        try:
+            for descriptor in batch:
+                if descriptor.byte_size <= _MAX_PARALLEL_PAYLOAD_BYTES:
+                    futures.append(_HASH_POOL.submit(verify, descriptor))
+                else:
+                    verify(descriptor)
+            for future in futures:
+                future.result()
+        finally:
+            for future in futures:
+                future.cancel()
+            wait(futures)
 
 
 def _inventory(root: Path):
@@ -406,15 +455,15 @@ def verify_snapshot_directory(path: Path, expected_id: str) -> MaterializedSnaps
             _corrupt("Payload aggregates mismatch.")
         _verify_file_bytes(spec_bytes, descriptors["spec.json"])
         for member in manifest.members:
-            image_bytes = _read_file(contained_path(path, member.image_path))
-            annotation_bytes = _read_file(contained_path(path, member.annotation_path))
+            # The inventory above binds these names to canonical member paths.
+            # _read_file checks all ancestors before and after each read.
+            image_bytes = _read_file(path / member.image_path)
+            annotation_bytes = _read_file(path / member.annotation_path)
             _verify_file_bytes(image_bytes, descriptors[member.image_path])
             _verify_file_bytes(annotation_bytes, descriptors[member.annotation_path])
             annotation = decode_json(annotation_bytes)
             validate_annotation(annotation, spec, member, image_bytes)
-        for descriptor in manifest.files:
-            encoded = _read_file(contained_path(path, descriptor.relative_path))
-            _verify_file_bytes(encoded, descriptor)
+        _verify_payloads(path, manifest.files)
         if _read_file(path / "manifest.json") != manifest_bytes or _inventory(path) != (actual_files, actual_dirs):
             _corrupt("Snapshot entries changed during verification.")
         return MaterializedSnapshot(path, manifest, spec)

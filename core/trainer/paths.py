@@ -35,23 +35,19 @@ def inspect_path(path: Path):
     path = Path(path)
     if not path.is_absolute():
         raise TrainerPathError("Trainer paths must be absolute local paths.")
-    cursor = Path(path.anchor)
     try:
-        for part in (None, *path.parts[1:]):
-            if part is not None:
-                cursor /= part
+        for cursor in (*reversed(path.parents), path):
             try:
                 info = cursor.lstat()
             except FileNotFoundError:
                 continue
             if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
                 raise TrainerPathError("Linked Trainer paths are unsupported.")
-            if cursor != path and not stat.S_ISDIR(info.st_mode):
+            if cursor is path:
+                return info
+            if not stat.S_ISDIR(info.st_mode):
                 raise TrainerPathError("Trainer ancestors must be directories.")
-        try:
-            return path.lstat()
-        except FileNotFoundError:
-            return None
+        return None
     except OSError as exc:
         raise TrainerPathError("Trainer paths cannot be inspected safely.") from exc
 

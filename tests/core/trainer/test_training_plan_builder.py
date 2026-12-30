@@ -245,9 +245,9 @@ class TrainingPlanBuilderTests(SnapshotFixture, unittest.TestCase):
         original_load = snapshot_owner.load_materialized_snapshot
         original_read = snapshot_owner._read_file
         loaded = False
-        def read(path):
+        def read(path, *, expected_size=None):
             self.assertFalse(loaded, "Payload reopened after deep verification")
-            return original_read(path)
+            return original_read(path, expected_size=expected_size)
         def load(root, snapshot_id):
             nonlocal loaded
             result = original_load(root, snapshot_id)
@@ -266,9 +266,9 @@ class TrainingPlanBuilderTests(SnapshotFixture, unittest.TestCase):
                     for p in self.workspace.rglob("*") if p.is_file()}
         before = inventory(); environment = dict(os.environ)
         original_read = snapshot_owner._read_file
-        def read(path):
+        def read(path, *, expected_size=None):
             self.assertTrue(path.is_relative_to(self.storage))
-            return original_read(path)
+            return original_read(path, expected_size=expected_size)
         with ExitStack() as stack:
             stack.enter_context(patch.object(snapshot_owner, "_read_file", side_effect=read))
             for name in ("core.trainer.output_inventory.build_inventory", "core.trainer.materialization.materialize_snapshot",

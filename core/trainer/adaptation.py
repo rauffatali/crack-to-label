@@ -5,13 +5,15 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from . import annotation_feedback, composition_snapshot, dataset_split_plan, partition_store
 from . import materialized_snapshot as sealed
+from .candidate_read_context import CandidateReadContext
 from .dataset_composition import CompositionError, SourceMember, merge_members, select_replay
 from .geometry_policy import TrainingGeometryPolicyError
 from .held_out import is_held_out
-from .image_identity import ImageIndex, ImageReference, IndependenceUnverified, TestOverlap, identity
+from .image_identity import ImageIndex, ImageReference, IndependenceUnverified, TestOverlap, identities, identity
 from .model_lake import ModelLake
 from .paths import resolve_training_root
 from .output_identity import capture_app_output
+from .output_inventory import InventoryError
 from .provider_dataset_publication import PublicationError
 from .readiness import AppOutputLifecycle, dataset_lifecycle_lock
 from .training_initialization import describe_parent, parent_of
@@ -78,11 +80,15 @@ def _entry(snapshot, descriptor, source):
     return image.sha256, sealed.decode_json(data)
 
 
-def _feedback(project, path, labels, image_sha, state_reader, required):
-    state = state_reader(project.project_root, path, labels)
+def _feedback(project, path, labels, image_sha, state_reader, required, status):
+    try:
+        journal = annotation_feedback.read_journal(project.project_root, path, project.scope_id)
+        state = (annotation_feedback.state_for_verified_output(journal, image_sha, status, labels)
+                 if state_reader is None else state_reader(project.project_root, path, labels))
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise CompositionError("Feedback provenance could not be verified.") from exc
     if state["status"] == "unavailable":
         raise CompositionError("Feedback provenance could not be verified.")
-    journal = annotation_feedback.read_journal(project.project_root, path, project.scope_id)
     current = [
         row for row in state["observations"]
         if journal.save_id == row["save_id"] and image_sha == row["image_sha256"]
@@ -103,13 +109,15 @@ def _feedback(project, path, labels, image_sha, state_reader, required):
     } for row in eligible), key=lambda row: row["observation_id"])
 
 
-def _live_source(project, snapshot, member, fact, *, required, state_reader):
+def _live_source(project, snapshot, member, fact, *, required, state_reader, read_context=None):
     labels = [item.label for item in snapshot.spec.class_map]
-    status = AppOutputLifecycle(project.project_root, labels).status(member.normalized_source_path)
-    if (not status.eligible or status.current_raw_identity != member.expected_raw_identity
-            or status.approval_state != member.approval_state):
-        raise CompositionError("A source image or approval changed. Freeze a fresh partition.")
-    return _feedback(project, member.normalized_source_path, labels, fact.image_sha256, state_reader, required)
+    path = member.normalized_source_path
+    with dataset_lifecycle_lock(project.project_root):
+        status = AppOutputLifecycle(project.project_root, labels).status(path, read_context=read_context)
+        if (not status.eligible or status.current_raw_identity != member.expected_raw_identity
+                or status.approval_state != member.approval_state):
+            raise CompositionError("A source image or approval changed. Freeze a fresh partition.")
+        return _feedback(project, path, labels, fact.image_sha256, state_reader, required, status)
 
 
 def _assert_geometry(inputs, plan, labels):
@@ -125,8 +133,8 @@ def _assert_geometry(inputs, plan, labels):
             raise CompositionError(f"{member.normalized_source_path}: {detail}") from exc
 
 
-def _load_selected(project, partition, member_ids, inputs, *, task, labels, required, state_reader, role=None):
-    snapshot = _snapshot(project, partition["population_snapshot_id"])
+def _load_selected(project, partition, member_ids, inputs, *, task, labels, required, state_reader,
+                   snapshot, role=None):
     classes = [item.label for item in snapshot.spec.class_map]
     if not set(classes) <= set(labels):
         raise CompositionError("Source classes must match parent class names exactly.")
@@ -140,20 +148,26 @@ def _load_selected(project, partition, member_ids, inputs, *, task, labels, requ
         raise CompositionError("Select members of the requested frozen source roles.")
     if len(wanted) > MAX_MEMBERS:
         raise CompositionError("The selected source exceeds the supported membership size.")
+    eligible_members = [members[identifier] for identifier in sorted(wanted)]
+    if role is None and any(is_held_out(member.normalized_source_path) for member in eligible_members):
+        raise CompositionError("A held-out image cannot enter a training composition.")
+    references = (ImageReference(snapshot, files[member.image_path], member.normalized_source_path)
+                  for member in eligible_members)
     selected = []
+    read_context = CandidateReadContext(project.project_root) if role is None else None
     feedback_count = sum(len(origin["feedback"]) for _, _, _, origin in inputs.values())
-    for identifier in sorted(wanted):
-        member, fact = members[identifier], facts[identifier]
-        if role is None and is_held_out(member.normalized_source_path):
-            raise CompositionError("A held-out image cannot enter a training composition.")
+    for member, measured in zip(eligible_members, identities(references), strict=True):
+        fact = facts[member.stable_image_id]
         image_sha, annotation = _entry(snapshot, files, member)
         if (image_sha, member.annotation_semantic_digest) != (fact.image_sha256, fact.annotation_sha256):
             raise CompositionError("Partition membership differs from its verified publication.")
         composition_snapshot.map_annotation(annotation, labels, task)
-        fact = replace(fact, pixel_sha256=_pixel_identity(snapshot, files[member.image_path]))
+        fact = replace(fact, pixel_sha256=measured.digest)
         selected.append(fact)
         feedback = _live_source(project, snapshot, member, fact, required=required and fact.role == "train",
-                                state_reader=state_reader) if role is None else []
+                                state_reader=state_reader, read_context=read_context) if role is None else []
+        if read_context is not None:
+            read_context.release_member_buffers(member.normalized_source_path)
         feedback_count += len(feedback)
         if feedback_count > MAX_FEEDBACK_OBSERVATIONS:
             raise CompositionError("The selected source feedback exceeds the supported observation count.")
@@ -207,26 +221,31 @@ def _ancestor_populations(project, lake, parent, first, *, include_replay, input
                        if plan["snapshot_id"] == partition["training_snapshot_id"])
         if receipt:
             sources.update((item["scope"], item["partition_id"]) for item in receipt["sources"])
+        covered = train | validation
+        reserved = []
         for member in snapshot.manifest.members:
             identifier = member.stable_image_id
-            if identifier not in train and identifier not in validation:
+            if identifier not in covered:
                 continue
-            role = "train" if identifier in train else "validation"
-            image_sha = files[member.image_path].sha256
-            groups = set(native_groups.get(image_sha, ()))
-            if receipt:
-                for origin in receipt["members"][identifier]["origins"]:
-                    groups.update(origin["groups"])
             name = member.normalized_source_path
             if receipt:
                 origin = receipt["members"][identifier]["origins"][0]
                 name = f'{origin["scope"][:12]}/{origin["source_path"]}'
-            reference = ImageReference(snapshot, files[member.image_path], name)
-            if image_references is None:
-                pixel = identity(reference).digest
-            else:
-                image_references.append(reference)
-                pixel = None
+            reserved.append((member, ImageReference(snapshot, files[member.image_path], name)))
+        if image_references is None:
+            measurements = identities(ref for _, ref in reserved)
+        else:
+            image_references.extend(ref for _, ref in reserved)
+            measurements = (None for _ in reserved)
+        for (member, reference), measured in zip(reserved, measurements, strict=True):
+            identifier = member.stable_image_id
+            role = "train" if identifier in train else "validation"
+            image_sha = reference.descriptor.sha256
+            groups = set(native_groups.get(image_sha, ()))
+            if receipt:
+                for origin in receipt["members"][identifier]["origins"]:
+                    groups.update(origin["groups"])
+            pixel = measured.digest if measured is not None else None
             fact = SourceMember(project.scope_id, snapshot.manifest.snapshot_id, identifier, image_sha,
                                 member.annotation_semantic_digest, role, tuple(sorted(groups)), pixel)
             reservations.append(fact)
@@ -296,19 +315,18 @@ def _live_bindings(application, scope, snapshot, identifier, *, depth=0):
     return bindings
 
 
-def _capture_live(application, binding, image_sha, state_reader=None):
+def _capture_live(application, binding, image_sha, state_reader=None, *, project=None, read_context=None):
     scope, path, labels = (binding[key] for key in ("scope", "path", "labels"))
-    project = application.open_project(scope)
+    project = project if project is not None else application.open_project(scope)
     with dataset_lifecycle_lock(project.project_root):
         life = AppOutputLifecycle(project.project_root, labels)
-        status = life.status(path)
+        captured = capture_app_output(project.project_root, path, labels, read_context=read_context)
+        status = life._status_from_identity(path, captured.identity, read_context=read_context)
         if not status.eligible:
             raise CompositionError(f"{path}: approval is unavailable, stale or revoked.")
-        captured = capture_app_output(project.project_root, path, labels)
         if captured.image_sha256 != image_sha or captured.identity.raw_identity_digest != status.approved_identity:
             raise CompositionError(f"{path}: image or approval changed.")
-        reader = state_reader or (lambda root, rel, classes: annotation_feedback.read_state(root, rel, classes, scope))
-        feedback = _feedback(project, path, labels, image_sha, reader, False)
+        feedback = _feedback(project, path, labels, image_sha, state_reader, False, status)
         pin = {**binding, "image_sha256": image_sha, "raw_identity": status.approved_identity,
                "approval_state": status.approval_state, "feedback": feedback}
         return pin, captured
@@ -361,15 +379,27 @@ def _source_pins(application, receipt):
 def _check_source_pins(application, pins, state_reader=None):
     from core.storage import StorageError
 
+    scopes = {}
     for contribution, pin in pins:
         binding = {key: pin[key] for key in ("scope", "path", "labels")}
         arguments = pin["scope"], pin["path"], contribution
         try:
-            current, _ = _capture_live(application, binding, pin["image_sha256"], state_reader)
+            if pin["scope"] not in scopes:
+                project = application.open_project(pin["scope"])
+                scopes[pin["scope"]] = project, CandidateReadContext(project.project_root), arguments
+            project, read_context, _ = scopes[pin["scope"]]
+            current, _ = _capture_live(application, binding, pin["image_sha256"], state_reader,
+                                       project=project, read_context=read_context)
+            read_context.release_member_buffers(pin["path"])
         except (ValueError, OSError, StorageError, KeyError) as exc:
             raise CompositionEligibilityError(*arguments) from exc
         if current != pin:
             raise CompositionEligibilityError(*arguments, changed=True)
+    for _, read_context, arguments in scopes.values():
+        try:
+            read_context.verify_cached_inputs()
+        except (InventoryError, ValueError, OSError) as exc:
+            raise CompositionEligibilityError(*arguments, changed=True) from exc
 
 
 @contextmanager
@@ -454,6 +484,11 @@ def compose(application, project, *, version_id, role, sources, replay_count, re
     scopes[project.scope_id] = project
     partitions = {(scope, identifier): _partition(scopes[scope], identifier)
                   for scope, identifier in set(keys) | inherited_sources}
+    populations = {}
+    for key, partition in partitions.items():
+        population_key = key[0], partition["population_snapshot_id"]
+        if population_key not in populations:
+            populations[population_key] = _snapshot(scopes[key[0]], population_key[1])
     reserved_tests = {(project.scope_id, identifier) for identifier in independent_tests}
     for scope in scopes.values():
         for partition in partition_store.list_plans(scope):
@@ -477,7 +512,8 @@ def compose(application, project, *, version_id, role, sources, replay_count, re
         key = source["scope"], source["partition_id"]
         new.extend(_load_selected(scopes[key[0]], partitions[key], source["member_ids"], inputs,
                                   task=task, labels=labels, required=source["require_feedback"],
-                                  state_reader=state_reader))
+                                  state_reader=state_reader,
+                                  snapshot=populations[key[0], partitions[key]["population_snapshot_id"]]))
         if len(new) + (replay_count or 0) > MAX_MEMBERS:
             raise CompositionError("Composition exceeds the supported membership size.")
     replay_pool, excluded = _admit_replay(application, replay_pool, inputs,
@@ -547,7 +583,8 @@ def compose(application, project, *, version_id, role, sources, replay_count, re
     for key in sorted(partitions):
         test_inputs = {}
         members = _load_selected(scopes[key[0]], partitions[key], None, test_inputs, task=task, labels=labels,
-                                 required=False, state_reader=state_reader, role="test")
+                                 required=False, state_reader=state_reader, role="test",
+                                 snapshot=populations[key[0], partitions[key]["population_snapshot_id"]])
         _assert_geometry(test_inputs.values(), plan, labels)
         test_population = merge_members(members)
         _assert_roles(members, [*chosen, *reservations])
@@ -567,10 +604,10 @@ def compose(application, project, *, version_id, role, sources, replay_count, re
             raise CompositionError("The selected parent changed during preparation.")
         snapshot = composition_snapshot.publish(root, metadata=metadata, labels=labels, population=population,
                                                 inputs=inputs, recheck=recheck)
-    split = dataset_split_plan.create_dataset_split_plan(snapshot.manifest.snapshot_id, {
+    split, receipt = dataset_split_plan._split_from_verified_snapshot(snapshot, {
         "kind": "automatic", "algorithm_version": 1, "seed": 0, "validation_percent": 20,
-    }, root=root)
-    return {**snapshot.response(), **split, "composition": composition_snapshot.read_receipt(snapshot)}
+    })
+    return {**snapshot.response(), **split, "composition": receipt}
 
 
 

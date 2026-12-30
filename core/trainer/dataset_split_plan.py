@@ -442,6 +442,12 @@ def create_dataset_split_plan(snapshot_id: str, split: dict, *, root: Path) -> d
     """Read existing sealed evidence and return a plan without publishing anything."""
     _locator(root, snapshot_id)
     snapshot = load_materialized_snapshot(root, snapshot_id)
+    response, _ = _split_from_verified_snapshot(snapshot, split)
+    return response
+
+
+def _split_from_verified_snapshot(snapshot, split):
+    """Plan a split with the seal already verified by the current operation."""
     data = _snapshot_data(snapshot)
     if composition := data["composition"]:
         if composition["kind"] != "adaptation":
@@ -463,11 +469,15 @@ def create_dataset_split_plan(snapshot_id: str, split: dict, *, root: Path) -> d
         policy = _policy(split)
         train, validation, _ = _automatic_data(data, _policy_wire(policy))
     plan = _build(data, policy, train, validation)
-    return dataset_split_plan_response(plan, snapshot)
+    return _split_plan_response(plan, data), data["composition"]
 
 
 def dataset_split_plan_response(plan: DatasetSplitPlan, snapshot: __getattr__("MaterializedSnapshot")) -> dict:
-    wire, data = _plan_wire(plan), _snapshot_data(snapshot)
+    return _split_plan_response(plan, _snapshot_data(snapshot))
+
+
+def _split_plan_response(plan, data):
+    wire = _plan_wire(plan)
     _binding(wire, data)
     members = data["members"]
     summaries, diagnostics = {}, []

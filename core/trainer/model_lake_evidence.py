@@ -200,6 +200,15 @@ def _replay(proof, source, version_id, scope, evidence_id, *, intake=False):
         fields.add("execution_profile")
     if "accelerator" in execution:
         fields.add("accelerator")
+    if "cpu_policy" in execution:
+        from .training_cpu_policy import validate as validate_cpu_policy
+
+        # Historical strict requests can predate the policy. When recorded,
+        # it belongs to the original request digest and the Linux CPU path.
+        if schema != 1 or run["platform"] != "linux" or "accelerator" in execution:
+            _fail("evaluation_evidence_invalid")
+        validate_cpu_policy(execution["cpu_policy"])
+        fields.add("cpu_policy")
     _fields(execution, fields)
     domain._integer(schema, 1, 3)
     if (execution["kind"] != domain.PROVIDER_KIND

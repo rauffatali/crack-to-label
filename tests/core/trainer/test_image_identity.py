@@ -2,13 +2,16 @@ from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Lock
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageFilter, ImageOps
 
+from core.trainer import image_identity
 from core.trainer.image_identity import ImageIndex, ImageReference, SuspectedCopy, TestOverlap, identity
 
 
@@ -27,6 +30,51 @@ class ImageIdentityTests(unittest.TestCase):
         out = BytesIO()
         image.save(out, format="PNG", **options)
         return self.reference(name, out.getvalue())
+
+    def test_cold_index_overlaps_decodes_and_warm_index_reuses_measurements(self):
+        references = [
+            self.png(f"parallel-{i}.png", Image.new("RGB", (32, 33), (i, 149, 221)))
+            for i in range(12)
+        ]
+        second_active = Event()
+        lock = Lock()
+        active = peak = calls = 0
+        measure = image_identity._measure
+
+        def tracked(reference):
+            nonlocal active, peak, calls
+            with lock:
+                active += 1
+                calls += 1
+                peak = max(peak, active)
+                if active > 1:
+                    second_active.set()
+            try:
+                second_active.wait(timeout=0.5)
+                return measure(reference)
+            finally:
+                with lock:
+                    active -= 1
+
+        with patch.object(image_identity, "_measure", side_effect=tracked):
+            cold = ImageIndex(references)
+            warm = ImageIndex(references)
+            with self.assertRaises(TestOverlap):
+                warm.check(references[0])
+        self.assertEqual(len(cold.decoded), 12)
+        self.assertEqual(cold.decoded, warm.decoded)
+        self.assertEqual(calls, 12)
+        self.assertGreaterEqual(peak, 2)
+        self.assertLessEqual(peak, 4)
+
+    def test_invalid_payload_cannot_be_indexed_after_a_warm_scan(self):
+        original = self.png("edited.png", Image.new("RGB", (37, 39), (41, 83, 123)))
+        warm = ImageIndex([original])
+        edited = self.png("edited.png", Image.new("RGB", (37, 39), (94, 135, 186)))
+        warm.check(edited)
+        invalid = self.reference("edited.png", b"invalid replacement image content")
+        with self.assertRaises(image_identity.IndependenceUnverified):
+            ImageIndex([invalid])
 
     def test_sixteen_bit_color_precision_survives_native_decode(self):
         data = np.zeros((12, 16, 3), dtype=np.uint16)
@@ -48,6 +96,15 @@ class ImageIdentityTests(unittest.TestCase):
         with self.assertRaises(TestOverlap):
             index.check(gray)
 
+    def test_sixteen_bit_grayscale_transparency_key_is_preserved(self):
+        pixels = np.full((32, 40), 41601, dtype=np.uint16)
+        pixels[0, 0] = 41602
+        native = Image.fromarray(pixels)
+        opaque = self.png("opaque16.png", native)
+        keyed = self.png("transparent16.png", native, transparency=41601)
+        self.assertNotEqual(identity(opaque).digest, identity(keyed).digest)
+
+
     def test_nonopaque_alpha_retains_its_native_channel(self):
         original = Image.new("RGBA", (32, 40), (100, 40, 80, 255))
         altered = original.copy()
@@ -58,6 +115,29 @@ class ImageIdentityTests(unittest.TestCase):
         same = self.png("alpha-renamed.png", altered, compress_level=0)
         with self.assertRaises(TestOverlap):
             ImageIndex([second]).check(same)
+
+    def test_lossy_copy_with_vertical_variation_only_is_suspected(self):
+        rng = np.random.default_rng(12)
+        rows = rng.integers(40, 210, (256, 1), dtype=np.uint8)
+        source = Image.fromarray(np.repeat(rows, 256, axis=1))
+        self.assert_roundtrip_suspected(source, 75)
+
+    def test_heavily_compressed_concrete_crops_are_suspected(self):
+        sample = Path(__file__).resolve().parents[3] / "assets/sample_dataset/images/1.jpg"
+        with Image.open(sample) as image:
+            upright = ImageOps.exif_transpose(image)
+            for x, y in ((0, 1024), (512, 1536), (1024, 2048)):
+                with self.subTest(x=x, y=y):
+                    self.assert_roundtrip_suspected(upright.crop((x, y, x + 512, y + 512)), 30)
+
+    def assert_roundtrip_suspected(self, source, quality):
+        original = self.png("original.png", source)
+        lossy = BytesIO()
+        source.save(lossy, format="JPEG", quality=quality)
+        with Image.open(lossy) as recoded:
+            copy = self.png("recoded.png", recoded)
+        with self.assertRaises(SuspectedCopy):
+            ImageIndex([original]).check(copy)
 
     def test_shared_crack_geometry_does_not_establish_image_identity(self):
         def photograph(name, seed):

@@ -182,21 +182,35 @@ class ModelLakeAdmission(trainer_tests.ApplicationFixture, unittest.TestCase):
 
     def test_bound_operational_runner_ignores_later_model_params_and_extras(self):
         from contextlib import nullcontext
+        from importlib.util import find_spec, module_from_spec
+        import sys
+        from types import ModuleType
         from unittest.mock import Mock
+
         from PIL import Image
-        from models.yolo import YOLOModelRunner
+
         from core.trainer.evaluation import DEFAULT_SETTINGS
         from core.trainer.operational_campaign import inference_parameters
-        runner=object.__new__(YOLOModelRunner)
-        runner._model=Mock()
-        runner.device="cpu"
-        runner.model_params={"imgsz":640,"conf":0.95}
-        runner._weights_cwd=lambda:nullcontext()
+
+        # Load the real runner in a temporary module scope. The mocked prediction
+        # call does not need framework imports or Ultralytics storage.
+        base = module_from_spec(find_spec("models.base"))
+        yolo = module_from_spec(find_spec("models.yolo"))
         settings={**DEFAULT_SETTINGS,"image_size":192,"confidence_ppm":125000,"iou_ppm":350000,"max_detections":12,
                   "inference_profile":"square_letterbox_v1"}
-        runner.bind_operational_settings(settings)
-        runner.model_params.update(conf=0.9,iou=0.9)
-        runner._run_predict(Image.new("RGB",(32,32)),{"imgsz":320,"conf":0.8,"max_det":99})
+        with (patch("core.models.yolo.configure_ultralytics", return_value=None),
+              patch.dict(sys.modules, {"torch": ModuleType("torch"), "ultralytics": None,
+                                       "models.base": base, "models.yolo": yolo})):
+            base.__spec__.loader.exec_module(base)
+            yolo.__spec__.loader.exec_module(yolo)
+            runner = object.__new__(yolo.YOLOModelRunner)
+            runner._model = Mock()
+            runner.device = "cpu"
+            runner.model_params = {"imgsz": 640, "conf": 0.95}
+            runner._weights_cwd = nullcontext
+            runner.bind_operational_settings(settings)
+            runner.model_params.update(conf=0.9, iou=0.9)
+            runner._run_predict(Image.new("RGB", (32, 32)), {"imgsz": 320, "conf": 0.8, "max_det": 99})
         observed=runner._model.predict.call_args.kwargs
         self.assertEqual({key:observed[key] for key in inference_parameters(settings)},inference_parameters(settings))
         self.assertEqual(observed["device"],"cpu")
@@ -212,9 +226,11 @@ class ModelLakeAdmission(trainer_tests.ApplicationFixture, unittest.TestCase):
         slot.acquire()
         with patch.object(inference,"LOAD_SLOT",slot), patch.object(
                 inference.devices,"resolve",return_value="cpu"), patch.object(
-                inference,"_runner",side_effect=RuntimeError("synthetic-loader-diagnostic")), self.assertLogs(
+                inference,"_runner",side_effect=RuntimeError("synthetic-loader-diagnostic")), patch(
+                "gui.web.backend.api.ai._dispose_runner") as dispose, self.assertLogs(
                 inference.__name__,level="WARNING") as logged:
             inference._load(session,None,{},None,None,"cpu",{}, {},attempt,0,None,ExitStack())
+        dispose.assert_called_once_with(None)
         self.assertIn("synthetic-loader-diagnostic"," ".join(logged.output))
         self.assertEqual(session.ai_error_code,"annotation_load_failed")
         self.assertNotIn("synthetic-loader-diagnostic",session.ai_loading_message)

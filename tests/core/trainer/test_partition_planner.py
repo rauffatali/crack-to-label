@@ -108,8 +108,8 @@ class PartitionStorageTests(SnapshotFixture,unittest.TestCase):
     def test_api_round_trip_reuse_and_explicit_review(self):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
-        from gui.web.backend.api import trainer
-        from gui.web.backend.services.training_submissions import TrainingSubmissions
+        from gui.backend.api import trainer
+        from gui.backend.services.training_submissions import TrainingSubmissions
         self.use_project_storage()
         parent=self.materialize(self.make_spec(self.images))
         scope=self.project_storage.scope_id
@@ -199,7 +199,7 @@ class PartitionAdmissionTests(ApplicationFixture,unittest.TestCase):
     def test_real_submission_refuses_frozen_test_before_provider_preparation(self):
         import hashlib
         from models.ultralytics.train import checkpoint_catalog
-        from gui.web.backend.services import training_submissions
+        from gui.backend.services import training_submissions
         from core.trainer.training_run_store import TrainingRunStore
         payload=b"opaque pinned checkpoint fixture"
         catalog={"yolov8n.pt":checkpoint_catalog.CheckpointAsset(1,len(payload),hashlib.sha256(payload).hexdigest())}
@@ -227,7 +227,7 @@ class PartitionAdmissionTests(ApplicationFixture,unittest.TestCase):
             self.assertEqual(receipt.json()["error"],"partition_membership_conflict",receipt.text)
             prepare.assert_not_called()
             launch.assert_not_called()
-        from gui.web.backend.schemas import TrainerStartRequest
+        from gui.backend.schemas import TrainerStartRequest
         from types import SimpleNamespace
         body["snapshot_id"]=plan["training_snapshot_id"]
         body["split"]["train_member_ids"]=[i for i,role in manual.items() if role=="train"]

@@ -12,9 +12,9 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from gui.web.backend import api as _api_package  # noqa: F401
-from gui.web.backend.api import annotations
-from gui.web.backend.schemas import SaveAnnotationRequest
+from gui.backend import api as _api_package  # noqa: F401
+from gui.backend.api import annotations
+from gui.backend.schemas import SaveAnnotationRequest
 from core.io.export import sync_dataset_exports
 from core.trainer.readiness import AppOutputLifecycle, content_record_path
 from tests.helpers.export_fixtures import LABELS, _Session, _polygon

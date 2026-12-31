@@ -16,14 +16,13 @@ from core.io.data_loader import (
 )
 from core.io.dataset_idx import load_or_build_index
 from core.state.app import AppState
-from gui.ctk.annotation_window import SegmentationAnnotator
-from gui.web.backend.api import annotations
-from gui.web.backend.api.dataset import (
+from gui.backend.api import annotations
+from gui.backend.api.dataset import (
     _apply_precise_annotated_count,
     _count_annotation_domains,
 )
-from gui.web.backend.schemas import DatasetStats
-from gui.web.backend.session import SessionState
+from gui.backend.schemas import DatasetStats
+from gui.backend.session import SessionState
 
 
 class SourceOutputAnnotationDomainTests(unittest.TestCase):
@@ -250,14 +249,6 @@ class SourceOutputAnnotationDomainTests(unittest.TestCase):
         second = DatasetStats(total_images=3, annotated_images=0, formats=[])
         _apply_precise_annotated_count(second, self.root, self.rels)
         self.assertEqual(second.app_progress.total_boxes, 3)
-
-    def test_ctk_source_cache_does_not_expose_app_output(self):
-        window = SegmentationAnnotator.__new__(SegmentationAnnotator)
-        window.app_state = AppState()
-        window.dataset_path = str(self.root)
-        window._ann_files_cache = {}
-        found = SegmentationAnnotator._get_ann_files_cached(window, self.rels[0])
-        self.assertEqual(set(found), {"IMAGE_MASK"})
 
 
 if __name__ == "__main__":

@@ -47,7 +47,6 @@ instruction.md
 data/
 logs/
 test_dataset/
-gui/tk/
 **/output/
 **/output_yolo/
 **/output_coco/
@@ -70,11 +69,20 @@ Thumbs.db
 .cursor/
 
 # Playwright (web E2E)
+gui/playwright-report/
+gui/test-results/
+gui/blob-report/
+
+# Web frontend dependencies and build outputs
+gui/frontend/node_modules/
+gui/frontend/dist/
+gui/frontend/.vite/
+gui/frontend/electron/dist/
+
+# Build artifacts left in place when updating from v0.3.0
 gui/web/playwright-report/
 gui/web/test-results/
 gui/web/blob-report/
-
-# Web frontend dependencies and build outputs
 gui/web/frontend/node_modules/
 gui/web/frontend/dist/
 gui/web/frontend/.vite/

@@ -18,7 +18,7 @@ from core.state.annotation_provenance import (
     AnnotationProvenance,
     provenance_from_value,
 )
-from gui.web.backend.services.annotation_persistence.annotation_save_transaction import (
+from gui.backend.services.annotation_persistence.annotation_save_transaction import (
     AnnotationValidationError,
     validate_annotation_geometry,
 )

@@ -3,7 +3,7 @@
 import unittest
 from unittest.mock import patch
 
-from gui.web.backend.api import model_lake
+from gui.backend.api import model_lake
 from tests.backend.api import test_trainer_training_submissions as trainer_tests
 
 
@@ -218,8 +218,8 @@ class ModelLakeAdmission(trainer_tests.ApplicationFixture, unittest.TestCase):
     def test_registered_load_logs_failure_without_exposing_exception_to_session(self):
         from contextlib import ExitStack
         from threading import BoundedSemaphore
-        from gui.web.backend.services import model_lake_inference as inference
-        from gui.web.backend.session import SessionState
+        from gui.backend.services import model_lake_inference as inference
+        from gui.backend.session import SessionState
         session=SessionState()
         attempt=session.begin_ai_attempt({})
         slot=BoundedSemaphore(1)
@@ -227,7 +227,7 @@ class ModelLakeAdmission(trainer_tests.ApplicationFixture, unittest.TestCase):
         with patch.object(inference,"LOAD_SLOT",slot), patch.object(
                 inference.devices,"resolve",return_value="cpu"), patch.object(
                 inference,"_runner",side_effect=RuntimeError("synthetic-loader-diagnostic")), patch(
-                "gui.web.backend.api.ai._dispose_runner") as dispose, self.assertLogs(
+                "gui.backend.api.ai._dispose_runner") as dispose, self.assertLogs(
                 inference.__name__,level="WARNING") as logged:
             inference._load(session,None,{},None,None,"cpu",{}, {},attempt,0,None,ExitStack())
         dispose.assert_called_once_with(None)
@@ -248,7 +248,7 @@ class ModelLakeAdmission(trainer_tests.ApplicationFixture, unittest.TestCase):
     def test_first_use_inventory_before_storage_exists(self):
         import os
         from core.storage import ApplicationStorage
-        from gui.web.backend.api import ai
+        from gui.backend.api import ai
 
         # The real application imports AI before serving requests. Do the same
         # while the fixture-owned app root is active: optional model imports
@@ -342,7 +342,7 @@ class ModelLakeAdmission(trainer_tests.ApplicationFixture, unittest.TestCase):
         from core.trainer.model_lake import ModelLake
         from core.trainer.training_run_store import TrainingRunStore
         from core.trainer.training_workspace import _write
-        from gui.web.backend.session import SessionState
+        from gui.backend.session import SessionState
         from tests.core.trainer.test_model_lake import ModelLakeTests
 
         TrainingRunStore.initialize(project=self.project_storage)
@@ -431,8 +431,8 @@ class ModelLakeAdmission(trainer_tests.ApplicationFixture, unittest.TestCase):
 
     def test_http_and_websocket_report_loaded_and_requested_generations(self):
         from types import SimpleNamespace
-        from gui.web.backend.api import ai
-        from gui.web.backend.session import SessionState
+        from gui.backend.api import ai
+        from gui.backend.session import SessionState
 
         self.client.app.include_router(ai.router)
         self.client.app.include_router(ai.ws_router)
@@ -461,9 +461,9 @@ class ModelLakeAdmission(trainer_tests.ApplicationFixture, unittest.TestCase):
         from threading import Event
         from types import SimpleNamespace
         from PIL import Image
-        from gui.web.backend.api import ai
-        from gui.web.backend.session import SessionState
-        from gui.web.backend.services import model_lake_inference
+        from gui.backend.api import ai
+        from gui.backend.session import SessionState
+        from gui.backend.services import model_lake_inference
 
         self.client.app.include_router(ai.router)
         filename = "inference.png"

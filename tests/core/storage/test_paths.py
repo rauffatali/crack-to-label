@@ -61,7 +61,7 @@ class PathTests(unittest.TestCase):
             self.error("unsafe_path", lambda: paths.canonical_path_text(value, "macos"))
 
     def test_macos_storage_does_not_enable_native_trainer(self):
-        from gui.web.backend.services import training_submissions as service
+        from gui.backend.services import training_submissions as service
         with patch.object(sys, "platform", "darwin"), \
                 patch.object(service, "_framework_site", return_value=object()), \
                 patch.object(service, "native_availability", side_effect=AssertionError("native launcher probed")), \

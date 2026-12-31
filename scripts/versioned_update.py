@@ -191,7 +191,7 @@ def parse_args() -> argparse.Namespace:
         default=os.environ.get("CTK_UPDATE_TARGET"),
         help="Release tag, for example v0.2.2",
     )
-    parser.add_argument("--mode", choices=("", "ctk", "web"), default="")
+    parser.add_argument("--mode", choices=("", "web"), default="")
     return parser.parse_args()
 
 

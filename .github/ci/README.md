@@ -29,7 +29,7 @@ All image and dataset fixtures are created under temporary directories and remov
 
 ## Python dependencies and tests
 
-The Python suites are organized under `tests/ci/`, `tests/core/`, `tests/backend/`, `tests/integration/`, and `tests/models/`. Manual GUI and notebook checks live under `tests/manual/`. The required pull request gate runs the focused `tests/ci/` suite; broader automated suites remain optional until their runtime and environment requirements are assigned to a gate. Generated artifacts are ignored by their artifact/cache paths instead of a blanket `tests/*` rule. The Playwright specs remain frontend-local under `gui/web/frontend/e2e/`.
+The Python suites are organized under `tests/ci/`, `tests/core/`, `tests/backend/`, `tests/integration/`, and `tests/models/`. Manual GUI and notebook checks live under `tests/manual/`. The required pull request gate runs the focused `tests/ci/` suite; broader automated suites remain optional until their runtime and environment requirements are assigned to a gate. Generated artifacts are ignored by their artifact/cache paths instead of a blanket `tests/*` rule. The Playwright specs remain frontend-local under `gui/frontend/e2e/`.
 
 The profile in `.github/ci/requirements.in` is intentionally small and covers the dependencies used by the dataset API and core smoke tests. `.github/ci/check_requirements.py` checks that each declared package remains compatible with its project/backend constraints, and the lock file carries a digest of the profile so edits cannot silently leave the lock stale. Regenerate the universal hashed lock when the profile changes. The uv cache key includes both files. This avoids syncing the full application dependency graph, which includes model and CUDA packages unrelated to these checks. Do not add model packages, model weights, authentication, or training requirements to the CI profile.
 
@@ -39,7 +39,7 @@ From the repository root, local equivalents are:
 uv venv --python 3.12 .venv
 uv pip sync --python .venv/Scripts/python.exe .github/ci/requirements.lock
 .venv/Scripts/python.exe -m unittest discover -s tests/ci -v
-python -m compileall -q core gui/web/backend collector tests/ci main.py
+python -m compileall -q core gui/backend collector tests/ci
 python .github/ci/check_requirements.py
 ```
 

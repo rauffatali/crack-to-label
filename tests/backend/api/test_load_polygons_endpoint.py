@@ -12,8 +12,8 @@ from PIL import Image
 from core.io.image import apply_exif_orientation
 from core.services.mask import polygons_from_mask
 from core.state.app import AppState, ImageAnnotation
-from gui.web.backend.api import annotations, images
-from gui.web.backend.session import SessionState
+from gui.backend.api import annotations, images
+from gui.backend.session import SessionState
 
 
 def _write_image(root: Path, *, size=(32, 20), orientation=1) -> Path:

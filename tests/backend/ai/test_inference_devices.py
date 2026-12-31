@@ -12,9 +12,9 @@ from PIL import Image
 import torch
 
 from core.models.config import find_model_descriptor
-from gui.web.backend.api import ai
-from gui.web.backend.services.annotation_loading import LOAD_SLOT
-from gui.web.backend.session import SessionState
+from gui.backend.api import ai
+from gui.backend.services.annotation_loading import LOAD_SLOT
+from gui.backend.session import SessionState
 from models.hf.detr import HFDETRModelRunner
 
 

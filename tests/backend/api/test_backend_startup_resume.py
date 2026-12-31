@@ -6,7 +6,7 @@ import importlib
 import unittest
 import uuid
 
-import gui.web.backend.main as backend_main
+import gui.backend.main as backend_main
 
 
 class BackendStartupResumeTests(unittest.TestCase):

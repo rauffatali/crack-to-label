@@ -9,7 +9,7 @@ test.describe('Golden flow (live backend)', () => {
   test.beforeEach(({}, testInfo) => {
     testInfo.skip(
       process.env.E2E_LIVE_BACKEND !== '1',
-      'Set E2E_LIVE_BACKEND=1 and run the FastAPI server on 127.0.0.1:7878 (see gui/web/backend/main.py).',
+      'Set E2E_LIVE_BACKEND=1 and run the FastAPI server on 127.0.0.1:7878 (see gui/backend/main.py).',
     )
   })
 

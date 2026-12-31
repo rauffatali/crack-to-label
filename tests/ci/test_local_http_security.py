@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from starlette.middleware.cors import CORSMiddleware
 from starlette.websockets import WebSocketDisconnect
 
-from gui.web.backend.local_security import LocalAdmission, install_local_security
+from gui.backend.local_security import LocalAdmission, install_local_security
 
 
 class LocalSecurityTests(unittest.TestCase):
@@ -142,7 +142,7 @@ class LocalSecurityTests(unittest.TestCase):
                      (b'x-forwarded-origin', b'http://localhost')])
 
     def test_production_installation_and_websocket_families(self):
-        backend = Path(__file__).resolve().parents[2] / 'gui' / 'web' / 'backend'
+        backend = Path(__file__).resolve().parents[2] / 'gui' / 'backend'
         tree = ast.parse((backend / 'main.py').read_text(encoding='utf-8'))
         installs = [n for n in tree.body if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call)
                     and isinstance(n.value.func, ast.Name) and n.value.func.id == 'install_local_security']

@@ -4,8 +4,8 @@ from unittest.mock import patch
 from threading import Event
 from core.trainer import training_submission_store as receipts
 from core.trainer.training_run_store import TrainingRunStore
-from gui.web.backend.schemas import TrainerStartRequest
-from gui.web.backend.services import training_submissions as service
+from gui.backend.schemas import TrainerStartRequest
+from gui.backend.services import training_submissions as service
 from tests.backend.api.test_trainer_training_submissions import ApplicationFixture
 
 

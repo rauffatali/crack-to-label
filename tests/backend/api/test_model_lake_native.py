@@ -9,8 +9,8 @@ from types import SimpleNamespace
 import uuid
 
 from core.trainer.training_run_store import TrainingRunStore
-from gui.web.backend.api import ai, model_lake
-from gui.web.backend.session import SessionState
+from gui.backend.api import ai, model_lake
+from gui.backend.session import SessionState
 from tests.backend.api import test_trainer_training_submissions as trainer_tests
 
 
@@ -573,7 +573,7 @@ class NativeModelLake(trainer_tests.ApplicationFixture, unittest.TestCase):
 
         def loaded(path, version, revision, preview):
             import psutil
-            from gui.web.backend.services.annotation_loading import registered_budget
+            from gui.backend.services.annotation_loading import registered_budget
 
             process = psutil.Process()
             resident_before = process.memory_info().rss

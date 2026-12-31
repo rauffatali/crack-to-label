@@ -47,7 +47,7 @@ ws_router = APIRouter(tags=["collector-ws"])
 
 
 def _repo_root() -> Path:
-    return Path(__file__).resolve().parents[4]
+    return Path(__file__).resolve().parents[3]
 
 
 _ENV_VAR_BY_PROVIDER: dict[str, str] = {

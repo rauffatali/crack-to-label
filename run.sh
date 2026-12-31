@@ -5,20 +5,17 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$SCRIPT_DIR"
 VENV_DIR="$REPO_ROOT/.venv"
 ROOT_REQUIREMENTS="$REPO_ROOT/requirements.txt"
-WEB_BACKEND_REQUIREMENTS="$REPO_ROOT/gui/web/backend/requirements.txt"
-FRONTEND_DIR="$REPO_ROOT/gui/web/frontend"
+WEB_BACKEND_REQUIREMENTS="$REPO_ROOT/gui/backend/requirements.txt"
+FRONTEND_DIR="$REPO_ROOT/gui/frontend"
 
 usage() {
 	cat <<'EOF'
 Usage:
+	./run.sh
 	./run.sh --update
-	./run.sh --update --ctk
-	./run.sh --update --web
-	./run.sh --upgrade TAG [--ctk|--web]
-	./run.sh --downgrade TAG [--ctk|--web]
+	./run.sh --upgrade TAG
+	./run.sh --downgrade TAG
 	Stable TAG accepts vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH.REVISION.
-	./run.sh --ctk
-	./run.sh --web
 EOF
 }
 
@@ -155,10 +152,8 @@ install_python_dependencies() {
 }
 
 ensure_python_setup() {
-	local mode="$1"
 	local python_cmd
-	local modules=()
-	local extra_requirements=()
+	local modules=(fastapi uvicorn torch torchvision cv2 numpy PIL)
 	local venv_exists="no"
 
 	if [[ -x "$VENV_DIR/bin/python" ]] && python_is_supported "$VENV_DIR/bin/python"; then
@@ -170,39 +165,26 @@ ensure_python_setup() {
 		python_cmd="$(find_system_python)"
 	fi
 
-	case "$mode" in
-		ctk)
-			modules=(customtkinter torch torchvision cv2 numpy PIL)
-			;;
-		web)
-			modules=(fastapi uvicorn customtkinter torch torchvision cv2 numpy PIL)
-			extra_requirements=(-r "$WEB_BACKEND_REQUIREMENTS")
-			;;
-		*)
-			die "Unknown mode: $mode"
-			;;
-	esac
-
-	if check_python_modules "$python_cmd" "${modules[@]}"; then
+	if check_python_modules "$python_cmd" "${modules[@]}" >&2; then
 		printf '%s\n' "$python_cmd"
 		return 0
 	fi
 
-	echo "Python dependencies for --$mode are missing."
+	echo "Application Python dependencies are missing." >&2
 	local install_target
 	install_target="$(prompt_python_target "$venv_exists")" || return 1
 
 	if [[ "$install_target" == "venv" ]]; then
 		if [[ ! -x "$VENV_DIR/bin/python" ]]; then
-			echo "Creating a local virtual environment at $VENV_DIR..."
-			"$python_cmd" -m venv "$VENV_DIR"
+			echo "Creating a local virtual environment at $VENV_DIR..." >&2
+			"$python_cmd" -m venv "$VENV_DIR" >&2
 		fi
 		python_cmd="$VENV_DIR/bin/python"
 	fi
 
-	install_python_dependencies "$python_cmd" "${extra_requirements[@]}"
+	install_python_dependencies "$python_cmd" -r "$WEB_BACKEND_REQUIREMENTS" >&2
 
-	if ! check_python_modules "$python_cmd" "${modules[@]}"; then
+	if ! check_python_modules "$python_cmd" "${modules[@]}" >&2; then
 		die "Python dependencies are still missing after installation."
 	fi
 
@@ -222,19 +204,12 @@ ensure_frontend_dependencies() {
 	(cd "$FRONTEND_DIR" && npm ci)
 }
 
-run_ctk() {
+run_app() {
 	local python_cmd
-	python_cmd="$(ensure_python_setup ctk)"
-	echo "Starting CTK app..."
-	exec "$python_cmd" "$REPO_ROOT/main.py"
-}
-
-run_web() {
-	local python_cmd
-	python_cmd="$(ensure_python_setup web)"
+	python_cmd="$(ensure_python_setup)"
 	ensure_frontend_dependencies
 	export CTL_PYTHON="$python_cmd"
-	echo "Starting web app..."
+	echo "Starting Crack-to-Label..."
 	cd "$FRONTEND_DIR"
 	exec npm run desktop
 }
@@ -243,7 +218,7 @@ main() {
 	local do_update="no"
 	local version_action=""
 	local target_version=""
-	local mode=""
+	local target_mode=""
 
 	while [[ $# -gt 0 ]]; do
 		case "$1" in
@@ -265,12 +240,9 @@ main() {
 				target_version="$2"
 				shift 2
 				;;
-			--ctk)
-				mode="ctk"
-				shift
-				;;
 			--web)
-				mode="web"
+				# Older version switchers pass this flag to start the selected release.
+				target_mode="web"
 				shift
 				;;
 			-h|--help|help)
@@ -291,30 +263,17 @@ main() {
 		local python_cmd
 		python_cmd="$(find_system_python)"
 		"$python_cmd" "$REPO_ROOT/scripts/versioned_update.py" \
-			--direction "$version_action" --target "$target_version" --mode "$mode"
+			--direction "$version_action" --target "$target_version" --mode "$target_mode"
 		return $?
 	fi
 
 	if [[ "$do_update" == "yes" ]]; then
 		update_repo
-		if [[ -z "$mode" ]]; then
-			echo "Update complete."
-			return 0
-		fi
+		echo "Update complete. Run the launcher again to start Crack-to-Label."
+		return 0
 	fi
 
-	case "$mode" in
-		ctk)
-			run_ctk
-			;;
-		web)
-			run_web
-			;;
-		"")
-			usage
-			return 1
-			;;
-	esac
+	run_app
 }
 
 main "$@"

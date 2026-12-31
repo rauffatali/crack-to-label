@@ -12,9 +12,9 @@ from unittest.mock import patch
 import numpy as np
 from PIL import Image
 
-from gui.web.backend import api as _api_package  # noqa: F401
-from gui.web.backend.api import annotations
-from gui.web.backend.schemas import SaveAnnotationRequest
+from gui.backend import api as _api_package  # noqa: F401
+from gui.backend.api import annotations
+from gui.backend.schemas import SaveAnnotationRequest
 from tests.helpers.export_fixtures import _Session, _polygon
 
 POLYGON = _polygon(300, 300, 50)

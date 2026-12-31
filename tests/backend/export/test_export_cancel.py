@@ -11,10 +11,10 @@ from unittest.mock import patch
 from fastapi import HTTPException
 from PIL import Image
 
-from gui.web.backend import api as _api_package  # noqa: F401
-from gui.web.backend.api import annotations, export
-from gui.web.backend.schemas import SaveAnnotationRequest
-from gui.web.backend.session import SessionState
+from gui.backend import api as _api_package  # noqa: F401
+from gui.backend.api import annotations, export
+from gui.backend.schemas import SaveAnnotationRequest
+from gui.backend.session import SessionState
 from tests.helpers.export_fixtures import LABELS, _polygon
 
 FLAGS = {
@@ -84,7 +84,7 @@ class ExportCancelTests(unittest.TestCase):
         self.assertFalse(job["cancellable"], "writing phase is not cancellable")
 
     def test_trainer_export_rejects_changed_project_before_writes(self):
-        from gui.web.backend.schemas import ExportRequest
+        from gui.backend.schemas import ExportRequest
 
         before = self._snapshot()
         with patch.object(export, "get_session", return_value=self.session):
@@ -98,7 +98,7 @@ class ExportCancelTests(unittest.TestCase):
         self.assertEqual(self._snapshot(), before)
 
     def test_trainer_import_of_existing_source_labels(self):
-        from gui.web.backend.api.trainer import _dataset_scope
+        from gui.backend.api.trainer import _dataset_scope
         from core.trainer.readiness import AppOutputLifecycle, APPROVED_FOR_TRAINING
 
         root = self.root / "source-only"
@@ -128,7 +128,7 @@ class ExportCancelTests(unittest.TestCase):
         self.assertTrue(inventory.items[0]["eligible"])
 
     def test_trainer_export_accepts_matching_project(self):
-        from gui.web.backend.api.trainer import _dataset_scope
+        from gui.backend.api.trainer import _dataset_scope
 
         self.session.create_export_job("job", progress=0.0, message="", done=False, error=None)
         export._run_export("job", self.session, FLAGS, False, 0, .0001, None,

@@ -5,7 +5,7 @@ from __future__ import annotations
 import unittest
 
 from core.state.app import ImageAnnotation
-from gui.web.backend.api.annotations import _synthesize_boxes_from_polygons
+from gui.backend.api.annotations import _synthesize_boxes_from_polygons
 
 
 def _square(x1: int, y1: int, x2: int, y2: int):

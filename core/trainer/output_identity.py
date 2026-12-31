@@ -1035,7 +1035,7 @@ def _compute_raw_app_output_identity(
     output_root, discovered, raw_files, explicit_empty, source_layout = nonempty_roots[0]
     _validate_output_files(raw_files, labels, read_context)
 
-    api = importlib.import_module("gui.web.backend.api.annotations")
+    api = importlib.import_module("gui.backend.api.annotations")
     metadata_records = _metadata_records(root, normalized, roots, read_context)
 
     ann_files = discovered

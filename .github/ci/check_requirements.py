@@ -46,8 +46,8 @@ def main() -> int:
         "requirements.txt": _requirements(
             (ROOT / "requirements.txt").read_text(encoding="utf-8").splitlines()
         ),
-        "gui/web/backend/requirements.txt": _requirements(
-            (ROOT / "gui/web/backend/requirements.txt")
+        "gui/backend/requirements.txt": _requirements(
+            (ROOT / "gui/backend/requirements.txt")
             .read_text(encoding="utf-8")
             .splitlines()
         ),

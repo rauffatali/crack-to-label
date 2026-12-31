@@ -54,8 +54,8 @@ function localConfiguration(env) {
 }
 
 const frontendDir = path.resolve(__dirname, '..')
-// frontendDir = <repo>/gui/web/frontend, so repo root is three levels up.
-const repoRoot = path.resolve(frontendDir, '..', '..', '..')
+// frontendDir = <repo>/gui/frontend, so repo root is two levels up.
+const repoRoot = path.resolve(frontendDir, '..', '..')
 
 let backendProc = null
 let frontendProc = null
@@ -156,7 +156,7 @@ async function startBackend(config) {
   const args = [
     '-m',
     'uvicorn',
-    'gui.web.backend.main:app',
+    'gui.backend.main:app',
     '--host',
     config.backendHost,
     '--port',

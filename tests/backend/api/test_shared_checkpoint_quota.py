@@ -11,15 +11,15 @@ import time
 import unittest
 from unittest.mock import patch
 
-from gui.web.backend.services import custom_model_uploads as uploads
-from gui.web.backend.services import training_checkpoint_acquisition as catalog
+from gui.backend.services import custom_model_uploads as uploads
+from gui.backend.services import training_checkpoint_acquisition as catalog
 from models.ultralytics.train.checkpoint_catalog import CheckpointAsset
 
 
 _UPLOAD_CHILD = r"""
 import asyncio, json, sys, time
 from pathlib import Path
-from gui.web.backend.services import custom_model_uploads as uploads
+from gui.backend.services import custom_model_uploads as uploads
 
 root, gate = Path(sys.argv[1]), Path(sys.argv[2])
 index = sys.argv[3]

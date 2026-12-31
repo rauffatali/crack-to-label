@@ -11,10 +11,10 @@ from core.trainer.dataset_composition import CompositionError
 from core.trainer.model_lake import ModelLake, ModelLakeError
 from core.trainer.storage_resources import inventory
 from core.trainer.training_run_store import TrainingRunStore
-from gui.web.backend.api import model_lake
-from gui.web.backend.schemas import TrainerStartRequest
-from gui.web.backend.services.human_loop import capture_cycle
-from gui.web.backend.services.training_submissions import TrainingSubmissions
+from gui.backend.api import model_lake
+from gui.backend.schemas import TrainerStartRequest
+from gui.backend.services.human_loop import capture_cycle
+from gui.backend.services.training_submissions import TrainingSubmissions
 from tests.backend.api import test_adaptation_corrections
 from tests.backend.api.test_adaptation_native import concrete_surface
 from tests.backend.api.test_trainer_training_submissions import ApplicationFixture
@@ -175,7 +175,7 @@ class HumanLoopTests(ApplicationFixture, TestCase):
         self.lifecycle.revoke(train, expected_raw_identity=identity)
         self.assertEqual(self.post("prepare", **body).status_code, 409)
         self.lifecycle.approve(train, expected_raw_identity=identity, state="approved_for_training")
-        with patch("gui.web.backend.services.human_loop.adaptation.compose",
+        with patch("gui.backend.services.human_loop.adaptation.compose",
                    side_effect=CompositionError("Interrupted after retaining the preparation intent")):
             self.assertEqual(self.post("prepare", **body).status_code, 409)
         reopened = TrainingSubmissions()

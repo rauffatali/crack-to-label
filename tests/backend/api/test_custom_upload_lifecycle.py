@@ -10,10 +10,10 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
-from gui.web.backend.api import ai
-from gui.web.backend.schemas import AIConfigRequest
-from gui.web.backend.services import custom_model_uploads as uploads
-from gui.web.backend.session import SessionState
+from gui.backend.api import ai
+from gui.backend.schemas import AIConfigRequest
+from gui.backend.services import custom_model_uploads as uploads
+from gui.backend.session import SessionState
 
 
 class FakeUpload:

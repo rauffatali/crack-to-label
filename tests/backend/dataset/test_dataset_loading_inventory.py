@@ -7,9 +7,9 @@ from unittest.mock import patch
 
 from PIL import Image
 
-from gui.web.backend.api import dataset
-from gui.web.backend.schemas import DatasetLoadRequest, DatasetStats
-from gui.web.backend.session import SessionState
+from gui.backend.api import dataset
+from gui.backend.schemas import DatasetLoadRequest, DatasetStats
+from gui.backend.session import SessionState
 
 
 class DatasetLoadingInventoryTests(unittest.TestCase):

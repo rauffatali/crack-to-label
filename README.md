@@ -2,13 +2,10 @@
 
 Crack-to-Label is an image annotation app that converts segmentation masks into bounding boxes, lets you edit boxes and polygons, and exports labels for training detection or segmentation models. It is optimized for pavement crack datasets but works for any object classes.
 
-The project now includes two user interfaces that share the same Python core logic:
-- A CustomTkinter desktop app in `gui/ctk/`.
-- A local-first web stack in `gui/web/` with a FastAPI backend and a React/Vite frontend.
+Crack-to-Label runs in a browser or in Electron using the local-first stack in `gui/`.
 
 ## Core capabilities
-- CustomTkinter desktop UI with zoom, pan, mask overlay, and keyboard shortcuts.
-- Web UI with the same core annotation workflow, backed by a local Python API.
+- Web and Electron annotation workflow backed by a local Python API.
 - Dataset indexing with caching (.crack_to_label_index.json) and split-aware paths (train/val/test).
 - Load existing annotations from YOLO (bbox or seg), Pascal VOC, COCO, or image masks.
 - Generate boxes from masks with connected-components options and polygon simplification.
@@ -19,28 +16,7 @@ The project now includes two user interfaces that share the same Python core log
 
 ## UI options
 
-<table>
-<tr>
-<td valign="top" width="50%">
-
-<h3>Desktop UI (outdated) </h3>
-
-CustomTkinter desktop app.
-
-<img src="assets/ctkui.png" alt="Desktop UI screenshot" width="100%" />
-
-</td>
-<td valign="top" width="50%">
-
-<h3>Web UI</h3>
-
-Local-first web stack.
-
 <img src="assets/webui.png" alt="Web UI screenshot" width="100%" />
-
-</td>
-</tr>
-</table>
 
 ## AI-assisted annotation
 Models are selectable in the UI (AI Model button) and run locally with PyTorch.
@@ -225,10 +201,10 @@ model quality.
 - Node.js and npm are required for the web frontend.
 - Supported desktop targets are Windows and Apple Silicon macOS. The current SAM 3/PyTorch stack does not publish the required wheels for Intel macOS.
 - The desktop app, shared AI backends, and web backend Python stack are included in `pyproject.toml` (`uv sync` installs all of these).
-- The web backend also has `gui/web/backend/requirements.txt` for pip-only backend installs.
-- The web frontend uses `gui/web/frontend/package.json`.
+- The web backend also has `gui/backend/requirements.txt` for pip-only backend installs.
+- The web frontend uses `gui/frontend/package.json`.
 
-Tip: the desktop UI needs torch, torchvision, opencv, Pillow, numpy, and customtkinter. AI backends add extra dependencies such as SAM, Ultralytics, RF-DETR, and Detectron2. The web UI adds FastAPI on the Python side and React/Vite, Konva, Zustand, and Electron on the frontend side.
+Tip: the Python backend needs torch, torchvision, OpenCV, Pillow, and NumPy. AI backends add extra dependencies such as SAM, Ultralytics, RF-DETR, and Detectron2. The web UI adds FastAPI on the Python side and React/Vite, Konva, Zustand, and Electron on the frontend side.
 
 ## Installation
 
@@ -251,7 +227,7 @@ version. No automatic framework upgrade or downgrade occurs during import.
 
 ### Secondary: launcher-based setup
 
-If you prefer the bundled launcher, `run.bat --ctk` or `run.bat --web` can prompt to install missing Python packages and create a local `.venv` when needed.
+The bundled launcher can prompt to install missing Python packages and create a local `.venv` when needed.
 To fast-forward the configured upstream or default branch, run `run.bat --update` (or `./run.sh --update`).
 To switch to a specific release, use `--upgrade TAG` or `--downgrade TAG`.
 Checkouts at `v0.2.2` should first run the legacy `--update` command once to get a launcher that supports directional version switching.
@@ -302,13 +278,13 @@ pip install -e .
 
 Web backend only:
 ```
-pip install -r gui/web/backend/requirements.txt
+pip install -r gui/backend/requirements.txt
 ```
 
 ### Web frontend
 
 ```
-cd gui/web/frontend
+cd gui/frontend
 npm ci
 ```
 
@@ -316,28 +292,21 @@ npm ci
 
 Preferred launchers:
 ```
+./run.sh
 ./run.sh --update
-./run.sh --update --ctk
-./run.sh --update --web
-./run.sh --upgrade vMAJOR.MINOR.PATCH --ctk
-./run.sh --downgrade v0.2.2 --ctk
-./run.sh --ctk
-./run.sh --web
+./run.sh --upgrade vMAJOR.MINOR.PATCH
+./run.sh --downgrade v0.2.2
 ```
 
 Windows:
 ```
+run.bat
 run.bat --update
-run.bat --update --ctk
-run.bat --update --web
-run.bat --upgrade vMAJOR.MINOR.PATCH --ctk
-run.bat --downgrade v0.2.2 --ctk
-run.bat --ctk
-run.bat --web
+run.bat --upgrade vMAJOR.MINOR.PATCH
+run.bat --downgrade v0.2.2
 ```
 
 Notes:
-- prefer web ui to use the latest features
 - `--update` requires `git` and a git checkout of this repo.
 - `--update` follows the configured upstream or stable branch. Use `--upgrade` or `--downgrade` with an exact release tag to choose a version.
 - `--update` refuses local tracked changes; commit or stash them first.
@@ -345,37 +314,36 @@ Notes:
 - If the current commit has multiple stable release tags, version switching stops with an ambiguity error.
 - In the upgrade examples, replace `vMAJOR.MINOR.PATCH` with an existing higher release tag on `origin`.
 - Version switches leave the checkout detached at the selected tag. They refuse local tracked changes; untracked files are preserved unless they conflict with files in the target release.
+- Update and version-switch commands finish before launch. Start the selected version with its launcher in a separate command.
 
-### Desktop app
+### First launch after updating from v0.3.0
 
-```
-python main.py
-```
+Close the app before updating. From a clean checkout on `main`, run `git pull --ff-only` to fetch the new layout, then run `run.bat` or `./run.sh` as a separate command. From a detached v0.3.0 checkout, run `python scripts/versioned_update.py --direction upgrade --target TAG` with Python 3.12 and the new published tag. Then start the updated launcher separately. This lets Git replace the old launcher before running the new one.
 
-If you prefer the launcher, use `./run.sh --ctk` or `run.bat --ctk`.
+Keep your Python environment, settings, and datasets in place. The updated launcher uses `gui/frontend/node_modules` and runs `npm ci` there if dependencies are missing. The previous Node installation can stay in place for an older checkout.
 
 ### Web app
 
 Start the backend:
 ```
-python -m uvicorn gui.web.backend.main:app --host 127.0.0.1 --port 7878 --reload
+python -m uvicorn gui.backend.main:app --host 127.0.0.1 --port 7878 --reload
 ```
 
 Start the frontend dev server in another terminal:
 ```
-cd gui/web/frontend
+cd gui/frontend
 npm run dev
 ```
 
 Optional Electron desktop wrapper:
 ```
-cd gui/web/frontend
+cd gui/frontend
 npm run desktop
 ```
 
-If you prefer the launcher, use `./run.sh --web` or `run.bat --web`.
+The bundled launchers start Electron with `./run.sh` or `run.bat`.
 
-The backend can also serve the compiled frontend bundle when `gui/web/frontend/dist/` exists.
+The backend can also serve the compiled frontend bundle when `gui/frontend/dist/` exists.
 
 ## Environment variables
 
@@ -451,10 +419,8 @@ Examples:
   - output/mask/instance_rgb_mask/*.png
 
 ## Project layout
-- main.py: entry point for the CustomTkinter desktop app
-- gui/ctk/: desktop UI windows, dialogs, and annotation tooling
-- gui/web/backend/: FastAPI API-entry point, routers, schemas, and session helpers
-- gui/web/frontend/: React/Vite frontend, Electron wrapper, pages, components, and E2E tests
+- gui/backend/: FastAPI API-entry point, routers, schemas, and session helpers
+- gui/frontend/: React/Vite frontend, Electron wrapper, pages, components, and E2E tests
 - core/: shared dataset loading, annotation state, exporters, geometry, and mask utilities
 - models/: AI model runners (YOLO, SAM, Torchvision, RF-DETR, Detectron2)
 - assets/: sample images and masks

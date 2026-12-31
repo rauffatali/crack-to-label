@@ -8,7 +8,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import List, Tuple, Optional, Dict
 
-from core.state import AppState, SessionDisplayState
+from core.state import AppState
 from core.controllers import AnnotationController
 from core.io.data_loader import load_image_and_mask_cached, find_image_mask_path
 from core.io.export import (
@@ -18,8 +18,6 @@ from core.io.export import (
     export_mask_from_polygons,
 )
 from core.io.utils import image_output_group, resolve_dataset_export_dir
-from core.services.canvas_bounds import scale_boxes_to_display, scale_boxes_to_image
-from core.services.mask import build_label_color_map
 from core.trainer.readiness import dataset_lifecycle_lock as _dataset_lifecycle_lock
 
 logger = logging.getLogger(__name__)
@@ -34,7 +32,6 @@ class AnnotationSession:
     def __init__(self, state: AppState, controller: AnnotationController):
         self.state = state
         self.controller = controller
-        self.display_state = SessionDisplayState()
 
         self._prefetch_lock = threading.Lock()
         self._prefetch_executor = ThreadPoolExecutor(max_workers=1)
@@ -123,44 +120,6 @@ class AnnotationSession:
         key = self._prefetch_key(fname)
         with self._prefetch_lock:
             return self._prefetch_cache.pop(key, None)
-
-    def set_display_geometry(
-        self,
-        canvas_image_bbox: Tuple[int, int, int, int],
-        scale_factor: float,
-        display_w: int,
-        display_h: int,
-    ):
-        self.display_state.set_display_geometry(
-            canvas_image_bbox,
-            scale_factor,
-            display_w,
-            display_h,
-        )
-
-    def prepare_mask_overlay(self):
-        color_map = build_label_color_map(self.state.class_labels, alpha=110)
-        return self.display_state.prepare_mask_overlay(color_map)
-
-    # Annotation IO ------------------------------------------------------
-
-    def sync_editor_to_state(self, disp_boxes: List[List[int]], labels: List[str]):
-        bbox = self.display_state.canvas_image_bbox
-        if not bbox:
-            return
-        ix, iy = bbox[0], bbox[1]
-        orig = scale_boxes_to_image(disp_boxes, (ix, iy), self.display_state.scale_factor)
-
-        self.controller.set_boxes_for_current(orig, labels)
-
-    def apply_boxes_from_state(self) -> Tuple[List[List[int]], List[str]]:
-        boxes, labels = self.controller.get_boxes_for_current()
-        bbox = self.display_state.canvas_image_bbox
-        if not bbox:
-            return [], []
-        ix, iy = bbox[0], bbox[1]
-        scaled = scale_boxes_to_display(boxes, (ix, iy), self.display_state.scale_factor)
-        return scaled, labels
 
     # Export helpers -----------------------------------------------------
 

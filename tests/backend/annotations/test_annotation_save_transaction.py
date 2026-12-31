@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from gui.web.backend.services.annotation_persistence.annotation_save_transaction import (
+from gui.backend.services.annotation_persistence.annotation_save_transaction import (
     AnnotationPersistenceError,
     AnnotationValidationError,
     run_annotation_save_transaction,
@@ -127,7 +127,7 @@ class AnnotationSaveTransactionTests(unittest.TestCase):
             return [("YOLO", True, None), ("VOC", True, None)]
 
         with patch(
-            "gui.web.backend.services.annotation_persistence.annotation_save_transaction.os.replace",
+            "gui.backend.services.annotation_persistence.annotation_save_transaction.os.replace",
             side_effect=failing_replace,
         ):
             with self.assertRaises(AnnotationPersistenceError):

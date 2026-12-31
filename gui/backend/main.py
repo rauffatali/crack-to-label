@@ -2,10 +2,10 @@
 Crack-to-Label Web API – FastAPI application entry-point.
 
 Run from the project root with:
-    python -m uvicorn gui.web.backend.main:app --host 127.0.0.1 --port 7878 --reload
+    python -m uvicorn gui.backend.main:app --host 127.0.0.1 --port 7878 --reload
 
 Or directly:
-    python gui/web/backend/main.py
+    python gui/backend/main.py
 """
 
 from __future__ import annotations
@@ -17,7 +17,7 @@ import uuid
 from pathlib import Path
 
 # Ensure project root is on sys.path so `core.*` imports work regardless of CWD.
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent.parent
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -28,12 +28,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from gui.web.backend.local_security import install_local_security
-from gui.web.backend.services.training_submissions import TrainingSubmissions
-from gui.web.backend.services.training_candidate_scan import CandidateScans
+from gui.backend.local_security import install_local_security
+from gui.backend.services.training_submissions import TrainingSubmissions
+from gui.backend.services.training_candidate_scan import CandidateScans
 from core.trainer.training_run import TrainingRunError
 
-from gui.web.backend.api import (  # noqa: E402  (import after sys.path patch)
+from gui.backend.api import (  # noqa: E402  (import after sys.path patch)
     ai,
     annotations,
     collector,
@@ -179,7 +179,7 @@ if FRONTEND_DIST.exists():
 else:
     logger.info(
         "Frontend dist not found at '%s' – API-only mode active. "
-        "Run 'npm run build' inside gui/web/frontend/ to enable SPA serving.",
+        "Run 'npm run build' inside gui/frontend/ to enable SPA serving.",
         FRONTEND_DIST,
     )
 
@@ -195,7 +195,7 @@ if __name__ == "__main__":
     logger.info("API docs:     http://127.0.0.1:7878/api/docs")
 
     uvicorn.run(
-        "gui.web.backend.main:app",
+        "gui.backend.main:app",
         host="127.0.0.1",
         port=7878,
         reload=True,

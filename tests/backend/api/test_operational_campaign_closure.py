@@ -19,9 +19,9 @@ from core.trainer.evaluation import DEFAULT_SETTINGS
 from core.trainer.model_lake import REGISTRY, ModelLake, ModelLakeError
 from core.trainer.training_capacity import SMOKE_RECIPE
 from core.trainer.training_run_store import TrainingRunStore
-from gui.web.backend.api import model_lake, trainer
-from gui.web.backend.local_security import install_local_security
-from gui.web.backend.services import training_submissions
+from gui.backend.api import model_lake, trainer
+from gui.backend.local_security import install_local_security
+from gui.backend.services import training_submissions
 from models.ultralytics.train import dataset_preparation, execution_adapter as adapter
 from tests.core.trainer.test_training_run import CONTROLLER, IDENTITY, NONCE, WORKER
 from tests.models.ultralytics.train import test_tensor_initialization as tensors

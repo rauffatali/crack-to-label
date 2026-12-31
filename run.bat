@@ -6,11 +6,10 @@ pushd "%SCRIPT_DIR%" >nul || exit /b 1
 set "REPO_ROOT=%CD%"
 set "VENV_DIR=%REPO_ROOT%\.venv"
 set "ROOT_REQUIREMENTS=%REPO_ROOT%\requirements.txt"
-set "WEB_BACKEND_REQUIREMENTS=%REPO_ROOT%\gui\web\backend\requirements.txt"
-set "FRONTEND_DIR=%REPO_ROOT%\gui\web\frontend"
+set "WEB_BACKEND_REQUIREMENTS=%REPO_ROOT%\gui\backend\requirements.txt"
+set "FRONTEND_DIR=%REPO_ROOT%\gui\frontend"
 
-set "MODE="
-set "APP_MODE="
+set "TARGET_LAUNCH_ARGS="
 set "DO_UPDATE=0"
 set "VERSION_ACTION="
 set "CTK_UPDATE_TARGET="
@@ -20,8 +19,8 @@ if "%~1"=="" goto :args_done
 if /I "%~1"=="--update" goto :parse_update
 if /I "%~1"=="--upgrade" goto :parse_upgrade
 if /I "%~1"=="--downgrade" goto :parse_downgrade
-if /I "%~1"=="--ctk" set "MODE=--ctk" & set "APP_MODE=ctk" & shift & goto :parse_args
-if /I "%~1"=="--web" set "MODE=--web" & set "APP_MODE=web" & shift & goto :parse_args
+rem Older version switchers pass this flag to start the selected release.
+if /I "%~1"=="--web" set "TARGET_LAUNCH_ARGS=--mode web" & shift & goto :parse_args
 if /I "%~1"=="-h" goto :usage
 if /I "%~1"=="--help" goto :usage
 if /I "%~1"=="help" goto :usage
@@ -64,31 +63,28 @@ goto :usage
 
 :args_done
 if defined VERSION_ACTION goto :run_versioned_update
-if "%DO_UPDATE%"=="1" call :update_repo || exit /b 1
-if /I "%MODE%"=="--ctk" goto :run_ctk
-if /I "%MODE%"=="--web" goto :run_web
-if "%DO_UPDATE%"=="1" (
-	echo Update complete.
-	popd
-	exit /b 0
-)
-goto :usage
+if "%DO_UPDATE%"=="1" goto :update_repo
+goto :run_app
 
 :usage
-echo Usage: run.bat [--update] [--ctk ^| --web]
+echo Usage: run.bat
 echo        run.bat --update
-echo        run.bat --upgrade TAG [--ctk ^| --web]
-echo        run.bat --downgrade TAG [--ctk ^| --web]
+echo        run.bat --upgrade TAG
+echo        run.bat --downgrade TAG
 echo Stable TAG accepts vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH.REVISION.
 popd
 exit /b 1
 
 :run_versioned_update
 call :find_python || exit /b 1
-"%PYTHON_CMD%" %PYTHON_ARGS% "%REPO_ROOT%\scripts\versioned_update.py" --direction "%VERSION_ACTION%" --mode "%APP_MODE%"
-set "VERSIONED_UPDATE_EXIT=%ERRORLEVEL%"
 popd
-exit /b %VERSIONED_UPDATE_EXIT%
+rem Clear any environment override of cmd's dynamic ERRORLEVEL.
+set "ERRORLEVEL="
+rem Keep the exit in the pre-parsed block and resolve the status after Python returns.
+(
+	"%PYTHON_CMD%" %PYTHON_ARGS% "%REPO_ROOT%\scripts\versioned_update.py" --direction "%VERSION_ACTION%" %TARGET_LAUNCH_ARGS%
+	call exit /b %%ERRORLEVEL%%
+)
 
 :update_repo
 where git >nul 2>nul
@@ -128,26 +124,29 @@ if "%STABLE_BRANCH%"=="" (
 set "UPSTREAM="
 for /f "delims=" %%U in ('git rev-parse --abbrev-ref --symbolic-full-name "@{u}" 2^>nul') do set "UPSTREAM=%%U"
 
-if not "%UPSTREAM%"=="" (
-	git pull --ff-only
-	exit /b %ERRORLEVEL%
+if not defined UPSTREAM if not defined STABLE_BRANCH (
+	echo Error: Could not determine a stable branch to update ^(expected origin/main or origin/master^).
+	popd
+	exit /b 1
 )
 
-if not "%STABLE_BRANCH%"=="" (
-	echo No upstream configured. Switching to %STABLE_BRANCH% and fast-forwarding...
-	git show-ref --verify --quiet refs/heads/%STABLE_BRANCH%
-	if not errorlevel 1 (
-		git checkout %STABLE_BRANCH%
-	) else (
-		git checkout -B %STABLE_BRANCH% origin/%STABLE_BRANCH%
+popd
+rem Parse the whole tail before changing the checkout can replace this launcher.
+(
+	if not defined UPSTREAM (
+		echo No upstream configured. Switching to %STABLE_BRANCH% and fast-forwarding...
+		git -C "%REPO_ROOT%" show-ref --verify --quiet refs/heads/%STABLE_BRANCH%
+		if not errorlevel 1 (
+			git -C "%REPO_ROOT%" checkout %STABLE_BRANCH% || exit /b 1
+		) else (
+			git -C "%REPO_ROOT%" checkout -B %STABLE_BRANCH% origin/%STABLE_BRANCH% || exit /b 1
+		)
 	)
+	git -C "%REPO_ROOT%" pull --ff-only
 	if errorlevel 1 exit /b 1
-	git pull --ff-only
-	exit /b %ERRORLEVEL%
+	echo Update complete. Run the launcher again to start Crack-to-Label.
+	exit /b 0
 )
-
-echo Error: Could not determine a stable branch to update (expected origin/main or origin/master).
-exit /b 1
 
 :find_python
 set "PYTHON_CMD="
@@ -203,11 +202,7 @@ if errorlevel 1 (
 	"%PYTHON_CMD%" %PYTHON_ARGS% -m ensurepip --upgrade
 	if errorlevel 1 exit /b 1
 )
-if /I "%MODE%"=="--web" (
-	"%PYTHON_CMD%" %PYTHON_ARGS% -m pip install -r "%ROOT_REQUIREMENTS%" -r "%WEB_BACKEND_REQUIREMENTS%"
-) else (
-	"%PYTHON_CMD%" %PYTHON_ARGS% -m pip install -r "%ROOT_REQUIREMENTS%"
-)
+"%PYTHON_CMD%" %PYTHON_ARGS% -m pip install -r "%ROOT_REQUIREMENTS%" -r "%WEB_BACKEND_REQUIREMENTS%"
 exit /b %ERRORLEVEL%
 
 :ensure_python_setup
@@ -226,14 +221,10 @@ if exist "%VENV_DIR%\Scripts\python.exe" (
 	rem Keep the system interpreter unless the user chooses a new local venv.
 )
 
-if /I "%MODE%"=="--ctk" (
-	call :check_modules customtkinter torch torchvision cv2 numpy PIL
-) else (
-	call :check_modules fastapi uvicorn customtkinter torch torchvision cv2 numpy PIL
-)
+call :check_modules fastapi uvicorn torch torchvision cv2 numpy PIL
 if not errorlevel 1 exit /b 0
 
-echo Python dependencies for %MODE% are missing.
+echo Application Python dependencies are missing.
 call :prompt_python_target || exit /b 1
 if /I "%INSTALL_TARGET%"=="system" (
 	set "PYTHON_CMD=%SYSTEM_PYTHON_CMD%"
@@ -250,11 +241,7 @@ if /I "%INSTALL_TARGET%"=="venv" (
 )
 call :install_python || exit /b 1
 
-if /I "%MODE%"=="--ctk" (
-	call :check_modules customtkinter torch torchvision cv2 numpy PIL
-) else (
-	call :check_modules fastapi uvicorn customtkinter torch torchvision cv2 numpy PIL
-)
+call :check_modules fastapi uvicorn torch torchvision cv2 numpy PIL
 if errorlevel 1 (
 	echo Error: Python dependencies are still missing after installation.
 	exit /b 1
@@ -274,19 +261,11 @@ set "NPM_STATUS=%ERRORLEVEL%"
 popd >nul
 exit /b %NPM_STATUS%
 
-:run_ctk
-call :ensure_python_setup || exit /b 1
-echo Starting CTK app...
-"%PYTHON_CMD%" %PYTHON_ARGS% "%REPO_ROOT%\main.py"
-set "EXIT_STATUS=%ERRORLEVEL%"
-popd
-exit /b %EXIT_STATUS%
-
-:run_web
+:run_app
 call :ensure_python_setup || exit /b 1
 call :ensure_frontend_dependencies || exit /b 1
 set "CTL_PYTHON=%PYTHON_CMD%"
-echo Starting web app...
+echo Starting Crack-to-Label...
 pushd "%FRONTEND_DIR%" >nul || exit /b 1
 call npm run desktop
 set "EXIT_STATUS=%ERRORLEVEL%"

@@ -253,7 +253,7 @@ class VersionedUpdateTests(unittest.TestCase):
 
         def launch(tag):
             command = ["cmd", "/d", "/c", "run.bat"] if os.name == "nt" else ["bash", "./run.sh"]
-            return subprocess.run([*command, "--upgrade", tag, "--ctk"], cwd=client, env=GIT_ENV,
+            return subprocess.run([*command, "--upgrade", tag, "--web"], cwd=client, env=GIT_ENV,
                                   text=True, capture_output=True, timeout=60, check=False)
 
         with (source / ".gitignore").open("a", encoding="utf-8") as ignore:
@@ -289,7 +289,7 @@ class VersionedUpdateTests(unittest.TestCase):
         assert_detached(self, client)
         future = launch("v0.2.16")
         self.assertEqual(future.returncode, 0, future.stdout + future.stderr)
-        self.assertEqual((client / "launched.txt").read_text().strip(), "--ctk")
+        self.assertEqual((client / "launched.txt").read_text().strip(), "--web")
         self.assertEqual(git(client, "describe", "--tags", "--exact-match", "HEAD"), "v0.2.16")
         wrong = invoke(client, "upgrade", "v0.2.15.1")
         self.assertNotEqual(wrong.returncode, 0)
@@ -349,17 +349,36 @@ class VersionedUpdateTests(unittest.TestCase):
         assert_detached(self, self.client)
         self.assertIn("Checked out v0.2.3", result.stdout)
 
+    def test_update_finishes_before_running_the_replacement_launcher(self) -> None:
+        source = self.tmp_path / "source"
+        (source / "run.bat").write_text("@echo off\necho launched>launched.txt\n", encoding="utf-8")
+        (source / "run.sh").write_text("#!/usr/bin/env bash\nprintf launched > launched.txt\n", encoding="utf-8")
+        git(source, "add", "run.bat", "run.sh")
+        git(source, "commit", "-m", "replace both launchers")
+        git(source, "push", str(self.tmp_path / "origin.git"), "main")
+        command = ["cmd", "/d", "/c", "run.bat"] if os.name == "nt" else ["bash", "./run.sh"]
+
+        result = subprocess.run(
+            [*command, "--update"], cwd=self.client, env=GIT_ENV,
+            text=True, capture_output=True, timeout=60, check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(git(self.client, "rev-parse", "HEAD"), git(source, "rev-parse", "HEAD"))
+        self.assertIn("Update complete.", result.stdout)
+        self.assertFalse((self.client / "launched.txt").exists())
+
     def test_downgrade_checks_out_release_and_launches_its_launcher(self) -> None:
         target_commit = git(self.client, "rev-parse", "v0.2.2^{commit}")
         child_environment = GIT_ENV.copy()
         child_environment["CTK_UPDATE_TARGET"] = "v9.9.9"
 
-        result = invoke(self.client, "downgrade", "v0.2.2", "ctk", env=child_environment)
+        result = invoke(self.client, "downgrade", "v0.2.2", "web", env=child_environment)
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(git(self.client, "rev-parse", "HEAD"), target_commit)
         assert_detached(self, self.client)
-        self.assertEqual((self.client / "launched.txt").read_text(encoding="utf-8").strip(), "--ctk")
+        self.assertEqual((self.client / "launched.txt").read_text(encoding="utf-8").strip(), "--web")
         self.assertEqual(
             (self.client / "target-env-probe.txt").read_text(encoding="utf-8").strip(), "absent"
         )
@@ -367,7 +386,7 @@ class VersionedUpdateTests(unittest.TestCase):
     @unittest.skipUnless(os.name == "nt", "requires cmd.exe")
     def test_windows_launcher_finishes_after_its_file_is_replaced(self) -> None:
         target_commit = git(self.client, "rev-parse", "v0.2.2^{commit}")
-        command = f'call "{self.client / "run.bat"}" --downgrade v0.2.2 --ctk'
+        command = f'call "{self.client / "run.bat"}" --downgrade v0.2.2 --web'
 
         result = subprocess.run(
             command,
@@ -383,7 +402,7 @@ class VersionedUpdateTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(git(self.client, "rev-parse", "HEAD"), target_commit)
         assert_detached(self, self.client)
-        self.assertEqual((self.client / "launched.txt").read_text(encoding="utf-8").strip(), "--ctk")
+        self.assertEqual((self.client / "launched.txt").read_text(encoding="utf-8").strip(), "--web")
         self.assertEqual(
             (self.client / "target-env-probe.txt").read_text(encoding="utf-8").strip(), "absent"
         )

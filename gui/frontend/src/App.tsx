@@ -104,7 +104,7 @@ function ToastContainer() {
 
 // ─── Shortcuts help overlay ───────────────────────────────────────────────────
 
-/** Mirrors `SegmentationAnnotator.SHORTCUT_BINDINGS` in `gui/ctk/annotation_window.py` + web nav. */
+/** Describes the Annotator and navigation shortcuts available in Web and Electron. */
 type ShortcutRow = { group: string; keys: string; description: string; source?: string }
 const SHORTCUTS = shortcutsData.map((row) => ({
   ...row,

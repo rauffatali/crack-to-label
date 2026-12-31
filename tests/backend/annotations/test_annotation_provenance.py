@@ -6,8 +6,8 @@ import unittest
 from core.state.annotation_provenance import AnnotationProvenance, provenance_from_value, safe_model_id
 from core.state.app import ImageAnnotation
 from core.io.export import export_annotations_to_metadata_json
-from gui.web.backend.schemas import AnnotationData, AnnotationProvenanceData
-from gui.web.backend.api.annotations import (
+from gui.backend.schemas import AnnotationData, AnnotationProvenanceData
+from gui.backend.api.annotations import (
     _annotation_from_payload,
     _annotation_to_response,
     _apply_review_metadata_overlay,

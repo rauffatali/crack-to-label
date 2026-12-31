@@ -9,7 +9,7 @@ from models.ultralytics.train.checkpoint_catalog import CheckpointAsset
 
 class AcquisitionTests(unittest.TestCase):
     def setUp(self):
-        from gui.web.backend.services import training_checkpoint_acquisition as service
+        from gui.backend.services import training_checkpoint_acquisition as service
         self.service = service
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

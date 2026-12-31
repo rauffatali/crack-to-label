@@ -2,7 +2,7 @@ const path = require('path')
 const { defineConfig, devices } = require('@playwright/test')
 
 const e2eDir = path.join(__dirname, 'e2e')
-const webRoot = path.join(__dirname, '..')
+const guiRoot = path.join(__dirname, '..')
 
 module.exports = defineConfig({
   testDir: e2eDir,
@@ -12,9 +12,9 @@ module.exports = defineConfig({
   workers: process.env.CI ? 1 : undefined,
   reporter: [
     ['list'],
-    ['html', { outputFolder: path.join(webRoot, 'playwright-report'), open: 'never' }],
+    ['html', { outputFolder: path.join(guiRoot, 'playwright-report'), open: 'never' }],
   ],
-  outputDir: path.join(webRoot, 'test-results'),
+  outputDir: path.join(guiRoot, 'test-results'),
   timeout: 60_000,
   expect: { timeout: 10_000 },
   use: {

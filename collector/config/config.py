@@ -24,7 +24,6 @@ SAVE_FORMAT = "jpg"
 DATA_DIR = str(ROOT_DIR / "data")
 RAW_IMAGES_DIR = str(ROOT_DIR / "data/raw_images")
 PROCESSED_IMAGES_DIR = str(ROOT_DIR / "data/processed_images")
-TEST_IMAGES_DIR = str(ROOT_DIR / "data/test")
 LOGS_DIR = str(ROOT_DIR / "logs")
 
 # Logging Configuration

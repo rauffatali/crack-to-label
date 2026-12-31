@@ -7,9 +7,9 @@ import unittest
 import weakref
 from types import SimpleNamespace
 
-from gui.web.backend.api import ai as ai_api
-from gui.web.backend.api.ai import _dispose_runner, _load_model_thread
-from gui.web.backend.session import SessionState
+from gui.backend.api import ai as ai_api
+from gui.backend.api.ai import _dispose_runner, _load_model_thread
+from gui.backend.session import SessionState
 
 
 class Runner:
@@ -321,7 +321,7 @@ class SharedIdentityTests(unittest.TestCase):
 
     def test_registered_resource_refusal_precedes_deserialization(self):
         from unittest.mock import patch
-        from gui.web.backend.services import model_lake_inference as inference
+        from gui.backend.services import model_lake_inference as inference
         from core.trainer.model_lake import ModelLakeError
         size = 24 << 20
         host, device = inference.registered_budget(size)

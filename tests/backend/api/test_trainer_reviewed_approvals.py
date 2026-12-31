@@ -10,7 +10,7 @@ from PIL import Image
 
 from core.trainer import output_inventory as inv, readiness as r, training_run as domain
 from core.trainer.candidate_index import CandidateIndex
-from gui.web.backend.api import trainer
+from gui.backend.api import trainer
 from tests.backend.api import test_trainer_inventory_api as fixtures
 
 

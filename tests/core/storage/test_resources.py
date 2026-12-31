@@ -19,7 +19,7 @@ class ResourceTests(unittest.TestCase):
     def test_resource_reads_do_not_initialize_and_writes_share_application_marker(self):
         from core.models.weights import get_weights_dir, ensure_weights_dir, get_huggingface_cache_dir
         from core.storage.resources import resource_directory
-        from gui.web.backend.services.custom_model_uploads import managed_weights_root
+        from gui.backend.services.custom_model_uploads import managed_weights_root
         self.assertEqual(get_weights_dir(), self.root / "weights" / "pretrained")
         self.assertEqual(managed_weights_root(), self.root / "weights" / "managed")
         self.assertFalse(self.root.exists())

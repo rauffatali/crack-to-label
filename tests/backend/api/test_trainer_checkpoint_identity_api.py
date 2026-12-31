@@ -17,8 +17,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from core.trainer import checkpoint_identity as engine
-from gui.web.backend.api import trainer
-from gui.web.backend.services import custom_model_uploads as uploads
+from gui.backend.api import trainer
+from gui.backend.services import custom_model_uploads as uploads
 
 
 ROUTE = "/api/trainer/checkpoint-identities"

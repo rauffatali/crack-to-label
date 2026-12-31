@@ -163,37 +163,3 @@ def reverse_geocode(lat: float, lon: float) -> Optional[str]:
         
     _cache_put(_REVERSE_GEOCODE_CACHE, cache_key, None)
     return None
-
-def set_default_position(map_widget):
-    """Set default map position to Paris"""
-    map_widget.set_position(48.8566, 2.3522)  # Paris
-    map_widget.set_zoom(12)
-
-def focus_map_on_location(map_widget, city, country):
-    """Focus the map on the specified location with better error handling"""
-    try:
-        location = f"{city}, {country}" if city and country else None
-        if location:
-            coords = geocode_address(location)
-            if coords:
-                map_widget.set_position(*coords)
-                map_widget.set_zoom(12)
-                return None  # Return None when successful
-            else:
-                set_default_position(map_widget)
-                return ("Invalid Location",
-                        f"Could not find location: {city}, {country}\nDefaulting to Paris.")
-        else:
-            set_default_position(map_widget)
-            return ("Location Not Found",
-                    f"Please provide both city and country.\nDefaulting to Paris.")
-            
-    except GeocodingError as e:
-        set_default_position(map_widget)
-        return ("Geocoding Error",
-                f"Error finding location: {str(e)}\nDefaulting to Paris.")
-        
-    except Exception as e:
-        set_default_position(map_widget)
-        return ("Error",
-                f"Unexpected error: {str(e)}\nDefaulting to Paris.")

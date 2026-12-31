@@ -71,7 +71,7 @@ def main():
         env.pop("CRACK_TO_LABEL_TRAINING_ROOT",None)
         log=Path(tmp)/"uvicorn.log"
         with log.open("wb") as stream:
-            p=subprocess.Popen([sys.executable,"-B","-m","uvicorn","gui.web.backend.main:app","--host","127.0.0.1","--port",str(port),"--no-access-log"],cwd=PROJECT_ROOT,env=env,stdout=stream,stderr=subprocess.STDOUT)
+            p=subprocess.Popen([sys.executable,"-B","-m","uvicorn","gui.backend.main:app","--host","127.0.0.1","--port",str(port),"--no-access-log"],cwd=PROJECT_ROOT,env=env,stdout=stream,stderr=subprocess.STDOUT)
             try:
                 for i in range(160):
                     try: request(base,"GET","/api/health");break

@@ -9,8 +9,8 @@ import unittest
 from core.io.annotation_metadata import metadata_annotation_id
 from core.io.export import export_annotations_to_metadata_json
 from core.state.app import ImageAnnotation
-from gui.web.backend.api.annotations import _apply_review_metadata_overlay, _dedupe_annotation_entry
-from gui.web.backend.services.annotation_persistence.metadata_matcher import match_review_metadata
+from gui.backend.api.annotations import _apply_review_metadata_overlay, _dedupe_annotation_entry
+from gui.backend.services.annotation_persistence.metadata_matcher import match_review_metadata
 from PIL import Image
 
 
@@ -282,7 +282,7 @@ class MetadataOverlayIntegrationTests(unittest.TestCase):
             record["image_id"] = "images/a.jpg"
             self._write_metadata(root, [record])
             ann = ImageAnnotation(boxes=[[0, 0, 10, 10]], labels=["crack"])
-            with self.assertLogs("gui.web.backend.api.annotations", level=logging.WARNING) as captured:
+            with self.assertLogs("gui.backend.api.annotations", level=logging.WARNING) as captured:
                 _apply_review_metadata_overlay(ann, str(root), "images/a.jpg")
             messages = [line for line in captured.output if "Review metadata overlay incomplete" in line]
             self.assertEqual(len(messages), 1)

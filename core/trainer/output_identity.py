@@ -1063,6 +1063,10 @@ def _compute_raw_app_output_identity(
         polygon_ids_restored[0] = any_ids_restored[0] and _sidecar_ids_cover_all_shapes(
             metadata_records[1], len(polygons)
         )
+        if "YOLO_SEG" in found_files and not found_files.keys() & {"YOLO_BBOX", "VOC", "COCO"}:
+            # With only polygon geometry, the loader derives the boxes from
+            # those same instances after the sidecar IDs have been restored.
+            box_ids_restored[0] = polygon_ids_restored[0]
         return restored
 
     def _apply_and_validate_metadata(loaded, found_files):

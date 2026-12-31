@@ -328,6 +328,15 @@ def _official_legacy_definition(plan, identity, definition, blueprint):
     return dict(blueprint) if stored == expected else None
 
 
+def verify_checkpoint_classes(names, labels, expected_digest):
+    from core.trainer import training_run
+    from core.trainer.class_map_identity import class_map_digest
+
+    if (type(names) is not dict or any(type(index) is not int for index in names)
+            or names != dict(enumerate(labels)) or class_map_digest(labels) != expected_digest):
+        training_run._fail("provider_preflight_failed")
+
+
 def execute(request, progress, cancelled, output, *, _framework=None):
     """Dispatch only in the authenticated writable worker, with no worker artifact frames."""
     from core.trainer import training_run
@@ -359,11 +368,15 @@ def execute(request, progress, cancelled, output, *, _framework=None):
     inputs = Path(request["workspace"]["path"]) / "inputs"
     checkpoint = inputs / plan.checkpoint_input
     from core.trainer.evaluation import checkpoint_binding
-    from core.trainer.training_initialization import parent_of
+    from core.trainer.training_initialization import tensor_of, validate_tensor_execution, weight_parent
     from core.trainer.training_continuation import continuation_of
     execution = request["execution"]
     evaluation = execution.get("evaluation")
-    parent = parent_of(execution["plan"]) if evaluation is None else None
+    validate_tensor_execution(execution)
+    tensor = tensor_of(execution["plan"]) if evaluation is None or evaluation["schema_version"] == 4 else None
+    if tensor and (not trusted or sys.platform != "win32" or accelerator is not None):
+        training_run._fail("provider_preflight_failed")
+    parent = weight_parent(execution["plan"]) if evaluation is None else None
     continuation = continuation_of(execution["plan"]) if evaluation is None else None
     epoch_offset = continuation["source_epoch"] if continuation else 0
     target_epoch = epoch_offset + request["epochs"]
@@ -391,8 +404,14 @@ def execute(request, progress, cancelled, output, *, _framework=None):
     cancelled()
     framework, torch, _ = _framework.initialize()
     from ultralytics.nn import tasks
-    model = (framework.YOLO(str(checkpoint), task=plan.task) if verified_checkpoint is None
-             else _load_trusted_initial_model(framework, tasks, checkpoint, plan.task, verified_checkpoint))
+    if tensor:
+        from .tensor_weights import install
+        labels = json.loads((inputs / plan.data_input).read_bytes())["names"]
+        model = install(verified_checkpoint, labels, tensor, framework, torch, stage_root / "private")
+    elif verified_checkpoint is None:
+        model = framework.YOLO(str(checkpoint), task=plan.task)
+    else:
+        model = _load_trusted_initial_model(framework, tasks, checkpoint, plan.task, verified_checkpoint)
     del verified_checkpoint
     expected_type = tasks.SegmentationModel if plan.task == "segment" else tasks.DetectionModel
     identity = request["execution"]["plan"]["model_identity"]
@@ -416,12 +435,16 @@ def execute(request, progress, cancelled, output, *, _framework=None):
             training_run._fail("provider_preflight_failed")
         model.model.yaml = normalized
         initial_backbone = model.model.get_parameter("model.0.conv.weight").detach().clone()
+    if evaluation is not None or parent is not None or continuation is not None:
+        labels = json.loads((inputs / plan.data_input).read_bytes())["names"]
+        verify_checkpoint_classes(model.model.names, labels, execution["plan"]["split_plan"]["class_map_digest"])
     if evaluation is not None:
         from .evaluation_worker import execute_evaluation
         execute_evaluation(model, execution=execution, inputs=inputs, stage_root=stage_root, torch=torch,
                            accelerator=accelerator, cancelled=cancelled, progress=progress)
         return {"completed_epochs": request["epochs"], "request_sha256": plan.request_sha256}
     initial_parameters = None
+    initial_buffers = None
     parameters_changed = 0
     requested_settings = execution["plan"].get("research_settings")
     effective_settings = None
@@ -430,19 +453,22 @@ def execute(request, progress, cancelled, output, *, _framework=None):
         return {name: hashlib.sha256(parameter.detach().cpu().contiguous().numpy()).hexdigest()
                 for name, parameter in network.named_parameters()}
 
-    if parent is not None or continuation is not None:
-        from core.trainer.class_map_identity import class_map_digest
+    def persistent_buffer_digests(network):
+        parameters=set(name for name,_ in network.named_parameters())
+        return {name:hashlib.sha256(value.detach().cpu().contiguous().numpy()).hexdigest()
+                for name,value in network.state_dict().items() if name not in parameters}
 
-        labels = json.loads((inputs / plan.data_input).read_bytes())["names"]
-        names = model.model.names
-        if (type(names) is not dict or names != dict(enumerate(labels))
-                or class_map_digest(labels) != execution["plan"]["split_plan"]["class_map_digest"]
-                or (framework.__version__, torch.__version__) != ((parent or continuation)["ultralytics_version"], (parent or continuation)["torch_version"])):
+    if parent is not None or continuation is not None:
+        origin = parent or continuation
+        if (framework.__version__, torch.__version__) != (origin["ultralytics_version"], origin["torch_version"]):
             training_run._fail("provider_preflight_failed")
         initial_parameters = parameter_digests(model.model)
+        if tensor:
+            initial_buffers=persistent_buffer_digests(model.model)
         if not initial_parameters:
             training_run._fail("provider_preflight_failed")
-        model.overrides = {"model": str(checkpoint), "task": plan.task}
+        if not tensor:
+            model.overrides = {"model": str(checkpoint), "task": plan.task}
     if observations is None:
         model.add_callback("on_train_batch_end", lambda _trainer: cancelled())
     else:
@@ -469,9 +495,15 @@ def execute(request, progress, cancelled, output, *, _framework=None):
         class_labels = json.loads((inputs / plan.data_input).read_bytes())["names"]
         capture_classes = supported_labels(class_labels)
 
+    optimizer_proof = {}
+
     def optimizer_step(_optimizer, _args, _kwargs):
         nonlocal steps
         steps += 1
+        if tensor and steps == 1:
+            optimizer_proof["groups"] = [{"parameters": len(group["params"]), "lr": repr(float(group["lr"])),
+                                           "weight_decay": repr(float(group["weight_decay"]))}
+                                          for group in _optimizer.param_groups]
 
     def observe_optimizer(trainer):
         nonlocal effective_settings
@@ -479,6 +511,8 @@ def execute(request, progress, cancelled, output, *, _framework=None):
                 initial_backbone, trainer.model.get_parameter("model.0.conv.weight").detach().to(initial_backbone.device)):
             training_run._fail("provider_preflight_failed")
         if initial_parameters is not None and parameter_digests(trainer.model) != initial_parameters:
+            training_run._fail("provider_preflight_failed")
+        if initial_buffers is not None and persistent_buffer_digests(trainer.model)!=initial_buffers:
             training_run._fail("provider_preflight_failed")
         if requested_settings is not None:
             effective_settings = {key: getattr(trainer.args, key) for key in settings}
@@ -493,6 +527,10 @@ def execute(request, progress, cancelled, output, *, _framework=None):
             training_run._fail("provider_preflight_failed")
         if accelerator is not None:
             os.write(2, b"gpu-optimizer-ready\n")
+        if tensor:
+            optimizer_proof.update(optimizer=type(trainer.optimizer).__name__, warmup_epochs=repr(float(trainer.args.warmup_epochs)),
+                                   frozen=sum(not p.requires_grad for p in trainer.model.parameters()),
+                                   mosaic=repr(float(trainer.args.mosaic)), fliplr=repr(float(trainer.args.fliplr)))
         trainer.optimizer.register_step_post_hook(optimizer_step)
 
     def observe_save(trainer):
@@ -561,6 +599,8 @@ def execute(request, progress, cancelled, output, *, _framework=None):
         if recipe not in RESEARCH_RECIPES:
             training_run._fail("provider_preflight_failed")
         settings.update(warmup_bias_lr=0.0, **framework_arguments(requested_settings))
+        if tensor:
+            settings.update(warmup_epochs=0, nbs=dict(plan.training_arguments)["batch"])
     invocation = dict(plan.training_arguments)
     trainer_options = {}
     if continuation is not None:
@@ -599,6 +639,7 @@ def execute(request, progress, cancelled, output, *, _framework=None):
             **({"parent_checkpoint": {"version_id": parent["version_id"],
                                       "sha256": parent["checkpoint_sha256"],
                                       "parameters_verified": len(initial_parameters),
+                                      **({"first_step": optimizer_proof} if tensor else {}),
                                       "parameters_changed": parameters_changed}} if parent is not None else {}),
         }
         evidence = ({"schema_version": 1, "labels": class_labels, "checkpoints": class_checkpoints}

@@ -1121,8 +1121,10 @@ def load_yolo_annotations(
     image_width: int, 
     image_height: int, 
     class_labels: List[str], 
-    labels_from_dataset: bool = False
-    ) -> Tuple[List[List[int]], List[str], List[List[Tuple[float, float]]], List[str]]:
+    labels_from_dataset: bool = False,
+    *,
+    preserve_box_precision: bool = False,
+    ) -> Tuple[List[List[float]], List[str], List[List[Tuple[float, float]]], List[str]]:
     """
     Load annotations from a YOLO format .txt file.
     Automatically detects and loads both bounding box and segmentation formats.
@@ -1137,12 +1139,13 @@ def load_yolo_annotations(
         class_labels (List[str]): List of class labels to map indices to names.
 
     Returns:
-        Tuple[List[List[int]], List[str], List[List[Tuple[int, int]]], List[str]]: 
+        Tuple[List[List[float]], List[str], List[List[Tuple[float, float]]], List[str]]:
             - List of boxes in [x1, y1, x2, y2] format.
             - List of corresponding box labels (names).
             - List of polygons as [(x1, y1), (x2, y2), ...].
             - List of corresponding polygon labels (names).
     """
+    coordinate = float if preserve_box_precision else int
     boxes = []
     box_labels = []
     polygons = []
@@ -1178,10 +1181,10 @@ def load_yolo_annotations(
                         w_abs = w * image_width
                         h_abs = h * image_height
 
-                        x1 = int(x_c - w_abs / 2)
-                        y1 = int(y_c - h_abs / 2)
-                        x2 = int(x_c + w_abs / 2)
-                        y2 = int(y_c + h_abs / 2)
+                        x1 = coordinate(x_c - w_abs / 2)
+                        y1 = coordinate(y_c - h_abs / 2)
+                        x2 = coordinate(x_c + w_abs / 2)
+                        y2 = coordinate(y_c + h_abs / 2)
 
                         x1 = max(0, x1)
                         y1 = max(0, y1)
@@ -1199,10 +1202,10 @@ def load_yolo_annotations(
                             w_abs = w * image_width
                             h_abs = h * image_height
 
-                            x1 = int(x_c - w_abs / 2)
-                            y1 = int(y_c - h_abs / 2)
-                            x2 = int(x_c + w_abs / 2)
-                            y2 = int(y_c + h_abs / 2)
+                            x1 = coordinate(x_c - w_abs / 2)
+                            y1 = coordinate(y_c - h_abs / 2)
+                            x2 = coordinate(x_c + w_abs / 2)
+                            y2 = coordinate(y_c + h_abs / 2)
 
                             x1 = max(0, x1)
                             y1 = max(0, y1)

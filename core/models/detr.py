@@ -66,8 +66,8 @@ def build_mask_canvas(masks) -> np.ndarray | None:
 
     height, width = arr.shape[1], arr.shape[2]
     canvas = np.zeros((height, width), dtype=np.uint16)
-    mask_id = 1
-    for mask in arr:
+    populated = False
+    for mask_id, mask in enumerate(arr, start=1):
         if mask is None:
             continue
         if mask.dtype != np.bool_:
@@ -77,6 +77,6 @@ def build_mask_canvas(masks) -> np.ndarray | None:
         if not mask_bool.any():
             continue
         canvas[mask_bool] = mask_id
-        mask_id += 1
+        populated = True
 
-    return canvas if mask_id > 1 else None
+    return canvas if populated else None

@@ -319,7 +319,27 @@ def reserved_ids(project):
     return {key for key,role in ids.items() if role in ("test","excluded")}
 
 
-def assert_training_allowed(project,snapshot,roles):
+def assert_training_allowed(project,snapshot,roles, *, admission=None, dataset_guard=None):
+    if any(item.relative_path == "composition.json" for item in snapshot.manifest.files):
+        from .adaptation import (
+            CompositionEligibilityError, assert_composition_current, assert_current_roles, composition_eligibility,
+        )
+        from . import preparation_diagnostics
+        from .composition_snapshot import read_receipt
+        from .dataset_composition import CompositionError
+
+        try:
+            receipt = read_receipt(snapshot)
+            assert_current_roles(project, receipt)
+            if admission is None:
+                assert_composition_current(project, receipt)
+            else:
+                admission.enter_context(composition_eligibility(project, receipt, dataset_guard=dataset_guard))
+        except CompositionEligibilityError as exc:
+            error = planning.PartitionError("composition_eligibility_changed", str(exc))
+            raise preparation_diagnostics.composition_input_failure(error, exc) from exc
+        except CompositionError as exc:
+            planning.fail(str(exc), "partition_membership_conflict")
     plans=list_plans(project)
     if not plans:return
     by_id,by_hash=reservations(plans)
@@ -332,15 +352,17 @@ def assert_training_allowed(project,snapshot,roles):
                               "partition_membership_conflict")
 
 
-def assert_plan_allowed(project,plan):
+def assert_plan_allowed(project,plan, *, admission=None, dataset_guard=None):
     # Fast no-plan path: do not add another deep snapshot read to the normal
     # Trainer admission or alter historical evidence.
-    if not list_plans(project):return
     wire=plan.to_dict()
+    from .training_continuation import continuation_of
+    from .training_initialization import parent_of
+    if not (parent_of(wire) or continuation_of(wire)) and not list_plans(project):return
     snapshot=materialized.load_materialized_snapshot(resolve_training_root(project=project),wire["snapshot_id"])
     split=wire["split_plan"]
     roles={key:role for role,field in (("train","train_member_ids"),("validation","validation_member_ids")) for key in split[field]}
-    assert_training_allowed(project,snapshot,roles)
+    assert_training_allowed(project,snapshot,roles, admission=admission, dataset_guard=dataset_guard)
 
 
 def _subset(root,parent,ids):
@@ -399,6 +421,8 @@ def freeze(project,snapshot_id,records,proposal,settings,*,review_confirmed=Fals
     root=resolve_training_root(project=project)
     with engine._root_lock(root),snapshot_publication_lock(root):
         parent=materialized.load_materialized_snapshot(root,snapshot_id)
+        if any(item.relative_path == "composition.json" for item in parent.manifest.files):
+            planning.fail("A composed snapshot already has frozen roles.")
         descriptors={d.relative_path:d for d in parent.manifest.files}
         expected_members={m.stable_image_id:(descriptors[m.image_path].sha256,m.annotation_semantic_digest,
                          m.expected_raw_identity,m.normalized_source_path) for m in parent.manifest.members}

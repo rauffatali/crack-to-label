@@ -200,6 +200,12 @@ export default function TopToolbar({ onFitToWindow, predictPanel }: TopToolbarPr
           <IcoRobot />
           <span className="hidden sm:inline">Trainer</span>
         </ToolBtn>
+        <ToolBtn label="Human Loop" onClick={async () => {
+          if (!hasUnsavedChanges || await saveCurrentAnnotations()) navigate('/human-loop')
+        }}>
+          <IcoChartBars />
+          <span className="hidden sm:inline">Human Loop</span>
+        </ToolBtn>
 
         <span className="flex-1" />
 

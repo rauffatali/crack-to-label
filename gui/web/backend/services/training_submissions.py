@@ -1,6 +1,6 @@
 """Application admission and background ownership for provider training."""
 
-from contextlib import nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from functools import lru_cache
 import hashlib
@@ -34,7 +34,7 @@ from models.ultralytics.train import dataset_preparation, execution_adapter, mod
 from models.ultralytics.train.checkpoint_catalog import CATALOG_VERSION, CHECKPOINTS, MAX_CHECKPOINT_BYTES, RELEASE_URL, matches
 from core.trainer.provider_dataset_publication import MAX_BYTES, RESEARCH_BYTES, RESEARCH_IMAGES
 
-from ..schemas import TrainerEvaluationRequest, TrainerRetryRequest, TrainerStartRequest
+from ..schemas import TrainerEvaluationRequest, TrainerTensorEvaluationRequest, TrainerRetryRequest, TrainerStartRequest
 from .custom_model_uploads import managed_weights_root, resolve_managed_checkpoint_reference
 
 STRICT = "strict-linux-cpu-v1"
@@ -116,6 +116,7 @@ def _cuda_label(total, name, index, multiple=False):
 
 
 def capabilities(reference=None):
+    from models.ultralytics.train.tensor_weights import RESOURCE, adaptation_settings
     framework = _framework_site() is not None
     windows = sys.platform == "win32"
     linux = sys.platform == "linux"
@@ -165,6 +166,7 @@ def capabilities(reference=None):
         "checkpoint_model": checkpoint, "checkpoint_error": checkpoint_error,
         "checkpoint_catalog_version": CATALOG_VERSION, "checkpoint_release": RELEASE_URL,
         "research_settings_version": 3,
+        "tensor_adaptation": {resource: adaptation_settings() for resource in _supported_models()} if "cpu" in profiles[TRUSTED] else {},
         "local_cuda_policy_version": 1,
         "preparation_recovery_version": 1,
         "local_research_version": 1,
@@ -188,7 +190,7 @@ def capabilities(reference=None):
 
 
 def _plan_and_request(project, body, *, original=None, preparation=None, recorded_publication=None, mode="start",
-                      stage_progress=None):
+                      stage_progress=None, evaluation_settings=None, evaluation_snapshot_id=None):
     stage = stage_progress or (lambda *args: None)
     validate_new_training_workload(body.model_dump())
     if body.model not in CHECKPOINTS:
@@ -219,6 +221,21 @@ def _plan_and_request(project, body, *, original=None, preparation=None, recorde
                 or (not expanded and (any(sorted(requested_split[key]) != original_split[key] for key in ("train_member_ids", "validation_member_ids"))
                     or original_split["split_policy"] != {key: requested_split[key] for key in ("kind", "policy_version")}))):
             raise SubmissionError("provider_preflight_failed")
+    elif body.tensor_parent is not None:
+        from core.trainer.model_lake import ModelLake
+        from models.ultralytics.train.tensor_weights import DETECT_LAYOUT
+
+        if sys.platform != "win32":
+            raise SubmissionError("host_profile_unavailable")
+        response = dataset_split_plan.create_dataset_split_plan(body.snapshot_id, body.split.model_dump(),
+            root=resolve_training_root(project=project))
+        expanded_split = dataset_split_plan.dataset_split_plan_from_dict(response["split_plan"])
+        selection = body.tensor_parent
+        initialization, data = ModelLake(project).tensor_initialization(selection.version_id, selection.sha256,
+            model=_supported_models()[body.model], classes=expanded_split.class_map_digest, operation="evaluate" if evaluation_settings is not None else "adapt")
+        if initialization["schema_version"] == 1 and initialization["layout"] != DETECT_LAYOUT:
+            raise SubmissionError("incompatible_tensor_source")
+        identity = checkpoint_identity.checkpoint_content_identity(len(data), selection.sha256)
     elif body.registered_parent is None:
         identity, data = _checkpoint(body.checkpoint_reference, limit=CHECKPOINTS[body.model].byte_count)
         if not matches(body.model, identity.byte_count, identity.sha256):
@@ -280,7 +297,7 @@ def _plan_and_request(project, body, *, original=None, preparation=None, recorde
         original_initialization = original["plan"].get("initialization")
         if (identity != plan.checkpoint_identity
                 or original_initialization != initialization
-                and (original_initialization is not None or body.registered_parent is not None or body.resume_source is not None)):
+                and (original_initialization is not None or body.registered_parent is not None or body.tensor_parent is not None or body.resume_source is not None)):
             raise SubmissionError("retry_initialization_changed")
         plan = training_plan_builder.revalidate_training_plan(plan, root=root)
         from core.trainer.partition_store import assert_plan_allowed
@@ -349,6 +366,10 @@ def _plan_and_request(project, body, *, original=None, preparation=None, recorde
     if mode == "resume":
         return plan, None
     stage("request")
+    if evaluation_settings is not None:
+        return plan, execution_adapter.create_tensor_evaluation_request(
+            plan, project=project, publication_id=publication_id, settings=evaluation_settings,
+            snapshot_id=evaluation_snapshot_id)
     return _execution_request(project, body, plan, publication_id, data, recipe,
                               policy=cpu_policy() if body.profile == STRICT else None)
 
@@ -434,8 +455,35 @@ def _retry_source(store, body):
     raise SubmissionError("retry_ineligible")
 
 
+@contextmanager
+def _campaign_registry(project):
+    """Hold the verified registry while admission is decided."""
+    from core.storage import StorageError
+    from core.trainer.model_lake import ModelLake
+
+    lake = ModelLake(project)
+    try:
+        with lake._locked() as directory:
+            yield lake._read(directory)
+    except OSError as error:
+        _LOG.exception("Model registry could not be opened for Trainer admission")
+        raise StorageError("storage_unavailable") from error
+
+
+def _ready_tensor_source(store, body):
+    from core.trainer.training_history_archive import assert_retained
+    preparation = body.preparation
+    assert_retained(store, submission_id=preparation.submission_id)
+    source, prior = receipts.get(store, preparation.submission_id)
+    if (source is None or prior is not None or source["kind"] != "training" or source["phase"] != "preparing"
+            or (source.get("preparation") or {}).get("phase") != "ready"
+            or source["intent"] != preparation.model_dump(mode="json")):
+        raise SubmissionError("submission_conflict")
+
+
 def _project(record, run, *, active=False, wire=None):
-    contract = {"training": TrainerStartRequest, "evaluation": TrainerEvaluationRequest,
+    external = record["kind"] == "evaluation" and "preparation" in record["intent"]
+    contract = {"training": TrainerStartRequest, "evaluation": TrainerTensorEvaluationRequest if external else TrainerEvaluationRequest,
                 "retry": TrainerRetryRequest}[record["kind"]]
     try:
         intent = contract.model_validate(record["intent"]).model_dump(mode="json")
@@ -474,7 +522,9 @@ def _project(record, run, *, active=False, wire=None):
         **({"preparation_failure": record["preparation_failure"]} if "preparation_failure" in record else {}),
         **({"preparation_retry_of": record["preparation_retry_of"]} if record["schema_version"] == 3 else {}),
         **{key: intent[key] for key in ("experiment_name", "experiment_description", "prepare_only") if key in intent},
-        **({"evaluation_source_run_id": intent["source_run_id"], "evaluation_dataset": intent["dataset"],
+        **({"evaluation_intake_id": intent["preparation"]["tensor_parent"]["version_id"],
+            "evaluation_dataset": intent["dataset"]} if external else
+           {"evaluation_source_run_id": intent["source_run_id"], "evaluation_dataset": intent["dataset"],
             "evaluation_checkpoint_role": intent["checkpoint_role"]} if record["kind"] == "evaluation" else {})}
 
 
@@ -503,6 +553,9 @@ class TrainingSubmissions:
         """Advisory owner state only; no storage or compute discovery."""
         with self._lock:
             body = None if self._active is None else self._active.body
+            if isinstance(body, TrainerTensorEvaluationRequest) and body.project_scope == scope and source_run_id is None:
+                return {"submission_id": body.submission_id, "intake_id": body.preparation.tensor_parent.version_id,
+                        "dataset": body.dataset}
             if (isinstance(body, TrainerEvaluationRequest) and body.project_scope == scope
                     and (source_run_id is None or body.source_run_id == source_run_id)):
                 return {"submission_id": body.submission_id, "source_run_id": body.source_run_id,
@@ -512,19 +565,33 @@ class TrainingSubmissions:
     def evaluation_pending(self, scope, source_run_id=None):
         return self.evaluation_activity(scope, source_run_id) is not None
 
-    def _schedule(self, project, job):
+    def _schedule(self, project, job, *, admission_lease):
         self._active = job
-        self._thread = threading.Thread(target=self._execute, args=(project, job),
-                                        name="ctl-training-owner", daemon=True)
+        worker_lease = admission_lease.pop_all()
         try:
+            self._thread = threading.Thread(target=self._execute, args=(project, job),
+                                            kwargs={"admission_lease": worker_lease},
+                                            name="ctl-training-owner", daemon=True)
             self._thread.start()
-        except RuntimeError:
+        except BaseException as error:
             self._active = self._thread = None
-            domain._fail("executor_unavailable")
+            # Let admission finish any receipt recovery before releasing the lease.
+            admission_lease.enter_context(worker_lease)
+            if isinstance(error, RuntimeError):
+                domain._fail("executor_unavailable")
+            raise
+
+    def _schedule_accepted(self, project, job, record, admission_lease):
+        try:
+            self._schedule(project, job, admission_lease=admission_lease)
+        except Exception:
+            receipts.transition(job.store, job.body.submission_id, record["revision"], "failed",
+                                error="executor_unavailable")
+            raise
 
     def submit(self, project, body):
         intent = body.model_dump(mode="json")
-        kind = ("evaluation" if isinstance(body, TrainerEvaluationRequest) else
+        kind = ("evaluation" if isinstance(body, (TrainerEvaluationRequest, TrainerTensorEvaluationRequest)) else
                 "retry" if isinstance(body, TrainerRetryRequest) else "training")
         retry_of = body.source_run_id if kind == "retry" else None
         with self._lock:
@@ -552,20 +619,53 @@ class TrainingSubmissions:
                     if previous["intent"] != intent or previous["kind"] != kind:
                         raise SubmissionError("submission_conflict")
                     return _project(previous, previous_run)
-            with receipts.lease(store):
-                source_run_id = (body.source_run_id if kind in {"retry", "evaluation"} else
+            with ExitStack() as admission_lease:
+                admission_lease.enter_context(receipts.lease(store))
+                if isinstance(body, TrainerTensorEvaluationRequest):
+                    _ready_tensor_source(store, body)
+                    from core.trainer import operational_campaign as campaign
+                    from core.trainer.storage_resources import _run_state
+                    with _campaign_registry(project) as state:
+                        for reservation in campaign.campaigns(state) if campaign.closure(state) is None else ():
+                            if reservation["preparation"]["intent"]["submission_id"]==body.preparation.submission_id:
+                                runs,history=_run_state(project,store)
+                                if (campaign.preconditions(state,runs,history)["phase"]!="evaluate_original"
+                                        or intent["dataset"]!="independent_test"
+                                        or intent.get("snapshot_id")!=reservation["partition"]["test_snapshot_id"]
+                                        or intent["settings"]!=reservation["settings"]):
+                                    raise SubmissionError("campaign_population_mismatch")
+                elif isinstance(body, TrainerEvaluationRequest):
+                    from core.trainer import operational_campaign as campaign
+                    from core.trainer.storage_resources import _run_state
+                    with _campaign_registry(project) as state:
+                        reservations = campaign.campaigns(state)
+                        # An extra or mismatched evaluation would irreversibly
+                        # consume campaign history. Only adoption or an explicit
+                        # closure ends that restriction; failed work does not.
+                        if reservations and campaign.status(state) == "active":
+                            reservation = reservations[0]
+                            runs, history = _run_state(project, store)
+                            preparation_id = reservation["preparation"]["intent"]["submission_id"]
+                            source = next((r for r in history if r["submission_id"] == preparation_id), {})
+                            child = state["versions"].get(body.model_version_id)
+                            if (campaign.preconditions(state, runs, history)["phase"] != "evaluate_candidate"
+                                    or child is None or child["status"] != "candidate"
+                                    or child["source"]["run_id"] != body.source_run_id
+                                    or source.get("run_id") != body.source_run_id
+                                    or child["source"]["role"] != body.checkpoint_role
+                                    or body.profile != TRUSTED or body.device != "cpu"
+                                    or intent["dataset"] != "independent_test"
+                                    or intent.get("snapshot_id") != reservation["partition"]["test_snapshot_id"]
+                                    or intent["settings"] != reservation["settings"]):
+                                raise SubmissionError("campaign_population_mismatch")
+                source_run_id = (body.source_run_id if isinstance(body, (TrainerRetryRequest, TrainerEvaluationRequest)) else
                                  (intent.get("resume_source") or {}).get("source_run_id"))
                 assert_retained(store, submission_id=body.submission_id, run_id=source_run_id)
                 record, run, created = receipts.accept(store, kind=kind, intent=intent, retry_of=retry_of)
-            if not created:
-                return _project(record, run)
-            job = _Submission(body, store, "resume" if intent.get("prepare_only") is True else "start")
-            try:
-                self._schedule(project, job)
-            except domain.TrainingRunError:
-                receipts.transition(store, body.submission_id, record["revision"], "failed",
-                                    error="executor_unavailable")
-                raise
+                if not created:
+                    return _project(record, run)
+                job = _Submission(body, store, "resume" if intent.get("prepare_only") is True else "start")
+                self._schedule_accepted(project, job, record, admission_lease)
             return _project(record, None, active=True)
 
     def configuration(self, project, submission_id):
@@ -603,7 +703,8 @@ class TrainingSubmissions:
                 domain._fail("executor_unavailable")
             if self._active is not None:
                 raise SubmissionError("trainer_busy")
-            with receipts.lease(store):
+            with ExitStack() as admission_lease:
+                admission_lease.enter_context(receipts.lease(store))
                 # Recheck after acquiring the cross-process ownership lease.
                 assert_retained(store, submission_id=submission_id)
                 existing, linked = receipts.preparation_successor(store, submission_id)
@@ -616,12 +717,7 @@ class TrainingSubmissions:
                     raise SubmissionError("submission_corrupt")
                 record, _, _ = receipts.accept(store, kind="training", intent=intent,
                     preparation_retry_of=submission_id, preparation_retry_revision=expected_revision)
-            try:
-                self._schedule(project, _Submission(body, store, "resume"))
-            except domain.TrainingRunError:
-                receipts.transition(store, body.submission_id, record["revision"], "failed",
-                                    error="executor_unavailable")
-                raise
+                self._schedule_accepted(project, _Submission(body, store, "resume"), record, admission_lease)
             return _project(record, None, active=True)
 
     def continue_preparation(self, project, submission_id, *, expected_revision, launch=False):
@@ -631,7 +727,8 @@ class TrainingSubmissions:
             if self._active is not None:
                 raise SubmissionError("trainer_busy")
             store = _open(project, writable=True)
-            with receipts.lease(store):
+            with ExitStack() as admission_lease:
+                admission_lease.enter_context(receipts.lease(store))
                 record, run = receipts.get(store, submission_id)
                 if record is None:
                     raise SubmissionError("submission_not_found")
@@ -641,9 +738,19 @@ class TrainingSubmissions:
                 ready = (record.get("preparation") or {}).get("phase") == "ready"
                 if ready != launch:
                     raise SubmissionError("submission_conflict")
+                if launch and record["intent"].get("tensor_parent"):
+                    from core.trainer import operational_campaign as campaign
+                    from core.trainer.storage_resources import _run_state
+                    with _campaign_registry(project) as state:
+                        if campaign.closure(state) is None and any(
+                                r["preparation"]["intent"]["submission_id"]==submission_id for r in campaign.campaigns(state)):
+                            runs,history=_run_state(project,store)
+                            if campaign.preconditions(state,runs,history)["phase"]!="adapt":
+                                raise SubmissionError("campaign_chronology_unverified")
                 validate_new_training_workload(record["intent"])
                 body = TrainerStartRequest.model_validate(record["intent"])
-            self._schedule(project, _Submission(body, store, "launch" if launch else "resume"))
+                self._schedule(project, _Submission(body, store, "launch" if launch else "resume"),
+                               admission_lease=admission_lease)
             return _project(record, None, active=True)
 
     def get(self, project, submission_id, *, cancel=False):
@@ -724,7 +831,7 @@ class TrainingSubmissions:
                     item["experiment_name"] = intent.get("experiment_name")
                     item["experiment_description"] = intent.get("experiment_description")
                     item["epochs"] = intent["epochs"]
-                if record["kind"] == "evaluation":
+                if record["kind"] == "evaluation" and "source_run_id" in record["intent"]:
                     intent = record["intent"]
                     item["evaluation_source_run_id"] = intent["source_run_id"]
                     item["evaluation_dataset"] = intent["dataset"]
@@ -754,6 +861,10 @@ class TrainingSubmissions:
 
     def _prepare(self, project, job, record):
         body = job.body
+        if isinstance(body, TrainerTensorEvaluationRequest):
+            _ready_tensor_source(job.store, body)
+            return _plan_and_request(project, body.preparation, evaluation_settings=body.settings.model_dump(),
+                                     evaluation_snapshot_id=body.snapshot_id)
         if isinstance(body, TrainerEvaluationRequest):
             if body.device not in capabilities()["profiles"].get(body.profile, ()):
                 raise SubmissionError("host_profile_unavailable")
@@ -798,17 +909,17 @@ class TrainingSubmissions:
             stage_progress("ready" if job.mode == "resume" else "associate")
         return plan, request
 
-    def _execute(self, project, job):
+    def _execute(self, project, job, *, admission_lease):
         store, submission_id = job.store, job.body.submission_id
-        owned = False
+        admitted = False
         try:
-            with receipts.lease(store):
-                owned = True
+            with admission_lease:
                 record, _ = receipts.get(store, submission_id)
                 if record["phase"] == "accepted":
                     receipts.transition(store, submission_id, record["revision"], "preparing")
                 elif record["phase"] != "preparing" or job.mode == "start":
                     return
+                admitted = True
                 plan, request = self._prepare(project, job, record)
                 if job.mode == "resume":
                     return
@@ -823,11 +934,15 @@ class TrainingSubmissions:
                     # partition publication, even from another process. Older
                     # runs remain historical and are not rewritten.
                     evaluation=execution.get("evaluation")
-                    guard=nullcontext() if evaluation else snapshot_publication_lock(resolve_training_root(project=project))
-                    with guard:
-                        if not evaluation:
+                    imported = evaluation and "intake_id" in evaluation
+                    guard=nullcontext() if evaluation and not imported else snapshot_publication_lock(resolve_training_root(project=project))
+                    with guard, ExitStack() as admission:
+                        if imported:
+                            _ready_tensor_source(store, job.body)
+                        if not evaluation or imported:
                             from core.trainer.partition_store import assert_plan_allowed
-                            assert_plan_allowed(project,plan)
+                            from .annotation_persistence.save_coordination import dataset_export_lock
+                            assert_plan_allowed(project, plan, admission=admission, dataset_guard=dataset_export_lock)
                         run = create_provider_training_run(plan, store=store, request_sha256=request.sha256,
                             evaluation=evaluation, submission_id=submission_id,
                             publication_id=execution["publication_id"], execution_request=request)
@@ -839,8 +954,8 @@ class TrainingSubmissions:
                         self._uncertain = True
         except Exception as error:
             code = _failure(error)
-            if not owned:
-                return
+            if not admitted:
+                _LOG.exception("Trainer worker admission failed for submission %s", submission_id)
             if code == "cancellation_requires_intervention":
                 with self._lock:
                     self._uncertain = True
@@ -848,7 +963,9 @@ class TrainingSubmissions:
             try:
                 current, linked = receipts.get(store, submission_id)
                 if current is not None and linked is None and current["phase"] in {"accepted", "preparing"}:
-                    diagnostic = preparation_diagnostics.capture(error) if current["kind"] == "training" else None
+                    diagnostic = preparation_diagnostics.capture(error)
+                    if current["kind"] != "training" and diagnostic and diagnostic["kind"] != "independent_test":
+                        diagnostic = None
                     receipts.transition(store, submission_id, current["revision"], "failed",
                                         error=code, diagnostic=diagnostic)
             except domain.TrainingRunError:

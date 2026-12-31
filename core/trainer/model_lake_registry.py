@@ -4,6 +4,7 @@ import math
 import re
 
 from . import training_run as domain
+from . import human_loop
 from .model_lake import MAX_VERSIONS, _digest, _fail, canonical_json
 from .model_lake_science import validate_rules, verify_evidence
 from .training_capacity import RESEARCH_RECIPES, SMOKE_RECIPE, production_envelope
@@ -62,7 +63,7 @@ def _source(source):
     _require(type(source["role"]) is str and source["role"] in ("best", "last"))
     plan = training_plan_from_dict(source["plan"])
     target = resolve_model_target(plan.model_identity)
-    validate_pinned_origin(source["plan"], target.resource_name)
+    validate_pinned_origin(source["plan"], target.resource_name, allow_tensor=True)
     domain._integer(source["bytes"], 1, production_envelope(target.resource_name).checkpoint)
     if source["epoch"] is None:
         _require(source["metrics"] is None)
@@ -93,7 +94,13 @@ def _source(source):
             continue
         _require(type(value) is str and _VERSION_TAG.fullmatch(value) is not None)
     _require(software["ultralytics_version"] == "8.4.2" and software["torch_version"] == "2.8.0+cu126")
+    from .training_initialization import tensor_of
     profile = source["execution_profile"]
+    if imported := tensor_of(source["plan"]):
+        from models.ultralytics.train.tensor_weights import tensor_recipe
+        _require(imported["operation"] == "adapt" and profile == imported["profile"]
+                 and source["platform"] == "windows" and source["device"] == "cpu"
+                 and source["recipe_profile"] == tensor_recipe(source["plan"]))
     _require(profile in ("trusted-local-v1", "strict-linux-cpu-v1") and source["platform"] in ("linux", "windows"))
     _require(type(source["device"]) is str and _DEVICE.fullmatch(source["device"]) is not None)
     _require(profile != "strict-linux-cpu-v1" or (source["platform"], source["device"]) == ("linux", "cpu"))
@@ -186,9 +193,22 @@ def _apply(lake, replay, versions, event, prior):
         replay["active"] = item["id"]
 
 
+def intake_evaluations(state, intake_id):
+    """Project portable evaluations from the append-only registry events."""
+    return {event["evaluation_id"]: event["entry"] for event in state["events"]
+            if event["action"] == "attach_intake_evaluation" and event["intake_id"] == intake_id}
+
+
 def validate_state(lake, state):
     versions = state["versions"]
     _require(type(versions) is dict and len(versions) <= MAX_VERSIONS)
+    staged = state.get("intake", {})
+    _require(type(staged) is dict and len(staged) + len(versions) <= MAX_VERSIONS)
+    _require((state["schema_version"] >= 2) == bool(staged))
+    pending = set(staged)
+    intake_entries = {}
+    intake_runs = set()
+    campaign_count = 0
     seen_sources = set()
     for version_id, item in versions.items():
         domain._sha(version_id)
@@ -211,13 +231,90 @@ def validate_state(lake, state):
     prior = None
     for revision, event in enumerate(state["events"], 1):
         action = event["action"]
-        _fields(event, ("revision", "action", "at", *_FIELDS[action]))
+        if action == "stage_weights":
+            from .model_intake import validate
+            _fields(event, ("revision", "action", "at", "intake_id"))
+            _time(event["at"])
+            _require(type(event["revision"]) is int and event["revision"] == revision)
+            key = event["intake_id"]
+            _require(key in pending and staged[key]["id"] == key)
+            validate(state["scope"], staged[key])
+            origin = staged[key]["origin"]
+            if origin["kind"] == "converted_tensor":
+                source = origin["source"]
+                _require(source["id"] in staged and source["id"] not in pending and staged[source["id"]] == source)
+            pending.remove(key)
+            replay["events"].append(event)
+            prior = event
+            continue
+        if action == "attach_intake_evaluation":
+            from .model_lake_evidence import verify_intake_evidence
+
+            _fields(event, ("revision", "action", "at", "intake_id", "evaluation_id", "run_id", "entry"))
+            _time(event["at"])
+            _require(type(event["revision"]) is int and event["revision"] == revision)
+            key, evidence_id = event["intake_id"], event["evaluation_id"]
+            domain._sha(key)
+            domain._sha(evidence_id)
+            domain._uuid(event["run_id"])
+            _require(key in staged and key not in pending)
+            seen = intake_entries.setdefault(key, set())
+            _require(len(seen) < 8 and evidence_id not in seen and event["run_id"] not in intake_runs)
+            entry = event["entry"]
+            verify_intake_evidence(entry, staged[key], state["scope"], evidence_id)
+            _require(entry["result"]["run_id"] == event["run_id"])
+            seen.add(evidence_id)
+            intake_runs.add(event["run_id"])
+            replay["events"].append(event)
+            prior = event
+            continue
+        from . import operational_campaign as campaign
+        if action in (campaign.DECLARATION, campaign.ADOPTION, campaign.ROLLBACK, campaign.CLOSURE):
+            _time(event["at"])
+            _require(type(event["revision"]) is int and event["revision"] == revision)
+            if action == campaign.DECLARATION:
+                _fields(event, ("revision", "action", "at", "campaign"))
+                record = event["campaign"]
+                key = record["anchor"]["id"]
+                _require(campaign_count == 0 and key in staged and key not in pending)
+                campaign.validate_campaign(record, state["scope"], staged[key], replay["policy"], revision)
+                campaign_count += 1
+            elif action == campaign.ADOPTION:
+                _fields(event, ("revision", "action", "at", "version_id", "previous_active",
+                                "report", "history", "reason", "limitations_acknowledged"))
+                lake._reason(event["reason"])
+                campaign.replay_adoption(replay, staged, event)
+            elif action == campaign.CLOSURE:
+                _fields(event, ("revision", "action", "at", "campaign_id", "reason"))
+                lake._reason(event["reason"])
+                campaign.replay_closure(replay, event)
+            else:
+                _fields(event, ("revision", "action", "at", "version_id", "previous_active",
+                                "intake_id", "campaign_id", "reason"))
+                lake._reason(event["reason"])
+                campaign.replay_rollback(replay, staged, event)
+            replay["events"].append(event)
+            prior = event
+            continue
+        fields = human_loop.FIELDS.get(action)
+        _fields(event, ("revision", "action", "at", *(fields if fields is not None else _FIELDS[action])))
         _require(type(event["revision"]) is int and event["revision"] == revision)
         _time(event["at"])
         if "reason" in event:
             lake._reason(event["reason"])
-        _apply(lake, replay, versions, event, prior)
+        if action == "register":
+            from .training_initialization import tensor_of
+            from .model_intake import validate_anchor
+            if imported := tensor_of(versions[event["version_id"]]["source"]["plan"]):
+                _require(imported["version_id"] not in pending)
+                validate_anchor(state, imported)
+        if fields is not None:
+            human_loop.apply(replay, event)
+        else:
+            _apply(lake, replay, versions, event, prior)
         replay["events"].append(event)
         prior = event
+    _require(not pending and ((state["schema_version"] == 4) == bool(campaign_count))
+             and (state["schema_version"] == 4 or ((state["schema_version"] == 3) == bool(intake_entries))))
     for key in ("active", "baseline", "policy", "versions"):
         _same(replay[key], state[key])

@@ -454,7 +454,48 @@ export interface SAMPromptData {
   mask_polygons?: [number, number][][];
 }
 
+export type FeedbackShape =
+  | { kind: 'box'; label: string; geometry: [number, number, number, number] }
+  | { kind: 'polygon'; label: string; geometry: [number, number][] };
+
+export interface DetectContext {
+  before: Record<string, FeedbackShape>;
+  complete_search: boolean;
+}
+
+export interface DetectCapture {
+  imageId: number;
+  datasetVersion: number;
+  batchId: string;
+  displayedIds: string[];
+  unresolvedIds?: string[];
+  saveWithoutFeedback?: boolean;
+  retryAfterNetworkFailure?: boolean;
+}
+
+export interface AutomaticFeedbackSave {
+  batch_id: string;
+  displayed_ids: string[];
+  canvas_ids: (string | null)[];
+  drawn_ids: string[];
+  reviewed_empty: boolean;
+  unresolved_ids?: string[];
+  skip_capture?: boolean;
+  retry_after_network_failure?: boolean;
+  empty_revision?: string;
+  class_assignments?: Record<string, 'default' | 'human'>;
+}
+
+export interface FeedbackSave {
+  request_id: string;
+  expected_revision: string;
+  reviewed_empty: boolean;
+}
+
 export interface PredictResponse {
+  proposal_ids?: string[];
+  feedback_batch_id?: string | null;
+  feedback_warning?: string | null;
   provenance?: AIRuntimeIdentity | null;
   boxes: [number, number, number, number][];
   labels: string[];
@@ -644,6 +685,8 @@ export interface PolygonMergeCandidate {
 export interface BoxAnnotation {
   /** Client-side UUID – stripped before sending to backend. */
   id: string;
+  feedbackDrawn?: boolean;
+  feedbackClass?: 'unassigned' | 'default' | 'human';
   x1: number;
   y1: number;
   x2: number;
@@ -667,6 +710,8 @@ export interface BoxAnnotation {
 export interface PolygonAnnotation {
   /** Client-side UUID – stripped before sending to backend. */
   id: string;
+  feedbackDrawn?: boolean;
+  feedbackClass?: 'unassigned' | 'default' | 'human';
   points: [number, number][];
   label: string;
   instance_id?: number;
@@ -718,6 +763,7 @@ export interface ClientAnnotations {
 
 /** A single undo/redo snapshot. */
 export interface HistorySnapshot {
+  detectCapture?: DetectCapture;
   boxes: BoxAnnotation[];
   polygons: PolygonAnnotation[];
 }

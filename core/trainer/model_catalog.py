@@ -14,10 +14,12 @@ MAX_VERIFY_BYTES = 2 << 30
 _ERRORS = (StorageError, TrainingRunError, ModelLakeError, OSError)
 
 
-def discover(project_row):
+def discover(project_row, *, include_weights=False):
     root = paths.resolve_application_root()
     versions, issues = [], []
     result = {"versions": versions, "issues": issues, "truncated": False}
+    if include_weights:
+        result["weights"] = []
     if paths.inspect_path(root) is None:
         return result
     app = ApplicationStorage.open(root_override=root)
@@ -68,6 +70,20 @@ def discover(project_row):
                         break
                     remaining -= size
                     rows.append(row)
+                if include_weights:
+                    from .model_intake import TENSOR_ORIGINS
+                    for entry in state.get("intake", {}).values():
+                        if entry["origin"]["kind"] not in TENSOR_ORIGINS:
+                            continue
+                        row = {key: entry[key] for key in ("id", "name", "sha256")}
+                        row.update(source_scope=scope, source_label=lake.project.project_root.name,
+                                   revision=state["revision"])
+                        size = len(paths.canonical_json(row))
+                        if size > remaining or len(result["weights"]) >= MAX_ROWS:
+                            result["truncated"] = True
+                            break
+                        remaining -= size
+                        result["weights"].append(row)
             versions.extend(rows)
         except _ERRORS as error:
             issues.append({"source_scope": scope, "code": getattr(error, "code", "storage_unavailable")})

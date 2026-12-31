@@ -103,7 +103,7 @@ export default function LocalTrainingPanel({scope, id, onFollow, onResults}: Pro
     <p role="status">{unavailable ? 'Run details are temporarily unavailable.' : 'Loading training monitor…'}</p>
   </section>
   const done = TERMINAL.has(run.state)
-  const trainingRun = run.execution_kind === 'ultralytics_train_v1' && !run.evaluation_source_run_id
+  const trainingRun = run.execution_kind === 'ultralytics_train_v1' && !run.evaluation_source_run_id && !run.evaluation_intake_id
   const stale = unavailable || Boolean(live?.latest && live.latest.phase !== 'verifying' && live.age_ms > 15000)
   const current = !done && !stale && run.state === 'RUNNING' ? live?.latest : null
   const starting=trainingRun&&observedWork.current!==scope+':'+id&&isTrainingStarting(run,live?.latest)

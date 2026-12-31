@@ -33,6 +33,9 @@ export function AnnotationSummary({state,busy,openVersion,perform,refresh}:{stat
   const active=state.versions.find(version=>version.id===state.active)
   const {runtime}=state
   const [preferred,setPreferred]=useState('')
+  const [originalConsent,setOriginalConsent]=useState('')
+  const anchor=state.operational_selection?.kind==='intake'?state.intake?.find(row=>row.id===state.operational_selection?.id):undefined
+  const anchorConsentKey=anchor?state.revision+':'+anchor.sha256:''
   const choices=state.versions.filter(version=>version.status!=='rejected'&&!version.compatibility_error)
   const chosen=choices.find(version=>version.id===preferred)??choices.find(version=>version.id===runtime.version_id)??choices[0]
   return <section className="panel min-w-0 p-4" aria-label="Annotation model">
@@ -40,7 +43,7 @@ export function AnnotationSummary({state,busy,openVersion,perform,refresh}:{stat
       <div className="min-w-0 flex-1">
         <h2 className="text-sm font-semibold text-gray-100">Annotation model</h2>
         <dl className="mt-2 grid gap-3 sm:grid-cols-2">
-          <div className="min-w-0"><dt className="text-xs text-gray-400">Active selection</dt><dd className="mt-1 break-words font-medium">{versionName(active)||named(state,state.active)||'Not selected'}</dd>{active&&<p className="mt-0.5 text-xs text-gray-400">{active.role} checkpoint</p>}</div>
+          <div className="min-w-0"><dt className="text-xs text-gray-400">Active selection</dt><dd className="mt-1 break-words font-medium">{anchor?(anchor.name||short(anchor.id))+' (original rollback anchor)':versionName(active)||named(state,state.active)||'Not selected'}</dd>{active&&<p className="mt-0.5 text-xs text-gray-400">{active.role} checkpoint</p>}</div>
           <div className="min-w-0"><dt className="text-xs text-gray-400">Currently loaded</dt><dd className="mt-1 break-words text-sm text-gray-200">{loadedLabel(state)}</dd></div>
         </dl>
       </div>
@@ -52,7 +55,12 @@ export function AnnotationSummary({state,busy,openVersion,perform,refresh}:{stat
         <TrainerRefreshButton disabled={busy} onRefresh={refresh}/>
       </div>
     </div>
-    {!active&&<div className="mt-3 border-t border-gray-700 pt-3">
+    {state.operational_selection?.evaluation_settings&&<p className="mt-2 text-xs text-gray-400">Reserved annotation configuration: {state.operational_selection.evaluation_settings.image_size} px, confidence {state.operational_selection.evaluation_settings.confidence_ppm/1e6}, IoU {state.operational_selection.evaluation_settings.iou_ppm/1e6}, maximum {state.operational_selection.evaluation_settings.max_detections} detections, CPU FP32, fixed-square letterboxing and single-label NMS. Preview is exploratory.</p>}
+    {anchor&&<div className="mt-3 space-y-2 border-t border-gray-700 pt-3 text-sm">
+      <label className="flex items-start gap-2"><input type="checkbox" disabled={busy||runtime.loading} checked={originalConsent===anchorConsentKey} onChange={event=>setOriginalConsent(event.target.checked?anchorConsentKey:'')}/>I trust this exact original tensor checkpoint. Load the restored original on CPU.</label>
+      <button className="btn-primary" disabled={busy||runtime.loading||originalConsent!==anchorConsentKey} onClick={()=>{setOriginalConsent('');void perform('/load',{device:'cpu',trust_acknowledged:true})}}>Load restored original</button>
+    </div>}
+    {!active&&!anchor&&<div className="mt-3 border-t border-gray-700 pt-3">
       <p className="text-xs text-gray-400">Registration does not load or activate a model. Choose a registered checkpoint to use it for annotation.</p>
       {choices.length>0?<div className="mt-2 flex flex-wrap items-end gap-2">
         <label className="min-w-0 max-w-full text-xs text-gray-400">Registered checkpoint
@@ -64,7 +72,7 @@ export function AnnotationSummary({state,busy,openVersion,perform,refresh}:{stat
           onClick={()=>chosen&&openVersion(chosen.id,'annotation')}>Use for annotation</button>
       </div>:<p className="mt-1 text-xs text-gray-400">No compatible registered checkpoints are available.</p>}
     </div>}
-    {runtime.version_id&&runtime.version_id!==state.active&&<p className="mt-2 text-xs text-gray-400">The loaded model differs from the persistent active selection.</p>}
+    {runtime.version_id&&runtime.version_id!==(anchor?.id??state.active)&&<p className="mt-2 text-xs text-gray-400">The loaded model differs from the persistent active selection.</p>}
     <div className="mt-2 space-y-1"><RuntimeStatus state={state}/></div>
   </section>
 }
@@ -75,18 +83,20 @@ export function AnnotationControls({state,version,detail,busy,perform}:{state:La
   const [consent,setConsent]=useState('')
   const [reason,setReason]=useState('')
   const active=state.active===version.id
+  const reservation=active&&state.operational_selection?.id===version.id?state.operational_selection:undefined
+  const effectiveDevice=reservation?'cpu':device
   const preview=version.status==='candidate'
   const baseline=state.baseline?.version_id===version.id
   const selectable=!active&&version.status!=='rejected'&&(baseline||version.status==='superseded')
   const verified=detail.verification==='verified'
   const allowed=verified&&!version.compatibility_error&&version.status!=='rejected'
   // Trust is tied to the exact registry revision, checkpoint and requested device.
-  const consentKey=`${state.revision}:${version.id}:${version.sha256}:${device}:${active?'load':'preview'}`
+  const consentKey=`${state.revision}:${version.id}:${version.sha256}:${effectiveDevice}:${active?'load':'preview'}`
   const loading=busy||runtime.loading
   function load(){
     if(!allowed||loading||consent!==consentKey||(!active&&!preview))return
     setConsent('')
-    void perform(active?'/load':`/versions/${version.id}/preview`,{device,trust_acknowledged:true})
+    void perform(active?'/load':`/versions/${version.id}/preview`,{device:effectiveDevice,trust_acknowledged:true})
   }
   return <section aria-label="Annotation controls" className="mt-3 space-y-3">
     <p className="text-sm text-gray-300">Currently loaded: {loadedLabel(state)}</p>
@@ -108,8 +118,9 @@ export function AnnotationControls({state,version,detail,busy,perform}:{state:La
           }}>Select for annotation</button>
         </div>}
         {(active||preview)&&<div className="space-y-2">
-          <label className="block text-xs text-gray-400">Inference device<select className="input mt-1 block w-full" value={device}
-            disabled={loading} onChange={event=>{setConsent('');setDevice(event.target.value as typeof device)}}>
+          {reservation?.evaluation_settings&&<p className="text-sm text-gray-400">Operational CPU FP32: {reservation.evaluation_settings.image_size} px, confidence {reservation.evaluation_settings.confidence_ppm/1e6}, IoU {reservation.evaluation_settings.iou_ppm/1e6}, maximum {reservation.evaluation_settings.max_detections} detections, fixed-square letterboxing and single-label NMS. Prediction settings are locked to this reservation.</p>}
+          <label className="block text-xs text-gray-400">Inference device<select className="input mt-1 block w-full" value={effectiveDevice}
+            disabled={loading||!!reservation} onChange={event=>{setConsent('');setDevice(event.target.value as typeof device)}}>
             <option value="cpu">CPU</option><option value="cuda">CUDA</option>
           </select></label>
           <label className="flex items-start gap-2 text-sm text-gray-300"><input className="mt-1" type="checkbox" checked={consent===consentKey}

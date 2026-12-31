@@ -129,7 +129,9 @@ def _references(runs, receipts, lake):
         if evaluation:
             selection = evaluation.get("selection") or {}
             add("snapshot", selection.get("snapshot_id"), "run", run_id, "retained_evaluation_snapshot", True)
-            add("workspace", evaluation["source_run_id"], "run", run_id, "evaluation_source", active)
+            add("provider_publication", evaluation.get("source_publication_id"), "run", run_id,
+                "retained_evaluation_source_dataset", live or run["state"] == "SUCCEEDED")
+            add("workspace", evaluation.get("source_run_id"), "run", run_id, "evaluation_source", active)
         parent = (run["plan"].get("initialization") or {}).get("version_id")
         add("model_version", parent, "run", run_id, "registered_parent", live)
         from .training_continuation import continuation_of
@@ -140,7 +142,7 @@ def _references(runs, receipts, lake):
         live = receipt["phase"] in {"accepted", "preparing"}
         reason = "pending_preparation" if live else "historical_submission"
         prep = receipt.get("preparation") or {}
-        add("snapshot", intent.get("snapshot_id"), "submission", receipt["submission_id"],
+        add("snapshot", intent.get("preparation", intent).get("snapshot_id"), "submission", receipt["submission_id"],
             reason if live else "retained_submission_snapshot", True)
         publication = prep.get("publication_id") or receipt["publication_id"]
         if live and not publication:
@@ -153,7 +155,7 @@ def _references(runs, receipts, lake):
             add("workspace", receipt["retry_of"], "submission", receipt["submission_id"], "linked_retry", live)
         if receipt["kind"] == "evaluation":
             add("workspace", intent.get("source_run_id"), "submission", receipt["submission_id"], "pending_evaluation", live)
-            add("snapshot", (intent.get("selection") or {}).get("snapshot_id"),
+            add("snapshot", intent.get("snapshot_id") or (intent.get("selection") or {}).get("snapshot_id"),
                 "submission", receipt["submission_id"], reason if live else "retained_submission_snapshot", True)
     for version_id, version in lake["versions"].items():
         source = version["source"]
@@ -176,6 +178,31 @@ def _references(runs, receipts, lake):
         add("model_version", baseline["version_id"], "model_lake", baseline["evaluation_id"],
             "scientific_baseline", True)
     for event in lake["events"]:
+        if event.get("action") == "human_loop_prepare":
+            for identifier in (event["snapshot_id"], *(item["snapshot_id"] for item in event["tests"])):
+                add("snapshot", identifier, "human_loop", event["cycle_id"], "retained_cycle_snapshot", True)
+        if event.get("action") == "declare_operational_campaign":
+            campaign = event["campaign"]
+            for field in ("population_snapshot_id","training_snapshot_id","test_snapshot_id"):
+                add("snapshot", campaign["partition"][field], "operational_campaign", campaign["id"],
+                    "reserved_operational_population", True)
+            add("provider_publication", campaign["preparation"]["publication_id"],
+                "operational_campaign", campaign["id"], "reserved_operational_preparation", True)
+            add("model_artifact", campaign["anchor"]["sha256"], "operational_campaign", campaign["id"],
+                "original_rollback_anchor", True)
+        if event.get("action") == "attach_intake_evaluation":
+            result = event["entry"]["result"]
+            evidence_id = event["evaluation_id"]
+            intent = result["evaluation"]
+            add("workspace", result["run_id"], "evaluation_evidence", evidence_id, "portable_evidence", False)
+            add("snapshot", result["provenance"]["snapshot_id"], "evaluation_evidence", evidence_id,
+                "retained_intake_source_snapshot", True)
+            add("snapshot", (intent.get("selection") or {}).get("snapshot_id"), "evaluation_evidence",
+                evidence_id, "retained_intake_evaluation_snapshot", True)
+            add("provider_publication", intent.get("source_publication_id"), "evaluation_evidence",
+                evidence_id, "retained_intake_source_dataset", True)
+            add("provider_publication", result["provenance"]["publication_id"], "evaluation_evidence",
+                evidence_id, "retained_intake_evaluation_dataset", True)
         previous = event.get("previous_active")
         add("model_version", previous, "model_lake_revision", str(event["revision"]), "rollback_history", True)
     return values, active_provider
@@ -216,6 +243,7 @@ def inventory(project, *, store=None, lake_state=None):
                       "details": details or labels.describe("run" if kind in ("workspace","execution_workspace") else kind, id)})
 
     base = root / "snapshots" / "v1"
+    composition_dependencies = {}
     for name in _entries(base):
         if name == ".staging":
             for stage in _entries(base / name):
@@ -224,8 +252,12 @@ def inventory(project, *, store=None, lake_state=None):
         elif _DIGEST.fullmatch(name):
             from .snapshot_reclamation import describe
             try:
-                status, spec = describe(base / name, name, scope)
+                status, spec, receipt = describe(base / name, name, scope)
                 details = labels.snapshot(name, spec)
+                if receipt:
+                    details["composition_kind"] = receipt["kind"]
+                    if status != "reclaimed" and receipt["kind"] == "adaptation":
+                        composition_dependencies[name] = [test["snapshot_id"] for test in receipt["independent_tests"]]
                 blockers = ()
             except (ValueError, OSError, TypeError, KeyError, AttributeError, OverflowError):
                 details = {"name": "Frozen dataset", "metadata_unavailable": True}
@@ -276,6 +308,12 @@ def inventory(project, *, store=None, lake_state=None):
             references[("snapshot",bound)].append({
                 "kind":"provider_publication", "id":item["id"], "reason":"retained_prepared_dataset",
                 "live":True, "name":detail.get("name") or "Prepared dataset"})
+    for composition, tests in composition_dependencies.items():
+        for identifier in tests:
+            references[("snapshot", identifier)].append({
+                "kind": "snapshot", "id": composition, "reason": "composition_independent_test",
+                "live": True, "name": "Adaptation composition",
+            })
     unknown_partitions = False
     if any(item["kind"] == "snapshot" for item in items):
         from . import partition_store
@@ -358,8 +396,9 @@ def inventory(project, *, store=None, lake_state=None):
             add("evaluation_evidence", evidence_id, logical=len(domain._canonical(evidence)),
                 blockers=("registered_evaluation_history",))
     for name in _entries(owned_models.root):
-        if name.endswith(".pt") and _DIGEST.fullmatch(name[:-3]):
-            add("model_artifact", name[:-3], path=owned_models.root / name,
+        digest, _, suffix = name.rpartition(".")
+        if suffix in {"pt", "safetensors"} and _DIGEST.fullmatch(digest):
+            add("model_artifact", digest, path=owned_models.root / name,
                 blockers=("registered_or_unverified_custody",))
 
     return _inventory_response(scope, items, root, lake.get("capacity", {}).get("limit_bytes"))
@@ -403,11 +442,15 @@ def _workspace_status(path, run):
 
 
 def snapshot_details(project, snapshot_id):
+    from .composition_snapshot import read_receipt
+
     domain._sha(snapshot_id)
     snapshot = load_materialized_snapshot(project.trainer_root, snapshot_id)
     runs, receipts = _run_state(project, None)
     labels = catalog.DatasetCatalog(runs, receipts, {"versions": {}})
+    receipt = read_receipt(snapshot)
     return {"project_scope": project.scope_id, "snapshot_id": snapshot_id,
+            **({"composition": receipt} if receipt else {}),
             "summary": snapshot.spec.summary.to_dict(),
             "details": labels.snapshot(snapshot_id, snapshot.spec),
             "previous_splits": labels.previous_splits(snapshot_id, snapshot.spec),

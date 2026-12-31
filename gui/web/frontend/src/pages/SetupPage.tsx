@@ -1,5 +1,5 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
+import { Link, useLocation, useNavigate } from 'react-router-dom'
 import {
   api,
   isDatasetValidationJobNotFoundError,
@@ -413,10 +413,12 @@ export default function SetupPage({
   backendInstanceId?: string | null
 }) {
   const navigate = useNavigate()
+  const handoff = useLocation().state
   const setDataset = useStore((s) => s.setDataset)
 
   // ── Local state ──
-  const [datasetPath, setDatasetPath] = useState(() => loadWebSession()?.datasetPath ?? '')
+  const [datasetPath, setDatasetPath] = useState(() => typeof handoff?.datasetPath === 'string'
+    ? handoff.datasetPath : loadWebSession()?.datasetPath ?? '')
   const [labelsInput, setLabelsInput] = useState('')
   const [validatedStats, setValidatedStats] = useState<DatasetStats | null>(null)
   const [busyOp, setBusyOp] = useState<BusyOp>(null)
@@ -635,7 +637,14 @@ export default function SetupPage({
         const stats = result.stats ?? (validationPassed ? validatedStats : null)
         setDataset(datasetPath.trim(), result.images, finalLabels, initialSourceLabels, stats, result.review_generation)
         setStatus('success', result.message || 'Dataset loaded successfully.')
-        setTimeout(() => navigate('/annotate'), 400)
+        const destination = datasetPath.trim() === handoff?.datasetPath
+        const cycle = destination && typeof handoff?.humanLoopCycle === 'string' &&
+          /^[a-f0-9]{32}$/.test(handoff.humanLoopCycle) ? handoff.humanLoopCycle : null
+        const annotationModel = destination ? handoff?.annotationModel : undefined
+        setTimeout(() => {
+          if (cycle) navigate('/human-loop?' + new URLSearchParams({cycle}))
+          else navigate('/annotate', {state: annotationModel ? {annotationModel} : null})
+        }, 400)
       } else {
         setStatus('error', result.message || 'Failed to load dataset.')
       }
@@ -684,6 +693,7 @@ export default function SetupPage({
         <p className="mt-1.5 text-sm text-gray-400">
           Configure your dataset and labels to start annotating
         </p>
+        <Link to="/human-loop" className="btn-ghost mt-2 text-sm">Human Loop</Link>
       </div>
 
       {/* ── Main card column ── */}

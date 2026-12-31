@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
-import { useStore } from '../../store'
+import { captureCanvas, useStore } from '../../store'
 import { api, isStaleAIPredictionError } from '../../api/client'
 import type { PredictResponse, SAMPromptData } from '../../types'
 import { formatExportLabel } from '../../lib/exportFormatLabels'
@@ -62,15 +62,17 @@ export default function RightPanel() {
   const setSaveSeverityAnnotations = useStore((s) => s.setSaveSeverityAnnotations)
   const aiStatus = useStore((s) => s.aiStatus)
   const currentImageId = useStore((s) => s.currentImageId)
+  const datasetVersion = useStore((s) => s.datasetVersion)
   const runningPrediction = useStore((s) => s.runningPrediction)
   const boxes = useStore((s) => s.boxes)
   const addBox = useStore((s) => s.addBox)
-  const removeBoxesByIds = useStore((s) => s.removeBoxesByIds)
   const addPolygon = useStore((s) => s.addPolygon)
   const clearSamPromptPoints = useStore((s) => s.clearSamPromptPoints)
   const beginSamPolygonEdit = useStore((s) => s.beginSamPolygonEdit)
   const samEditTargetPolygonId = useStore((s) => s.samEditTargetPolygonId)
   const polygons = useStore((s) => s.polygons)
+  const savingOrLoading = useStore((s) => s.savingAnnotations || s.loadingAnnotations || s.loadingImage)
+  const emptyConfirmation = useStore((s) => s.emptyConfirmation)
 
   const selectedBoxes = useMemo(() => boxes.filter((b) => b.selected), [boxes])
   const selectedPolygons = useMemo(() => polygons.filter((p) => p.selected), [polygons])
@@ -172,6 +174,10 @@ export default function RightPanel() {
     if (values.size === 1) return values.values().next().value ?? false
     return null
   }, [selectedCount, selectedBoxes, selectedPolygons])
+  const annotationReviewStatus = !selectedCount ? 'No annotation selected'
+    : reviewNeedsValue === null || selectedReviewStatusValue === MIXED_SELECTION_VALUE ? 'Mixed review states'
+      : reviewNeedsValue ? 'Quality review pending'
+        : selectedReviewStatusValue === 'reviewed' ? 'Quality review complete' : 'No review requested'
   const candidateSelection = useMemo(() => {
     if (!selectedCount) return { value: [] as string[], mixed: false }
     const key = (v: string[]) => [...new Set(v)].sort((a, b) => a.localeCompare(b)).join('|')
@@ -360,12 +366,12 @@ export default function RightPanel() {
 
   const applyPredictResult = useCallback(
     (result: PredictResponse) => {
-      if ((result.boxes?.length ?? 0) > 0 || (result.polygons?.length ?? 0) > 0) {
-        pushHistory()
-      }
-
-      const fallbackLabel = useStore.getState().defaultDrawLabel ?? ''
-      const modelId = safeModelId(result.provenance?.version_id ?? result.provenance?.model)
+      const modelId = safeModelId(result.provenance?.model)
+      const modelVersion = result.provenance?.version_id ?? null
+      const { labels, defaultDrawLabel } = useStore.getState()
+      const drawClass = labels.filter(label => label === defaultDrawLabel).length === 1 ? defaultDrawLabel : ''
+      const proposalLabel = (index: number) => result.labels?.[index]?.trim() || drawClass
+      const classSource = (index: number) => result.labels?.[index]?.trim() ? undefined : drawClass ? 'default' : 'unassigned'
 
       result.boxes.forEach((box, i) => {
         addBox({
@@ -373,22 +379,24 @@ export default function RightPanel() {
           y1: box[1],
           x2: box[2],
           y2: box[3],
-          label: result.labels?.[i] || fallbackLabel,
+          label: proposalLabel(i),
+          feedbackClass: classSource(i),
           score: result.scores[i],
-          provenance: { origin: 'ai', ai_assisted: true, model_id: modelId, initial_score: Number.isFinite(result.scores?.[i]) ? result.scores[i] : null, human_modified: false, human_confirmed: true },
-        })
+          provenance: { origin: 'ai', ai_assisted: true, model_id: modelId, model_version: modelVersion, initial_score: Number.isFinite(result.scores?.[i]) ? result.scores[i] : null, human_modified: false, human_confirmed: false },
+        }, result.proposal_ids?.[i])
       })
 
       const polygonLabelOffset = result.boxes.length
       result.polygons.forEach((pts, i) => {
         addPolygon({
           points: pts as [number, number][],
-          label: result.labels?.[polygonLabelOffset + i] || fallbackLabel,
-          provenance: { origin: 'ai', ai_assisted: true, model_id: modelId, initial_score: null, human_modified: false, human_confirmed: true },
-        })
+          label: proposalLabel(polygonLabelOffset + i),
+          feedbackClass: classSource(polygonLabelOffset + i),
+          provenance: { origin: 'ai', ai_assisted: true, model_id: modelId, model_version: modelVersion, initial_score: null, human_modified: false, human_confirmed: false },
+        }, result.proposal_ids?.[polygonLabelOffset + i])
       })
     },
-    [addBox, addPolygon, pushHistory],
+    [addBox, addPolygon],
   )
 
   const filterPredictResultByPrompt = useCallback((result: PredictResponse, prompt: string): PredictResponse => {
@@ -422,7 +430,8 @@ export default function RightPanel() {
       }
     }
 
-    return { ...result, boxes: outBoxes, scores: outScores, polygons: outPolys, labels: outLabels }
+    return { ...result, boxes: outBoxes, scores: outScores, polygons: outPolys, labels: outLabels,
+      proposal_ids: result.proposal_ids && keepIdx.map((i) => result.proposal_ids![i]) }
   }, [])
 
   const runPredict = useCallback(async () => {
@@ -549,26 +558,59 @@ export default function RightPanel() {
       }
     }
 
+    const baseline = useStore.getState()
+    const before = captureCanvas(baseline.boxes, baseline.polygons)
     useStore.setState({ runningPrediction: true })
     try {
-      const raw = await api.predict(currentImageId, prompt)
+      const raw = await api.predict(currentImageId, prompt, {
+        detectContext: { before, complete_search: !txt },
+      })
+      const current = useStore.getState()
+      if (current.currentImageId !== currentImageId || current.datasetVersion !== datasetVersion) return
+      if (JSON.stringify(captureCanvas(current.boxes, current.polygons)) !== JSON.stringify(before)
+          || current.savingAnnotations) {
+        addToast('Annotations changed during Detect. Your edits are still on the canvas. Run Detect again to add predictions.', 'warning')
+        return
+      }
       const isTraditionalModel = promptFamily === 'none'
       const filtered = isTraditionalModel && txt ? filterPredictResultByPrompt(raw, txt) : raw
       const rawCount = (raw.boxes?.length ?? 0) + (raw.polygons?.length ?? 0)
       const filteredCount = (filtered.boxes?.length ?? 0) + (filtered.polygons?.length ?? 0)
       const filteredOutAll = rawCount > 0 && filteredCount === 0
 
-      // If selected boxes were used as prompts, keep only model outputs on canvas.
-      if (hasBoxPrompt && filteredCount > 0) {
-        removeBoxesByIds(selectedBoxes.map((b) => b.id))
+      if (filteredCount === 0 && prompt?.boxes?.length) {
+        addToast('Predict complete: no detections. Prompt annotations were kept.', 'info', 3000)
+        if (raw.feedback_warning) addToast(raw.feedback_warning, 'warning')
+        return
       }
 
+      pushHistory()
+      if (prompt?.boxes?.length) {
+        const promptIds = new Set(selectedBoxes.map(box => box.id))
+        const savedIds = new Set(current.history[0]?.boxes.map(box => box.id))
+        useStore.setState({
+          boxes: current.boxes.filter(box => !promptIds.has(box.id) || (promptIds.size > 1 && savedIds.has(box.id))),
+          dirtyAnnotations: true,
+        })
+      }
       applyPredictResult(filtered)
+      if (filteredCount && current.emptyConfirmation) {
+        addToast('New predictions cleared the empty-image confirmation.', 'info')
+      }
+      useStore.setState({
+        detectCapture: raw.feedback_batch_id ? {
+          imageId: currentImageId, datasetVersion, batchId: raw.feedback_batch_id,
+          displayedIds: filtered.proposal_ids ?? [],
+        } : undefined,
+        emptyConfirmation: filteredCount ? undefined : current.emptyConfirmation,
+      })
+      pushHistory()
       if (filteredCount === 0) {
         if (filteredOutAll) addToast('Predict complete: no detections after filtering.', 'info', 3000)
         else addToast('Predict complete: no detections.', 'info', 3000)
       } else if (prompt?.text_prompt) addToast('Predict complete (text prompt).', 'success', 2500)
       else addToast('Predict complete.', 'success', 2500)
+      if (raw.feedback_warning) addToast(raw.feedback_warning, 'warning')
       if (stack.length > 0) clearSamPromptPoints()
     } catch (err: unknown) {
       if (isStaleAIPredictionError(err)) return
@@ -579,6 +621,7 @@ export default function RightPanel() {
     }
   }, [
     currentImageId,
+    datasetVersion,
     aiStatus,
     promptText,
     selectedBoxes,
@@ -597,10 +640,34 @@ export default function RightPanel() {
     promptFamily,
     addToast,
     applyPredictResult,
+    pushHistory,
     clearSamPromptPoints,
     filterPredictResultByPrompt,
-    removeBoxesByIds,
   ])
+
+  const confirmEmptyImage = async (checked: boolean) => {
+    if (!checked || currentImageId === null) {
+      useStore.setState({ emptyConfirmation: undefined })
+      return
+    }
+    const requestId = crypto.randomUUID().replace(/-/g, '')
+    const confirmedLabels = useStore.getState().labels
+    useStore.setState({ emptyConfirmation: { imageId: currentImageId, datasetVersion, requestId } })
+    try {
+      const { revision } = await api.getAnnotationFeedback(currentImageId)
+      const current = useStore.getState()
+      if (current.emptyConfirmation?.requestId !== requestId) return
+      if (!revision || current.datasetVersion !== datasetVersion || current.currentImageId !== currentImageId
+          || current.labels !== confirmedLabels || current.boxes.length || current.polygons.length) {
+        throw new Error('Empty image changed')
+      }
+      useStore.setState({ emptyConfirmation: { imageId: currentImageId, datasetVersion, requestId, revision } })
+    } catch {
+      if (useStore.getState().emptyConfirmation?.requestId !== requestId) return
+      useStore.setState({ emptyConfirmation: undefined })
+      addToast('The empty-image confirmation could not be verified. Check the image and confirm again.', 'warning')
+    }
+  }
 
   const [formats, setFormats] = useState<string[]>([])
   const [exporting, setExporting] = useState(false)
@@ -957,90 +1024,6 @@ export default function RightPanel() {
         </div>
 
         <div className="border-t border-gray-700/60 pt-2">
-          <div
-            className={`space-y-1.5 rounded border border-red-900/40 bg-red-950/20 px-2 py-2 ${
-              selectedCount ? '' : 'opacity-60'
-            }`}
-          >
-            <div className="flex items-center justify-between gap-2">
-              <p className="text-[10px] text-red-300">Review workflow</p>
-              {!selectedCount && <span className="text-[10px] text-gray-400">Select annotation to enable</span>}
-            </div>
-
-            <div className="flex items-center gap-2">
-              <label className="text-[10px] text-gray-400 w-24 shrink-0">Needs review</label>
-              <input
-                type="checkbox"
-                className="rounded border-gray-600"
-                checked={reviewNeedsValue === true}
-                disabled={!selectedCount}
-                ref={(el) => {
-                  if (el) el.indeterminate = reviewNeedsValue === null
-                }}
-                onChange={(e) => {
-                  assignNeedsReviewToSelected(e.target.checked)
-                }}
-                title="Apply review-needed flag to selected shapes."
-              />
-              {reviewNeedsValue === null && (
-                <span className="text-[10px] text-amber-400">(Mixed)</span>
-              )}
-            </div>
-
-            <div className="space-y-1">
-              <div className="flex items-center justify-between gap-2">
-                <label className="text-[10px] text-gray-400">Candidate classes</label>
-                {candidateSelection.mixed && <span className="text-[10px] text-amber-400">(Mixed)</span>}
-              </div>
-              <div
-                className="max-h-28 overflow-y-auto rounded border border-gray-700/70 bg-gray-900/40 px-2 py-1.5 space-y-1"
-                title="Candidate classes for selected shapes."
-              >
-                {labels.map((l) => {
-                  const checked = candidateSelection.value.includes(l)
-                  return (
-                    <label key={l} className="flex items-center gap-2 text-[11px] text-gray-300">
-                      <input
-                        type="checkbox"
-                        className="rounded border-gray-600"
-                        checked={checked}
-                        disabled={!selectedCount}
-                        onChange={(e) => {
-                          const current = new Set(candidateSelection.value)
-                          if (e.target.checked) current.add(l)
-                          else current.delete(l)
-                          assignCandidateClassesToSelected([...current].sort((a, b) => a.localeCompare(b)))
-                        }}
-                      />
-                      <span>{l}</span>
-                    </label>
-                  )
-                })}
-                {labels.length === 0 && (
-                  <p className="text-[10px] text-gray-500">No labels configured.</p>
-                )}
-              </div>
-            </div>
-
-            {selectedCount && reviewNeedsValue === true && (
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[10px] text-gray-400">
-                  {selectedReviewStatusValue === 'reviewed' ? 'Reviewed' : 'Pending review'}
-                </span>
-                <button
-                  type="button"
-                  className="btn-secondary text-[10px] py-1 px-2"
-                  onClick={() => assignReviewStatusToSelected('reviewed')}
-                  title="Mark selected shapes as reviewed."
-                >
-                  Mark reviewed
-                </button>
-              </div>
-            )}
-          </div>
-        </div>
-
-        <div className="border-t border-gray-700/60 pt-2">
           <p className="text-[10px] font-semibold uppercase tracking-wider text-gray-500">Instance IDs</p>
           <p className="text-[10px] text-gray-500">Edit existing assignments or control draw mode.</p>
         </div>
@@ -1217,6 +1200,78 @@ export default function RightPanel() {
           </button>
         </div>
 
+        <div className="border-t border-gray-700/60 pt-2">
+          <section aria-labelledby="annotation-review-heading"
+            className="space-y-2 rounded border border-amber-900/60 bg-amber-950/20 p-2">
+            <h3 id="annotation-review-heading" className="text-xs font-semibold text-amber-200">Annotation Review</h3>
+            <p role="status" className="text-[11px] text-gray-300">{annotationReviewStatus}</p>
+
+            <label className="flex items-center gap-2 text-xs text-gray-300">
+              <input
+                type="checkbox"
+                className="rounded border-gray-600"
+                checked={reviewNeedsValue === true}
+                disabled={!selectedCount}
+                ref={(el) => {
+                  if (el) el.indeterminate = reviewNeedsValue === null
+                }}
+                onChange={(e) => {
+                  assignNeedsReviewToSelected(e.target.checked)
+                }}
+                title="Apply review-needed flag to selected shapes."
+              />
+              Needs review
+              {reviewNeedsValue === null && <span className="text-[10px] text-amber-300">(Mixed)</span>}
+            </label>
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <label className="text-[10px] text-gray-400">Candidate classes</label>
+                {candidateSelection.mixed && <span className="text-[10px] text-amber-400">(Mixed)</span>}
+              </div>
+              <div
+                className="max-h-28 overflow-y-auto rounded border border-gray-700/70 bg-gray-900/40 px-2 py-1.5 space-y-1"
+                title="Candidate classes for selected shapes."
+              >
+                {labels.map((l) => {
+                  const checked = candidateSelection.value.includes(l)
+                  return (
+                    <label key={l} className="flex items-center gap-2 text-[11px] text-gray-300">
+                      <input
+                        type="checkbox"
+                        className="rounded border-gray-600"
+                        checked={checked}
+                        disabled={!selectedCount}
+                        onChange={(e) => {
+                          const current = new Set(candidateSelection.value)
+                          if (e.target.checked) current.add(l)
+                          else current.delete(l)
+                          assignCandidateClassesToSelected([...current].sort((a, b) => a.localeCompare(b)))
+                        }}
+                      />
+                      <span>{l}</span>
+                    </label>
+                  )
+                })}
+                {labels.length === 0 && (
+                  <p className="text-[10px] text-gray-500">No labels configured.</p>
+                )}
+              </div>
+            </div>
+
+            {selectedCount && reviewNeedsValue === true && (
+                <button
+                  type="button"
+                  className="btn-secondary text-xs py-1 px-2"
+                  onClick={() => assignReviewStatusToSelected('reviewed')}
+                  title="Mark selected annotations as quality-reviewed. Use Save to persist."
+                >
+                  Mark annotation reviewed
+                </button>
+            )}
+          </section>
+        </div>
+
       </div>
 
       <div className="border-t border-gray-700/60" />
@@ -1299,7 +1354,7 @@ export default function RightPanel() {
         <button
           type="button"
           className="btn-primary w-full text-xs py-2"
-          disabled={runningPrediction || currentImageId === null}
+          disabled={runningPrediction || savingOrLoading || currentImageId === null}
           onClick={() => void runPredict()}
         >
           {runningPrediction ? 'Predicting…' : 'Detect'}
@@ -1318,6 +1373,14 @@ export default function RightPanel() {
             {selectedFormatLabels.join(', ') || '—'}
           </span>
         </div>
+        {currentImageId !== null && !savingOrLoading && !boxes.length && !polygons.length && (
+          <label className="flex items-center gap-2 text-xs text-gray-300">
+            <input type="checkbox"
+              checked={emptyConfirmation?.imageId === currentImageId && emptyConfirmation.datasetVersion === datasetVersion}
+              onChange={(event) => void confirmEmptyImage(event.target.checked)} />
+            Confirm empty image on save
+          </label>
+        )}
         <div className="flex flex-col gap-1.5 max-h-72 overflow-visible">
           {selectableFormats.map((f) => (
             <label key={f} className="flex items-center gap-2 text-xs text-gray-300 cursor-pointer">

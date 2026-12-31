@@ -8,7 +8,7 @@ from .training_run_paths import _file_state
 
 from . import training_run as domain, training_runtime as native, training_workspace as workspace
 from .training_output_broker import JOURNAL, METADATA_RESERVATION, PUBLISHED_NAMES
-from .training_initialization import parent_of, validate_parent_output
+from .training_initialization import weight_parent, validate_parent_output
 
 
 class VerifiedRunOutput:
@@ -117,7 +117,7 @@ def verify_workspace_owner(directory, run):
 def verify_parent_evidence(output, run):
     from .training_continuation import continuation_of, validate_output
 
-    parent = parent_of(run["plan"])
+    parent = weight_parent(run["plan"])
     continuation = continuation_of(run["plan"])
     source = parent or continuation
     if source is not None and "evaluation" not in run:
@@ -127,7 +127,7 @@ def verify_parent_evidence(output, run):
                 or continuation is not None and execution.get("artifact_policy", {}).get("schema_version") != 5):
             domain._fail("provider_output_invalid")
         summary = domain._decode(output.read("artifacts", "summary.json", limit=16384))
-        validate_parent_output(parent, summary.get("parent_checkpoint"))
+        validate_parent_output(parent, summary.get("parent_checkpoint"), settings=run["plan"].get("research_settings"))
         validate_output(continuation, summary.get("continuation"),
                         run["result"]["completed_epochs"] if continuation is not None else 0)
 

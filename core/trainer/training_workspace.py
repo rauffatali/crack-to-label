@@ -257,6 +257,8 @@ class ExecutionRequest:
                 d._fail("provider_preflight_failed")
         from .training_capacity import validate_expanded_execution
         validate_expanded_execution(value)
+        from .training_initialization import validate_tensor_execution
+        validate_tensor_execution(value)
         if schema == 3:
             from .training_trusted_local import validate_request
             validate_request(value, plan)

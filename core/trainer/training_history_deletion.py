@@ -170,7 +170,7 @@ def _blockers(runs, receipts, lake, entries, state):
         if rid in selected_runs or rid in removed_runs:
             continue
         evaluation = run.get("evaluation")
-        if evaluation and evaluation["source_run_id"] in selected_runs:
+        if evaluation and evaluation.get("source_run_id") in selected_runs:
             block("dependent_evaluation", rid)
         from .training_continuation import continuation_of
         parent = parent_of(run["plan"]) or continuation_of(run["plan"])
@@ -180,7 +180,9 @@ def _blockers(runs, receipts, lake, entries, state):
         sid = record["submission_id"]
         if sid in selected_receipts or sid in removed_receipts or record["run_id"] in selected_runs:
             continue
-        if record["kind"] == "evaluation" and record["intent"]["source_run_id"] in selected_runs:
+        if record["kind"] == "evaluation" and (
+                record["intent"].get("source_run_id") in selected_runs
+                or record["intent"].get("preparation", {}).get("submission_id") in selected_receipts):
             if record["run_id"] not in removed_runs:
                 block("dependent_evaluation_receipt", sid)
         if record["phase"] in {"accepted", "preparing"}:
@@ -199,6 +201,19 @@ def _blockers(runs, receipts, lake, entries, state):
         for evidence_id, evidence in version["evaluations"].items():
             if evidence["result"]["run_id"] in selected_runs:
                 block("registered_evaluation_evidence", evidence_id)
+    for event in lake.get("events", ()):
+        if event.get("action") == "declare_operational_campaign":
+            campaign = event["campaign"]
+            preparation = campaign["preparation"]["intent"]["submission_id"]
+            if preparation in selected_receipts or any(record["submission_id"] == preparation
+                    and record["run_id"] in selected_runs for record in receipts):
+                block("reserved_operational_preparation", campaign["id"])
+        if event.get("action") == "adopt_operational" and any(
+                entry["run"]["run_id"] in selected_runs or entry["receipt"]["submission_id"] in selected_receipts
+                for entry in event["history"]):
+            block("retained_operational_history", event["report"]["campaign_id"])
+        if event.get("action") == "attach_intake_evaluation" and event["run_id"] in selected_runs:
+            block("registered_intake_evidence", event["evaluation_id"])
     return sorted(blockers, key=lambda item: (item["code"], item["id"]))
 
 

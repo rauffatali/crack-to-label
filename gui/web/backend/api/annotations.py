@@ -11,7 +11,7 @@ DELETE /api/images/{image_id}/annotations  - clear annotations for an image
 
 from __future__ import annotations
 
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from copy import copy
 import json
 import logging
@@ -19,20 +19,25 @@ import os
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
+from uuid import uuid4
 
 from fastapi import APIRouter, HTTPException
 
-from ..schemas import AnnotationData, SaveAnnotationRequest, SuccessResponse
+from ..schemas import AnnotationData, AnnotationSaveResponse, SaveAnnotationRequest, SuccessResponse
 from ..session import get_session
+from ..services import annotation_feedback as feedback_service
+from core.trainer import annotation_feedback as feedback_store
 from ..services.annotation_review import image_token, require_current, review_image
 from .images import _image_metadata, _review_image_geometry
 from ..services.annotation_persistence.annotation_save_transaction import (
     AnnotationPersistenceError,
+    FeedbackPublicationError,
     AnnotationValidationError,
     run_annotation_save_transaction,
     validate_annotation_geometry,
 )
 from ..services.annotation_persistence.save_coordination import dataset_export_lock
+from core.trainer.output_identity import RawOutputValidationError
 from core.trainer.readiness import dataset_lifecycle_lock
 from core.io.annotation_metadata import default_source_dataset_id
 from core.io.json_writer import dump_indented
@@ -349,7 +354,9 @@ def _polygons_tuples_to_lists(
     return result
 
 
-def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation":
+def _synthesize_boxes_from_polygons(
+    ann: "ImageAnnotation", *, linked_box_rounding: Optional[float] = None,
+) -> "ImageAnnotation":
     """Derive missing box annotations from loaded polygons."""
     if ann is None or not ann.polygons:
         return ann
@@ -471,10 +478,10 @@ def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation"
             },
         )
         x1, y1, x2, y2 = polygon_to_bbox(points)
-        group["min_x"] = x1 if group["min_x"] is None else min(int(group["min_x"]), int(x1))
-        group["min_y"] = y1 if group["min_y"] is None else min(int(group["min_y"]), int(y1))
-        group["max_x"] = x2 if group["max_x"] is None else max(int(group["max_x"]), int(x2))
-        group["max_y"] = y2 if group["max_y"] is None else max(int(group["max_y"]), int(y2))
+        group["min_x"] = x1 if group["min_x"] is None else min(group["min_x"], x1)
+        group["min_y"] = y1 if group["min_y"] is None else min(group["min_y"], y1)
+        group["max_x"] = x2 if group["max_x"] is None else max(group["max_x"], x2)
+        group["max_y"] = y2 if group["max_y"] is None else max(group["max_y"], y2)
         group["labels"].append(str((ann.polygon_labels[idx] if idx < len(ann.polygon_labels) else "") or "").strip())
         group["severity"].append(str((ann.polygon_severity[idx] if idx < len(ann.polygon_severity) else "unknown") or "unknown").strip() or "unknown")
         group["visibility"].append(str((ann.polygon_visibility[idx] if idx < len(ann.polygon_visibility) else "unknown") or "unknown").strip() or "unknown")
@@ -511,25 +518,28 @@ def _synthesize_boxes_from_polygons(ann: "ImageAnnotation") -> "ImageAnnotation"
         max_y = group["max_y"]
         if None in (min_x, min_y, max_x, max_y):
             continue
-        if int(max_x) <= int(min_x) or int(max_y) <= int(min_y):
+        if max_x <= min_x or max_y <= min_y:
             continue
+        envelope = (min_x, min_y, max_x, max_y)
         candidate_bbox = (int(min_x), int(min_y), int(max_x), int(max_y))
         candidate_label = _most_frequent_non_empty(list(group["labels"]))
 
-        # Disk formats such as YOLO quantize box coordinates and do not retain
-        # the polygon/box instance relationship. Reconcile all geometric
-        # matches to the exact polygon bounds before exact de-duplication.
-        geometry_matches = [
-            box_index
-            for box_index, _, existing_bbox, existing_label in existing_boxes
-            if _labels_are_compatible(candidate_label, existing_label)
-            and (
-                _edges_are_close(candidate_bbox, existing_bbox)
-                or _matches_existing_box(candidate_bbox, existing_bbox)
-            )
-        ]
+        if linked_box_rounding is not None:
+            geometry_matches = [
+                index for index, box_id, _, label in existing_boxes
+                if box_id == instance_id and _labels_are_compatible(candidate_label, label)
+                and all(abs(actual - expected) <= linked_box_rounding
+                        for actual, expected in zip(ann.boxes[index], envelope))
+            ]
+            exact_box = list(envelope)
+        else:
+            geometry_matches = [
+                index for index, _, box, label in existing_boxes
+                if _labels_are_compatible(candidate_label, label)
+                and (_edges_are_close(candidate_bbox, box) or _matches_existing_box(candidate_bbox, box))
+            ]
+            exact_box = [float(value) for value in candidate_bbox]
         if geometry_matches:
-            exact_box = [float(v) for v in candidate_bbox]
             for box_index in geometry_matches:
                 if box_index >= len(ann.boxes):
                     continue
@@ -611,6 +621,7 @@ def _build_annotation_entry(
     polygon_needs_review: Optional[List[bool]] = None,
     polygon_candidate_classes: Optional[List[List[str]]] = None,
     polygon_review_status: Optional[List[str]] = None,
+    linked_box_rounding: Optional[float] = None,
     box_provenance: Optional[List[object]] = None,
     polygon_provenance: Optional[List[object]] = None,
 ) -> "ImageAnnotation":
@@ -762,8 +773,9 @@ def _build_annotation_entry(
         polygon_review_status=poly_status,
         polygon_provenance=poly_prov,
     )
-    ann = _synthesize_boxes_from_polygons(ann)
-    return _dedupe_annotation_entry(ann)
+    return _dedupe_annotation_entry(
+        ann, linked_box_rounding=linked_box_rounding if box_instance_ids is not None else None,
+    )
 
 
 def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
@@ -917,15 +929,17 @@ def _annotation_from_payload(body: AnnotationData) -> "ImageAnnotation":
         polygon_candidate_classes=polygon_candidate_classes,
         polygon_review_status=polygon_review_status,
         polygon_provenance=[p.to_dict() if hasattr(p, "to_dict") else p for p in polygon_provenance],
-    ))
+    ), linked_box_rounding=0.0)
 
 
-def _dedupe_annotation_entry(ann: "ImageAnnotation") -> "ImageAnnotation":
+def _dedupe_annotation_entry(
+    ann: "ImageAnnotation", *, linked_box_rounding: Optional[float] = None,
+) -> "ImageAnnotation":
     """Collapse duplicate shapes while keeping the first non-empty metadata."""
     if ann is None:
         return ann
 
-    ann = _synthesize_boxes_from_polygons(ann)
+    ann = _synthesize_boxes_from_polygons(ann, linked_box_rounding=linked_box_rounding)
     ann.ensure_label_lengths()
 
     def _box_key(box) -> str:
@@ -1113,6 +1127,7 @@ def _load_boxes_from_annotation_files(
             image_height,
             yolo_labels,
             labels_from_dataset=bool(yolo_labels),
+            preserve_box_precision="YOLO_SEG" in ann_files,
         )
         return b, bl
 
@@ -1559,6 +1574,10 @@ def _load_from_disk(
         polygon_labels,
         box_instance_ids=restored_ids[0] if restored_ids else None,
         polygon_instance_ids=restored_ids[1] if restored_ids else None,
+        # YOLO rounds center, size and contour separately to six decimal places.
+        linked_box_rounding=(max(image_width, image_height) * 1.25e-6 + 1e-9
+                             if {"YOLO_BBOX", "YOLO_SEG"} <= ann_files.keys()
+                             and "COCO_SEG" not in ann_files else None),
     )
     if before_refine is not None:
         # Runs on the saved vector geometry: mask refinement replaces it with
@@ -2929,10 +2948,24 @@ def _put_annotations_legacy(image_id: int, body: SaveAnnotationRequest) -> Succe
     return SuccessResponse(success=True, message=msg)
 
 
-@router.put("/api/images/{image_id}/annotations", response_model=SuccessResponse)
+@router.get("/api/trainer/images/{image_id}/feedback")
+@router.get("/api/images/{image_id}/annotation-feedback")
+def get_annotation_feedback(image_id: int, project_scope: str | None = None) -> dict:
+    session = _require_session()
+    root = session.dataset_path
+    with dataset_export_lock(str(root)), dataset_lifecycle_lock(root), session._lock:
+        if session.dataset_path != root:
+            raise feedback_service.conflict("The project changed. Reload the image.")
+        if project_scope is not None and feedback_service.project_scope(Path(root)) != project_scope:
+            raise feedback_service.conflict("The requested project is not loaded.")
+        rel_path = _get_rel_path(session, image_id)
+        return feedback_service.read_state(Path(root), rel_path, list(session.labels or []))
+
+
+@router.put("/api/images/{image_id}/annotations", response_model=AnnotationSaveResponse)
 def put_annotations(
     image_id: int, body: SaveAnnotationRequest, review_token: Optional[str] = None,
-) -> SuccessResponse:
+) -> AnnotationSaveResponse:
     """Stage and commit selected outputs before updating in-memory state."""
     if not _STATE_OK:
         raise HTTPException(status_code=500, detail="core.state.app is not importable.")
@@ -2982,10 +3015,21 @@ def put_annotations(
     flags = _parse_save_formats(body.export_formats)
     source_dataset_id = _default_source_dataset_id(dataset_path)
 
+    prepared_feedback = None
+    ordinary_journal = None
+    ordinary_identity = None
+    feedback_warning = None
+    automatic = body.automatic_feedback
+    suppress_empty = automatic is not None and not ann.boxes and not ann.polygons
+    captures_feedback = body.feedback is not None or body.automatic_feedback is not None
+    if body.feedback is not None and body.automatic_feedback is not None:
+        raise feedback_service.invalid("A save can carry only one feedback context.")
+
     def _prepare_stage(staged_dataset: Path) -> None:
         _remove_output_annotations_for_image(str(staged_dataset), rel_path)
 
     def _export_stage(staged_dataset: Path):
+        nonlocal feedback_warning
         staged_abs_path = str(staged_dataset / rel_path)
         results = sync_dataset_exports(
             dataset_path=str(staged_dataset),
@@ -3028,33 +3072,149 @@ def put_annotations(
             text = xml_path.read_text(encoding="utf-8")
             if staged_prefix in text:
                 xml_path.write_text(text.replace(staged_prefix, dataset_path), encoding="utf-8")
+        if prepared_feedback is not None:
+            try:
+                feedback_warning = feedback_service.stage_review(
+                    staged_dataset, rel_path, class_labels, prepared_feedback, ann, flags, _prepare_stage,
+                )
+            except (HTTPException, OSError, ValueError):
+                if automatic is None or automatic.reviewed_empty:
+                    raise
+                logger.warning("AI feedback staging was unavailable for image id %d", image_id, exc_info=True)
+                feedback_warning = "Annotations saved. AI feedback could not be recorded."
+        if suppress_empty and (prepared_feedback is None or feedback_warning):
+            _prepare_stage(staged_dataset)
+            feedback_service.content_record_path(staged_dataset, rel_path).unlink(missing_ok=True)
+        if ordinary_journal is not None:
+            try:
+                staged_identity = feedback_store.current_identity(staged_dataset, rel_path, class_labels)
+            except RawOutputValidationError:
+                staged_identity = None
+            if not ordinary_identity or staged_identity != ordinary_identity:
+                ordinary_journal.save_id = uuid4().hex
+            try:
+                feedback_store.write_journal(feedback_store.journal_path(staged_dataset, rel_path), ordinary_journal)
+            except (OSError, ValueError):
+                logger.warning("Could not refresh feedback metadata for image id %d", image_id, exc_info=True)
         return results
 
     try:
-        with dataset_export_lock(dataset_path):
-            with dataset_lifecycle_lock(dataset_path), (session._lock if review_token is not None else nullcontext()):
+        with dataset_export_lock(dataset_path), dataset_lifecycle_lock(dataset_path):
+            root = Path(dataset_path)
+            has_journal = feedback_store.journal_path(root, rel_path).exists()
+            session_guard = getattr(session, "_lock", nullcontext()) if (captures_feedback or review_token) else nullcontext()
+            with session_guard:
                 if review_token is not None and (
                     image_token(session, image_id) != review_token or str(session.dataset_path) != dataset_path
                 ):
                     raise HTTPException(status_code=409, detail="Image changed. Refresh the image index.")
+                if str(session.dataset_path) != dataset_path or _get_rel_path(session, image_id) != rel_path:
+                    raise feedback_service.conflict("The project or image changed. Reload before saving.")
                 class_labels = list(session.labels or [])
-                run_annotation_save_transaction(
-                    dataset_root=Path(dataset_path),
-                    rel_path=rel_path,
-                    prepare_stage=_prepare_stage,
-                    stage_export=_export_stage,
-                    skip_copy_files=(
-                        {"METADATA.json"} if flags["export_metadata_json"] else set()
-                    ),
-                    skip_json_validation_names=(
-                        {"METADATA.json"} if flags["export_metadata_json"] else set()
-                    ),
-                    skip_copy_per_image_annotations=True,
-                )
-                session.app_state.annotations[abs_path] = ann
-                if not ann.boxes and not ann.polygons:
-                    session.review_cleared.add(abs_path)
-                session.invalidate_class_counts()
+                unclassified_polygons = [
+                    index for index, label in enumerate(ann.polygon_labels) if not label.strip()
+                ]
+                submitted_box_labels = body.box_labels[:len(body.boxes)]
+                invalid_class = next((
+                    (shape, index + 1, label)
+                    for shape, values in (
+                        ("Box", submitted_box_labels + [""] * (len(body.boxes) - len(submitted_box_labels))),
+                        ("Polygon", ann.polygon_labels),
+                    )
+                    for index, label in enumerate(values)
+                    if (label.strip() and class_labels and label not in class_labels)
+                    or (not label.strip() and (shape == "Box" or captures_feedback
+                                               or ann.polygon_provenance[index].ai_assisted))
+                ), None)
+                if invalid_class is not None:
+                    shape, index, label = invalid_class
+                    reason = f"uses the unavailable class {label!r}" if label.strip() else "has no class"
+                    raise HTTPException(422, detail={
+                        "code": "ANNOTATION_CLASS_REQUIRED",
+                        "message": f"{shape} {index} {reason}. Assign a project label before saving.",
+                    })
+                journal_access = True
+                with ExitStack() as locks:
+                    if captures_feedback or has_journal:
+                        try:
+                            locks.enter_context(feedback_service.journal_lock(root, rel_path))
+                        except (OSError, ValueError):
+                            if automatic is not None and automatic.reviewed_empty:
+                                raise feedback_service.empty_confirmation_stale()
+                            if body.feedback is not None:
+                                raise
+                            journal_access = False
+                            if automatic is not None:
+                                feedback_warning = "Annotations saved. AI feedback could not be recorded."
+                    if automatic is not None and automatic.skip_capture:
+                        if automatic.reviewed_empty:
+                            raise feedback_service.empty_confirmation_stale()
+                        feedback_warning = "Annotations saved without AI feedback."
+                    elif captures_feedback and journal_access:
+                        try:
+                            feedback_service.require_distinct_output(root, rel_path, session.images)
+                            prepare = (feedback_service.prepare_automatic if automatic is not None
+                                       else feedback_service.save_payload)
+                            prepared_feedback = prepare(root, rel_path, class_labels, ann, body)
+                        except HTTPException as error:
+                            code = error.detail.get("code") if isinstance(error.detail, dict) else None
+                            if automatic is None or code in (
+                                "FEEDBACK_SAVE_RETRY", "EMPTY_CONFIRMATION_STALE", "EMPTY_PROMPT_REPLACEMENT",
+                            ):
+                                raise
+                            if automatic.reviewed_empty:
+                                raise feedback_service.empty_confirmation_stale() from error
+                            feedback_warning = "Annotations saved. AI feedback was unavailable or no longer matched the saved draft."
+                        else:
+                            if prepared_feedback is None or isinstance(prepared_feedback, feedback_store.BatchReceipt):
+                                return AnnotationSaveResponse(
+                                    success=True, message="Review already saved.",
+                                    confirmed_ids=prepared_feedback.confirmed_ids if prepared_feedback else [],
+                                )
+                    if prepared_feedback is None and has_journal and journal_access:
+                        try:
+                            ordinary_journal = feedback_store.read_journal(root, rel_path, feedback_service.project_scope(root))
+                            try:
+                                ordinary_identity = feedback_store.current_identity(root, rel_path, class_labels)
+                            except RawOutputValidationError:
+                                ordinary_identity = None
+                        except (OSError, ValueError, TypeError, KeyError):
+                            journal_access = False
+                            logger.warning("Preserving unreadable feedback metadata for image id %d", image_id)
+                    transaction = dict(
+                        dataset_root=root,
+                        rel_path=rel_path,
+                        prepare_stage=_prepare_stage,
+                        stage_export=_export_stage,
+                        skip_copy_files=(
+                            {"METADATA.json"} if flags["export_metadata_json"] else set()
+                        ),
+                        skip_json_validation_names=(
+                            ({"METADATA.json"} if flags["export_metadata_json"] else set())
+                            | ({feedback_store.journal_relative_path(rel_path).as_posix()}
+                               if has_journal and ordinary_journal is None and prepared_feedback is None else set())
+                        ),
+                        skip_copy_per_image_annotations=True,
+                        preserve_feedback_journal=not journal_access,
+                    )
+                    try:
+                        run_annotation_save_transaction(**transaction)
+                    except FeedbackPublicationError:
+                        if body.feedback is not None or (automatic is not None and automatic.reviewed_empty):
+                            raise
+                        logger.warning("Retrying annotation save without unavailable feedback for image id %d", image_id)
+                        prepared_feedback = None
+                        ordinary_journal = None
+                        ann = _annotation_from_payload(body)
+                        if automatic is not None:
+                            feedback_warning = "Annotations saved. AI feedback could not be published."
+                        run_annotation_save_transaction(**(transaction | {"preserve_feedback_journal": True}))
+                with getattr(session, "_lock", nullcontext()):
+                    if str(session.dataset_path) == dataset_path:
+                        session.app_state.annotations[abs_path] = ann
+                        if not ann.boxes and not ann.polygons:
+                            session.review_cleared.add(abs_path)
+                        session.invalidate_class_counts()
     except HTTPException:
         raise
     except AnnotationPersistenceError as exc:
@@ -3073,7 +3233,16 @@ def put_annotations(
             },
         ) from exc
 
-    return SuccessResponse(success=True, message="Annotations saved.")
+    confirmed_ids = (
+        prepared_feedback[0].batch_receipts[automatic.batch_id].confirmed_ids
+        if prepared_feedback is not None and automatic is not None else []
+    )
+    return AnnotationSaveResponse(
+        success=True,
+        message=("Annotations saved. Unassigned polygons are preserved in metadata and may be omitted from class-based exports."
+                 if unclassified_polygons else "Annotations saved."),
+        feedback_warning=feedback_warning, confirmed_ids=confirmed_ids,
+    )
 
 
 # ---------------------------------------------------------------------------

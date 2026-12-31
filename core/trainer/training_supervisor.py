@@ -537,13 +537,13 @@ class TrainingRunSupervisor:
                         output = staged_evaluation(framework, execution=execution, limits=limits, task=task,
                                                    assets=dict(request.inputs))
                     else:
-                        from .training_initialization import parent_of
+                        from .training_initialization import weight_parent
                         from .training_continuation import continuation_of
                         from models.ultralytics.train.evaluation_population import read_population
 
                         output = staged.enter_context(open_staged_output(
                             framework, epochs=result["completed_epochs"], role_limits=limits,
-                            trusted_local=type(namespace) is TrustedStage, task=task, parent=parent_of(execution["plan"]),
+                            trusted_local=type(namespace) is TrustedStage, task=task, parent=weight_parent(execution["plan"]),
                             research_settings=execution["plan"].get("research_settings"),
                             continuation=continuation_of(execution["plan"]), class_plan=execution["plan"],
                             class_population=lambda: read_population(execution, dict(request.inputs).__getitem__,

@@ -43,8 +43,10 @@ def read_metrics(data, *, images, segmentation, expected_counts):
         domain._fail("provider_output_invalid")
     if type(value) is not dict:
         domain._fail("provider_output_invalid")
-    domain._integer(value.get("schema_version"), 1, 3)
+    domain._integer(value.get("schema_version"), 1, 4)
     extra = ("pixel_rows", "charts") if value["schema_version"] >= 2 else ()
+    if value["schema_version"] == 4:
+        extra += ("ranking",)
     domain._fields(value, ("schema_version", "images", "instances", "duration_ms", "box", "mask", "classes", *extra))
     domain._integer(value["images"], images, images)
     domain._integer(value["instances"], 0, 10000000)
@@ -82,12 +84,17 @@ def verify_extensions(metrics, evaluation, population, read_asset):
     modern = evaluation["schema_version"] >= 2
     shape_profile = evaluation["settings"].get("shape_metrics")
     expected_schema = 3 if shape_profile is not None else 2 if modern else 1
+    if evaluation.get("ranking_version") == 1:
+        expected_schema = 4
     if metrics["schema_version"] != expected_schema:
         domain._fail("provider_output_invalid")
     if modern:
         from .evaluation_charts import validate_charts
         validate_charts(metrics["charts"], segmentation=evaluation["pixel_mode"] == "per_class",
                         population=population, max_detections=evaluation["settings"]["max_detections"])
+    if expected_schema == 4:
+        from .rank_evidence import verify_capture
+        verify_capture(metrics, evaluation, population, read_asset)
     pixels = metrics.get("pixel_rows")
     if (pixels is not None) != (evaluation.get("pixel_mode") == "per_class"):
         domain._fail("provider_output_invalid")

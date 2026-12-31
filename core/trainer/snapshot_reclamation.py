@@ -29,7 +29,12 @@ def _metadata(directory, identifier, scope):
     manifest, spec, encoded = read_snapshot_metadata(directory, identifier)
     present = publications._entries(directory)
     markers = present & MARKERS
-    if present - MARKERS != {"manifest.json", "spec.json", "m"}:
+    expected = {"manifest.json", "spec.json", "m"}
+    if any(row.relative_path == "composition.json" for row in manifest.files):
+        from .composition_snapshot import read_receipt
+        read_receipt(sealed.MaterializedSnapshot(directory.path, manifest, spec))
+        expected.add("composition.json")
+    if present - MARKERS != expected:
         _fail("reclamation_object_changed")
     marker = domain._canonical({"schema_version": 1, "scope_id": scope,
         "snapshot_id": identifier, "manifest_sha256": sealed.sha256(encoded),
@@ -44,8 +49,9 @@ def _metadata(directory, identifier, scope):
 
 def describe(path, identifier, scope):
     with native._pin(path) as directory:
-        state, _, _, spec = _metadata(directory, identifier, scope)
-        return state, spec
+        state, _, manifest, spec = _metadata(directory, identifier, scope)
+        from .composition_snapshot import read_receipt
+        return state, spec, read_receipt(sealed.MaterializedSnapshot(path, manifest, spec))
 
 
 def _capture(directory, identifier, scope):
@@ -60,7 +66,7 @@ def _capture(directory, identifier, scope):
     if STARTED not in present and PENDING not in present:
         sealed.verify_snapshot_directory(directory.path, identifier)
     descriptors = {row.relative_path: row for row in manifest.files}
-    expected = {"spec.json"}
+    expected = {"spec.json"} | ({"composition.json"} if "composition.json" in descriptors else set())
     for member, selected in zip(manifest.members, spec.members):
         prefix = "m/" + selected.stable_image_id
         if (member.stable_image_id != selected.stable_image_id

@@ -1,4 +1,4 @@
-"""Deterministic YOLO labels from sealed, unrotated PNG vector annotations."""
+"""Deterministic YOLO labels from sealed annotations in the EXIF-corrected pixel frame."""
 
 from collections import Counter
 from contextlib import ExitStack, contextmanager
@@ -215,10 +215,9 @@ def _derived_geometry(item, kind, image):
 def serialize_labels(plan, annotation, mapping):
     """Preserve validated task geometry, resolving redundant COCO exports."""
     image, semantics = annotation["image"], annotation["semantics"]
-    if image["encoded_format"] != "PNG":
-        _geometry_failure("The sealed image is not encoded as PNG.")
-    if image["exif_orientation"] != 1:
-        _geometry_failure("The sealed image is not in the required unrotated orientation.")
+    if (image["encoded_format"] not in ("PNG", "JPEG") or image["exif_orientation"] not in range(1, 9)
+            or annotation["coordinate_frame"] != "exif_transposed_pixels"):
+        _geometry_failure("Expected JPEG or PNG with annotations in the EXIF-corrected pixel frame.")
     if set(semantics) - {"boxes", "polygons", "coco_instance_groups"}:
         _geometry_failure("The annotation contains geometry representations unsupported by this converter.")
     grouped = _singleton_groups(semantics)
@@ -297,7 +296,30 @@ def serialize_labels(plan, annotation, mapping):
     return ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
 
 
-def _member_assets(plan, snapshot, members, mapping, capture, descriptors, *, excluded=(), stage_progress=None):
+def _normalized_png(raw, metadata):
+    from io import BytesIO
+    from PIL import Image, ImageOps
+    from .pixel_evaluation import MAX_IMAGE_PIXELS
+
+    with Image.open(BytesIO(raw)) as image:
+        if (image.width * image.height > MAX_IMAGE_PIXELS or image.mode not in ("RGB", "L")
+                or image.format != metadata["encoded_format"] or getattr(image, "n_frames", 1) != 1
+                or image.getexif().get(274, 1) != metadata["exif_orientation"]):
+            _geometry_failure("Use a single RGB or grayscale image up to 4,194,304 pixels for conversion.")
+        corrected = ImageOps.exif_transpose(image)
+        if corrected.size != (metadata["width"], metadata["height"]):
+            _geometry_failure("Decoded image dimensions do not match approved coordinates.")
+        corrected.info.clear()
+        output = BytesIO()
+        corrected.save(output, format="PNG", optimize=False, compress_level=6)
+        return output.getvalue()
+
+
+def _read_normalized(capture, path, metadata):
+    return _normalized_png(capture(path), metadata)
+
+
+def _member_assets(plan, snapshot, members, mapping, capture, descriptors, *, provenance, excluded=(), stage_progress=None):
     if stage_progress is not None:
         stage_progress("convert", 0, len(members))
     for index, member in enumerate(members, 1):
@@ -308,9 +330,23 @@ def _member_assets(plan, snapshot, members, mapping, capture, descriptors, *, ex
             descriptor = descriptors[member.image_path]
             if descriptor.sha256 in excluded:
                 publication._fail("evaluation_dataset_overlap")
-            yield member.stable_image_id + ".png", publication.AssetSource(
-                descriptor.byte_size, descriptor.sha256, partial(capture, member.image_path))
-            yield member.stable_image_id + ".txt", serialize_labels(plan, annotation, mapping)
+            labels = serialize_labels(plan, annotation, mapping)
+            meta = annotation["image"]
+            if meta["encoded_format"] == "PNG" and meta["exif_orientation"] == 1:
+                asset = publication.AssetSource(descriptor.byte_size, descriptor.sha256, partial(capture, member.image_path))
+            else:
+                derived = _normalized_png(image_bytes, meta)
+                digest = publication.digest(derived)
+                if digest in excluded:
+                    publication._fail("evaluation_dataset_overlap")
+                transforms = provenance.setdefault("normalization", {"schema_version": 1, "members": {}})
+                transforms["members"][member.stable_image_id] = {
+                    "raw": descriptor.sha256, "derived": digest, "orientation": meta["exif_orientation"],
+                    "width": meta["width"], "height": meta["height"], "format": meta["encoded_format"]}
+                asset = publication.AssetSource(len(derived), digest, partial(_read_normalized, capture, member.image_path, meta))
+                del derived
+            yield member.stable_image_id + ".png", asset
+            yield member.stable_image_id + ".txt", labels
         except (publication.PublicationError, geometry_policy.TrainingGeometryPolicyError,
                 snapshots.MaterializationError) as error:
             if isinstance(error, geometry_policy.TrainingGeometryPolicyError) and not hasattr(error, "preparation_geometry_detail"):
@@ -335,6 +371,7 @@ def _dataset_binding(wire, selection=None):
 def _shared_provenance(provenance):
     selection = provenance.get("selection")
     return {"preparation_contract": "ultralytics-shared-png-vectors-v2",
+            **({"normalization": provenance["normalization"]} if "normalization" in provenance else {}),
             "dataset_binding": _dataset_binding(provenance["plan"], selection),
             "class_order": provenance["class_order"]}
 
@@ -357,6 +394,23 @@ def matches_preparation(provenance, wire, *, local=False, selection=None):
                 return False
         except (ValueError, KeyError, TypeError):
             return False
+    if "normalization" in provenance:
+        transforms = provenance["normalization"]
+        split = wire["split_plan"]
+        members = set(selection["member_ids"] if selection else split["train_member_ids"] + split["validation_member_ids"])
+        if (type(transforms) is not dict or set(transforms) != {"schema_version", "members"}
+                or type(transforms["schema_version"]) is not int or transforms["schema_version"] != 1
+                or type(transforms["members"]) is not dict or not transforms["members"]
+                or not members.issuperset(transforms["members"])):
+            return False
+        for row in transforms["members"].values():
+            if (type(row) is not dict or set(row) != {"raw", "derived", "orientation", "width", "height", "format"}
+                    or any(type(row[key]) is not str or not publication._SHA.fullmatch(row[key]) for key in ("raw", "derived"))
+                    or any(type(row[key]) is not int or row[key] < 1 for key in ("width", "height", "orientation"))
+                    or row["orientation"] > 8 or row["format"] not in ("PNG", "JPEG")
+                    or row["width"] * row["height"] > 4 * 1024 * 1024):
+                return False
+        provenance = {key: value for key, value in provenance.items() if key != "normalization"}
     contract = provenance.get("preparation_contract")
     if contract == "ultralytics-shared-png-vectors-v2":
         if not local or set(provenance) != {"preparation_contract", "dataset_binding", "class_order"}:
@@ -404,7 +458,7 @@ def _local_publication(destination, scope, provenance, assets, *, reuse, include
         if found is None:
             publication._fail("publication_conflict")
         meta = json.loads(found.manifest)["provenance"]
-        if (meta["class_order"] != provenance["class_order"] or
+        if (meta.get("normalization") != provenance.get("normalization") or meta["class_order"] != provenance["class_order"] or
                 not matches_preparation(meta, provenance["plan"], local=True, selection=selection)):
             publication._fail("plan_binding_mismatch")
         if progress is not None:
@@ -448,7 +502,8 @@ def _local_publication(destination, scope, provenance, assets, *, reuse, include
                         if (publication.canonical(meta) != raw or meta.get("scope_id") != scope
                                 or meta.get("publication_id") != name):
                             publication._fail("publication_corrupt")
-                        if (meta["files"] == files and meta["provenance"].get("class_order") == shared["class_order"]
+                        if (meta["files"] == files and meta["provenance"].get("normalization") == shared.get("normalization")
+                                and meta["provenance"].get("class_order") == shared["class_order"]
                                 and matches_preparation(meta["provenance"], provenance["plan"],
                                                         local=True, selection=selection)):
                             _, reservation = publication._record(directory, name, scope)
@@ -503,7 +558,8 @@ def _publication_progress(progress, identifier, stage_progress):
 
 
 def _publish_dataset(destination, scope, provenance, assets, *, research, reuse, include_assets,
-                     progress=None, resume=False, submission_id=None, recorded_id=None, stage_progress=None):
+                     progress=None, resume=False, submission_id=None, recorded_id=None, stage_progress=None,
+                     local_accounting=False):
     assets = tuple(sorted(assets))
     if research == "local":
         return _local_publication(destination, scope, provenance, assets, reuse=reuse,
@@ -524,7 +580,8 @@ def _publish_dataset(destination, scope, provenance, assets, *, research, reuse,
     try:
         committed = publication.publish(destination, publication_id, provenance=provenance, assets=assets,
                                         research=research, include_assets=include_assets, progress=notify,
-                                        resumable=progress is not None, resume=resume)
+                                        resumable=progress is not None, resume=resume,
+                                        local_accounting=local_accounting)
     except publication.PublicationError as error:
         if not reuse or error.code != "publication_conflict":
             raise
@@ -545,6 +602,17 @@ def _prepare_dataset(plan, *, destination, head, reuse, research, include_assets
     project = publication.validate_destination(destination)
     fresh, snapshot = builder._revalidate_with_snapshot(plan, root=destination._root)
     wire = fresh.to_dict()
+    from core.trainer.composition_snapshot import read_receipt
+
+    if receipt := read_receipt(snapshot):
+        from core.trainer.adaptation import CompositionEligibilityError, assert_composition_current
+
+        try:
+            assert_composition_current(project, receipt)
+        except CompositionEligibilityError as exc:
+            error = publication.PublicationError("composition_eligibility_changed")
+            error.preparation_geometry_detail = str(exc)
+            raise preparation_diagnostics.composition_input_failure(error, exc) from exc
     _target(wire, head)
     classes = sorted(snapshot.spec.class_map, key=lambda item: item.class_id)
     if (not classes or [item.class_id for item in classes] != list(range(len(classes)))
@@ -565,10 +633,31 @@ def _prepare_dataset(plan, *, destination, head, reuse, research, include_assets
     reader = _capture(destination, snapshot, research=research)
     with reader as (capture, descriptors):
         assets.extend(_member_assets(fresh, snapshot, snapshot.manifest.members, mapping, capture, descriptors,
-                                    stage_progress=stage_progress))
+                                    provenance=provenance, stage_progress=stage_progress))
         return _publish_dataset(destination, project.scope_id, provenance, assets, research=research,
                                 reuse=reuse, include_assets=include_assets, progress=progress, resume=resume,
                                 submission_id=submission_id, recorded_id=recorded_id, stage_progress=stage_progress)
+
+
+def _verify_independent_selection(project, plan, snapshot):
+    from core.trainer.adaptation import assert_independent_test
+    from core.trainer.image_identity import IndependenceUnverified, SuspectedCopy, TestOverlap
+    from core.storage import StorageError
+
+    try:
+        assert_independent_test(project, plan, snapshot)
+    except (ValueError, OSError, KeyError, StorageError) as exc:
+        if isinstance(exc, TestOverlap):
+            code = "evaluation_dataset_overlap"
+        elif isinstance(exc, SuspectedCopy):
+            code = "evaluation_image_match_suspected"
+        else:
+            code = "evaluation_independence_unverified"
+        detail = (str(exc) if isinstance(exc, (TestOverlap, IndependenceUnverified))
+                  else "Known training lineage could not be verified.")
+        error = publication.PublicationError(code)
+        error.preparation_geometry_detail = detail
+        raise preparation_diagnostics.with_failure(error, "independent_test", detail=detail) from exc
 
 
 @publication._errors
@@ -588,6 +677,10 @@ def inspect_evaluation_geometry(plan, *, project, snapshot_id):
     source_ids = set(plan.split_plan.to_dict()["train_member_ids"]) | set(plan.split_plan.to_dict()["validation_member_ids"])
     mapping = {item.label: item.class_id for item in snapshot.spec.class_map}
     issues = []
+    try:
+        _verify_independent_selection(project, plan, snapshot)
+    except publication.PublicationError as error:
+        issues.append({"image": None, "code": error.code, "detail": error.preparation_geometry_detail})
     with _capture(destination, snapshot, research="local") as (capture, _):
         for member in members:
             image = capture(member.image_path)
@@ -598,6 +691,9 @@ def inspect_evaluation_geometry(plan, *, project, snapshot_id):
                 continue
             try:
                 serialize_labels(plan, annotation, mapping)
+                meta = annotation["image"]
+                if meta["encoded_format"] != "PNG" or meta["exif_orientation"] != 1:
+                    _normalized_png(image, meta)
             except (publication.PublicationError, geometry_policy.TrainingGeometryPolicyError) as error:
                 issue = {"image": member.normalized_source_path, "code": error.code}
                 if detail := getattr(error, "detail", None):
@@ -608,10 +704,12 @@ def inspect_evaluation_geometry(plan, *, project, snapshot_id):
 
 
 @publication._errors
-def prepare_independent_dataset(plan, *, project, snapshot_id, source_dataset, research=False, expected_id=None):
+def prepare_independent_dataset(plan, *, project, snapshot_id, source_dataset, research=False, expected_id=None,
+                                local_accounting=False):
     """Seal an approved evaluation-only snapshot under the same project authority."""
     destination = project.provider_dataset_destination()
     snapshot = snapshots.load_materialized_snapshot(destination._root, snapshot_id)
+    _verify_independent_selection(project, plan, snapshot)
     classes = sorted(snapshot.spec.class_map, key=lambda item: item.class_id)
     source = json.loads(source_dataset.manifest)
     if [item.to_dict() for item in classes] != source["provenance"]["class_order"]:
@@ -623,8 +721,11 @@ def prepare_independent_dataset(plan, *, project, snapshot_id, source_dataset, r
     source_ids = set(plan.split_plan.to_dict()["train_member_ids"]) | set(plan.split_plan.to_dict()["validation_member_ids"])
     source_images = {row["sha256"] for row in source["files"] if row["name"] in {
         member + ".png" for member in source_ids}}
-    if held_out & source_ids or len(source_images) == 0:
+    if held_out & source_ids:
         publication._fail("evaluation_dataset_overlap")
+    if not source_images:
+        publication._fail("evaluation_independence_unverified")
+    source_images.update(row["raw"] for row in source["provenance"].get("normalization", {}).get("members", {}).values())
     mapping = {item.label: item.class_id for item in classes}
     assets = [("train.txt", b""),
               ("validation.txt", ("\n".join(f"./{item.stable_image_id}.png" for item in members)
@@ -636,10 +737,11 @@ def prepare_independent_dataset(plan, *, project, snapshot_id, source_dataset, r
                   "preparation_contract": "ultralytics-independent-png-vectors-v1",
                   "selection": selection, "source_publication_id": source_dataset.publication_id}
     with _capture(destination, snapshot, research=research) as (capture, descriptors):
-        assets.extend(_member_assets(plan, snapshot, members, mapping, capture, descriptors, excluded=source_images))
+        assets.extend(_member_assets(plan, snapshot, members, mapping, capture, descriptors, provenance=provenance, excluded=source_images))
         dataset = _publish_dataset(destination, project.scope_id, provenance, assets, research=research,
                                    reuse=True, include_assets=False,
-                                   recorded_id=expected_id if research == "local" else None)
+                                   recorded_id=expected_id if research == "local" else None,
+                                   local_accounting=local_accounting)
         if expected_id is not None and dataset.publication_id != expected_id:
             publication._fail("publication_changed")
     return dataset, selection

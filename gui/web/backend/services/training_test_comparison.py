@@ -75,7 +75,7 @@ def read_page(scope, cursor, limit):
             run=record.to_dict()
             intent=run.get("evaluation")
             if (run["run_id"] in removed or run["state"]!="SUCCEEDED" or not intent
-                    or intent["source_run_id"] in removed or intent["dataset"]!="independent_test"):
+                    or "intake_id" in intent or intent["source_run_id"] in removed or intent["dataset"]!="independent_test"):
                 continue
             try:
                 result=reads.read_results(scope,run["run_id"])

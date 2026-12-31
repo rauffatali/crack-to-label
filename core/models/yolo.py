@@ -75,17 +75,18 @@ def build_mask_canvas(result) -> Optional[np.ndarray]:
         height, width = int(orig_shape[0]), int(orig_shape[1])
         canvas = np.zeros((height, width), dtype=np.uint16)
 
-        mask_id = 1
-        for poly in masks_obj.xy:
+        populated = False
+        # Instance IDs address the original detection rows, including skipped masks.
+        for mask_id, poly in enumerate(masks_obj.xy, start=1):
             if poly is None or len(poly) < 3:
                 continue
             pts = np.round(poly).astype(np.int32)
             if pts.ndim != 2 or pts.shape[1] != 2:
                 continue
             cv2.fillPoly(canvas, [pts], mask_id)
-            mask_id += 1
+            populated = True
 
-        return canvas if mask_id > 1 else None
+        return canvas if populated else None
 
     # Fallback to raw mask tensor if xy is unavailable
     if getattr(masks_obj, "data", None) is None:
@@ -103,12 +104,12 @@ def build_mask_canvas(result) -> Optional[np.ndarray]:
 
     height, width = masks.shape[1], masks.shape[2]
     canvas = np.zeros((height, width), dtype=np.uint16)
-    mask_id = 1
-    for mask in masks:
+    populated = False
+    for mask_id, mask in enumerate(masks, start=1):
         mask_bool = mask > 0.5
         if not mask_bool.any():
             continue
         canvas[mask_bool] = mask_id
-        mask_id += 1
+        populated = True
 
-    return canvas if mask_id > 1 else None
+    return canvas if populated else None

@@ -393,7 +393,7 @@ class ModelLakeTests(TestCase):
         self.assertEqual(state["baseline"]["version_id"], baseline["id"])
         self.assertEqual(state["events"][-1]["previous_active"], candidate["id"])
 
-    def evidence_record(self, item, score):
+    def evidence_record(self, item, score, *, cpu_policy=None, platform="linux"):
         from core.trainer.evaluation import DEFAULT_SETTINGS
         from core.trainer.model_lake_evidence import replay
         from core.trainer.model_lake_science import _projection
@@ -430,6 +430,8 @@ class ModelLakeTests(TestCase):
                                               "publication_id": source["publication_id"],
                                               "manifest_sha256": source["manifest_sha256"],
                                               "checkpoint_sha256": source["sha256"]}})
+        if cpu_policy is not None:
+            execution["cpu_policy"] = cpu_policy
         request = hashlib.sha256(_canonical(execution)).hexdigest()
         owner = {"scope_id": self.project.scope_id, "store_id": source["store_id"],
                  "run_id": run_id, "request_sha256": request}
@@ -444,10 +446,34 @@ class ModelLakeTests(TestCase):
         output = hashlib.sha256(_canonical(inventory)).hexdigest()
         when = "2026-12-03T00:00:00.000000Z"
         run = {**owner, "created_at": when, "started_at": when, "finished_at": when, "state": "SUCCEEDED",
-               "exit_code": 0, "platform": "linux", "output_sha256": output}
+               "exit_code": 0, "platform": platform, "output_sha256": output}
         proof = {"schema_version": 1, "run": run, "execution": execution, "inventory": inventory,
                  "files": {key: value.hex() for key, value in values.items() if not key.endswith((".png", ".pt"))}}
         return _projection(proof, replay(proof, source, item["id"], self.project.scope_id, output))
+
+    def test_strict_cpu_policy_is_retained_and_bound_to_the_request(self):
+        from copy import deepcopy
+        from core.trainer.model_lake import ModelLakeError
+        from core.trainer.model_lake_evidence import _hash, replay
+        from core.trainer.training_cpu_policy import cpu_policy
+
+        item = self.register()
+        policy = cpu_policy()
+        record = self.evidence_record(item, .4, cpu_policy=policy)
+        self.assertEqual(record["result"]["provenance"]["cpu_policy"], policy)
+        self.assertNotIn("cpu_policy", self.evidence_record(item, .4)["result"]["provenance"])
+        for value in ({**policy, "framework_threads": 2}, {"schema_version": 1}, []):
+            with self.subTest(value=value), self.assertRaisesRegex(ModelLakeError, "evaluation_evidence_invalid"):
+                self.evidence_record(item, .4, cpu_policy=value)
+        with self.assertRaisesRegex(ModelLakeError, "evaluation_evidence_invalid"):
+            self.evidence_record(item, .4, cpu_policy=policy, platform="windows")
+        for overwrite_request in (False, True):
+            modified = deepcopy(record["proof"])
+            del modified["execution"]["cpu_policy"]
+            if overwrite_request:
+                modified["run"]["request_sha256"] = _hash(modified["execution"])
+            with self.assertRaisesRegex(ModelLakeError, "evaluation_evidence_invalid"):
+                replay(modified, item["source"], item["id"], self.project.scope_id, modified["run"]["output_sha256"])
 
     def add_evidence(self, item, score):
         record = self.evidence_record(item, score)
@@ -687,6 +713,14 @@ class ModelLakeTests(TestCase):
             with self.lake._locked() as directory:
                 self.lake._write_registry(directory, original)
         self.assertEqual(reopened.snapshot()["revision"], 7)
+
+    def test_unknown_import_ancestry_blocks_legacy_promotion(self):
+        candidate, evaluation = self.comparison_fixture(scores=(.3, .5))
+        state = self.lake.snapshot()
+        self.assertTrue(self.lake._comparison(None, state, candidate, evaluation)["eligible"])
+        state["versions"][candidate]["source"]["plan"]["initialization"] = {
+            "kind": "imported_safetensors", "version_id": "a" * 64}
+        self.assertFalse(self.lake._comparison(None, state, candidate, evaluation)["eligible"])
 
     def test_checksummed_nested_state_is_validated_against_events(self):
         import copy

@@ -1,6 +1,6 @@
 import axios from 'axios'
 import { useState } from 'react'
-import { api, type TrainerRun } from '../api/client'
+import { api, SUBMISSION_BUSY_MESSAGE, type TrainerRun } from '../api/client'
 
 const messages: Record<string, string> = {
   provider_training_timeout: 'Framework execution reached its time limit.',
@@ -25,7 +25,9 @@ const messages: Record<string, string> = {
 
   preparation_abandoned: 'The preparation owner stopped before a run was associated.',
   ownership_unverified: 'This backend cannot verify execution ownership. Check recovery in run history.',
-  submission_busy: 'A preparation owner holds the project lock. Check again after it completes.',
+  submission_busy: SUBMISSION_BUSY_MESSAGE,
+  registry_invalid: 'The Model Lake registry failed validation. Check the backend log before retrying.',
+  campaign_chronology_unverified: 'An operational campaign is active and its original evaluation must finish before this training starts.',
   submission_conflict: 'The operation changed. Check its current status before trying again.',
   recovery_requires_intervention: 'The run may have launched. Check recovery in run history.',
   retry_stale_revision: 'The original run changed. Refresh its history before retrying.',
@@ -60,7 +62,7 @@ export function TrainerRetry({ scope, run, follow, onChanged }: { scope: string;
   const [pending, setPending] = useState(false)
   const [message, setMessage] = useState('')
 
-  if (!run.submission_id || run.evaluation_source_run_id ||
+  if (!run.submission_id || run.evaluation_source_run_id || run.evaluation_intake_id ||
       (run.state !== 'FAILED' && run.state !== 'CANCELLED')) return null
   if (run.state === 'FAILED' && !run.process_exit) {
     return <p className="mt-2 text-gray-400">Trainer requires verified cessation before retry.</p>

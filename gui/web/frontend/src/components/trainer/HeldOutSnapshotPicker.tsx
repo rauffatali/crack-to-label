@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, modelLakeError, type HeldOutCandidates, type TrainerCandidate, type TrainerCapabilities, type PartitionSummary } from '../../api/client'
+import { api, modelLakeError, type HeldOutCandidates, type TrainerCandidate, type TrainerCapabilities, type PartitionSummary, type TrainerStorageItem } from '../../api/client'
 import {readSelectionDraft,writeDraft,clearDraft} from './evaluationDraft'
 
 const canReview = (row: TrainerCandidate) => !!row.current_raw_identity &&
@@ -11,6 +11,8 @@ const sha = /^[0-9a-f]{64}$/
 export default function HeldOutSnapshotPicker({ scope, excluded, value, onChange, onBusyChange, disabled, limit = 95, capability, draftKey }: {
   capability?: TrainerCapabilities; draftKey?:string|null; scope: string; excluded: string[]; value: string; onChange: (id: string) => void; disabled?: boolean; limit?: number; onBusyChange?: (busy: boolean) => void
 }) {
+  const [composed,setComposed]=useState<TrainerStorageItem[]>([])
+  const [compositionError,setCompositionError]=useState(false)
   const [partitions,setPartitions]=useState<PartitionSummary[]>([])
   const [partitionError,setPartitionError]=useState('')
   const [inventory, setInventory] = useState<HeldOutCandidates | null>(null)
@@ -63,11 +65,15 @@ export default function HeldOutSnapshotPicker({ scope, excluded, value, onChange
 
   useEffect(()=>{
     const request=new AbortController()
-    setPartitions([]);setPartitionError('')
+    setPartitions([]);setPartitionError('');setComposed([]);setCompositionError(false)
     if(capability?.partition_planner_version===1 && capability.project_scope===scope){
       void api.getTrainerPartitions(capability,request.signal).then(result=>{
         if(!request.signal.aborted && result.project_scope===scope)setPartitions(result.items)
       }).catch(issue=>{if(!request.signal.aborted)setPartitionError(modelLakeError(issue))})
+      void api.getTrainerStorage(capability,request.signal).then(result=>{
+        if(!request.signal.aborted && result.project_scope===scope) setComposed(result.items.filter(item=>
+          item.kind==='snapshot' && item.state==='retained' && item.details?.composition_kind==='independent_test'))
+      }).catch(()=>{if(!request.signal.aborted)setCompositionError(true)})
     }
     return ()=>request.abort()
   },[scope,capability?.control_token,capability?.partition_planner_version])
@@ -162,6 +168,16 @@ export default function HeldOutSnapshotPicker({ scope, excluded, value, onChange
       </select>
       <span className="text-xs text-gray-400">Works with unpartitioned source folders as well. A frozen test set is never silently truncated.</span>
     </label>}
+    {composed.length>0&&<label className="block text-sm">Composition test snapshot
+      <select className="input block w-full" disabled={locked} value={composed.some(item=>item.id===value)?value:''}
+        onChange={event=>{onChange(event.target.value);clearSelection()}}>
+        <option value="">Choose a test snapshot from composition</option>
+        {composed.map(item=><option key={item.id} value={item.id} disabled={(item.details?.member_count??0)>limit}>
+          {item.id.slice(0,12)} · {item.details?.member_count??'Unknown number of'} images
+        </option>)}
+      </select>
+    </label>}
+    {compositionError&&<p className="text-xs text-amber-300">Composition test snapshots are currently unavailable.</p>}
     {partitionError&&<p className="text-xs text-amber-300">Could not load frozen partitions: {partitionError}</p>}
     <label className="block text-sm">Reuse frozen snapshot ID
       <input className="input block w-full font-mono text-xs" value={value} disabled={locked}

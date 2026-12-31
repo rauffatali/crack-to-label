@@ -7,12 +7,236 @@ from gui.web.backend.api import model_lake
 from tests.backend.api import test_trainer_training_submissions as trainer_tests
 
 
+class UploadLifetime(unittest.IsolatedAsyncioTestCase):
+    async def test_cancelled_request_keeps_slot_until_publication_finishes(self):
+        import asyncio
+        import threading
+
+        class Upload:
+            headers = {"content-type": "application/octet-stream", "content-length": "1"}
+
+            async def stream(self):
+                yield b"x"
+
+        loop = asyncio.get_running_loop()
+        publication = loop.create_future()
+        slots = threading.BoundedSemaphore(1)
+        with (patch.object(model_lake, "_transfer_slots", slots),
+              patch.object(model_lake, "_submission_control"),
+              patch.object(model_lake, "_trainer_scope", return_value="a"*64),
+              patch.object(loop, "run_in_executor", return_value=publication) as submit):
+            task = asyncio.create_task(model_lake.stage_weights(Upload(), "a"*64, "b"*64, 0, "test"))
+            await asyncio.sleep(0)
+            submit.assert_called_once()
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+            self.assertFalse(slots.acquire(blocking=False))
+            publication.set_result(None)
+            await asyncio.sleep(0)
+            self.assertTrue(slots.acquire(blocking=False))
+
+
 class ModelLakeAdmission(trainer_tests.ApplicationFixture, unittest.TestCase):
     def setUp(self):
         super().setUp()
         self.client.app.include_router(model_lake.router)
         self.headers = {"X-Trainer-Control": self.jobs.token(self.scope)}
         self.params = {"project_scope": self.scope}
+
+    def test_stage_is_token_bound_and_never_activates(self):
+        from tests.core.trainer.test_model_intake import sha, tensor_file
+        data = tensor_file()
+        url = "/api/model-lake/weights"
+        params = dict(self.params, revision=0, sha256=sha(data), name="Road")
+        self.assertEqual(self.client.post(url, params=params, content=data).status_code, 403)
+        headers = {**self.headers, "Content-Type": "application/octet-stream"}
+        for _ in range(2):
+            response = self.client.post(url, params=params, content=data, headers=headers)
+            self.assertEqual(response.status_code, 200, response.text)
+        state = self.client.get("/api/model-lake", headers=self.headers, params=self.params).json()
+        self.assertEqual(state["revision"], 1)
+        self.assertEqual(state["intake"][0]["id"], response.json()["id"])
+        self.assertEqual(state["versions"], [])
+        self.assertIsNone(state["active"])
+        self.assertIsNone(state["baseline"])
+        verify = f"{url}/{response.json()['id']}/verify"
+        for revision, expected in ((0, 409), (1, 200)):
+            proof = self.client.post(verify, params=self.params, json={"revision": revision}, headers=self.headers)
+            self.assertEqual(proof.status_code, expected, proof.text)
+        self.assertEqual(proof.json(), state["intake"][0])
+        bad = b"PK\x03"
+        response = self.client.post(url, params=dict(params, sha256=sha(bad)), content=bad, headers=headers)
+        self.assertEqual(response.json()["detail"]["code"], "unsupported_weights_format")
+
+    def test_object_conversion_requires_explicit_mapping_and_authority(self):
+        from tests.models.ultralytics.train.test_checkpoint_tensors import archive, dictionary, tensor
+        from tests.core.trainer.test_model_intake import sha
+        raw=archive(dictionary(("model.0.weight",tensor())))
+        headers={**self.headers,"Content-Type":"application/octet-stream"}
+        response=self.client.post("/api/model-lake/weights",params=dict(self.params,revision=0,sha256=sha(raw),name="Raw",format="pt"),
+                                  content=raw,headers=headers)
+        self.assertEqual(response.status_code,200,response.text)
+        original=response.json()
+        self.assertEqual(original["kind"],"object_import")
+        self.assertFalse(original["tensor_training"])
+        url="/api/model-lake/weights/"+original["id"]+"/convert"
+        body={"revision":1,"model":"yolo11n-seg.pt","labels":["crack"],"mapping_acknowledged":True}
+        self.assertEqual(self.client.post(url,params=self.params,json=body).status_code,403)
+        for override in ({"mapping_acknowledged":False},{"labels":["crack","crack"]},{"model":"unknown.pt"},{"sha256":"0"*64}):
+            self.assertEqual(self.client.post(url,params=self.params,json={**body,**override},headers=self.headers).status_code,422)
+        response=self.client.post(url,params=self.params,json=body,headers=self.headers)
+        self.assertEqual(response.status_code,200,response.text)
+        converted=response.json()
+        self.assertEqual(converted["kind"],"converted_tensor")
+        self.assertEqual(converted["resource"],body["model"])
+        self.assertTrue(converted["graph_candidate"])
+        self.assertEqual(converted["ancestry"],[original["id"]])
+        state=self.client.get("/api/model-lake",params=self.params,headers=self.headers).json()
+        self.assertEqual(state["revision"],2)
+        self.assertIsNone(state["active"])
+        self.assertIsNone(state["baseline"])
+        self.assertEqual({row["id"] for row in state["intake"]},{original["id"],converted["id"]})
+
+    def test_intake_evidence_and_assessment_routes_require_authority(self):
+        from tests.core.trainer.test_model_intake import sha, tensor_file
+        data = tensor_file()
+        headers = {**self.headers, "Content-Type": "application/octet-stream"}
+        response = self.client.post("/api/model-lake/weights", params=dict(self.params,revision=0,sha256=sha(data),name="A"),
+                                    content=data,headers=headers)
+        self.assertEqual(response.status_code,200,response.text)
+        key = response.json()["id"]
+        url = f"/api/model-lake/weights/{key}/evidence"
+        body = {"revision":1,"run_id":"00000000000040008000000000000001"}
+        self.assertEqual(self.client.get(url,params=self.params).status_code,403)
+        self.assertEqual(self.client.post(url,params=self.params,json=body).status_code,403)
+        response = self.client.get(url,params=self.params,headers=self.headers)
+        self.assertEqual(response.status_code,200,response.text)
+        self.assertEqual(response.json(),{"evaluations":{}})
+        self.assertEqual(response.headers["cache-control"],"no-store")
+        with patch.object(model_lake.ModelLake,"attach_intake",return_value="a"*64) as attach:
+            bad = self.client.post(url,params=self.params,json={**body,"eligible":True},headers=self.headers)
+            self.assertEqual(bad.status_code,422,bad.text)
+            attach.assert_not_called()
+            response = self.client.post(url,params=self.params,json=body,headers=self.headers)
+            self.assertEqual(response.json(),{"evaluation_id":"a"*64})
+            attach.assert_called_once_with(key,body["run_id"],revision=1)
+        candidate = "b"*64
+        url = f"/api/model-lake/versions/{candidate}/imported-assessment"
+        intent = {"revision":1,"intake_id":key,"intake_evaluation_id":"a"*64,"evaluation_id":"c"*64}
+        self.assertEqual(self.client.post(url,params=self.params,json=intent).status_code,403)
+        with patch.object(model_lake.ModelLake,"imported_assessment",return_value={"eligible":False}) as assess:
+            bad = self.client.post(url,params=self.params,json={**intent,"trusted_commitment":"d"*64},headers=self.headers)
+            self.assertEqual(bad.status_code,422,bad.text)
+            assess.assert_not_called()
+            response = self.client.post(url,params=self.params,json=intent,headers=self.headers)
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertEqual(response.json(),{"eligible":False})
+            self.assertEqual(response.headers["cache-control"],"no-store")
+            assess.assert_called_once_with(key,"a"*64,candidate,"c"*64,revision=1)
+        state=self.client.get("/api/model-lake",params=self.params,headers=self.headers).json()
+        self.assertEqual(state["revision"],1)
+        self.assertIsNone(state["active"])
+        self.assertIsNone(state["baseline"])
+
+    def test_operational_routes_require_authority_and_server_evidence(self):
+        from core.trainer.evaluation import DEFAULT_SETTINGS
+        version="b"*64
+        declaration={"revision":0,"reason":"synthetic reservation","intake_id":"a"*64,
+                     "partition_id":"c"*64,"preparation_id":"00000000000040008000000000000001",
+                     "criteria":{"min_images":2,"min_groups":1,"min_instances_per_class":1,"min_ap_ppm":100000},
+                     "settings":dict(DEFAULT_SETTINGS,max_detections=32,inference_profile="square_letterbox_v1"),
+                     "reviewed":True,"independence_attested":True}
+        assessment={"revision":0,"campaign_id":"d"*64,"intake_evaluation_id":"e"*64,"evaluation_id":"f"*64}
+        adoption={**assessment,"assessment_id":"1"*64,"reason":"synthetic adoption","limitations_acknowledged":True}
+        cases=[("/operational/campaigns",declaration,"begin_operational_campaign"),
+               (f"/versions/{version}/operational-assessment",assessment,"operational_assessment"),
+               (f"/versions/{version}/operational-adopt",adoption,"adopt_operational"),
+               ("/operational/rollback",{"revision":0,"reason":"restore anchor"},"rollback_operational")]
+        for path,body,method in cases:
+            with self.subTest(path=path),patch.object(model_lake.ModelLake,method) as action:
+                url="/api/model-lake"+path
+                reply=self.client.post(url,params=self.params,json=body)
+                self.assertEqual(reply.status_code,403,reply.text)
+                reply=self.client.post(url,params=self.params,json={**body,"observations":{"box.map50_95":1.0}},headers=self.headers)
+                self.assertEqual(reply.status_code,422,reply.text)
+                action.assert_not_called()
+        from core.trainer.model_lake import ModelLakeError
+        with patch.object(model_lake.ModelLake,"adopt_operational",side_effect=ModelLakeError("operational_adoption_ineligible")) as action:
+            reply=self.client.post("/api/model-lake/versions/"+version+"/operational-adopt",params=self.params,
+                                   json=adoption,headers=self.headers)
+            self.assertEqual(reply.status_code,409,reply.text)
+            action.assert_called_once_with(assessment["campaign_id"],assessment["intake_evaluation_id"],version,
+                assessment["evaluation_id"],adoption["assessment_id"],revision=0,reason=adoption["reason"],
+                limitations_acknowledged=True)
+
+    def test_operational_preconditions_are_authorized_and_read_only(self):
+        path="/api/model-lake/operational/preconditions"
+        self.assertEqual(self.client.get(path,params=self.params).status_code,403)
+        result=self.client.get(path,params=self.params,headers=self.headers)
+        self.assertEqual(result.status_code,200,result.text)
+        self.assertFalse(result.json()["can_declare"])
+        self.assertEqual(result.json()["run_count"],0)
+        self.assertTrue(result.json()["reasons"])
+        self.assertFalse((self.project_storage.root/"model-lake-v1").exists())
+
+    def test_bound_operational_runner_ignores_later_model_params_and_extras(self):
+        from contextlib import nullcontext
+        from importlib.util import find_spec, module_from_spec
+        import sys
+        from types import ModuleType
+        from unittest.mock import Mock
+
+        from PIL import Image
+
+        from core.trainer.evaluation import DEFAULT_SETTINGS
+        from core.trainer.operational_campaign import inference_parameters
+
+        # Load the real runner in a temporary module scope. The mocked prediction
+        # call does not need framework imports or Ultralytics storage.
+        base = module_from_spec(find_spec("models.base"))
+        yolo = module_from_spec(find_spec("models.yolo"))
+        settings={**DEFAULT_SETTINGS,"image_size":192,"confidence_ppm":125000,"iou_ppm":350000,"max_detections":12,
+                  "inference_profile":"square_letterbox_v1"}
+        with (patch("core.models.yolo.configure_ultralytics", return_value=None),
+              patch.dict(sys.modules, {"torch": ModuleType("torch"), "ultralytics": None,
+                                       "models.base": base, "models.yolo": yolo})):
+            base.__spec__.loader.exec_module(base)
+            yolo.__spec__.loader.exec_module(yolo)
+            runner = object.__new__(yolo.YOLOModelRunner)
+            runner._model = Mock()
+            runner.device = "cpu"
+            runner.model_params = {"imgsz": 640, "conf": 0.95}
+            runner._weights_cwd = nullcontext
+            runner.bind_operational_settings(settings)
+            runner.model_params.update(conf=0.9, iou=0.9)
+            runner._run_predict(Image.new("RGB", (32, 32)), {"imgsz": 320, "conf": 0.8, "max_det": 99})
+        observed=runner._model.predict.call_args.kwargs
+        self.assertEqual({key:observed[key] for key in inference_parameters(settings)},inference_parameters(settings))
+        self.assertEqual(observed["device"],"cpu")
+
+    def test_registered_load_logs_failure_without_exposing_exception_to_session(self):
+        from contextlib import ExitStack
+        from threading import BoundedSemaphore
+        from gui.web.backend.services import model_lake_inference as inference
+        from gui.web.backend.session import SessionState
+        session=SessionState()
+        attempt=session.begin_ai_attempt({})
+        slot=BoundedSemaphore(1)
+        slot.acquire()
+        with patch.object(inference,"LOAD_SLOT",slot), patch.object(
+                inference.devices,"resolve",return_value="cpu"), patch.object(
+                inference,"_runner",side_effect=RuntimeError("synthetic-loader-diagnostic")), patch(
+                "gui.web.backend.api.ai._dispose_runner") as dispose, self.assertLogs(
+                inference.__name__,level="WARNING") as logged:
+            inference._load(session,None,{},None,None,"cpu",{}, {},attempt,0,None,ExitStack())
+        dispose.assert_called_once_with(None)
+        self.assertIn("synthetic-loader-diagnostic"," ".join(logged.output))
+        self.assertEqual(session.ai_error_code,"annotation_load_failed")
+        self.assertNotIn("synthetic-loader-diagnostic",session.ai_loading_message)
+        self.assertFalse(session.ai_loading)
+        self.assertTrue(slot.acquire(blocking=False))
+
 
     def test_inventory_is_project_bound_and_does_not_create_storage(self):
         response = self.client.get("/api/model-lake", headers=self.headers, params=self.params)

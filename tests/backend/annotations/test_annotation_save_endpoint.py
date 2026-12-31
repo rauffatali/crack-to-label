@@ -109,8 +109,10 @@ class AnnotationSaveEndpointTests(unittest.TestCase):
     def test_save_captures_label_snapshot_after_dataset_lock(self):
         old = ImageAnnotation(boxes=[[2, 2, 4, 4]], labels=["old"])
         session = _Session(self.root, old)
+        session._lock = threading.RLock()
         entered = threading.Event()
         observed = []
+        can_read_session = []
         original_lock = annotations.dataset_export_lock
 
         @contextmanager
@@ -124,6 +126,14 @@ class AnnotationSaveEndpointTests(unittest.TestCase):
 
         def export(**kwargs):
             observed.append(list(kwargs["class_labels"]))
+            def read_session():
+                acquired = session._lock.acquire(timeout=0.25)
+                can_read_session.append(acquired)
+                if acquired:
+                    session._lock.release()
+            reader = threading.Thread(target=read_session)
+            reader.start()
+            reader.join()
             return [("YOLO", True, None)]
 
         with patch.object(annotations, "get_session", return_value=session), patch.object(
@@ -133,7 +143,7 @@ class AnnotationSaveEndpointTests(unittest.TestCase):
         ):
             with original_lock(str(self.root)):
                 worker = threading.Thread(
-                    target=lambda: annotations.put_annotations(0, self.body())
+                    target=lambda: annotations.put_annotations(0, self.body().model_copy(update={"box_labels": ["new"]}))
                 )
                 worker.start()
                 self.assertTrue(entered.wait(1))
@@ -141,6 +151,7 @@ class AnnotationSaveEndpointTests(unittest.TestCase):
             worker.join(1)
 
         self.assertEqual(observed, [["new"]])
+        self.assertEqual(can_read_session, [True])
 
 
 if __name__ == "__main__":

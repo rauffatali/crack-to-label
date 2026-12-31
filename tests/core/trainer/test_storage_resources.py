@@ -18,6 +18,40 @@ class StorageResourceTests(SnapshotFixture, unittest.TestCase):
         super().setUp()
         self.use_project_storage()
 
+    def test_import_evaluation_retains_prepared_snapshot(self):
+        from core.trainer.storage_resources import _references
+        receipt = {"kind": "evaluation", "phase": "accepted", "submission_id": "a"*32,
+                   "intent": {"preparation": {"snapshot_id": "b"*64}}, "publication_id": None}
+        state = {"versions": {}, "baseline": None, "events": [], "active": None}
+        references, pending = _references([], [receipt], state)
+        self.assertTrue(pending)
+        self.assertEqual(references[("snapshot", "b"*64)], [
+            {"kind": "submission", "id": "a"*32, "reason": "pending_preparation", "live": True}])
+
+    def test_independent_intake_evaluation_protects_both_populations(self):
+        from core.trainer.storage_resources import _references
+
+        state = {"versions": {}, "baseline": None, "events": [], "active": None}
+        receipt = {"kind": "evaluation", "phase": "accepted", "submission_id": "a"*32,
+                   "intent": {"preparation": {"snapshot_id": "b"*64},
+                              "dataset": "independent_test", "snapshot_id": "c"*64}, "publication_id": None}
+        references, pending = _references([], [receipt], state)
+        self.assertTrue(pending)
+        for key in ("b"*64, "c"*64):
+            self.assertEqual(references[("snapshot", key)][0]["id"], "a"*32)
+            self.assertTrue(references[("snapshot", key)][0]["live"])
+        run = {"run_id": "d"*32, "state": "SUCCEEDED", "execution_kind": domain.PROVIDER_KIND,
+               "plan": {"snapshot_id": "b"*64},
+               "submission": {"publication_id": "e"*64},
+               "evaluation": {"intake_id": "f"*64, "dataset": "independent_test",
+                              "source_publication_id": "1"*64,
+                              "selection": {"snapshot_id": "c"*64}}}
+        references, pending = _references([run], [], state)
+        for kind, key in (("snapshot", "b"*64), ("snapshot", "c"*64),
+                          ("provider_publication", "e"*64), ("provider_publication", "1"*64)):
+            self.assertEqual(references[(kind, key)][0]["id"], "d"*32)
+            self.assertTrue(references[(kind, key)][0]["live"])
+
     def test_inventory_measures_owned_snapshot_without_creating_run_store(self):
         snapshot = self.materialize()
         result = storage_resources.inventory(self.project_storage)

@@ -11,7 +11,8 @@ export default function TrainerDatasetPicker({ids,items,selected,snapshot,disabl
   const item=items.find(row=>row.id===selected)
   const details=snapshot?.details??item?.details
   const splits=snapshot?.snapshot_id===selected?snapshot.previous_splits??[]:[]
-  const choice=splits.find(row=>row.id===splitChoice)??splits[0]
+  const composition=snapshot?.snapshot_id===selected && snapshot.composition?.kind==='adaptation'
+  const choice=composition ? undefined : splits.find(row=>row.id===splitChoice)??splits[0]
   const alternatives=(details?.experiment_names??[]).filter(name=>name!==details?.name)
   const optionLabels=ids.map((id,index)=>datasetOption(items.find(row=>row.id===id),index))
   return <section aria-label="Reuse dataset" className="mt-3 space-y-3 rounded-md border border-gray-700 bg-gray-900/35 p-3">
@@ -34,7 +35,7 @@ export default function TrainerDatasetPicker({ids,items,selected,snapshot,disabl
       </dl>
       {alternatives.length>0&&<p className="text-xs text-gray-400 break-words">Also used by {alternatives.join(', ')}</p>}
       <p className="text-xs text-gray-400 break-words">Classes: {snapshot.class_map.map(row=>row.label).join(', ')}</p>
-      {choice?<div className="space-y-2 border-t border-gray-700 pt-3">
+      {composition ? <p className="text-xs text-gray-400">Training and validation membership is frozen with this composition.</p> : choice?<div className="space-y-2 border-t border-gray-700 pt-3">
         <div className="flex flex-wrap items-end gap-2">
           <label className="min-w-0 flex-1 text-xs text-gray-400">Previous saved split
             <select aria-label="Previous saved split" className="input mt-1 block w-full" value={choice.id}

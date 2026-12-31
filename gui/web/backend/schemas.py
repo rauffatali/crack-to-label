@@ -157,12 +157,17 @@ class AnnotationData(BaseModel):
     polygon_provenance: List[Optional[AnnotationProvenanceData]] = Field(default_factory=list)
 
 
+from core.trainer.annotation_feedback import AutomaticFeedbackSave, DetectContext, FeedbackSave
+
+
 class SaveAnnotationRequest(AnnotationData):
     """Annotation save payload (frontend may send fractional polygon coords)."""
     polygons: List[List[List[float]]] = Field(default_factory=list)
 
     export_formats: List[str] = Field(default_factory=list)
     save_severity_annotations: bool = False
+    feedback: FeedbackSave | None = None
+    automatic_feedback: AutomaticFeedbackSave | None = None
 
 
 class TrainerAdoptionRequest(BaseModel):
@@ -178,6 +183,24 @@ class TrainerApprovalRequest(BaseModel):
 
 class TrainerApprovalRevocationRequest(BaseModel):
     expected_raw_identity: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class TrainerCompositionSource(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    scope: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    partition_id: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    member_ids: list[Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]] | None = Field(default=None, min_length=1, max_length=3000)
+    require_feedback: bool = False
+
+
+class TrainerCompositionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    version_id: Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
+    role: Literal["best", "last"]
+    sources: list[TrainerCompositionSource] = Field(min_length=1, max_length=12)
+    replay_count: int = Field(ge=0, le=2998)
+    replay_seed: int = Field(ge=0, le=2**32 - 1)
+    use_corrected_replay: bool = False
 
 
 class TrainerPartitionAnalysisRequest(BaseModel):
@@ -578,6 +601,9 @@ class PredictRequest(BaseModel):
     prompt: Optional[SAMPromptData] = None
     # Interactive refinement (magic-wand): feed previous mask back when supported
     interactive: bool = False
+    capture_proposals: bool = False
+    proposal_revision: str | None = Field(default=None, pattern=r"^[a-f0-9]{64}$")
+    detect_context: DetectContext | None = None
 
 
 class AIRuntimeIdentity(BaseModel):
@@ -602,6 +628,9 @@ class AIRuntimeIdentity(BaseModel):
 
 
 class PredictResponse(BaseModel):
+    proposal_ids: List[str] = Field(default_factory=list)
+    feedback_batch_id: str | None = None
+    feedback_warning: str | None = None
     provenance: AIRuntimeIdentity | None = None
     boxes: List[List[float]]
     labels: List[str]
@@ -872,6 +901,11 @@ class SuccessResponse(BaseModel):
     load_attempt_id: Optional[str] = None
 
 
+class AnnotationSaveResponse(SuccessResponse):
+    feedback_warning: str | None = None
+    confirmed_ids: list[str] = Field(default_factory=list)
+
+
 # ---------------------------------------------------------------------------
 # Settings schema (static description of all setting fields)
 # ---------------------------------------------------------------------------
@@ -1023,6 +1057,7 @@ class TrainerRunRecord(_RunReadModel):
     recovery_checkpoint: TrainerRecoveryCheckpoint | None = None
     continuation: TrainerContinuationProgress | None = None
     resume_candidate: bool | None = None
+    evaluation_intake_id: StableImageId | None = None
     evaluation_source_run_id: RunId | None = None
     evaluation_dataset: Literal["training_validation", "independent_test"] | None = None
     evaluation_checkpoint_role: Literal["best", "last"] | None = None
@@ -1114,6 +1149,19 @@ class TrainerStartSplitRequest(TrainerExplicitSplitPolicy):
     validation_member_ids: List[StableImageId] = Field(min_length=1, max_length=9999)
 
 
+class TrainerTensorParent(_RunReadModel):
+    version_id: StableImageId
+    sha256: StableImageId
+    trust_acknowledged: Literal[True]
+
+    @field_validator("trust_acknowledged", mode="before")
+    @classmethod
+    def require_explicit_trust(cls, value):
+        if value is not True:
+            raise ValueError("explicit_trust_required")
+        return value
+
+
 class TrainerRegisteredParent(_RunReadModel):
     version_id: StableImageId
     role: Literal["best", "last"]
@@ -1177,6 +1225,7 @@ class TrainerStartRequest(_RunReadModel):
     device: str = Field(pattern=r"^(cpu|GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})$")
     checkpoint_reference: str | None = Field(default=None, pattern=r"^managed:[0-9a-f]{32}\.(pt|pth)$")
     registered_parent: TrainerRegisteredParent | None = None
+    tensor_parent: TrainerTensorParent | None = None
     resume_source: TrainerResumeSource | TrainerExpandedResumeSource | TrainerInterruptedSource | None = None
     research_settings: TrainerResearchSettings | TrainerResearchSettingsV2 | TrainerResearchSettingsV3 | None = None
     experiment_name: str | None = Field(default=None, min_length=1, max_length=80)
@@ -1188,8 +1237,14 @@ class TrainerStartRequest(_RunReadModel):
 
     @model_validator(mode="after")
     def initialization(self):
-        if sum(value is not None for value in (self.checkpoint_reference, self.registered_parent, self.resume_source)) != 1:
+        if sum(value is not None for value in (self.checkpoint_reference, self.registered_parent, self.resume_source, self.tensor_parent)) != 1:
             raise ValueError("Select exactly one initialization source")
+        if self.tensor_parent is not None:
+            from models.ultralytics.train.tensor_weights import admits_training
+            settings = self.research_settings.model_dump() if self.research_settings else None
+            if (self.prepare_only is not True or (self.device, self.profile) != ("cpu", "trusted-local-v1")
+                    or not admits_training(self.model, self.workload, settings, self.epochs, self.batch_size)):
+                raise ValueError("Use the supported prepared CPU adaptation settings")
         if self.resume_source is not None and (self.workload != "local_research" or self.profile != "trusted-local-v1"):
             raise ValueError("Stateful continuation requires trusted local research")
         local=self.workload=="local_research"
@@ -1216,7 +1271,7 @@ class TrainerStartRequest(_RunReadModel):
     @model_serializer(mode="wrap")
     def serialize_intent(self, handler):
         value = handler(self)
-        for key in ("registered_parent", "checkpoint_reference", "resume_source"):
+        for key in ("registered_parent", "checkpoint_reference", "resume_source", "tensor_parent"):
             if value[key] is None:
                 value.pop(key)
         if self.research_settings is None:
@@ -1250,15 +1305,49 @@ class TrainerEvaluationSettings(_RunReadModel):
     max_detections: int = Field(default=300, ge=1, le=300)
     seed: int = Field(default=0, ge=0, le=4294967295)
     precision: Literal["fp32"] = "fp32"
+    inference_profile: Literal["square_letterbox_v1"] | None = None
     shape_metrics: TrainerShapeSettings | None = None
+    pixel_confidence_ppm: int | None = Field(default=None, ge=1, le=1000000)
 
     @model_serializer(mode="wrap")
     def serialize_settings(self, handler):
         value = handler(self)
         # Preserve historical durable submission hashes and equality.
+        if self.inference_profile is None:
+            value.pop("inference_profile", None)
+        if self.pixel_confidence_ppm is None:
+            value.pop("pixel_confidence_ppm", None)
         if self.shape_metrics is None:
             value.pop("shape_metrics", None)
         return value
+
+
+class TrainerTensorEvaluationRequest(_RunReadModel):
+    project_scope: RunScope
+    submission_id: RunId
+    preparation: TrainerStartRequest
+    dataset: Literal["training_validation", "independent_test"]
+    snapshot_id: StableImageId | None = None
+    profile: Literal["trusted-local-v1"]
+    device: Literal["cpu"]
+    settings: TrainerEvaluationSettings
+
+    @model_serializer(mode="wrap")
+    def serialize_source(self, handler):
+        value = handler(self)
+        if self.snapshot_id is None:
+            value.pop("snapshot_id", None)
+        return value
+
+    @model_validator(mode="after")
+    def check_source(self):
+        from core.trainer.training_submission_intent import validate_recorded_intent
+        from core.trainer.training_run import TrainingRunError
+        try:
+            validate_recorded_intent("evaluation", self.model_dump(mode="json"))
+        except (TrainingRunError, ValueError) as error:
+            raise ValueError("Invalid prepared evaluation source") from error
+        return self
 
 
 class TrainerEvaluationRequest(_RunReadModel):

@@ -147,6 +147,24 @@ test('Model Lake shows pending, loaded preview and failed promotion separately',
   await page.setViewportSize({ width: 1440, height: 900 })
   await page.screenshot({ path: testInfo.outputPath('trainer-library-desktop.png'), fullPage: true })
   await page.setViewportSize({ width: 430, height: 900 })
+  const staged = library.getByText('External weights', {exact:true})
+  await staged.focus()
+  await page.keyboard.press('Enter')
+  const file = library.getByLabel('Checkpoint file')
+  await file.setInputFiles({name:'unsafe.txt',mimeType:'application/octet-stream',buffer:Buffer.from('PK')})
+  await expect(library.getByText(/Choose a numeric SafeTensors file/)).toBeVisible()
+  await file.setInputFiles({name:'road.safetensors',mimeType:'application/octet-stream',buffer:Buffer.from('test')})
+  await page.route(url=>url.pathname==='/api/model-lake/weights',route=>{
+    expect(route.request().headers()['x-trainer-control']).toBe('control')
+    const query=new URL(route.request().url()).searchParams
+    expect(query.get('revision')).toBe('5')
+    expect(query.get('sha256')).toBe('9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08')
+    return route.fulfill({status:409,json:{detail:{code:'unsupported_weights_format'}}})
+  })
+  await library.getByRole('button',{name:'Store weights'}).click()
+  await expect(library.getByText(/Unsupported tensor layout/)).toBeVisible()
+  await page.screenshot({path:testInfo.outputPath('external-narrow.png'),fullPage:true})
+  await staged.click()
   const candidateCard = card.getByRole('button', { name: 'Details',exact:true })
   await expect(candidateCard).toHaveAttribute('aria-expanded', 'false')
   await candidateCard.click()
@@ -234,6 +252,29 @@ test('Model Lake shows pending, loaded preview and failed promotion separately',
   await controls.getByRole('button',{name:'Close annotation controls',exact:true}).click()
   await expect(annotation.getByText('Road candidate',{exact:true})).toBeVisible()
   expect(selections).toBe(1);expect(loads).toBe(1)
+  const stored = { id:'1'.repeat(64), name:'Long name '.repeat(11).trim(), bytes:4,
+    sha256:'9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08',
+    kind:'imported', ancestry:[], source_scope:null, source_version:null }
+  await page.route(url=>url.pathname==='/api/model-lake/weights',route=>{
+    expect(new URL(route.request().url()).searchParams.get('revision')).toBe('8')
+    Object.assign(inventory,{revision:9,intake:[stored]})
+    return route.fulfill({json:stored})
+  })
+  await page.route(url=>url.pathname==='/api/model-lake/weights/'+stored.id+'/verify',route=>{
+    expect(route.request().postDataJSON()).toEqual({revision:9})
+    return route.fulfill({json:stored})
+  })
+  await staged.click()
+  await file.setInputFiles({name:'road.safetensors',mimeType:'application/octet-stream',buffer:Buffer.from('test')})
+  await library.getByLabel('Display name').fill(stored.name)
+  await library.getByRole('button',{name:'Store weights'}).click()
+  await library.getByText(/External weights · 1 stored/).waitFor()
+  await library.getByText(/Long name .*Imported/).click()
+  await library.getByRole('button',{name:'Verify stored bytes'}).click()
+  await expect(library.getByText(/Verified size and SHA-256/)).toBeVisible()
+  expect(await library.evaluate(node=>node.scrollWidth<=node.clientWidth+1)).toBe(true)
+  await page.screenshot({path:testInfo.outputPath('verified-narrow.png')})
+  await library.getByText(/External weights · 1 stored/).click()
   await page.getByRole('button',{name:'Advanced',exact:true}).click()
   await page.getByRole('link',{name:'Model lifecycle settings',exact:true}).click()
   await expect(page.getByRole('heading',{name:'Model lifecycle settings',exact:true})).toBeVisible()
@@ -553,4 +594,172 @@ test('unified library discovers completed checkpoints without registration and b
   await page.getByRole('link',{name:'Training runs',exact:true}).click()
   await page.getByRole('link',{name:'Models',exact:true}).click()
   await expect(unregister).toBeEnabled()
+})
+
+test('retains imported evidence and reports non-adoptable parent assessment', async ({page})=>{
+  await installMockBackend(page)
+  const scope='a'.repeat(64), intake='1'.repeat(64), child='2'.repeat(64)
+  const parentEvidence='3'.repeat(64), childEvidence='4'.repeat(64)
+  const parentRun='12345678901240118123456789012345', childRun='22345678901240118123456789012345'
+  let revision=1, attached=false, assessments=0
+  const campaignId='8'.repeat(64)
+  const settings={image_size:320,batch_size:2,confidence_ppm:1000,iou_ppm:450000,max_detections:32,seed:19,precision:'fp32',inference_profile:'square_letterbox_v1'}
+  const campaign={id:campaignId,anchor:{id:intake,sha256:'5'.repeat(64)},test_snapshot_id:'9'.repeat(64),settings}
+  let operationalChecks=0
+  const stored={id:intake,name:'Original A',bytes:1024,sha256:'5'.repeat(64),kind:'imported',
+    ancestry:[],source_scope:null,source_version:null,tensor_training:true}
+  const version={id:child,status:'candidate',name:'Adapted V1',created_at:'2026-12-03T00:00:00Z',
+    run_id:childRun,role:'last',bytes:2048,sha256:'6'.repeat(64),task:'object_detection',family:'yolov8',scale:'n',
+    compatibility_error:null,evaluation_count:1}
+  await page.route('**/api/trainer/current-project',r=>r.fulfill({json:{project_scope:scope}}))
+  await page.route(url=>url.pathname==='/api/trainer/capabilities',r=>r.fulfill({json:{
+    project_scope:scope,control_token:'control',profiles:{'trusted-local-v1':['cpu']}
+  }}))
+  await page.route(url=>url.pathname==='/api/model-lake',r=>r.fulfill({json:{
+    scope,revision,active:null,baseline:null,policy:null,assessment:null,comparison:null,
+    versions:[version],intake:[stored],operational_campaigns:[campaign],runtime:{version_id:null,preview:false,loading:false,error:null},
+    capacity:{artifact_bytes:3072,pending_bytes:0,limit_bytes:8192,max_versions:128,registry_bytes:1024,
+      registry_bytes_remaining:4096,max_registry_bytes:5120,max_revisions:512,revisions_remaining:511,max_evaluations_per_version:8}
+  }}))
+  await page.route(url=>url.pathname==='/api/model-lake/weights/'+intake+'/evidence',r=>{
+    expect(r.request().headers()['x-trainer-control']).toBe('control')
+    if(r.request().method()==='POST'){
+      expect(r.request().postDataJSON()).toEqual({revision:1,run_id:parentRun})
+      attached=true;revision++
+      return r.fulfill({json:{evaluation_id:parentEvidence}})
+    }
+    return r.fulfill({json:{evaluations:attached?{[parentEvidence]:{
+      result:{run_id:parentRun,evaluation:{dataset:'independent_test',intake_id:intake}},observations:{'box.map50':.3}
+    }}:{}}})
+  })
+  await page.route(url=>url.pathname==='/api/model-lake/versions/'+child,r=>r.fulfill({json:{
+    id:child,verification:'verified',name:version.name,description:'',parent:null,
+    source:{classes:['crack'],run_id:childRun,role:'last',epoch:1,execution_profile:'trusted-local-v1',
+      plan:{initialization:{kind:'imported_safetensors',version_id:intake},split_plan:{validation_member_ids:[]}}},
+    history:[],metric_catalog:{schema_version:1,metrics:[]},
+    evaluations:{[childEvidence]:{result:{run_id:childRun,provenance:{},evaluation:{dataset:'independent_test'}},observations:{}}}
+  }}))
+  await page.route(url=>url.pathname==='/api/model-lake/versions/'+child+'/imported-assessment',r=>{
+    expect(r.request().postDataJSON()).toEqual({revision:2,intake_id:intake,intake_evaluation_id:parentEvidence,evaluation_id:childEvidence})
+    assessments++
+    return r.fulfill({json:{id:'7'.repeat(64),revision:2,
+      baseline:{kind:'intake',version_id:intake,evaluation_id:parentEvidence},
+      candidate:{kind:'registered',version_id:child,evaluation_id:childEvidence},
+      policy_id:null,comparability:{classification:'strict',differences:[]},outcomes:[],
+      conflicts:[],missing:['programme_history','upstream_membership'],local_exclusions:'verified_direct_parent',
+      independence:'unknown',retention:'unknown',eligible:false,adopted:false,activated:false}})
+  })
+  await page.goto('/setup')
+  await page.locator('#dataset-path').fill('D:\\e2e\\fixture\\dataset')
+  await page.getByRole('button',{name:/Validate Path/i}).click()
+  await page.getByRole('button',{name:/Load Dataset/i}).click()
+  await page.waitForURL('**/annotate')
+  await page.getByRole('button',{name:'Trainer',exact:true}).click()
+  const library=page.getByRole('region',{name:'Trainer library'})
+  await expect(library.getByRole('heading',{name:'Model library',exact:true})).toBeVisible()
+  await library.getByText(/External weights.*1 stored/).click()
+  await library.getByText(/Original A.*Imported/).click()
+  await library.getByRole('button',{name:'Show evaluation evidence',exact:true}).click()
+  await library.getByLabel('Imported evaluation run ID').fill(parentRun)
+  await library.getByRole('button',{name:'Attach imported evaluation',exact:true}).click()
+  await expect.poll(()=>attached).toBe(true)
+  await expect(library.getByRole('button',{name:'Show evaluation evidence',exact:true})).toBeVisible()
+  await library.getByRole('button',{name:'Show evaluation evidence',exact:true}).click()
+  await expect(library.getByText('1 retained evaluations',{exact:true})).toBeVisible()
+  await library.getByRole('button',{name:'Details',exact:true}).click()
+  const panel=page.getByRole('region',{name:'Imported parent assessment'})
+  await panel.getByRole('button',{name:'Show parent evaluation evidence',exact:true}).click()
+  await panel.getByRole('button',{name:'Assess imported parent and child',exact:true}).click()
+  await expect(panel.getByText('Operational adoption unavailable',{exact:true})).toBeVisible()
+  await expect(panel.getByText('verified direct parent',{exact:true})).toBeVisible()
+  await expect(panel.getByText(/Missing evidence:.*programme history/)).toBeVisible()
+  expect(assessments).toBe(1)
+  await page.route(url=>url.pathname==='/api/model-lake/versions/'+child+'/operational-assessment',r=>{
+    expect(r.request().postDataJSON()).toEqual({revision:2,campaign_id:campaignId,intake_evaluation_id:parentEvidence,evaluation_id:childEvidence})
+    operationalChecks++
+    return r.fulfill({json:{id:'b'.repeat(64),revision:2,campaign_id:campaignId,
+      baseline:{id:intake,evaluation_id:parentEvidence},candidate:{id:child,evaluation_id:childEvidence},
+      comparability:{classification:'strict',differences:[]},outcomes:[],coverage:{images:2},
+      independence:'conflict',upstream_membership:'known_overlap',conflicts:['upstream_training_overlap'],
+      adequacy:'meets_declared_policy',evaluation_settings:settings,eligible:false,retention:'unknown'}})
+  })
+  await panel.getByRole('button',{name:'Assess reserved operational campaign'}).click()
+  await expect(panel.getByText('Operational adoption blocked',{exact:true})).toBeVisible()
+  await expect(panel.getByText(/upstream training overlap/)).toBeVisible()
+  await expect(panel.getByText(/Bound annotation settings: 320 px/)).toBeVisible()
+  await expect(panel.getByRole('button',{name:'Adopt for annotation'})).toHaveCount(0)
+  expect(operationalChecks).toBe(1)
+})
+
+test('active campaign is closed explicitly and then reports its final state', async ({page},testInfo)=>{
+  await installMockBackend(page)
+  const scope='a'.repeat(64), campaignId='8'.repeat(64), intake='1'.repeat(64)
+  const settings={image_size:320,batch_size:2,confidence_ppm:1000,iou_ppm:450000,max_detections:32,seed:19,precision:'fp32',inference_profile:'square_letterbox_v1'}
+  const campaign={id:campaignId,anchor:{id:intake,sha256:'5'.repeat(64)},test_snapshot_id:'9'.repeat(64),settings,
+    status:'active',closure:null as null|{revision:number;at:string;reason:string}}
+  let revision=6
+  const closures:unknown[]=[]
+  await page.route('**/api/trainer/current-project',r=>r.fulfill({json:{project_scope:scope}}))
+  await page.route(url=>url.pathname==='/api/trainer/capabilities',r=>r.fulfill({json:{
+    project_scope:scope,control_token:'control',profiles:{'trusted-local-v1':['cpu']}
+  }}))
+  await page.route(url=>url.pathname==='/api/model-lake',r=>r.fulfill({json:{
+    scope,revision,active:null,baseline:null,policy:null,assessment:null,comparison:null,
+    versions:[],intake:[{id:intake,name:'Original A',bytes:1024,sha256:'5'.repeat(64),kind:'imported',
+      ancestry:[],source_scope:null,source_version:null,tensor_training:true}],
+    operational_campaigns:[campaign],runtime:{version_id:null,preview:false,loading:false,error:null},
+    capacity:{artifact_bytes:3072,pending_bytes:0,limit_bytes:8192,max_versions:128,registry_bytes:1024,
+      registry_bytes_remaining:4096,max_registry_bytes:5120,max_revisions:512,revisions_remaining:506,max_evaluations_per_version:8}
+  }}))
+  await page.route(url=>url.pathname==='/api/model-lake/operational/preconditions',r=>r.fulfill({json:{
+    revision,phase:campaign.status==='closed'?'closed':'blocked',can_declare:false,ready_preparation_id:null,run_count:3,receipt_count:3,
+    reasons:campaign.status==='closed'?[]:['Extra, failed or interrupted submissions prevent this first-cycle qualification.']
+  }}))
+  await page.route(url=>url.pathname==='/api/model-lake/operational/close',r=>{
+    expect(r.request().headers()['x-trainer-control']).toBe('control')
+    closures.push(r.request().postDataJSON())
+    if(closures.length===1)return r.fulfill({status:409,json:{detail:{code:'submission_busy'}}})
+    if(closures.length===2)return r.fulfill({status:409,json:{detail:{code:'campaign_operation_pending'}}})
+    revision++;campaign.status='closed'
+    campaign.closure={revision,at:'2026-12-16T00:00:00+00:00',reason:'Candidate evaluation failed'}
+    return r.fulfill({json:{revision,campaign_id:campaignId,status:'closed'}})
+  })
+  await page.goto('/setup')
+  await page.locator('#dataset-path').fill('D:\\e2e\\fixture\\dataset')
+  await page.getByRole('button',{name:/Validate Path/i}).click()
+  await page.getByRole('button',{name:/Load Dataset/i}).click()
+  await page.waitForURL('**/annotate')
+  await page.getByRole('button',{name:'Trainer',exact:true}).click()
+  const panel=page.locator('details').filter({has:page.getByText('Operational adoption and rollback',{exact:true})}).last()
+  const open=async()=>{
+    if(await panel.getAttribute('open')===null)await panel.getByText('Operational adoption and rollback',{exact:true}).click()
+  }
+  await open()
+  await expect(panel.getByText(/Campaign stage: blocked/)).toBeVisible()
+  await expect(panel.getByText(/only its reserved evaluations are accepted/)).toBeVisible()
+  const close=panel.getByRole('button',{name:'Close campaign',exact:true})
+  await expect(close).toBeDisabled()
+  await panel.getByLabel('Closure reason').fill('Candidate evaluation failed')
+  await page.screenshot({path:testInfo.outputPath('campaign-active.png'),fullPage:true})
+  page.once('dialog',dialog=>dialog.dismiss())
+  await close.click()
+  expect(closures).toHaveLength(0)
+  page.on('dialog',dialog=>{expect(dialog.message()).toContain('permanently');return dialog.accept()})
+  await close.click()
+  await expect(page.getByText('A Trainer operation holds the project lock. Try again after it completes.').first()).toBeVisible()
+  await open()
+  await close.click()
+  await expect(page.getByText(/Finish or cancel the pending evaluation or training/).first()).toBeVisible()
+  await open()
+  await expect(close).toBeEnabled()
+  await close.click()
+  await expect.poll(()=>closures.length).toBe(3)
+  expect(closures[2]).toEqual({campaign_id:campaignId,reason:'Candidate evaluation failed',revision:6})
+  await expect(panel.getByText(`(closed)`)).toHaveCount(1)
+  await open()
+  await expect(panel.getByText(/Campaign closed: Candidate evaluation failed\./)).toBeVisible()
+  await expect(panel.getByText(/Campaign stage: closed/)).toBeVisible()
+  await expect(panel.getByText(/Ordinary evaluations are available/)).toBeVisible()
+  await expect(panel.getByRole('button',{name:'Close campaign',exact:true})).toHaveCount(0)
+  await page.screenshot({path:testInfo.outputPath('campaign-closed.png'),fullPage:true})
 })

@@ -67,6 +67,8 @@ def read_verified_result(run, verified):
     if "evaluation" in run:
         if execution.get("evaluation") != run["evaluation"] or summary.get("evaluation") != run["evaluation"]:
             domain._fail("provider_output_invalid")
+        if "intake_id" in run["evaluation"] or run["evaluation"].get("ranking_version") == 1:
+            value["provenance"]["initialization"] = plan["initialization"]
         segmentation = plan["task_identity"]["task_kind"] == "instance_segmentation"
         def read_asset(name):
             return verified.read("inputs", name, limit=48 << 20)
@@ -95,10 +97,10 @@ def read_verified_result(run, verified):
     epochs = run["result"]["completed_epochs"]
     if summary["schema_version"] != 2 or summary["completed_epochs"] != epochs:
         domain._fail("provider_output_invalid")
-    from .training_initialization import parent_of, validate_parent_output
+    from .training_initialization import weight_parent, validate_parent_output
 
-    parent = parent_of(plan)
-    validate_parent_output(parent, summary.get("parent_checkpoint"))
+    parent = weight_parent(plan)
+    validate_parent_output(parent, summary.get("parent_checkpoint"), settings=plan.get("research_settings"))
     if parent is not None:
         value["provenance"]["initialization"] = parent
         value["provenance"]["parent_checkpoint"] = summary["parent_checkpoint"]

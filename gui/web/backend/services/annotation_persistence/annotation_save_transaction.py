@@ -10,6 +10,7 @@ import shutil
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from fastapi import HTTPException
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
 from core.io.utils import resolve_dataset_export_dir
@@ -21,6 +22,10 @@ class AnnotationValidationError(ValueError):
 
 class AnnotationPersistenceError(RuntimeError):
     """The staged export could not be committed durably."""
+
+
+class FeedbackPublicationError(AnnotationPersistenceError):
+    """Feedback publication failed and the prior outputs remain intact."""
 
 
 def validate_annotation_geometry(annotation: object) -> None:
@@ -155,7 +160,7 @@ _MANAGED_DIRS = sorted(
 _MANAGED_NAMES = {Path(name).name for name in _SHARED_FILES} | {"classes.txt"}
 
 
-def managed_output_files(dataset_root: Path, rel_path: str) -> Dict[str, Path]:
+def managed_output_files(dataset_root: Path, rel_path: str, *, include_feedback: bool = True) -> Dict[str, Path]:
     """Return application-generated targets relevant to one image save."""
     output = _output_base(dataset_root, rel_path)
     stem = Path(rel_path).stem
@@ -179,12 +184,15 @@ def managed_output_files(dataset_root: Path, rel_path: str) -> Dict[str, Path]:
 
     from core.trainer.output_identity import _assert_safe_path, normalize_rel_path
     from core.trainer.readiness import content_record_key
+    from core.trainer.annotation_feedback import journal_relative_path
 
     normalized = normalize_rel_path(rel_path)
-    trainer_paths = (
+    trainer_paths = [
         Path("trainer/approvals.json"),
         Path("trainer/content") / f"{content_record_key(normalized)}.json",
-    )
+    ]
+    if include_feedback:
+        trainer_paths.append(journal_relative_path(normalized))
     for relative in trainer_paths:
         path = output / relative
         _assert_safe_path(dataset_root, path)
@@ -194,7 +202,7 @@ def managed_output_files(dataset_root: Path, rel_path: str) -> Dict[str, Path]:
             continue
         except OSError as exc:
             raise AnnotationPersistenceError("Trainer lifecycle metadata cannot be inspected.") from exc
-        if not path.is_file():
+        if not path.is_file() or (relative == journal_relative_path(normalized) and path.stat().st_nlink != 1):
             raise AnnotationPersistenceError("Trainer lifecycle metadata is not a regular file.")
         result[relative.as_posix()] = path
     return result
@@ -254,8 +262,12 @@ def run_annotation_save_transaction(
     skip_copy_files: Optional[Set[str]] = None,
     skip_json_validation_names: Optional[Set[str]] = None,
     skip_copy_per_image_annotations: bool = False,
+    preserve_feedback_journal: bool = False,
 ) -> object:
     """Stage, validate, atomically promote, and roll back managed artifacts."""
+    from core.trainer.annotation_feedback import journal_relative_path
+
+    journal_name = journal_relative_path(rel_path).as_posix()
     dataset_root = dataset_root.resolve()
     transaction_root = Path(tempfile.mkdtemp(prefix=".ctl-save-", dir=str(dataset_root)))
     staged_root = transaction_root / "dataset"
@@ -267,8 +279,9 @@ def run_annotation_save_transaction(
     skip_copy_names = set(skip_copy_files or ())
     skip_validation_names = set(skip_json_validation_names or ())
     target_stem = Path(rel_path).stem
+    publishing_feedback = False
     try:
-        live_before = managed_output_files(dataset_root, rel_path)
+        live_before = managed_output_files(dataset_root, rel_path, include_feedback=not preserve_feedback_journal)
         for relative, source in live_before.items():
             if relative in skip_copy_names or (
                 skip_copy_per_image_annotations
@@ -286,7 +299,7 @@ def run_annotation_save_transaction(
 
         prepare_stage(staged_root)
         result = stage_export(staged_root)
-        staged_after = managed_output_files(staged_root, rel_path)
+        staged_after = managed_output_files(staged_root, rel_path, include_feedback=not preserve_feedback_journal)
         missing_regenerated_files = skip_copy_names.difference(staged_after)
         if missing_regenerated_files:
             missing_names = ", ".join(sorted(missing_regenerated_files))
@@ -310,14 +323,20 @@ def run_annotation_save_transaction(
         }
 
         for relative in sorted(affected):
+            publishing_feedback = relative == journal_name
             live = live_output / Path(relative)
             if live.exists():
                 backup = backup_root / Path(relative)
                 backup.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(live, backup)
+                if relative == journal_name:
+                    # Keep the prior observations readable until the final replacement.
+                    shutil.copy2(live, backup)
+                else:
+                    os.replace(live, backup)
                 backups[relative] = backup
 
-        for relative in sorted(affected):
+        for relative in sorted(affected, key=lambda name: (name == journal_name, name)):
+            publishing_feedback = relative == journal_name
             staged = staged_after.get(relative)
             if staged is None:
                 continue
@@ -327,9 +346,9 @@ def run_annotation_save_transaction(
             promoted.add(relative)
             _flush_file(live)
         return result
-    except AnnotationPersistenceError:
-        raise
     except Exception as exc:
+        if isinstance(exc, (AnnotationPersistenceError, HTTPException)) and not promoted and not backups:
+            raise
         rollback_errors: List[Exception] = []
         for relative in sorted(promoted, reverse=True):
             live = live_output / Path(relative)
@@ -339,6 +358,8 @@ def run_annotation_save_transaction(
             except Exception as rollback_exc:
                 rollback_errors.append(rollback_exc)
         for relative, backup in sorted(backups.items(), reverse=True):
+            if relative == journal_name and relative not in promoted:
+                continue
             live = live_output / Path(relative)
             try:
                 live.parent.mkdir(parents=True, exist_ok=True)
@@ -348,6 +369,8 @@ def run_annotation_save_transaction(
         message = "Annotation outputs could not be committed. Existing outputs were restored."
         if rollback_errors:
             message = "Annotation output commit failed and rollback was incomplete."
+        elif publishing_feedback:
+            raise FeedbackPublicationError(message) from exc
         raise AnnotationPersistenceError(message) from exc
     finally:
         shutil.rmtree(transaction_root, ignore_errors=True)

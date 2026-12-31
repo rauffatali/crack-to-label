@@ -369,7 +369,11 @@ def _snapshot_data(snapshot):
         if type(item["class_id"]) is not int or item["class_id"] < 0 or type(item["label"]) is not str:
             _fail()
         classes.append(item)
-    return {"snapshot_id": manifest["snapshot_id"], "spec_digest": spec["spec_digest"],
+    composition = None
+    if "composition.json" in files:
+        from .composition_snapshot import read_receipt
+        composition = read_receipt(snapshot)
+    return {"composition": composition, "snapshot_id": manifest["snapshot_id"], "spec_digest": spec["spec_digest"],
             "class_map_digest": spec["class_map_digest"], "members": members, "class_map": classes}
 
 
@@ -407,6 +411,11 @@ def _binding(plan, snapshot):
         _fail("split_member_unknown", "The split contains an unknown member.")
     if known - assigned:
         _fail("split_member_missing", "The split omits a snapshot member.")
+    if composition := snapshot.get("composition"):
+        expected = {identifier: row["role"] for identifier, row in composition["members"].items()}
+        supplied = {identifier: role for role in ("train", "validation") for identifier in plan[f"{role}_member_ids"]}
+        if composition["kind"] != "adaptation" or supplied != expected:
+            _fail("split_composition_conflict", "Use the frozen composition membership.")
     image_hashes = {key: item["image_sha256"] for key, item in snapshot["members"].items()}
     if {image_hashes[item] for item in plan["train_member_ids"]} & {image_hashes[item] for item in plan["validation_member_ids"]}:
         _fail("split_duplicate_image_bytes", "Byte-identical images occur across splits.")
@@ -433,7 +442,22 @@ def create_dataset_split_plan(snapshot_id: str, split: dict, *, root: Path) -> d
     """Read existing sealed evidence and return a plan without publishing anything."""
     _locator(root, snapshot_id)
     snapshot = load_materialized_snapshot(root, snapshot_id)
+    response, _ = _split_from_verified_snapshot(snapshot, split)
+    return response
+
+
+def _split_from_verified_snapshot(snapshot, split):
+    """Plan a split with the seal already verified by the current operation."""
     data = _snapshot_data(snapshot)
+    if composition := data["composition"]:
+        if composition["kind"] != "adaptation":
+            _fail("split_composition_conflict", "The snapshot is reserved for independent evaluation.")
+        if _kind(split) == "automatic":
+            _policy(split)
+            split = {"kind": "explicit", "policy_version": 1, **{
+                f"{role}_member_ids": sorted(key for key, item in composition["members"].items() if item["role"] == role)
+                for role in ("train", "validation")
+            }}
     if len(data["members"]) < 2:
         _fail("invalid_split", "At least two snapshot members are required.")
     if _kind(split) == "explicit":
@@ -445,11 +469,15 @@ def create_dataset_split_plan(snapshot_id: str, split: dict, *, root: Path) -> d
         policy = _policy(split)
         train, validation, _ = _automatic_data(data, _policy_wire(policy))
     plan = _build(data, policy, train, validation)
-    return dataset_split_plan_response(plan, snapshot)
+    return _split_plan_response(plan, data), data["composition"]
 
 
 def dataset_split_plan_response(plan: DatasetSplitPlan, snapshot: __getattr__("MaterializedSnapshot")) -> dict:
-    wire, data = _plan_wire(plan), _snapshot_data(snapshot)
+    return _split_plan_response(plan, _snapshot_data(snapshot))
+
+
+def _split_plan_response(plan, data):
+    wire = _plan_wire(plan)
     _binding(wire, data)
     members = data["members"]
     summaries, diagnostics = {}, []

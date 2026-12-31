@@ -1365,6 +1365,257 @@ store._create(plan, **execution, submission_id=sys.argv[2])
         self.assertEqual(receipts.get(store, body["submission_id"])[0]["intent"], body)
         self.assertEqual(self.client.post(endpoint, headers=headers, json=payload).status_code, 409)
 
+    def test_import_evaluation_requires_exact_ready_preparation(self):
+        from core.trainer.evaluation import DEFAULT_SETTINGS
+        from core.trainer.training_submission_intent import validate_recorded_intent
+        source = self.proposal(self.images)
+        source.pop("checkpoint_reference")
+        source.update(prepare_only=True, tensor_parent={"version_id":"a"*64, "sha256":"b"*64,
+                                                        "trust_acknowledged":True})
+        intent = dict(submission_id=uuid.uuid4().hex, project_scope=self.scope, preparation=source,
+                      profile="trusted-local-v1", device="cpu", dataset="training_validation",
+                      settings=dict(DEFAULT_SETTINGS, image_size=96, max_detections=32))
+        validate_recorded_intent("evaluation", intent)
+        headers = {"X-Trainer-Control":self.jobs.token(self.scope)}
+        for changes in (dict(source_run_id=uuid.uuid4().hex), dict(checkpoint_role="last"),
+                        dict(preparation=dict(source, project_scope="0"*64)),
+                        dict(preparation=dict(source, tensor_parent=None)), dict(dataset="independent_test"),
+                        dict(submission_id=source["submission_id"]), dict(device="cuda")):
+            with self.assertRaises((ValueError, domain.TrainingRunError)):
+                validate_recorded_intent("evaluation", {**intent, **changes})
+            self.assertEqual(self.client.post("/api/trainer/evaluations", json={**intent, **changes},
+                                              headers=headers).status_code, 422)
+        response = self.client.post("/api/trainer/evaluations", json=intent, headers=headers)
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertIsNone(self.jobs._thread)
+
+    def test_imported_independent_evaluation_requires_snapshot_and_ready_receipt(self):
+        from core.trainer.evaluation import DEFAULT_SETTINGS
+        from core.trainer.training_submission_intent import validate_recorded_intent
+        from gui.web.backend.schemas import TrainerTensorEvaluationRequest
+
+        source = self.proposal(self.images)
+        source.pop("checkpoint_reference")
+        source.update(prepare_only=True, tensor_parent={"version_id":"a"*64, "sha256":"b"*64,
+                                                        "trust_acknowledged":True})
+        intent = dict(submission_id=uuid.uuid4().hex, project_scope=self.scope, preparation=source,
+                      profile="trusted-local-v1", device="cpu", dataset="independent_test",
+                      snapshot_id="c"*64, settings=dict(DEFAULT_SETTINGS, image_size=96, max_detections=32))
+        validate_recorded_intent("evaluation", intent)
+        self.assertEqual(TrainerTensorEvaluationRequest.model_validate(intent).model_dump(mode="json"), intent)
+        headers = {"X-Trainer-Control":self.jobs.token(self.scope)}
+        response = self.client.post("/api/trainer/evaluations", json=intent, headers=headers)
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertIsNone(self.jobs._thread)
+        for changes in (dict(snapshot_id=None), dict(snapshot_id="not-a-digest"), dict(dataset="training_validation")):
+            response = self.client.post("/api/trainer/evaluations", json={**intent, **changes}, headers=headers)
+            self.assertEqual(response.status_code, 422, response.text)
+
+    def test_campaign_candidate_evaluation_rejected_before_receipt_on_mismatch(self):
+        from core.trainer import operational_campaign as campaign
+        from core.trainer.evaluation import DEFAULT_SETTINGS
+        from core.trainer.model_lake import ModelLake
+        settings = dict(DEFAULT_SETTINGS, image_size=160, max_detections=32,
+                        inference_profile="square_letterbox_v1")
+        prep, original, child = (uuid.uuid4().hex for _ in range(3))
+        version = "a"*64
+        partition = {"test_snapshot_id": "b"*64}
+        reservation = {"preparation":{"intent":{"submission_id":prep}}, "partition":partition,
+                       "settings":settings}
+        state = {"revision":1,"events":[{"action":campaign.DECLARATION,"campaign":reservation}],
+                 "versions":{version:{"id":version,"status":"candidate",
+                    "source":{"run_id":child,"role":"best"}}}}
+        history = ({"submission_id":prep,"run_id":child,"phase":"finished"},
+                   {"submission_id":original,"run_id":original,"phase":"finished",
+                    "intent":{"preparation":reservation["preparation"]["intent"]}})
+        runs = ({"run_id":child,"state":"SUCCEEDED"},{"run_id":original,"state":"SUCCEEDED"})
+        intent = {"project_scope":self.scope,"submission_id":uuid.uuid4().hex,
+                  "source_run_id":child,"model_version_id":version,"checkpoint_role":"best",
+                  "dataset":"independent_test","snapshot_id":partition["test_snapshot_id"],
+                  "profile":"trusted-local-v1","device":"cpu","settings":settings}
+        headers = {"X-Trainer-Control":self.jobs.token(self.scope)}
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        self.assertEqual(campaign.preconditions(state,runs,history)["phase"],"evaluate_candidate")
+        with patch.object(ModelLake,"_read",return_value=state), patch(
+                "core.trainer.storage_resources._run_state",return_value=(runs,history)), patch.object(
+                self.jobs,"_schedule") as schedule:
+            for changes in ({"settings":dict(settings,image_size=192)},{"snapshot_id":"c"*64},
+                            {"dataset":"training_validation","snapshot_id":None},
+                            {"model_version_id":None},{"checkpoint_role":"last"},
+                            {"source_run_id":uuid.uuid4().hex},
+                            {"profile":"strict-linux-cpu-v1"},
+                            {"device":"GPU-11111111-1111-1111-1111-111111111111"}):
+                with self.subTest(changes=changes):
+                    response=self.client.post("/api/trainer/evaluations",json={**intent,**changes},headers=headers)
+                    self.assertEqual(response.status_code,409,response.text)
+                    self.assertEqual(response.json()["detail"]["code"],"campaign_population_mismatch")
+                    self.assertIsNone(receipts.get(store,intent["submission_id"])[0])
+            runs[0]["state"]="RUNNING"
+            early=self.client.post("/api/trainer/evaluations",json=intent,headers=headers)
+            self.assertEqual(early.status_code,409,early.text)
+            self.assertEqual(early.json()["detail"]["code"],"campaign_population_mismatch")
+            self.assertIsNone(receipts.get(store,intent["submission_id"])[0])
+            runs[0]["state"]="SUCCEEDED"
+            schedule.assert_not_called()
+            accepted=self.client.post("/api/trainer/evaluations",json=intent,headers=headers)
+            self.assertEqual(accepted.status_code,202,accepted.text)
+            self.assertIsNotNone(receipts.get(store,intent["submission_id"])[0])
+            schedule.assert_called_once()
+            # Once adoption has happened, exploratory evaluations are not
+            # tied to the historical first-cycle reservation.
+            state["events"].append({"action":campaign.ADOPTION})
+            later={**intent,"submission_id":uuid.uuid4().hex,"settings":dict(settings,image_size=192)}
+            response=self.client.post("/api/trainer/evaluations",json=later,headers=headers)
+            self.assertEqual(response.status_code,202,response.text)
+            self.assertEqual(schedule.call_count,2)
+
+    def test_campaign_release_requires_recorded_closure(self):
+        from core.trainer import operational_campaign as campaign
+        from core.trainer.evaluation import DEFAULT_SETTINGS
+        from core.trainer.model_lake import ModelLake
+        prep, original, child, candidate = (uuid.uuid4().hex for _ in range(4))
+        version = "a"*64
+        reservation = {"preparation":{"intent":{"submission_id":prep}},
+                       "partition":{"test_snapshot_id":"b"*64},"settings":dict(DEFAULT_SETTINGS)}
+        declared = {"action":campaign.DECLARATION,"campaign":reservation}
+        rejected = {"action":"reject","version_id":version}
+        def history(**phases):
+            return tuple({"submission_id":key,"run_id":key,"phase":phases.get(name,"associated"),
+                          "intent":{"preparation":reservation["preparation"]["intent"]} if name=="original" else {}}
+                         for name,key in (("adaptation",prep),("original",original),("candidate",candidate)))
+        def runs(state="SUCCEEDED"):
+            return tuple({"run_id":key,"state":"SUCCEEDED" if key!=candidate else state}
+                         for key in (prep,original,candidate))
+        cases = {"assessment did not pass":([declared],"candidate",runs(),history()),
+                 "candidate run failed":([declared],"candidate",runs("FAILED"),history()),
+                 "candidate submission failed":([declared],"candidate",runs()[:2],history(candidate="failed")),
+                 "adaptation cancelled":([declared],"candidate",runs()[1:2],history(adaptation="cancelled")[:2]),
+                 "candidate rejected":([declared,rejected],"rejected",runs(),history())}
+        headers = {"X-Trainer-Control":self.jobs.token(self.scope)}
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        for name,(events,status,observed,records) in cases.items():
+            state = {"revision":len(events),"events":events,"versions":{version:{"id":version,"status":status,
+                     "source":{"run_id":child,"role":"best"}}}}
+            intent = {"project_scope":self.scope,"submission_id":uuid.uuid4().hex,"source_run_id":uuid.uuid4().hex,
+                      "model_version_id":None,"checkpoint_role":"best","dataset":"training_validation",
+                      "snapshot_id":None,"profile":"trusted-local-v1","device":"cpu",
+                      "settings":dict(DEFAULT_SETTINGS)}
+            with self.subTest(case=name), patch.object(ModelLake,"_read",return_value=state), patch(
+                    "core.trainer.storage_resources._run_state",return_value=(observed,records)), patch.object(
+                    self.jobs,"_schedule") as schedule:
+                response=self.client.post("/api/trainer/evaluations",json=intent,headers=headers)
+                self.assertEqual((response.status_code,response.json()["detail"]["code"]),
+                                 (409,"campaign_population_mismatch"))
+                self.assertIsNone(receipts.get(store,intent["submission_id"])[0])
+                schedule.assert_not_called()
+                state["events"]=[*events,{"action":"close_operational_campaign"}]
+                response=self.client.post("/api/trainer/evaluations",json=intent,headers=headers)
+                self.assertEqual(response.status_code,202,response.text)
+                schedule.assert_called_once()
+
+    def test_unverified_registry_refuses_admission_without_side_effects(self):
+        from core.trainer.evaluation import DEFAULT_SETTINGS
+        from core.trainer.model_lake import REGISTRY, ModelLake
+        from tests.core.trainer.test_model_intake import sha, tensor_file
+        lake = ModelLake(self.project_storage)
+        data = tensor_file()
+        row = lake.stage_weights(data,sha(data),name="Private name",revision=0)
+        registry = lake.root / REGISTRY
+        original = registry.read_bytes()
+        preparation = self.proposal(self.images)
+        preparation.pop("checkpoint_reference")
+        preparation.update(prepare_only=True,tensor_parent={"version_id":row["id"],"sha256":sha(data),
+                                                            "trust_acknowledged":True})
+        store = TrainingRunStore.initialize(project=self.project_storage)
+        record,_,_ = receipts.accept(store,kind="training",intent=preparation)
+        receipts.transition(store,preparation["submission_id"],record["revision"],"preparing")
+        receipts.record_preparation(store,preparation["submission_id"],"d"*64,1,1,ready=True)
+        ready = receipts.get(store,preparation["submission_id"])[0]
+        common = {"project_scope":self.scope,"profile":"trusted-local-v1","device":"cpu","dataset":"training_validation"}
+        def requests():
+            launch = "/api/trainer/submissions/"+preparation["submission_id"]+"/launch-prepared"
+            return (("/api/trainer/evaluations",{**common,"submission_id":uuid.uuid4().hex,
+                        "source_run_id":uuid.uuid4().hex,"checkpoint_role":"best"}),
+                    ("/api/trainer/evaluations",{**common,"submission_id":uuid.uuid4().hex,"preparation":preparation,
+                        "settings":dict(DEFAULT_SETTINGS,max_detections=32)}),
+                    (launch,{"project_scope":self.scope,"expected_revision":ready["revision"]}))
+        headers = {"X-Trainer-Control":self.jobs.token(self.scope)}
+        def refused(code,status=409):
+            for route,body in requests():
+                with self.subTest(code=code,route=route), patch.object(self.jobs,"_schedule") as schedule:
+                    with self.assertLogs(level="WARNING") as log:
+                        response = self.client.post(route,json=body,headers=headers)
+                    self.assertEqual((response.status_code,response.json()["detail"]["code"]),(status,code))
+                    for private in (str(self.workspace),self.workspace.name,REGISTRY,"Traceback","Error("):
+                        self.assertNotIn(private,response.text)
+                    self.assertIn("Traceback","".join(log.output))
+                    schedule.assert_not_called()
+                    self.assertEqual([item for item,_ in receipts.list_recent(store)[0]],[ready])
+        altered = original.replace(b"Private name",b"Another name")
+        self.assertNotEqual(altered,original)
+        for content in (b"",b"{",b"\x00"*64,altered,original[:-1]):
+            registry.write_bytes(content)
+            refused("registry_invalid")
+            self.assertEqual(registry.read_bytes(),content)
+        registry.unlink()
+        refused("registry_invalid")
+        self.assertFalse(registry.exists())
+        registry.write_bytes(original)
+        for access in ("_read","_locked"):
+            with patch.object(ModelLake,access,side_effect=PermissionError(13,"denied",str(registry))):
+                refused("storage_unavailable",503)
+        for route,body in requests():
+            with self.subTest(route=route), patch.object(ModelLake,"_read",side_effect=AssertionError("defect")), \
+                    self.assertRaisesRegex(AssertionError,"defect"):
+                self.client.post(route,json=body,headers=headers)
+        with patch.object(self.jobs,"_schedule") as schedule:
+            for route,body in requests():
+                self.assertEqual(self.client.post(route,json=body,headers=headers).status_code,202)
+            self.assertEqual(schedule.call_count,3)
+
+    def test_tensor_submission_requires_explicit_bound_preparation(self):
+        from core.trainer.training_submission_intent import validate_recorded_intent
+        from core.trainer.model_lake import ModelLake
+        from tests.core.trainer.test_model_intake import sha, tensor_file
+
+        body = self.proposal(self.images)
+        body.pop("checkpoint_reference")
+        data = tensor_file()
+        row = ModelLake(self.project_storage).stage_weights(data, sha(data), name="small", revision=0)
+        selection = {"version_id": row["id"], "sha256": sha(data), "trust_acknowledged": True}
+        body.update(prepare_only=True, tensor_parent=selection)
+        headers = {"X-Trainer-Control": self.jobs.token(self.scope)}
+        for changes in ({"prepare_only": None}, {"tensor_parent": dict(selection, trust_acknowledged=False)},
+                        {"tensor_parent": dict(selection, trust_acknowledged=1)},
+                        {"registered_parent": {"version_id": row["id"], "role": "best"}},
+                        {"workload": "local_research"}):
+            rejected = {**body, **changes}
+            with self.assertRaises(ValueError):
+                validate_recorded_intent("training", rejected)
+            self.assertEqual(self.client.post("/api/trainer/submissions", json=rejected, headers=headers).status_code, 422)
+        # A graph resource is legal as an intent; the exact staged model
+        # binding must still fail at preparation, before a run is associated.
+        import uuid
+        mismatch={**body,"submission_id":uuid.uuid4().hex,"model":"yolo11n.pt"}
+        validate_recorded_intent("training",mismatch)
+        response=self.client.post("/api/trainer/submissions",json=mismatch,headers=headers)
+        self.assertEqual(response.status_code,202,response.text)
+        self.wait_for_job()
+        invalid,run=receipts.get(TrainingRunStore.open(project=self.project_storage),mismatch["submission_id"])
+        self.assertIsNone(run)
+        self.assertEqual(invalid["phase"],"failed")
+        import sys
+        self.assertEqual(invalid["error"],"incompatible_tensor_source" if sys.platform=="win32" else "host_profile_unavailable")
+        validate_recorded_intent("training", body)
+        response = self.client.post("/api/trainer/submissions", json=body, headers=headers)
+        self.assertEqual(response.status_code, 202, response.text)
+        self.wait_for_job()
+        receipt, run = receipts.get(TrainingRunStore.open(project=self.project_storage), body["submission_id"])
+        self.assertIsNone(run)
+        self.assertEqual(receipt["intent"], body)
+        self.assertEqual(receipt["phase"], "failed")
+        self.assertIn(receipt["error"], ("incompatible_tensor_source", "host_profile_unavailable"))
+
     def test_preparation_memory_failure_records_original_measurements(self):
         body = self.proposal(self.images)
         body.update(workload="local_research", prepare_only=True)

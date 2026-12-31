@@ -25,6 +25,8 @@ export default function TrainingRunsPage() {
           <AnnotatorLink />
           <Link to="/collector" className="btn-ghost text-sm text-gray-400 py-1.5 px-2">Collector</Link>
           <Link to="/analytics" className="btn-ghost text-sm text-gray-400 py-1.5 px-2">Analytics</Link>
+          <Link to={query.has('cycle') ? '/human-loop?' + new URLSearchParams({cycle: query.get('cycle')!}) : '/human-loop'}
+            className="btn-ghost text-sm text-gray-400 py-1.5 px-2">Human Loop</Link>
           <Link to="/setup" className="btn-ghost text-sm text-gray-500 py-1.5 px-2">Setup</Link>
         </nav>
         <header>
@@ -74,7 +76,9 @@ function ProjectTraining() {
     ? location.state.trainerWizardKey : location.key
   const run = query.get('run')
   const view = query.get('view') ?? (run ? 'runs' : 'models')
-  const follow = (id: string) => setQuery({ view: 'runs', run: id })
+  const cycle = query.get('cycle')
+  const resultQuery = (view: string, id: string) => ({view, run: id, ...(cycle ? {cycle} : {})})
+  const follow = (id: string) => setQuery(resultQuery('runs', id))
   return <>
     <div className="relative flex flex-wrap items-center gap-3 border-b border-gray-700 pb-3">
       {view === 'results' ? <nav aria-label="Trainer workspace" className="flex flex-wrap items-center gap-2 text-sm">
@@ -108,7 +112,7 @@ function ProjectTraining() {
     {view === 'compute' && <TrainerCompute />}
     {view === 'lifecycle' && <ProjectLake key={query.toString()} lifecycleOnly/>}
     {view === 'new' && (query.has('resume')&&!query.has('submission')?<TrainerResumeSetup key={query.get('resume')!} runId={query.get('resume')!}/>:<TrainingStartForm key={wizardKey} wizardKey={wizardKey} onRun={follow}
-      onResults={id=>setQuery({view:'results',run:id})} />)}
+      onResults={id=>setQuery(resultQuery('results', id))} />)}
   </>
 }
 

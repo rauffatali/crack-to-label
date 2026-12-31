@@ -112,10 +112,11 @@ def _validate(record, marker):
             domain._fail("submission_corrupt")
     elif record["error"] is not None:
         domain._fail("submission_corrupt")
-    if "preparation_failure" in record and (
-            record["kind"] != "training" or phase != "failed"
-            or not preparation_diagnostics.valid(record["preparation_failure"], record["error"])):
-        domain._fail("submission_corrupt")
+    if "preparation_failure" in record:
+        diagnostic = record["preparation_failure"]
+        if (phase != "failed" or not preparation_diagnostics.valid(diagnostic, record["error"])
+                or record["kind"] != ("evaluation" if diagnostic["kind"] == "independent_test" else "training")):
+            domain._fail("submission_corrupt")
     if record["kind"] == "retry":
         domain._uuid(record["retry_of"])
         domain._fields(intent, ("project_scope", "submission_id", "source_run_id", "expected_revision"))

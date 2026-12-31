@@ -149,7 +149,7 @@ def read_page(scope, cursor, limit, *, project=None, summary=False, backfill=Fal
             scanned = 0
             for run in records[:_MAX_SCAN]:
                 intent = run.get("evaluation")
-                if run["run_id"] in removed or (intent and intent["source_run_id"] in removed):
+                if run["run_id"] in removed or (intent and ("intake_id" in intent or intent["source_run_id"] in removed)):
                     scanned += 1
                     continue
                 eligible = (run["state"] == "SUCCEEDED" and run["execution_kind"] == domain.PROVIDER_KIND

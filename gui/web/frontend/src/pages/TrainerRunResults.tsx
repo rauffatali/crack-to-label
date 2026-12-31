@@ -6,7 +6,7 @@ import TrainerCumulativeHistory from '../components/trainer/TrainerCumulativeHis
 import TrainerClassValidation, {TrainerClassMetrics,hasRecordedClassValidation} from '../components/trainer/TrainerClassValidation'
 import {AP_DEFINITION,epochMetricLabel} from '../components/trainer/trainerMetricLabels'
 import { defaultEvaluationSettings, evaluationSettingFields, EvaluationNumericFields, EvaluationGeometryIssues } from '../components/trainer/EvaluationSettingsFields'
-import { api, modelLakeError, type TrainerCapabilities, type TrainerEvaluationConfig, type TrainerMetricRow,
+import { api, matchesEvaluationSource, modelLakeError, type TrainerCapabilities, type TrainerEvaluationConfig, type TrainerMetricRow,
   type TrainerResults, type TrainerRun, type TrainerSubmission, type TrainerComparison, type TrainerContext,
   type TrainerLinkedTests, type TrainerTestComparisonRow, unsupportedTrainerRead } from '../api/client'
 import {bindTrainerCache,peekTrainerDisplay,saveTrainerDisplay,readTrainerDisplay,trainerGeneration,forgetTrainerCache,useTrainerReadCache} from '../api/trainerReadCache'
@@ -214,7 +214,7 @@ function EvaluationForm({ result, scope, follow, initialDataset, initialSnapshot
         {!devices.length && <option value="cpu">Unavailable</option>}
         {devices.map(id => <option key={id} value={id}>{labelDevice(id,capabilities?.devices)}</option>)}
       </select></label>
-      <EvaluationNumericFields settings={settings} onChange={setSettings} disabled={locked||snapshotBusy}/>
+      <EvaluationNumericFields segmentation={segmentation} settings={settings} onChange={setSettings} disabled={locked||snapshotBusy}/>
     </div>
     {segmentation && capabilities?.shape_evaluation_version === 1 && <>
       <ShapeProfileFields labels={labels} value={settings.shape_metrics}
@@ -265,15 +265,19 @@ function EvaluationDetails({ result, scope, peers }: {
   const pending = useRef<AbortController | null>(null)
   useEffect(() => () => pending.current?.abort(), [])
   const other = comparison?.other.kind === 'evaluation' ? comparison.other : null
-  const candidates = peers.filter(run => run.run_id !== result.run_id && run.state === 'SUCCEEDED'
-    && run.evaluation_source_run_id === result.evaluation.source_run_id)
+  const candidates = peers.filter(run => run.run_id !== result.run_id && run.state === 'SUCCEEDED' &&
+    ((!!result.evaluation.source_run_id && run.evaluation_source_run_id === result.evaluation.source_run_id) ||
+      (result.evaluation.dataset==='independent_test' && run.evaluation_dataset==='independent_test' &&
+        ((!!result.evaluation.intake_id && !!run.evaluation_source_run_id) ||
+         (result.provenance.initialization?.kind==='imported_safetensors' && !!result.evaluation.source_run_id &&
+          run.evaluation_intake_id===result.provenance.initialization.version_id)))))
   const datasetLabel = result.evaluation.dataset === 'independent_test' ? 'Held-out test set' : 'Training validation set'
   const {metrics,evaluation}=result
   return <>
     <section className="min-w-0 space-y-3" aria-label="Evaluation summary">
       <h3 className="text-lg font-semibold">Evaluation summary</h3>
       <ValueGrid values={[
-        ['Dataset',datasetLabel],['Checkpoint',evaluation.checkpoint_role==='best'?'Best':'Last'],
+        ['Dataset',datasetLabel],['Checkpoint',evaluation.intake_id?'Imported SafeTensors':evaluation.checkpoint_role==='best'?'Best':'Last'],
         ['Images',metrics.images],['Instances',metrics.instances],
         ['Evaluation duration',number(metrics.duration_ms/1000)+' s'],['Execution time',duration(result.elapsed_seconds)],
       ]}/>
@@ -291,6 +295,7 @@ function EvaluationDetails({ result, scope, peers }: {
       pixels={result.pixel_metrics?.classes} shapeProfile={result.pixel_metrics?.shape_profile} />
     <EvaluationDisclosure title="Evaluation settings">
       <dl className="grid min-w-0 grid-cols-2 gap-3 text-sm sm:grid-cols-3 lg:grid-cols-4">
+        {result.pixel_metrics && <div><dt>Pixel confidence</dt><dd>{(evaluation.settings.pixel_confidence_ppm??evaluation.settings.confidence_ppm)/1e6}</dd></div>}
         {evaluationSettingFields.map(([key,label])=><div key={key} className="min-w-0 rounded-md bg-gray-800/60 p-3">
           <dt className="text-xs text-gray-400">{label}</dt>
           <dd className="mt-1 font-medium tabular-nums">{number(evaluation.settings[key]/(key.endsWith('_ppm')?1e6:1))}</dd>
@@ -326,12 +331,14 @@ function EvaluationDetails({ result, scope, peers }: {
         </select></label>
       </div>
       {message && <p role="status" className="text-sm text-gray-400">{message}</p>}
+      {comparison?.comparison_kind==='adaptation'&&
+        <p className="text-xs text-amber-200">Technical comparison only. Acquisition independence and original-domain retention remain unverified. Not eligible for adoption or promotion.</p>}
       {comparison?.classification === 'environment_differences' &&
         <p className="text-sm text-amber-200">Environment differences: {comparison.differences.map(value => value.replace(/_/g, ' ')).join(', ')}.</p>}
       {other && (comparison?.classification === 'incompatible' ?
         <p className="text-sm text-amber-200">Incompatible evaluations: {comparison.differences.map(value => value.replace(/_/g, ' ')).join(', ')}.</p> :
         <div className="overflow-x-auto rounded-md border border-gray-700"><MetricTable evaluation rows={[result, other].flatMap(item => evaluationRows(item).map(row => ({
-          ...row, label: `${item.evaluation.checkpoint_role} ${row.label.toLowerCase()}`,
+          ...row, label: `${item.evaluation.checkpoint_role??'Imported'} ${row.label.toLowerCase()}`,
         })))} /></div>)}
     </section>}
   </>
@@ -518,7 +525,7 @@ function Overview({ result, run, changeTab, authority }: {
     return <div className="space-y-4">
       <ValueGrid values={[
         ['Dataset',evaluation.dataset === 'independent_test'?'Held-out test set':'Training validation set'],
-        ['Checkpoint',evaluation.checkpoint_role === 'best'?'Best':'Last'],
+        ['Checkpoint',evaluation.intake_id?'Imported SafeTensors':evaluation.checkpoint_role === 'best'?'Best':'Last'],
         ['Images',metrics.images], ['Instances',metrics.instances],
         ['Evaluation duration',duration(metrics.duration_ms/1000)],
         ['Execution time',duration(result.elapsed_seconds)],
@@ -529,7 +536,7 @@ function Overview({ result, run, changeTab, authority }: {
       </> : <p className="text-sm text-gray-400">Instance metrics are unavailable for a dataset with zero targets.</p>}
       <div className="flex flex-wrap gap-2">
         <button type="button" className="btn-primary" onClick={()=>changeTab('evaluation')}>Inspect evaluation evidence</button>
-        <Link to={`/trainer?view=results&run=${evaluation.source_run_id}`} className="btn-secondary">Open source training results</Link>
+        {evaluation.intake_id ? <p className="break-all">Imported weights {evaluation.intake_id}</p> : <Link to={`/trainer?view=results&run=${evaluation.source_run_id}`} className="btn-secondary">Open source training results</Link>}
       </div>
       <p className="text-sm text-gray-400">Evaluation belongs to this exact checkpoint and dataset. Independent test results are distinct from training validation.</p>
     </div>
@@ -578,10 +585,11 @@ function EvaluationConfiguration({result,deviceLabels}:{
     <h3 className="text-lg font-semibold">Evaluation configuration</h3>
     <ValueGrid values={[
       ['Dataset',evaluation.dataset==='independent_test'?'Held-out test set':'Training validation set'],
-      ['Images evaluated',metrics.images],['Checkpoint',evaluation.checkpoint_role==='best'?'Best':'Last'],
+      ['Images evaluated',metrics.images],['Checkpoint',evaluation.intake_id?'Imported SafeTensors':evaluation.checkpoint_role==='best'?'Best':'Last'],
       ...evaluationSettingFields.map(([key,label]):[string,React.ReactNode]=>[
         key==='seed'?'Evaluation seed':label,number(settings[key]/(key.endsWith('_ppm')?1e6:1))]),
       ['Precision',settings.precision.toUpperCase()],
+      ['Separate pixel threshold',settings.pixel_confidence_ppm===undefined?'None':settings.pixel_confidence_ppm/1e6],
     ]}/>
     <ValueGrid values={[
       ['Device',labelDevice(provenance.device,deviceLabels)],['Execution profile',labelProfile(provenance.execution_profile)],
@@ -596,7 +604,7 @@ function EvaluationConfiguration({result,deviceLabels}:{
       </dl>
     </section>}
     {provenance.cpu_policy&&<p className="text-sm">CPU limit {provenance.cpu_policy.max_logical_cpus} logical CPUs · {provenance.cpu_policy.framework_threads} framework thread</p>}
-    <p className="text-sm text-gray-400">Source training: <Link className="text-blue-300 underline" to={`/trainer?view=results&run=${evaluation.source_run_id}&section=configuration`}>View source run configuration</Link></p>
+    {evaluation.intake_id ? <p className="break-all">Imported weights {evaluation.intake_id}</p> : <p className="text-sm text-gray-400">Source training: <Link className="text-blue-300 underline" to={`/trainer?view=results&run=${evaluation.source_run_id}&section=configuration`}>View source run configuration</Link></p>}
   </section>
 }
 
@@ -644,6 +652,12 @@ function Configuration({result,deviceLabels}: {result:TrainerResults;deviceLabel
         <Link className="text-blue-300 underline" to={`/model-lake?version=${provenance.initialization.version_id}`}>the registered parent</Link>.
         {provenance.parent_checkpoint&&<> {provenance.parent_checkpoint.parameters_changed} of {provenance.parent_checkpoint.parameters_verified} parameter tensors changed during training.</>}
       </p>}
+      {provenance.initialization?.kind==='imported_safetensors'&&<div className="break-all text-sm">
+        <p>Imported SafeTensors · SHA-256 {provenance.initialization.checkpoint_sha256}</p>
+        <p>Upstream training data unknown. Parameter changes alone cannot establish improvement.</p>
+        {provenance.parent_checkpoint&&<p>{provenance.parent_checkpoint.parameters_changed} of {provenance.parent_checkpoint.parameters_verified} parameter tensors changed.</p>}
+        {provenance.parent_checkpoint?.first_step&&<p>First step · {provenance.parent_checkpoint.first_step.optimizer} · {provenance.parent_checkpoint.first_step.frozen} frozen · {provenance.parent_checkpoint.first_step.groups.map(g=>g.parameters+' parameters at LR '+g.lr+' with decay '+g.weight_decay).join(' · ')}</p>}
+      </div>}
       {provenance.initialization?.kind==='resume_training'&&<p className="text-sm">Stateful continuation from <Link className="text-blue-300 underline" to={`/trainer?view=${provenance.initialization.source_recovery_sha256?'runs':'results'}&run=${provenance.initialization.source_run_id}`}>source phase</Link> at cumulative epoch {provenance.initialization.source_epoch}. {provenance.initialization.dataset_expansion?`${provenance.initialization.dataset_expansion.added_train_count} new training images; holdout preserved.`:'Original sealed dataset.'}</p>}
       {result.kind==='training'&&result.optimizer_steps!=null&&<p className="text-sm">Optimizer steps: {number(result.optimizer_steps)}</p>}
     </section>
@@ -870,7 +884,7 @@ function ResultWorkspace({scope,run,result,follow,experimentName,description,fre
         </>:<>
           <EvaluationDetails result={result} scope={scope} peers={peers}/>
           <div className="flex justify-end border-t border-gray-700 pt-3">
-            <Link className="btn-secondary" to={`/model-lake?evaluation=${run.run_id}`}>Attach in Model Lake</Link>
+            <Link className="btn-secondary" to={result.evaluation.intake_id ? `/model-lake?intake=${result.evaluation.intake_id}&evaluation=${run.run_id}` : `/model-lake?evaluation=${run.run_id}`}>Attach in Model Lake</Link>
           </div>
         </>}
       </div>}
@@ -938,7 +952,7 @@ export default function TrainerRunResults({id,follow}: {id:string|null;follow:(i
         if(request.signal.aborted)return
         if(result.run_id!==id||result.project_scope!==scope||result.verification!=='verified'||
             result.output_sha256!==run.result.output_sha256||
-            (result.kind==='evaluation'?result.evaluation.source_run_id!==run.evaluation_source_run_id:Boolean(run.evaluation_source_run_id))){
+            !matchesEvaluationSource(run,result)){
           setError('The retained result does not match the selected project and run.')
           return
         }

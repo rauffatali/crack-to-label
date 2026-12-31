@@ -113,13 +113,13 @@ class Detectron2RCNNRunner(BaseModelRunner):
             if masks.ndim == 3 and masks.shape[0] > 0:
                 height, width = masks.shape[1], masks.shape[2]
                 canvas = np.zeros((height, width), dtype=np.uint16)
-                mask_id = 1
-                for mask in masks:
+                populated = False
+                for mask_id, mask in enumerate(masks, start=1):
                     if not mask.any():
                         continue
                     canvas[mask] = mask_id
-                    mask_id += 1
-                if mask_id > 1:
+                    populated = True
+                if populated:
                     mask_canvas = canvas
 
         return ModelPrediction(

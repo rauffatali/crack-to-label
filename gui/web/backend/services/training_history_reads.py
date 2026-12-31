@@ -46,8 +46,8 @@ def read_history(project, scope, owner, *, after_run_id, after_submission_id, ru
                 # Resolve only parents referenced on this page, using the
                 # same read transaction and reciprocal receipt validation.
                 source_ids = dict.fromkeys(
-                    [wire["evaluation"]["source_run_id"] for wire in selected if wire.get("evaluation")] +
-                    [record["intent"]["source_run_id"] for record, _, _ in rows if record["kind"] == "evaluation"])
+                    [wire["evaluation"]["source_run_id"] for wire in selected if (wire.get("evaluation") or {}).get("source_run_id")] +
+                    [record["intent"]["source_run_id"] for record, _, _ in rows if record["kind"] == "evaluation" and "source_run_id" in record["intent"]])
                 selected_ids = {wire["run_id"] for wire in selected}
                 receipt_ids = {record["submission_id"] for record, _, _ in rows}
                 roots = {record["submission_id"]: root for record, _, root in rows}

@@ -333,6 +333,48 @@ class MaterializationTests(SnapshotFixture, unittest.TestCase):
         with patch.object(engine.os, "rename", side_effect=PermissionError("injected")):
             self.assert_error("snapshot_write_failed")
 
+    @unittest.skipUnless(os.name == "nt", "Windows directory sharing semantics")
+    def test_windows_snapshot_publication_recovers_after_descendant_handle_closes(self):
+        original = os.rename
+        refused = []
+
+        def contend(stage, final):
+            if not refused:
+                with next(stage.glob("m/*/image.bin")).open("rb"):
+                    try:
+                        original(stage, final)
+                    except PermissionError as exc:
+                        refused.append(exc.winerror)
+                        self.assertFalse(final.exists())
+                        raise
+                    self.fail("Expected the open descendant to block directory rename.")
+            original(stage, final)
+
+        with patch.object(engine.os, "rename", side_effect=contend):
+            snapshot = self.materialize()
+        self.assertEqual(len(refused), 1)
+        self.assertIn(refused[0], {5, 32, 33})
+        self.assertEqual(load_materialized_snapshot(self.storage, snapshot.manifest.snapshot_id), snapshot)
+        self.assertTrue(self.materialize().reused)
+
+    @unittest.skipUnless(os.name == "nt", "Windows directory sharing semantics")
+    def test_persistent_windows_rename_refusal_leaves_no_final_and_can_retry(self):
+        error = PermissionError(13, "persistent denial", None, 5)
+        with patch.object(engine.os, "rename", side_effect=error) as rename:
+            self.assert_error("snapshot_write_failed")
+        self.assertGreater(rename.call_count, 1)
+        self.assertLessEqual(rename.call_count, 5)
+        self.assertEqual(list((self.storage / "snapshots/v1/.staging").iterdir()), [])
+        self.assertFalse(self.materialize().reused)
+
+    def test_snapshot_rename_os_error_is_logged_but_public_message_is_safe(self):
+        with patch.object(engine.os, "rename", side_effect=PermissionError("synthetic-publication-diagnostic")), self.assertLogs(
+                "core.storage.ownership",level="WARNING") as logged:
+            error=self.assert_error("snapshot_write_failed")
+        self.assertIn("synthetic-publication-diagnostic"," ".join(logged.output))
+        self.assertNotIn("synthetic-publication-diagnostic",str(error))
+
+
     def test_corrupt_existing_is_not_overwritten(self):
         snapshot = self.materialize()
         path = snapshot.path / "spec.json"
@@ -341,6 +383,21 @@ class MaterializationTests(SnapshotFixture, unittest.TestCase):
             self.materialize()
         self.assertEqual(caught.exception.code, "snapshot_conflict")
         self.assertEqual(path.read_bytes(), b"corrupt")
+
+    def test_warm_metadata_does_not_authorize_a_changed_sealed_image(self):
+        snapshot = self.materialize()
+        identifier = snapshot.manifest.snapshot_id
+        load_materialized_snapshot(self.storage, identifier)
+        path = snapshot.path / snapshot.manifest.members[0].image_path
+        original = path.stat()
+        payload = bytearray(path.read_bytes())
+        payload[len(payload) // 2] ^= 1
+        path.write_bytes(payload)
+        os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+
+        with self.assertRaises(MaterializationError) as caught:
+            load_materialized_snapshot(self.storage, identifier)
+        self.assertEqual(caught.exception.code, "snapshot_corrupt")
 
     def test_conflicting_empty_directory(self):
         original = engine._verify_produced

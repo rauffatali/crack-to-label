@@ -1,6 +1,6 @@
 # Crack-to-Label User Guide
 
-This guide explains how to install, launch, and use Crack-to-Label for dataset preparation, pavement-damage annotation, review, export, analytics, and image collection.
+This guide explains how to install, launch, and use Crack-to-Label for collection, dataset preparation, annotation, review, export, analytics, training, evaluation and Human Loop adaptation.
 
 The same local-first interface runs in a browser or in Electron.
 
@@ -10,7 +10,7 @@ The same local-first interface runs in a browser or in Electron.
 
 - Python 3.12.x.
 - `uv` for the recommended Python environment setup.
-- Node.js and npm when running the web frontend manually.
+- Node.js and npm for the Electron launcher or the browser frontend.
 - Windows or Apple Silicon macOS for the supported desktop stack. The repository also includes a POSIX launcher for development and Linux-like environments.
 
 ### Install
@@ -31,7 +31,7 @@ web frontend; use the source installation and frontend build for the web/Electro
 Windows:
 
 ```text
-run.bat
+.\run.bat
 ```
 
 macOS or Linux:
@@ -42,7 +42,7 @@ macOS or Linux:
 
 The launcher opens the Electron window. The Python backend runs locally and reads dataset paths directly from the machine where it is running.
 
-When moving from v0.3.0, close the app and update before launching. In a clean checkout on `main`, run `git pull --ff-only`, then start the new launcher in a separate command. In a detached v0.3.0 checkout, run `python scripts/versioned_update.py --direction upgrade --target TAG` with Python 3.12 and the target published tag, then start the new launcher. Keep the existing Python environment, settings, and datasets in place. Node dependencies are installed under `gui/frontend` when missing.
+See the [technical reference](../TECHNICAL-REFERENCE.md#first-launch-after-updating-from-v030) for the one-time GUI layout transition from v0.3.0, or the [installation reference](../TECHNICAL-REFERENCE.md#installation) for alternate setups and version switching.
 
 ### Manual web development launch
 
@@ -543,10 +543,10 @@ The available formats are:
 
 | UI label | Typical output |
 | --- | --- |
-| YOLO Bbox | `output/bbox/yolo/*.txt` |
+| YOLO Bbox | `output/bbox/yolo/*.txt` and `classes.txt` |
 | YOLO Seg | `output/mask/yolo/*.txt` |
 | COCO | `output/bbox/coco/_annotations.coco.json` |
-| VOC | `output/bbox/voc/*.xml` and segmentation output when applicable |
+| VOC | `output/bbox/voc/*.xml` and, when applicable, `output/mask/voc/SegmentationClass/*.png` |
 | Mask Binary | `output/mask/binary_mask/*.png` |
 | Mask Multiclass | `output/mask/multiclass_mask/*.png` |
 | Mask Instance | `output/mask/instance_mask/*.png` |

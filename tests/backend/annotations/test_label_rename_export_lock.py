@@ -9,11 +9,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from gui.web.backend.api import dataset as dataset_api
-from gui.web.backend.api import export as export_api
-from gui.web.backend.session import SessionState
-from gui.web.backend.services.annotation_persistence import save_coordination
-from gui.web.backend.services.annotation_persistence.save_coordination import (
+from gui.backend.api import dataset as dataset_api
+from gui.backend.api import export as export_api
+from gui.backend.session import SessionState
+from gui.backend.services.annotation_persistence import save_coordination
+from gui.backend.services.annotation_persistence.save_coordination import (
     advance_dataset_export_generation,
     clear_dataset_export_generation,
     current_dataset_export_generation,
@@ -334,7 +334,7 @@ class LabelRenameExportLockTests(unittest.TestCase):
             )
 
     def _export_waiting_for_dataset_lock(self, change_session, *, scoped=False):
-        from gui.web.backend.api.trainer import _dataset_scope
+        from gui.backend.api.trainer import _dataset_scope
 
         entered = threading.Event()
         observed = []

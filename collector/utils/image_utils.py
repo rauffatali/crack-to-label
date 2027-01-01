@@ -1,21 +1,8 @@
 import os
 from datetime import datetime
 
-from PIL import Image, ImageTk
-
 from collector.api import LOGGER
 from collector.config.config import *
-
-def load_and_resize_image(image_path, target_size=None):
-    """Load an image and optionally resize it."""
-    try:
-        image = Image.open(image_path)
-        if target_size:
-            image = image.resize(target_size, Image.Resampling.LANCZOS)
-        return ImageTk.PhotoImage(image)
-    except Exception as e:
-        print(f"Error loading image: {e}")
-        return None
 
 def save_image(image_data, filename=None):
     """

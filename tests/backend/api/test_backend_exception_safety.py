@@ -9,12 +9,12 @@ from fastapi.responses import JSONResponse
 from fastapi.testclient import TestClient
 from pydantic import BaseModel
 
-from gui.web.backend.local_security import install_local_security
+from gui.backend.local_security import install_local_security
 
 
 class ExceptionSafetyTests(unittest.TestCase):
     def setUp(self):
-        source = Path(__file__).resolve().parents[3] / "gui/web/backend/main.py"
+        source = Path(__file__).resolve().parents[3] / "gui/backend/main.py"
         tree = ast.parse(source.read_text(encoding="utf-8"))
         handler = next(n for n in tree.body if isinstance(n, ast.AsyncFunctionDef)
                        and n.name == "unhandled_exception_handler")

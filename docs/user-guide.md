@@ -2,7 +2,7 @@
 
 This guide explains how to install, launch, and use Crack-to-Label for dataset preparation, pavement-damage annotation, review, export, analytics, and image collection.
 
-The guide follows the current local-first web UI. The CustomTkinter desktop UI is still available for compatibility, but it is older and may not contain every feature described here.
+The same local-first interface runs in a browser or in Electron.
 
 ## 1. Quick start
 
@@ -26,41 +26,41 @@ launch; the launcher's missing-module checks do not repair an already installed
 incompatible version. The development Python wheel does not contain a compiled
 web frontend; use the source installation and frontend build for the web/Electron UI.
 
-### Launch the recommended web UI
+### Launch the application
 
 Windows:
 
 ```text
-run.bat --web
+run.bat
 ```
 
 macOS or Linux:
 
 ```text
-./run.sh --web
+./run.sh
 ```
 
-Use the URL printed by the launcher. The web UI runs locally; the Python backend reads dataset paths directly from the machine where it is running.
+The launcher opens the Electron window. The Python backend runs locally and reads dataset paths directly from the machine where it is running.
 
-The desktop UI can be started with `run.bat --ctk`, `./run.sh --ctk`, or `python main.py`. Use the web UI for the latest workflow.
+When moving from v0.3.0, close the app and update before launching. In a clean checkout on `main`, run `git pull --ff-only`, then start the new launcher in a separate command. In a detached v0.3.0 checkout, run `python scripts/versioned_update.py --direction upgrade --target TAG` with Python 3.12 and the target published tag, then start the new launcher. Keep the existing Python environment, settings, and datasets in place. Node dependencies are installed under `gui/frontend` when missing.
 
 ### Manual web development launch
 
 Start the backend in one terminal:
 
 ```text
-python -m uvicorn gui.web.backend.main:app --host 127.0.0.1 --port 7878 --reload
+python -m uvicorn gui.backend.main:app --host 127.0.0.1 --port 7878 --reload
 ```
 
 Start the frontend in a second terminal:
 
 ```text
-cd gui/web/frontend
+cd gui/frontend
 npm ci
 npm run dev
 ```
 
-Open the frontend URL shown by Vite. An optional Electron wrapper is available with `npm run desktop` from `gui/web/frontend`.
+Open the frontend URL shown by Vite. An optional Electron wrapper is available with `npm run desktop` from `gui/frontend`.
 
 ### Local configuration and upload limits
 
@@ -635,7 +635,7 @@ Keep API keys scoped to the minimum permissions required. Collection may create 
 
 ### The app cannot connect to the backend
 
-Start the app with `run.bat --web` or `./run.sh --web`, wait for the backend status to become ready, and refresh the page if necessary. When running manually, check that the backend is on port `7878` and that the frontend is using the URL printed by Vite.
+Start the app with `run.bat` or `./run.sh`, wait for the backend status to become ready, and refresh the page if necessary. When running manually, check that the backend is on port `7878` and that the frontend is using the URL printed by Vite.
 
 ### The dataset validates but no images appear
 

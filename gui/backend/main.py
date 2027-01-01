@@ -1,0 +1,204 @@
+"""
+Crack-to-Label Web API – FastAPI application entry-point.
+
+Run from the project root with:
+    python -m uvicorn gui.backend.main:app --host 127.0.0.1 --port 7878 --reload
+
+Or directly:
+    python gui/backend/main.py
+"""
+
+from __future__ import annotations
+
+from contextlib import asynccontextmanager
+import logging
+import sys
+import uuid
+from pathlib import Path
+
+# Ensure project root is on sys.path so `core.*` imports work regardless of CWD.
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+# Third-party imports (after path fix)
+from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from starlette.concurrency import run_in_threadpool
+
+from gui.backend.local_security import install_local_security
+from gui.backend.services.training_submissions import TrainingSubmissions
+from gui.backend.services.training_candidate_scan import CandidateScans
+from core.trainer.training_run import TrainingRunError
+
+from gui.backend.api import (  # noqa: E402  (import after sys.path patch)
+    ai,
+    annotations,
+    collector,
+    dataset,
+    export,
+    images,
+    model_lake,
+    settings,
+    trainer,
+)
+
+# ---------------------------------------------------------------------------
+# Logging configuration
+# ---------------------------------------------------------------------------
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s  %(levelname)-8s  %(name)s – %(message)s",
+    datefmt="%H:%M:%S",
+)
+logger = logging.getLogger(__name__)
+BACKEND_INSTANCE_ID = uuid.uuid4().hex
+
+# ---------------------------------------------------------------------------
+# FastAPI application
+# ---------------------------------------------------------------------------
+
+@asynccontextmanager
+async def _lifespan(application):
+    submissions = TrainingSubmissions()
+    application.state.training_submissions = submissions
+    scans = CandidateScans()
+    application.state.training_candidate_scans = scans
+    try:
+        yield
+    finally:
+        await run_in_threadpool(scans.close)
+        try:
+            await run_in_threadpool(submissions.close)
+        except TrainingRunError:
+            logger.exception("Trainer shutdown requires intervention")
+
+
+app = FastAPI(
+    title="Crack-to-Label Web API",
+    description=(
+        "REST + WebSocket backend for the crack-to-label image annotation tool. "
+        "Supports dataset loading, annotation CRUD, AI model inference, "
+        "export and live progress streaming."
+    ),
+    version="1.0.0",
+    docs_url="/api/docs",
+    redoc_url="/api/redoc",
+    openapi_url="/api/openapi.json",
+    lifespan=_lifespan,
+)
+
+# ---------------------------------------------------------------------------
+# Local admission and CORS
+# ---------------------------------------------------------------------------
+
+install_local_security(app)
+
+# ---------------------------------------------------------------------------
+# Mount API routers
+# ---------------------------------------------------------------------------
+
+# HTTP routers (all under /api/*)
+app.include_router(dataset.router)
+app.include_router(images.router)
+app.include_router(
+    annotations.router
+)  # uses prefix-free paths like /api/images/{id}/annotations
+app.include_router(ai.router)
+app.include_router(settings.router)
+app.include_router(export.router)
+app.include_router(collector.router)
+app.include_router(trainer.router)
+app.include_router(model_lake.router)
+
+app.include_router(ai.ws_router)
+app.include_router(export.ws_router)
+app.include_router(dataset.ws_router)
+app.include_router(collector.ws_router)
+
+# ---------------------------------------------------------------------------
+# Health check
+# ---------------------------------------------------------------------------
+
+
+@app.get("/api/health", tags=["meta"])
+def health() -> dict:
+    """Lightweight liveness probe."""
+    return {
+        "status": "ok",
+        "version": "1.0.0",
+        "backend_instance_id": BACKEND_INSTANCE_ID,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Global exception handler – return JSON for unhandled 500s
+# ---------------------------------------------------------------------------
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    logger.exception("Unhandled exception for %s %s", request.method, request.url)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": {"code": "internal_error", "message": "The request could not be completed."}},
+    )
+
+
+# ---------------------------------------------------------------------------
+# Serve the compiled React / Vue frontend SPA (optional)
+#
+# When the frontend is built (``npm run build`` → dist/) we mount its assets
+# and fall back to index.html for any non-API route so client-side routing
+# works correctly.
+# ---------------------------------------------------------------------------
+
+FRONTEND_DIST = Path(__file__).parent.parent / "frontend" / "dist"
+
+if FRONTEND_DIST.exists():
+    logger.info("Serving frontend SPA from: %s", FRONTEND_DIST)
+
+    assets_dir = FRONTEND_DIST / "assets"
+    if assets_dir.exists():
+        app.mount(
+            "/assets",
+            StaticFiles(directory=str(assets_dir)),
+            name="assets",
+        )
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    async def serve_spa(full_path: str) -> FileResponse:
+        """Single-page app fallback (serve index.html for non-API routes)."""
+        index_html = FRONTEND_DIST / "index.html"
+        if index_html.exists():
+            return FileResponse(str(index_html))
+        return FileResponse(str(FRONTEND_DIST / "index.html"))  # will 404 naturally
+else:
+    logger.info(
+        "Frontend dist not found at '%s' – API-only mode active. "
+        "Run 'npm run build' inside gui/frontend/ to enable SPA serving.",
+        FRONTEND_DIST,
+    )
+
+# ---------------------------------------------------------------------------
+# Development entry-point
+# ---------------------------------------------------------------------------
+
+if __name__ == "__main__":
+    import uvicorn
+
+    logger.info("Starting Crack-to-Label web server on http://127.0.0.1:7878")
+    logger.info("Project root: %s", PROJECT_ROOT)
+    logger.info("API docs:     http://127.0.0.1:7878/api/docs")
+
+    uvicorn.run(
+        "gui.backend.main:app",
+        host="127.0.0.1",
+        port=7878,
+        reload=True,
+        reload_dirs=[str(PROJECT_ROOT)],
+        log_level="info",
+    )

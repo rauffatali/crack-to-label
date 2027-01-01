@@ -2,7 +2,7 @@
 import unittest
 from core.trainer import training_capacity as c, training_run as d, training_workspace as w
 from core.trainer.training_submission_intent import validate_intent
-from gui.web.backend.schemas import TrainerStartRequest
+from gui.backend.schemas import TrainerStartRequest
 from tests.core.trainer.test_training_capacity import extended_workload
 
 

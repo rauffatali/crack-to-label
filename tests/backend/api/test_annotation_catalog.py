@@ -10,9 +10,9 @@ from unittest.mock import patch
 from core.storage import ApplicationStorage
 from core.trainer.model_lake import ModelLake, ModelLakeError
 from core.trainer.training_run_store import TrainingRunStore
-from gui.web.backend.api import ai, model_lake, trainer
-from gui.web.backend.services import model_lake_inference as inference
-from gui.web.backend.session import SessionState
+from gui.backend.api import ai, model_lake, trainer
+from gui.backend.services import model_lake_inference as inference
+from gui.backend.session import SessionState
 from tests.backend.api import test_trainer_training_submissions as fixtures
 from tests.core.trainer import test_model_lake as models
 

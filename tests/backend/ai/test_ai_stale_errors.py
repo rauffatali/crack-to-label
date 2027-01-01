@@ -2,7 +2,7 @@
 
 import unittest
 
-from gui.web.backend.api.ai import _stale_prediction_error
+from gui.backend.api.ai import _stale_prediction_error
 
 
 class StalePredictionErrorTests(unittest.TestCase):

@@ -17,7 +17,7 @@ from core.services.huggingface_auth import (
     resolve_token,
     validate_token_for_descriptor,
 )
-from gui.web.backend.session import SessionState
+from gui.backend.session import SessionState
 
 
 class HFAuthWorkflowTests(unittest.TestCase):

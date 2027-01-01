@@ -7,8 +7,8 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
-from gui.web.backend.api import dataset
-from gui.web.backend.session import SessionState
+from gui.backend.api import dataset
+from gui.backend.session import SessionState
 
 
 class BackendReconnectJobRecoveryTests(unittest.TestCase):

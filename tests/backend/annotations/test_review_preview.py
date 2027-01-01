@@ -10,9 +10,9 @@ from fastapi.testclient import TestClient
 from PIL import Image
 
 from core.state.app import ImageAnnotation
-from gui.web.backend.api import annotations, images
-from gui.web.backend.local_security import install_local_security
-from gui.web.backend.session import SessionState
+from gui.backend.api import annotations, images
+from gui.backend.local_security import install_local_security
+from gui.backend.session import SessionState
 
 
 class ReviewPreviewTests(unittest.TestCase):
@@ -150,7 +150,7 @@ class ReviewPreviewTests(unittest.TestCase):
         self.assertEqual(preview.json()["annotations"], editing.json())
 
     def test_review_cache_eviction_and_oversized_values(self):
-        from gui.web.backend.services.review_cache import ReviewFileCache
+        from gui.backend.services.review_cache import ReviewFileCache
 
         path = self.root / "images/a.png"
         cache = ReviewFileCache(512, 2)
@@ -169,8 +169,8 @@ class ReviewPreviewTests(unittest.TestCase):
         self.assertEqual(rebuilt, [True, True])
 
     def test_mask_settings_invalidate_review_geometry(self):
-        from gui.web.backend.api import settings
-        from gui.web.backend.schemas import MaskSettings
+        from gui.backend.api import settings
+        from gui.backend.schemas import MaskSettings
 
         token = self.token()
         with patch.object(settings, "get_session", return_value=self.session):

@@ -46,13 +46,18 @@ The required Chromium job runs the following mocked Trainer and Model Lake
 specifications using the existing CI Playwright configuration:
 
 ```sh
-npm --prefix gui/web/frontend run test:e2e -- training-run-history.spec.ts model-lake.spec.ts trainer-bulk-approval.spec.ts trainer-partition-planner.spec.ts training-resume.spec.ts
+npm --prefix gui/frontend run test:e2e -- training-run-history.spec.ts model-lake.spec.ts trainer-bulk-approval.spec.ts trainer-partition-planner.spec.ts training-resume.spec.ts
 ```
 
-The hosted Python interpreter also needs its normal Tk extension for the
-existing dataset API smoke tests. The lightweight lock deliberately excludes
-model runtimes, not standard-library extension modules. Keep native Linux
-containment, broker and writable-provider qualification steps mandatory.
+The lightweight lock excludes model runtimes. Keep native Linux containment,
+broker and writable-provider qualification steps mandatory.
+
+Run the local annotation and export checks with the application environment:
+
+```sh
+python -m gui.golden.golden_export_proof
+python -m gui.golden.golden_core_vs_web_export
+```
 
 ## Model-heavy opt-in
 

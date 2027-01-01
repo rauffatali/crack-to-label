@@ -1,14 +1,11 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import colorsys
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
-
-if TYPE_CHECKING:
-    from PIL import ImageTk
 
 Point = Tuple[int, int]
 Polygon = List[Point]
@@ -535,24 +532,6 @@ def add_mask_labels_rgba(
         return overlay
     except Exception:
         return overlay
-
-
-def prepare_mask_overlay(
-    mask: Image.Image,
-    display_size: Tuple[int, int],
-    color_map: Optional[Dict[int, Tuple[int, int, int, int]]] = None,
-) -> Optional[ImageTk.PhotoImage]:
-    """
-    Resize a mask to display_size and return an RGBA PhotoImage overlay.
-    Supports per-class coloring via color_map.
-    Returns None on failure.
-    """
-    overlay = mask_to_overlay_rgba(mask, display_size, color_map=color_map)
-    if overlay is None:
-        return None
-    from PIL import ImageTk
-
-    return ImageTk.PhotoImage(overlay)
 
 
 def polygons_to_overlay_mask_image(

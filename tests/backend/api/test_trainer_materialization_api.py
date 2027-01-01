@@ -15,7 +15,7 @@ from core.trainer import materialization as engine
 from core.trainer.output_identity import capture_app_output
 from core.trainer import snapshot_spec as logical
 from core.storage import ownership
-from gui.web.backend.api import trainer
+from gui.backend.api import trainer
 from tests.core.trainer.test_materialization import SnapshotFixture
 
 
@@ -248,7 +248,7 @@ class TrainerMaterializationApiTests(SnapshotFixture, unittest.TestCase):
             self.assertEqual(self.storage_bytes(),before)
 
     def test_locator_header_exposed_with_existing_cors_policy(self):
-        from gui.web.backend.local_security import install_local_security
+        from gui.backend.local_security import install_local_security
         app = FastAPI();app.include_router(trainer.router);install_local_security(app)
         with TestClient(app, base_url="http://127.0.0.1") as client:
             response = client.post("/api/trainer/snapshots",json={"spec":self.spec.to_dict()},

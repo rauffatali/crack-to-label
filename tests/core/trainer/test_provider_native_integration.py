@@ -700,8 +700,8 @@ print(json.dumps({"architecture_sha256": hashlib.sha256(arch.read_bytes()).hexdi
         if trusted_local and cancel:
             from fastapi import FastAPI
             from fastapi.testclient import TestClient
-            from gui.web.backend.api import trainer
-            from gui.web.backend.local_security import install_local_security
+            from gui.backend.api import trainer
+            from gui.backend.local_security import install_local_security
 
             app = FastAPI()
             app.include_router(trainer.router)
@@ -778,7 +778,7 @@ print(json.dumps({"architecture_sha256": hashlib.sha256(arch.read_bytes()).hexdi
                          "windows" if sys.platform == "win32" else "linux")
         self.assertEqual(stores.TrainingRunStore.open(project=self.project_storage).get(result.run_id), result)
         if trusted_local:
-            from gui.web.backend.services.training_run_reads import read_runs
+            from gui.backend.services.training_run_reads import read_runs
             scope = self.project_storage.scope_id
             detail = read_runs(scope, run_id=result.run_id)["run"].model_dump()
             self.assertEqual((detail["state"], detail["result"], detail["process_exit"]),
@@ -901,7 +901,7 @@ print(json.dumps({"changed_common_parameter_tensors": len(changed),
         with checkpoint.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         self.assertEqual(digest, hashlib.sha256(STAGED_BLOCK * STAGED_BLOCKS).hexdigest())
-        from gui.web.backend.services import training_run_reads
+        from gui.backend.services import training_run_reads
         with patch.object(training_run_reads, "_store", return_value=self.store):
             historical = training_run_reads.read_results(self.project_storage.scope_id, observed.run_id)
         self.assertEqual(historical["kind"], "historical_training")

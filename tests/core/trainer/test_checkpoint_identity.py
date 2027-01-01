@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from core.trainer import checkpoint_identity as engine
-from gui.web.backend.services.custom_model_uploads import resolve_managed_checkpoint_reference
+from gui.backend.services.custom_model_uploads import resolve_managed_checkpoint_reference
 
 
 GOLDEN_BYTES = b"opaque checkpoint golden\x00\xff\n"

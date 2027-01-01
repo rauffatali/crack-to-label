@@ -15,7 +15,7 @@ class FeedbackSemanticsTests(unittest.TestCase):
 
     def test_single_surviving_model_mask_uses_its_instance_class(self):
         import numpy as np
-        from gui.web.backend.api.ai import _process_prediction_mask
+        from gui.backend.api.ai import _process_prediction_mask
 
         mask = np.zeros((15, 15), dtype=np.uint8)
         mask[2:12, 2:12] = 2
@@ -38,7 +38,7 @@ class FeedbackSemanticsTests(unittest.TestCase):
         from core.models.detr import build_mask_canvas as detr_canvas
         from core.models.torchvision import build_mask_canvas as torchvision_canvas
         from core.models.yolo import build_mask_canvas as yolo_canvas
-        from gui.web.backend.api.ai import _process_prediction_mask
+        from gui.backend.api.ai import _process_prediction_mask
 
         masks = np.zeros((2, 15, 15), dtype=np.float32)
         masks[1, 2:12, 2:12] = 1

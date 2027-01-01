@@ -20,9 +20,9 @@ _TRAINER_READINESS_API_AVAILABLE = _READINESS_SPEC is not None
 if _TRAINER_READINESS_API_AVAILABLE:
     from PIL import Image
 
-    from gui.web.backend import api as _api_package  # noqa: F401
-    from gui.web.backend.api import annotations
-    from gui.web.backend.schemas import SaveAnnotationRequest
+    from gui.backend import api as _api_package  # noqa: F401
+    from gui.backend.api import annotations
+    from gui.backend.schemas import SaveAnnotationRequest
     from core.state.app import ImageAnnotation
     from core.trainer.readiness import content_record_path
 

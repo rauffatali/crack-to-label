@@ -12,9 +12,9 @@ from fastapi import HTTPException
 from PIL import Image
 
 from core.trainer.annotation_feedback import DetectContext, FeedbackShape, journal_path
-from gui.web.backend.api import annotations
-from gui.web.backend.schemas import SaveAnnotationRequest
-from gui.web.backend.services import annotation_feedback as feedback
+from gui.backend.api import annotations
+from gui.backend.schemas import SaveAnnotationRequest
+from gui.backend.services import annotation_feedback as feedback
 from tests.backend.annotations.test_annotation_save_endpoint import _Session
 from core.state.app import ImageAnnotation
 

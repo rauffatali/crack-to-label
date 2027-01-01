@@ -49,7 +49,7 @@ class ExpansionStorageTests(SnapshotFixture, unittest.TestCase):
             source_partition_id=self.source_partition["partition_id"], target_partition_id=target["partition_id"])
 
     def test_resume_expansion_candidates_match_exact_frozen_roles(self):
-        from gui.web.backend.services.training_resume_reads import expansion_options
+        from gui.backend.services.training_resume_reads import expansion_options
         target, split = self.freeze(self.extra())
         options = expansion_options(self.project_storage, self.source)
         self.assertEqual(len(options), 1)
@@ -161,7 +161,7 @@ class ExpansionContractTests(unittest.TestCase):
             training_plan.training_plan_from_dict(rehash_plan(changed))
 
     def test_expansion_requires_explicit_partition_selection_in_intent(self):
-        from gui.web.backend.schemas import TrainerStartRequest
+        from gui.backend.schemas import TrainerStartRequest
         from core.trainer.training_submission_intent import validate_intent, validate_plan_binding
         plan = expanded_plan()
         source, split = plan["initialization"], plan["split_plan"]

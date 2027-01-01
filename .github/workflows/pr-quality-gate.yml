@@ -29,7 +29,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Compile tracked Python source
-        run: python -m compileall -q core gui/web/backend collector tests/ci main.py
+        run: python -m compileall -q core gui/backend collector tests/ci
       - name: Check CI dependency alignment
         run: python .github/ci/check_requirements.py
 
@@ -165,20 +165,20 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-          cache-dependency-path: gui/web/frontend/package-lock.json
+          cache-dependency-path: gui/frontend/package-lock.json
       - name: Run mocked Electron locality regressions
-        working-directory: gui/web/frontend
+        working-directory: gui/frontend
         run: node --test electron/main.test.cjs
       - name: Install locked frontend dependencies
-        working-directory: gui/web/frontend
+        working-directory: gui/frontend
         env:
           ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
         run: npm ci --no-audit
       - name: Type-check and build frontend
-        working-directory: gui/web/frontend
+        working-directory: gui/frontend
         run: npm run build
       - name: Test Trainer and Model Lake in Chromium
-        working-directory: gui/web/frontend
+        working-directory: gui/frontend
         run: |
           npx playwright install --with-deps chromium
           npm run test:e2e -- training-run-history.spec.ts model-lake.spec.ts trainer-bulk-approval.spec.ts trainer-partition-planner.spec.ts training-resume.spec.ts
@@ -195,7 +195,7 @@ jobs:
         with:
           node-version: "22"
       - name: Run mocked Electron locality regressions
-        working-directory: gui/web/frontend
+        working-directory: gui/frontend
         run: node --test electron/main.test.cjs
       - uses: actions/setup-python@v7
         with:

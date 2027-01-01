@@ -7,7 +7,7 @@ import numpy as np
 from PIL import Image
 
 from core.trainer import evaluation, training_run as domain
-from gui.web.backend.schemas import TrainerEvaluationSettings
+from gui.backend.schemas import TrainerEvaluationSettings
 from models.ultralytics.train.pixel_evaluation import verify_pixels, truth_mask, make_preview
 
 
@@ -83,7 +83,7 @@ class CrackShapeEvaluationTests(unittest.TestCase):
             self.assertEqual(decode_cell(None,truth,pred,(20,30),applicable=False)["cldice"]["status"],"not_applicable")
 
     def test_comparison_group_requires_same_test_inputs_and_settings_not_same_model(self):
-        from gui.web.backend.services.training_test_comparison import project_test_result
+        from gui.backend.services.training_test_comparison import project_test_result
         value={"kind":"evaluation","run_id":"a"*32,"verification":"verified",
             "output_sha256":"a"*64,"created_at":"2026-01-01T00:00:00Z",
             "evaluation":{"dataset":"independent_test","source_run_id":"b"*32,

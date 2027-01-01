@@ -14,7 +14,7 @@ class OperationalInferenceProfileTests(unittest.TestCase):
         from core.trainer.operational_campaign import inference_parameters
         from core.trainer.model_lake import ModelLakeError
         from core.trainer.training_run import TrainingRunError
-        from gui.web.backend.schemas import TrainerEvaluationSettings
+        from gui.backend.schemas import TrainerEvaluationSettings
 
         old = dict(DEFAULT_SETTINGS)
         validate_settings(old)

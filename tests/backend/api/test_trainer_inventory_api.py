@@ -20,8 +20,8 @@ from core.trainer.readiness import (
     AppOutputLifecycle,
     approval_manifest_path,
 )
-from gui.web.backend.api import trainer
-from gui.web.backend.schemas import TrainerSelectionRequest
+from gui.backend.api import trainer
+from gui.backend.schemas import TrainerSelectionRequest
 import core.trainer.output_identity as output_identity
 import core.trainer.readiness as readiness
 

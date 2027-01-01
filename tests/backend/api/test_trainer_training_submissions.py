@@ -24,10 +24,10 @@ from PIL import Image, ImageDraw
 from core.trainer.training_run_store import TrainingRunStore
 from core.trainer import provider_dataset_publication as publications
 from core.trainer import training_plan, training_run as domain, training_submission_store as receipts
-from gui.web.backend.api import trainer
-from gui.web.backend.local_security import install_local_security
-from gui.web.backend.schemas import TrainerStartRequest
-from gui.web.backend.services import training_submissions
+from gui.backend.api import trainer
+from gui.backend.local_security import install_local_security
+from gui.backend.schemas import TrainerStartRequest
+from gui.backend.services import training_submissions
 from tests.core.trainer.test_materialization import SnapshotFixture
 from tests.core.trainer.test_training_capacity import extended_workload, mock_virtual_memory
 
@@ -171,7 +171,7 @@ class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
         self.assertTrue(all(path.read_bytes() == data for path, data in before))
 
     def test_evaluation_status_read_does_not_open_storage_or_discover_compute(self):
-        from gui.web.backend.schemas import TrainerEvaluationRequest
+        from gui.backend.schemas import TrainerEvaluationRequest
         intent = TrainerEvaluationRequest.model_validate({
             "project_scope": self.scope, "submission_id": uuid.uuid4().hex,
             "source_run_id": uuid.uuid4().hex, "checkpoint_role": "best",
@@ -234,7 +234,7 @@ class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
 
 
     def test_history_includes_exact_source_of_evaluation_outside_page(self):
-        from gui.web.backend.schemas import TrainerEvaluationRequest
+        from gui.backend.schemas import TrainerEvaluationRequest
         body, plan, execution = association_fixture(self.scope)
         store = TrainingRunStore.initialize(project=self.project_storage)
         receipt, _, _ = receipts.accept(store, kind="training", intent=body)
@@ -387,7 +387,7 @@ class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
         path = "/api/trainer/checkpoints/acquire"
         params = {"project_scope": self.scope, "model": "yolov8n.pt"}
         headers = {"X-Trainer-Control": self.jobs.token(self.scope)}
-        with patch("gui.web.backend.services.training_checkpoint_acquisition.acquire",
+        with patch("gui.backend.services.training_checkpoint_acquisition.acquire",
                    return_value="managed:" + "a" * 32 + ".pt") as acquire:
             self.assertEqual(self.client.post(path, params=params).status_code, 403)
             foreign = "a" * 64
@@ -639,7 +639,7 @@ class ApplicationAdmissionTests(ApplicationFixture, unittest.TestCase):
 
     def test_reclamation_http_requires_local_control_and_excludes_model_loading(self):
         from core.trainer import provider_dataset_publication
-        from gui.web.backend.services.annotation_loading import LOAD_SLOT
+        from gui.backend.services.annotation_loading import LOAD_SLOT
 
         TrainingRunStore.initialize(project=self.project_storage)
         destination = self.project_storage.provider_dataset_destination()
@@ -1392,7 +1392,7 @@ store._create(plan, **execution, submission_id=sys.argv[2])
     def test_imported_independent_evaluation_requires_snapshot_and_ready_receipt(self):
         from core.trainer.evaluation import DEFAULT_SETTINGS
         from core.trainer.training_submission_intent import validate_recorded_intent
-        from gui.web.backend.schemas import TrainerTensorEvaluationRequest
+        from gui.backend.schemas import TrainerTensorEvaluationRequest
 
         source = self.proposal(self.images)
         source.pop("checkpoint_reference")
@@ -2398,8 +2398,8 @@ from pathlib import Path
 from unittest.mock import patch
 from core.storage import ApplicationStorage
 from core.trainer.training_run_store import TrainingRunStore
-from gui.web.backend.services import training_submissions as service
-from gui.web.backend.schemas import TrainerStartRequest
+from gui.backend.services import training_submissions as service
+from gui.backend.schemas import TrainerStartRequest
 app, scope, weights, proposal, handoff = sys.argv[1:]
 project = ApplicationStorage.open(root_override=Path(app)).open_project(scope)
 body = TrainerStartRequest.model_validate_json(Path(proposal).read_bytes())
@@ -2822,7 +2822,7 @@ print('INTERRUPTED_OPTIMIZER_STATE_ADVANCED')
         continuation.pop("checkpoint_reference")
         selection = {"source_run_id": source["run_id"], "source_output_sha256": source_hash}
         continuation.update(resume_source=selection, prepare_only=True)
-        from gui.web.backend.services.training_submissions import _plan_and_request, SubmissionError
+        from gui.backend.services.training_submissions import _plan_and_request, SubmissionError
         # Dataset change must be explicit: no implicit reuse or weights-only fallback.
         with self.assertRaises(SubmissionError):
             _plan_and_request(self.project_storage, TrainerStartRequest.model_validate(continuation))
@@ -2941,7 +2941,7 @@ print('EXPANSION_OPTIMIZER_STEPS_ADVANCED')
         continuation.update(submission_id=uuid.uuid4().hex, epochs=2, resume_source={
             "source_run_id": source["run_id"], "source_output_sha256": source_output})
         # The same snapshot is not sufficient if settings or split have changed.
-        from gui.web.backend.services.training_submissions import _plan_and_request, SubmissionError
+        from gui.backend.services.training_submissions import _plan_and_request, SubmissionError
         with self.assertRaises(SubmissionError):
             _plan_and_request(self.project_storage, TrainerStartRequest.model_validate(
                 {**continuation, "training_seed": body["training_seed"] + 1}))

@@ -12,7 +12,7 @@ from core.trainer import output_inventory as inventory
 from core.trainer import output_identity as identity
 from core.trainer import snapshot_spec
 from core.trainer.readiness import AppOutputLifecycle
-from gui.web.backend.api import trainer
+from gui.backend.api import trainer
 from tests.backend.api import test_trainer_inventory_api as fixtures
 
 
@@ -253,7 +253,7 @@ class DatasetPerformanceTests(unittest.TestCase):
         from pathlib import Path
         from scripts.benchmark_trainer_candidates import build_fixture
         from core.trainer.candidate_parallel import ParallelCandidateIndex
-        from gui.web.backend.services.training_candidate_scan import CandidateScans
+        from gui.backend.services.training_candidate_scan import CandidateScans
         with tempfile.TemporaryDirectory(prefix="ctl-parallel-http-") as directory:
             root=Path(directory)
             session,_=build_fixture(root,144,resolution=(32,32))
@@ -472,7 +472,7 @@ class DatasetPerformanceTests(unittest.TestCase):
             snapshot_spec.create_selected_snapshot_spec(self.session,dataset_binding=full.dataset_binding,members=members)
 
     def test_progressive_scan_is_single_flight_and_cancellable(self):
-        from gui.web.backend.services.training_candidate_scan import CandidateScans
+        from gui.backend.services.training_candidate_scan import CandidateScans
         owner = CandidateScans()
         entered, release = threading.Event(),threading.Event()
         orig = AppOutputLifecycle.status
@@ -498,7 +498,7 @@ class DatasetPerformanceTests(unittest.TestCase):
         self.assertEqual(owner.read(self.session,self.scope,first["scan_id"],0)["state"],"cancelled")
 
     def test_scan_http_progress_cursor_and_project_binding(self):
-        from gui.web.backend.services.training_candidate_scan import CandidateScans
+        from gui.backend.services.training_candidate_scan import CandidateScans
         owner = CandidateScans()
         self.addCleanup(owner.close)
         self.app.state.training_candidate_scans = owner
@@ -525,7 +525,7 @@ class DatasetPerformanceTests(unittest.TestCase):
             self.assertEqual(data["state"],"complete")
             self.assertEqual(len(rows),5)
             self.assertEqual(data["processed"],5)
-            with patch("gui.web.backend.services.training_candidate_scan.capture_session_binding",
+            with patch("gui.backend.services.training_candidate_scan.capture_session_binding",
                        side_effect=AssertionError("poll rebuilt the dataset binding")):
                 self.assertEqual(client.get(path,params={**params,"after":cursor}).status_code,200)
             self.assertEqual(client.get(path,params={**params,"after":cursor+1}).status_code,422)
@@ -621,7 +621,7 @@ class DatasetPerformanceTests(unittest.TestCase):
         self.assertEqual(alias.exception.code,"physical_image_alias")
 
     def test_cancel_during_final_readback_preserves_no_authority(self):
-        from gui.web.backend.services.training_candidate_scan import CandidateScans
+        from gui.backend.services.training_candidate_scan import CandidateScans
         owner=CandidateScans()
         entered,release=threading.Event(),threading.Event()
         original=inventory.InventoryReadContext._read_cached_file_in_verified_parent
@@ -648,7 +648,7 @@ class DatasetPerformanceTests(unittest.TestCase):
         params={"project_scope":self.scope,"stable_image_id":row["stable_image_id"],"size":128}
         path=f"/api/trainer/images/{row['image_id']}/thumbnail"
         with patch.object(trainer,"get_session",return_value=self.session), TestClient(self.app) as client:
-            from gui.web.backend.services import training_thumbnails
+            from gui.backend.services import training_thumbnails
             with patch.object(training_thumbnails,"_encode_thumbnail",wraps=training_thumbnails._encode_thumbnail) as encode:
                 first=client.get(path,params=params)
                 self.assertEqual(first.status_code,200,first.text[:150])

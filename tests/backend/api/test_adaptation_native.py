@@ -22,7 +22,7 @@ from core.trainer.output_inventory import build_inventory
 from core.trainer.readiness import AppOutputLifecycle, APPROVED_FOR_TRAINING
 from core.trainer.snapshot_spec import create_snapshot_spec
 from core.trainer.training_run_store import TrainingRunStore
-from gui.web.backend.services import training_submissions
+from gui.backend.services import training_submissions
 from tests.backend.api import test_trainer_training_submissions as trainer_tests
 
 

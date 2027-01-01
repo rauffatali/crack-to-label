@@ -6,7 +6,7 @@ from unittest.mock import patch
 from core.trainer import training_gpu as gpu, training_run as d, training_capacity as capacity
 from core.trainer import training_research_settings as settings
 from core.trainer.training_submission_intent import validate_intent
-from gui.web.backend.schemas import TrainerStartRequest
+from gui.backend.schemas import TrainerStartRequest
 from tests.core.trainer.test_expanded_research_settings import expanded_settings
 from tests.core.trainer.test_training_capacity import extended_workload
 from tests.core.trainer.test_training_gpu import GPURequestTests, DEVICE

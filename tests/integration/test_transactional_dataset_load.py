@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
-from gui.web.backend.session import SessionState
+from gui.backend.session import SessionState
 
 _TRANSACTIONAL_DATASET_REPLACEMENT_AVAILABLE = all(
     callable(getattr(SessionState, name, None))
@@ -27,9 +27,9 @@ if _TRANSACTIONAL_DATASET_REPLACEMENT_AVAILABLE:
     from core.io import dataset_idx
     from core.io.dataset_idx import CACHE_FILENAME, load_or_build_index
     from core.state.app import AppState, ImageAnnotation
-    from gui.web.backend.api import annotations, dataset
-    from gui.web.backend.schemas import DatasetLoadRequest, SaveAnnotationRequest
-    from gui.web.backend.services.annotation_persistence.save_coordination import (
+    from gui.backend.api import annotations, dataset
+    from gui.backend.schemas import DatasetLoadRequest, SaveAnnotationRequest
+    from gui.backend.services.annotation_persistence.save_coordination import (
         advance_dataset_export_generation,
         current_dataset_export_generation,
         dataset_export_lock,
@@ -399,7 +399,7 @@ class TransactionalDatasetLoadTests(unittest.TestCase):
 
     def test_post_commit_cleanup_and_cache_failures_do_not_fail_load(self):
         with patch("models.base.dispose_model_runner", side_effect=RuntimeError("cleanup failed")):
-            with self.assertLogs("gui.web.backend.session", level="ERROR"):
+            with self.assertLogs("gui.backend.session", level="ERROR"):
                 response = self.load(self.b)
         self.assertTrue(response.success)
         self.assertEqual(self.session.dataset_path, self.b)

@@ -80,7 +80,7 @@ class ContinuationContractTests(unittest.TestCase):
                 inspect()
 
     def test_submission_source_is_exclusive_and_bound_to_the_plan(self):
-        from gui.web.backend.schemas import TrainerStartRequest
+        from gui.backend.schemas import TrainerStartRequest
         from core.trainer.training_submission_intent import validate_intent, validate_plan_binding
         plan = continuation_plan()
         source = plan["initialization"]

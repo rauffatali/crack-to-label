@@ -22,7 +22,7 @@ from core.trainer.readiness import (
     approval_manifest_path,
 )
 from core.trainer import snapshot_spec
-from gui.web.backend.api import trainer
+from gui.backend.api import trainer
 
 
 class TrainerSnapshotSpecApiTests(unittest.TestCase):

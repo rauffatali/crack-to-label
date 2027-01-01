@@ -12,16 +12,15 @@ from fastapi import HTTPException
 
 from core.session.annotator import AnnotationSession
 from core.state import AppState
-from gui.web.backend.api.export import export_status
-from gui.web.backend.services.annotation_persistence import save_coordination
-from gui.web.backend.services.annotation_persistence.save_coordination import (
+from gui.backend.api.export import export_status
+from gui.backend.services.annotation_persistence import save_coordination
+from gui.backend.services.annotation_persistence.save_coordination import (
     advance_dataset_export_generation,
     clear_dataset_export_generation,
     current_dataset_export_generation,
     dataset_export_lock,
 )
-from gui.web.backend.session import MAX_RETAINED_TERMINAL_JOBS, SessionState
-from gui.ctk.annotation_window import SegmentationAnnotator
+from gui.backend.session import MAX_RETAINED_TERMINAL_JOBS, SessionState
 
 
 class _ClosableImage:
@@ -117,7 +116,7 @@ class JobRetentionTests(unittest.TestCase):
     def test_expired_export_poll_returns_existing_safe_not_found(self):
         session = SessionState()
         self._fill_terminal(session, "export", MAX_RETAINED_TERMINAL_JOBS + 1)
-        with patch("gui.web.backend.api.export.get_session", return_value=session):
+        with patch("gui.backend.api.export.get_session", return_value=session):
             with self.assertRaises(HTTPException) as caught:
                 export_status("export-000")
         self.assertEqual(caught.exception.status_code, 404)
@@ -276,36 +275,6 @@ class CacheLifecycleTests(unittest.TestCase):
         finally:
             release.set()
             session._prefetch_executor.shutdown(wait=True)
-
-    def test_active_ctk_dataset_reset_clears_bounded_image_and_file_caches(self):
-        window = SegmentationAnnotator.__new__(SegmentationAnnotator)
-        window._image_cache_generation = 4
-        window._image_cache = {"images/same.png": {"dataset": "old"}}
-        window._image_cache_order = ["images/same.png"]
-        window._prefetch_in_progress = {"images/same.png"}
-        window._ann_files_cache = {"images/same.png": {"old": True}}
-        window._mask_file_cache = {"images/same.png": "old-mask.png"}
-        window.session = Mock()
-        window._reset_export_format_selection = Mock()
-        window._box_scores_by_image = {}
-        window._disk_hydrated_images = {"images/same.png"}
-        window.box_editor = None
-        window._clear_mask_state = Mock()
-        window._update_polygon_list = Mock()
-
-        window._reset_after_dataset_load(
-            "dataset-b", ["damage"], ["images/same.png"]
-        )
-
-        self.assertEqual(window._image_cache_generation, 5)
-        self.assertEqual(window._image_cache, {})
-        self.assertEqual(window._image_cache_order, [])
-        self.assertEqual(window._prefetch_in_progress, set())
-        self.assertEqual(window._ann_files_cache, {})
-        self.assertEqual(window._mask_file_cache, {})
-        window.session.set_dataset.assert_called_once_with(
-            "dataset-b", ["images/same.png"], ["damage"]
-        )
 
     def test_orientation_cache_file_count_is_bounded_and_current_survives(self):
         from core.services import mask_orientation

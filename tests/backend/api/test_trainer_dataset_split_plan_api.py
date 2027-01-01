@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 from core.trainer.materialized_snapshot import canonical_json
 from core.trainer import dataset_split_plan as split_engine
 
-from gui.web.backend.api import trainer
+from gui.backend.api import trainer
 from tests.core.trainer.test_materialization import SnapshotFixture
 from tests.core.trainer.test_dataset_split_plan import AUTO
 

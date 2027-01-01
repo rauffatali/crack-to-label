@@ -343,10 +343,10 @@ class ModelLakeTests(TestCase):
                 validate_parent_output(parent, {**proof, **changes})
 
     def test_linked_retry_refuses_replaced_parent_descriptor_with_equal_bytes(self):
-        from gui.web.backend.schemas import TrainerStartRequest
+        from gui.backend.schemas import TrainerStartRequest
 
         from core.trainer.training_initialization import describe_parent
-        from gui.web.backend.services import training_submissions
+        from gui.backend.services import training_submissions
         from tests.core.trainer.test_training_plan import checkpoint_wire, rehash_plan
 
         item = self.register()
@@ -481,7 +481,7 @@ class ModelLakeTests(TestCase):
             return self.lake.attach(item["id"], record["result"]["run_id"], revision=self.lake.snapshot()["revision"])
 
     def test_inference_descriptor_comes_from_registered_semantic_identity(self):
-        from gui.web.backend.services.model_lake_inference import descriptor_for
+        from gui.backend.services.model_lake_inference import descriptor_for
         from models.ultralytics.train.model_support import create_ultralytics_model_identity
 
         for family, label in (("yolov8", "YOLOv8"), ("yolo11", "YOLO11"), ("yolo26", "YOLO26")):
@@ -571,8 +571,8 @@ class ModelLakeTests(TestCase):
         self.assertEqual(outside.read_bytes(), self.data)
 
     def test_failed_runtime_request_keeps_the_loaded_identity(self):
-        from gui.web.backend.services.model_lake_inference import _load_failed, runtime
-        from gui.web.backend.session import SessionState
+        from gui.backend.services.model_lake_inference import _load_failed, runtime
+        from gui.backend.session import SessionState
         session = SessionState()
         previous = {"model_version_id": "previous", "checkpoint_sha256": self.digest}
         previous["model"] = "YOLOv8"

@@ -10,8 +10,8 @@ from fastapi import HTTPException
 from PIL import Image
 
 from core.trainer.output_identity import compute_raw_app_output_identity
-from gui.web.backend.api import trainer
-from gui.web.backend.schemas import TrainerAdoptionRequest, TrainerApprovalRequest
+from gui.backend.api import trainer
+from gui.backend.schemas import TrainerAdoptionRequest, TrainerApprovalRequest
 
 
 class TrainerLifecycleApiTests(unittest.TestCase):

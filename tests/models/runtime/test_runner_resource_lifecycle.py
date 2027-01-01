@@ -9,7 +9,7 @@ from types import SimpleNamespace
 
 import torch
 
-from gui.web.backend.session import SessionState
+from gui.backend.session import SessionState
 from models.base import BaseModelRunner, dispose_model_runner
 from models.sam import SegmentAnythingModelRunner
 

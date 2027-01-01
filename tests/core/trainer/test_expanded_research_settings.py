@@ -4,7 +4,7 @@ import unittest
 
 from core.trainer import training_research_settings as settings
 from core.trainer import training_capacity as capacity, training_gpu as gpu, training_run as domain
-from gui.web.backend.schemas import TrainerResearchSettingsV2
+from gui.backend.schemas import TrainerResearchSettingsV2
 from tests.core.trainer.test_training_capacity import extended_workload
 from core.trainer.training_submission_intent import validate_intent
 

@@ -25,10 +25,10 @@ from core.io.utils import (
 )
 from core.services.mask import polygons_from_mask
 from core.state.app import AppState, ImageAnnotation
-from gui.web.backend.api import annotations, dataset, images
-from gui.web.backend.schemas import DatasetLoadRequest
-from gui.web.backend.session import SessionState
-from gui.web.backend.services.annotation_persistence.annotation_save_transaction import (
+from gui.backend.api import annotations, dataset, images
+from gui.backend.schemas import DatasetLoadRequest
+from gui.backend.session import SessionState
+from gui.backend.services.annotation_persistence.annotation_save_transaction import (
     AnnotationPersistenceError,
     run_annotation_save_transaction,
 )
@@ -400,7 +400,7 @@ class SplitMaskLoadingTests(unittest.TestCase):
 
     def test_38_manual_and_transactional_output_resolution_agree(self):
         direct = Path(resolve_dataset_export_dir(str(self.root), self.rels[2], "output"))
-        from gui.web.backend.services.annotation_persistence.annotation_save_transaction import _output_base
+        from gui.backend.services.annotation_persistence.annotation_save_transaction import _output_base
 
         self.assertEqual(direct, _output_base(self.root, self.rels[2]))
 

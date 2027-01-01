@@ -8,9 +8,9 @@ from unittest.mock import patch
 
 from fastapi import HTTPException
 
-from gui.web.backend.api import annotations
-from gui.web.backend.schemas import SaveAnnotationRequest
-from gui.web.backend.services.annotation_persistence.annotation_save_transaction import (
+from gui.backend.api import annotations
+from gui.backend.schemas import SaveAnnotationRequest
+from gui.backend.services.annotation_persistence.annotation_save_transaction import (
     AnnotationValidationError,
     validate_annotation_geometry,
 )

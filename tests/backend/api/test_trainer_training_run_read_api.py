@@ -14,9 +14,9 @@ from fastapi.testclient import TestClient
 from core.storage import ApplicationStorage
 from core.trainer import training_plan, training_run as domain
 from core.trainer.training_run_store import TrainingRunStore
-from gui.web.backend.api.trainer import router
-from gui.web.backend.local_security import install_local_security
-from gui.web.backend.services import training_run_reads as reads
+from gui.backend.api.trainer import router
+from gui.backend.local_security import install_local_security
+from gui.backend.services import training_run_reads as reads
 from tests.core.trainer.test_training_run_paths import StoreFixture
 from tests.core.trainer.test_training_run import header, NONCE, CONTROLLER, IDENTITY, WORKER
 
@@ -252,19 +252,19 @@ class ReadApiTests(StoreFixture, unittest.TestCase):
     def test_current_project_resolves_only_registered_storage(self):
         current = "/api/trainer/current-project"
         before = self.inventory()
-        with patch("gui.web.backend.api.trainer.get_session",
+        with patch("gui.backend.api.trainer.get_session",
                    return_value=SimpleNamespace(dataset_path=self.source)):
             response = self.client.get(current)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json(), {"project_scope": self.scope})
         self.assertEqual(self.inventory(), before)
 
-        with patch("gui.web.backend.api.trainer.get_session",
+        with patch("gui.backend.api.trainer.get_session",
                    return_value=SimpleNamespace(dataset_path=None)):
             self.assertEqual(self.client.get(current).status_code, 400)
         unregistered = self.workspace / "unregistered"
         unregistered.mkdir()
-        with patch("gui.web.backend.api.trainer.get_session",
+        with patch("gui.backend.api.trainer.get_session",
                    return_value=SimpleNamespace(dataset_path=unregistered)):
             self.assertEqual(self.client.get(current).status_code, 404)
         self.assertEqual(self.inventory(), before)
@@ -274,7 +274,7 @@ class ReadApiTests(StoreFixture, unittest.TestCase):
         url = f"/api/trainer/runs/{run.run_id}/reconcile"
         payload = {"project_scope": self.scope, "expected_revision": run.revision}
         before = self.inventory()
-        with patch("gui.web.backend.api.trainer.get_session",
+        with patch("gui.backend.api.trainer.get_session",
                    return_value=SimpleNamespace(dataset_path=self.source)), patch.object(
                        TrainingRunStore, "initialize", side_effect=AssertionError("unexpected initialization")):
             for _ in range(2):
@@ -296,7 +296,7 @@ class ReadApiTests(StoreFixture, unittest.TestCase):
         run = self.provider_running()
         url = f"/api/trainer/runs/{run.run_id}/cancel"
         payload = {"project_scope": self.scope, "expected_revision": run.revision}
-        with patch("gui.web.backend.api.trainer.get_session",
+        with patch("gui.backend.api.trainer.get_session",
                    return_value=SimpleNamespace(dataset_path=self.source)), patch.object(
                        TrainingRunStore, "initialize", side_effect=AssertionError("unexpected initialization")):
             response = self.client.post(url, json=payload)
@@ -313,14 +313,14 @@ class ReadApiTests(StoreFixture, unittest.TestCase):
     def test_cancel_refuses_non_loopback_peer_before_project_resolution(self):
         with TestClient(self.client.app, base_url="http://127.0.0.1:7878",
                         client=("192.0.2.10", 45000)) as remote, patch(
-                            "gui.web.backend.api.trainer.get_session", side_effect=AssertionError("project")):
+                            "gui.backend.api.trainer.get_session", side_effect=AssertionError("project")):
             response = remote.post("/api/trainer/runs/" + "a" * 32 + "/cancel",
                                    json={"project_scope": self.scope, "expected_revision": 1})
         self.assertEqual(response.status_code, 403)
 
     def test_cancel_missing_store_does_not_initialize_project_run_history(self):
         before = self.inventory()
-        with patch("gui.web.backend.api.trainer.get_session",
+        with patch("gui.backend.api.trainer.get_session",
                    return_value=SimpleNamespace(dataset_path=self.source)):
             response = self.client.post("/api/trainer/runs/" + uuid.uuid4().hex + "/cancel",
                                         json={"project_scope": self.scope, "expected_revision": 1})
@@ -334,7 +334,7 @@ class ReadApiTests(StoreFixture, unittest.TestCase):
         with ExitStack() as stack:
             for name in ("write", "fsync", "mkdir", "replace", "unlink", "truncate"):
                 stack.enter_context(patch.object(os, name, side_effect=AssertionError(name)))
-            stack.enter_context(patch("gui.web.backend.api.trainer.get_session",
+            stack.enter_context(patch("gui.backend.api.trainer.get_session",
                                       side_effect=AssertionError("session")))
             stack.enter_context(patch.object(TrainingRunStore, "initialize",
                                              side_effect=AssertionError("initialize")))
@@ -463,7 +463,7 @@ class ProviderReadSchemaTests(unittest.TestCase):
     def test_strict_progress_results_and_kind_consistency(self):
         import copy
         from pydantic import ValidationError
-        from gui.web.backend.schemas import TrainerRunRecord, TrainerRunEvent
+        from gui.backend.schemas import TrainerRunRecord, TrainerRunEvent
         from tests.core.trainer.test_provider_execution import provider_header, result
         from tests.core.trainer.test_training_run import STAMP
         run = domain._initial(provider_header())

@@ -9,9 +9,9 @@ from PIL import Image
 
 from core.io.dataset_idx import CACHE_FILENAME
 from core.state.app import AppState
-from gui.web.backend.api import dataset
-from gui.web.backend.schemas import DatasetLoadRequest
-from gui.web.backend.session import SessionState
+from gui.backend.api import dataset
+from gui.backend.schemas import DatasetLoadRequest
+from gui.backend.session import SessionState
 
 
 class DatasetApiSmokeTests(unittest.TestCase):

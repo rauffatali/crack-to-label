@@ -11,7 +11,7 @@ optional access_token can be supplied (used for user-specific operations).
 The v1 ``/1.0/list/nearby-photos/`` endpoint was deprecated in late 2023 and
 now consistently returns HTTP 400 with apiCode 690 ("An unexpected server
 error has occurred"). This client targets the current v2 photo endpoint:
-``GET https://api.openstreetcam.org/2.0/photo/?lat=...&lng=...&zoomLevel=...``
+``GET https://api.kartaview.org/2.0/photo/?lat=...&lng=...&zoomLevel=...``
 
 References:
   - https://kartaview.org/doc/photos
@@ -31,7 +31,7 @@ LOGGER = logging.getLogger("kartaview_collector")
 
 # v2 photo endpoint: supports lat/lng/zoomLevel location search and returns
 # ``{status, result: {data: [...], pagination: {...}}}``.
-PHOTOS_V2_URL = "https://api.openstreetcam.org/2.0/photo/"
+PHOTOS_V2_URL = "https://api.kartaview.org/2.0/photo/"
 # Fallback base URL used when photos only expose a relative ``filepath``.
 STORAGE_BASE_URL = "https://storage.openstreetcam.org/files/photo/"
 

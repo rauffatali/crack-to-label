@@ -11,7 +11,7 @@ optional access_token can be supplied (used for user-specific operations).
 The v1 ``/1.0/list/nearby-photos/`` endpoint was deprecated in late 2023 and
 now consistently returns HTTP 400 with apiCode 690 ("An unexpected server
 error has occurred"). This client targets the current v2 photo endpoint:
-``GET https://api.openstreetcam.org/2.0/photo/?lat=...&lng=...&zoomLevel=...``
+``GET https://api.kartaview.org/2.0/photo/?lat=...&lng=...&zoomLevel=...``
 
 References:
   - https://kartaview.org/doc/photos
@@ -24,6 +24,7 @@ import logging
 import math
 import time
 from typing import Any, Iterable, List, Optional
+from urllib.parse import urlsplit
 
 import requests
 
@@ -31,9 +32,7 @@ LOGGER = logging.getLogger("kartaview_collector")
 
 # v2 photo endpoint: supports lat/lng/zoomLevel location search and returns
 # ``{status, result: {data: [...], pagination: {...}}}``.
-PHOTOS_V2_URL = "https://api.openstreetcam.org/2.0/photo/"
-# Fallback base URL used when photos only expose a relative ``filepath``.
-STORAGE_BASE_URL = "https://storage.openstreetcam.org/files/photo/"
+PHOTOS_V2_URL = "https://api.kartaview.org/2.0/photo/"
 
 HTTP_TIMEOUT = (5, 30)
 HTTP_SESSION = requests.Session()
@@ -158,11 +157,10 @@ def _pick_photo_url(photo: dict, resolution: str) -> Optional[str]:
         the direct storage origins return 404 for many older photos.
       * ``fileurlTh`` / ``fileurlLTh`` / ``fileurlProc`` – direct-storage
         URLs with the size prefix already expanded.
-      * ``fileurl`` / ``filepath`` – still contain the ``{{sizeprefix}}``
-        placeholder and need expansion.
+      * ``fileurl`` – a full URL that may contain a size placeholder.
 
-    We try CDN URLs first, then the direct-storage variants, then fall back
-    to expanding the placeholder in ``fileurl`` / ``filepath``.
+    The API describes ``filepath`` as relative to storage, so it does not
+    identify a download host.
     """
     res = str(resolution or "large").lower()
     priority: dict[str, tuple[str, ...]] = {
@@ -189,16 +187,13 @@ def _pick_photo_url(photo: dict, resolution: str) -> Optional[str]:
         candidate = raw.strip()
         if "{{sizeprefix}}" in candidate or "[[sizeprefix]]" in candidate:
             candidate = _expand_sizeprefix(candidate, size_prefix)
-        if candidate.startswith("http://") or candidate.startswith("https://"):
+        try:
+            url = urlsplit(candidate)
+        except ValueError:
+            continue
+        if url.scheme == "https" and url.hostname:
             return candidate
-        # Relative path — attach the KartaView storage base.
-        return STORAGE_BASE_URL + candidate.lstrip("/")
 
-    # Last-ditch fallback: build a URL from the ``filepath`` field directly.
-    filepath = photo.get("filepath")
-    if isinstance(filepath, str) and filepath.strip():
-        expanded = _expand_sizeprefix(filepath.strip(), size_prefix)
-        return STORAGE_BASE_URL + expanded.lstrip("/")
     return None
 
 

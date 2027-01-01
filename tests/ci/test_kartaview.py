@@ -1,11 +1,17 @@
+import importlib.util
+from pathlib import Path
 import unittest
 from unittest.mock import Mock, patch
-
-from collector.api import kartaview
 
 
 class KartaViewEndpointTests(unittest.TestCase):
     def test_public_search_and_download_use_verified_https(self):
+        # Load the provider without the package's optional dotenv setup.
+        source = Path(__file__).resolve().parents[2] / "collector" / "api" / "kartaview.py"
+        spec = importlib.util.spec_from_file_location("kartaview", source)
+        kartaview = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(kartaview)
+
         image_url = "https://cdn.kartaview.org/example.jpg"
         search = Mock(status_code=200)
         search.json.return_value = {

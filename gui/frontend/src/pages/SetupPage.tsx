@@ -684,11 +684,15 @@ export default function SetupPage({
     <div className="h-full flex flex-col items-center justify-start bg-gray-900 px-4 py-10 overflow-y-auto">
       {/* ── Page header ── */}
       <div className="mb-8 text-center">
-        <div className="inline-flex items-center justify-center h-14 w-14 rounded-2xl bg-blue-600/20 border border-blue-500/30 mb-4">
-          <span className="text-3xl" aria-hidden="true">🔍</span>
-        </div>
+        <img
+          className="inline-block mb-4"
+          src="/assets/branding/crack-to-label-icon.svg"
+          alt=""
+          width={56}
+          height={56}
+        />
         <h1 className="text-2xl font-bold text-gray-50 tracking-tight">
-          Crack&nbsp;to&nbsp;Label
+          Crack-to-Label
         </h1>
         <p className="mt-1.5 text-sm text-gray-400">
           Configure your dataset and labels to start annotating

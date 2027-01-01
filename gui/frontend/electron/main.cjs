@@ -56,6 +56,8 @@ function localConfiguration(env) {
 const frontendDir = path.resolve(__dirname, '..')
 // frontendDir = <repo>/gui/frontend, so repo root is two levels up.
 const repoRoot = path.resolve(frontendDir, '..', '..')
+const brandingDir = path.join(frontendDir, 'public', 'assets', 'branding')
+const pngIcon = path.join(brandingDir, 'crack-to-label-icon.png')
 
 let backendProc = null
 let frontendProc = null
@@ -259,6 +261,7 @@ function createWindow(frontendUrl) {
   const win = new BrowserWindow({
     width: 1360,
     height: 800,
+    icon: process.platform === 'win32' ? path.join(brandingDir, 'crack-to-label-icon.ico') : pngIcon,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -294,10 +297,15 @@ ipcMain.handle('browse-weights-file', async () => {
   return result.filePaths[0]
 })
 
+if (process.platform === 'win32') {
+  app.setAppUserModelId('CrackToLabel.Desktop')
+}
+
 app.whenReady().then(async () => {
   let config
   try {
     config = localConfiguration(process.env)
+    if (process.platform === 'darwin') app.dock.setIcon(pngIcon)
     await startBackend(config)
     startFrontendDevServer(config)
 

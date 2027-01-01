@@ -11,8 +11,11 @@ const preload = fs.readFileSync(path.join(__dirname, 'preload.cjs'), 'utf8')
 async function launcher(overrides = {}, options = {}) {
   const env = { ...overrides }
   const calls = { probes: [], closedProbes: 0, spawns: [], gets: [], windows: [],
-    loads: [], errors: [], console: [], kills: [], bridges: [], timers: [], contents: [], external: [] }
+    loads: [], errors: [], console: [], kills: [], bridges: [], timers: [], contents: [], external: [],
+    appIds: [], dockIcons: [] }
   const app = new EventEmitter()
+  app.setAppUserModelId = (id) => calls.appIds.push(id)
+  app.dock = { setIcon: (icon) => calls.dockIcons.push(icon) }
   let ready
   app.whenReady = () => ({ then(fn) { ready = Promise.resolve().then(fn); return ready } })
   app.quit = () => { calls.quit = true; app.emit('before-quit') }
@@ -137,6 +140,9 @@ test('default startup probes and spawns loopback, preserves renderer security an
   assert.deepEqual(calls.gets, ['http://127.0.0.1:7878/api/health', 'http://127.0.0.1:5173'])
   assert.deepEqual(calls.loads, ['http://127.0.0.1:5173'])
   assert.equal(calls.bridges[0].value.apiBase, 'http://127.0.0.1:7878/api')
+  assert.deepEqual(calls.appIds, ['CrackToLabel.Desktop'])
+  assert.equal(calls.windows[0].icon, path.resolve(__dirname, '../public/assets/branding/crack-to-label-icon.ico'))
+  assert.ok(fs.existsSync(calls.windows[0].icon))
   assert.equal(calls.windows[0].webPreferences.contextIsolation, true)
   assert.equal(calls.windows[0].webPreferences.nodeIntegration, false)
   app.emit('activate')
@@ -144,6 +150,14 @@ test('default startup probes and spawns loopback, preserves renderer security an
   app.emit('before-quit')
   assert.equal(calls.kills.length, 2)
   assert.deepEqual(calls.kills.map(x => x[1][1]), ['101', '100'])
+})
+
+test('macOS startup uses the approved PNG as the Dock icon', async () => {
+  const { calls } = await launcher({}, { platform: 'darwin' })
+  const icon = path.resolve(__dirname, '../public/assets/branding/crack-to-label-icon.png')
+  assert.deepEqual(calls.dockIcons, [icon])
+  assert.deepEqual(calls.appIds, [])
+  assert.ok(fs.existsSync(icon))
 })
 
 test('explicit IPv6 bind stays unbracketed while health and renderer URLs are bracketed', async () => {
